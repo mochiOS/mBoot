@@ -57,6 +57,8 @@ pub(super) fn prepare<'pool>(
     tree: &fdt::Fdt<'_>,
     binding: fdt::gic::GicV2,
 ) -> Prepared<'pool> {
+    #[cfg(not(system_domain_boot))]
+    let _ = binding;
     emit("System Domain real ELF bootstrap entered\n");
     let ram = pool
         .allocate(RAM_BYTES as u64 / PAGE_SIZE, PAGE_SIZE)
@@ -288,7 +290,7 @@ pub(super) fn run(
             framebuffer: _,
     } = prepare(config, pool, tree, binding);
     #[cfg(not(system_domain_boot))]
-    let _ = info;
+    let _ = (info, &ram);
     let root = tables.root();
     let mapper = unsafe { Mapper::new(&mut tables, root, config, 3).unwrap() };
     select(&mapper);
