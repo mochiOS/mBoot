@@ -89,6 +89,11 @@ IPMが停止した場合も閉鎖を適用します。試験ではSystem Domain�
 読み取り、閉鎖後は自分のページを読めることを確認します。
 この構成は固定の診断ページと各Domain 1 vCPUを対象とします。信頼時計が必要な期限付き要求は拒否します。
 
+`scripts/test-ea-status.sh write` と `scripts/test-ea-status.sh execute` はSystem Domainが同じ
+共有ページに書き込む場合と、そこから命令を実行する場合を、別々の起動で確認します。それぞれ
+対象アドレスとアクセス種別が一致するネストページ違反、IPM側の元データの保持、もう一つの
+Application Domainの正常終了を合格条件とします。
+
 ### ARM64の参照環境
 
 ARMのCPU・Stage-2・Domain実装はライブラリとして利用できます。製品のUEFI起動プログラムは現在もx86_64向けです。ARMの結合診断には`scripts/check-stage2.py`を使い、実際にビルドしたSystem ELF、最小initfs、mDriverのLinux Imageとinitramfsを明示します。
