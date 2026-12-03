@@ -6,6 +6,8 @@ extern crate alloc;
 mod display;
 #[cfg(feature = "ea-status-probe")]
 mod ea_mailbox;
+#[cfg(feature = "ea-status-probe")]
+mod ea_publication;
 mod panic;
 mod serial;
 mod smp;
@@ -482,6 +484,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || config.restart_policy != ManifestRestartPolicy::Never
             || config.capabilities != 0
             || config.memory_size < 40 * 1024 * 1024
+            || (config.id == ea_publication::IPM_DOMAIN
+                && (role != DomainRole::Application || config.image_path != "\\EFI\\MBOOT\\IPM.ELF"))
         {
             log!("EA STATUS fixture requires native private RAM and no restart or device authority");
             return Status::UNSUPPORTED;
@@ -1138,6 +1142,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-status-probe")]
     let mut ea_mailbox = ea_mailbox::Mailbox::new();
+    #[cfg(feature = "ea-status-probe")]
+    let mut ea_publication = ea_publication::Publication::new();
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
         let channel = match manifest.event_channel(index) {
@@ -1173,6 +1179,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let slice_ticks = timer::tsc_frequency_hz().unwrap_or(0) / 1_000;
     loop {
         display::loading_tick();
+        #[cfg(feature = "ea-status-probe")]
+        if !runtime_domains.iter().any(|runtime| {
+            runtime.domain.id().get() == ea_publication::IPM_DOMAIN
+                && runtime.domain.state() == DomainState::Running
+        }) {
+            ea_publication.close();
+        }
         let pending_devices = pci::take_pending_device_interrupts();
         for (domain_id, vector) in pci_assignments.route_pending(pending_devices) {
             let Some(target) = runtime_domains
@@ -1420,6 +1433,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
             let result = handle_ea_mailbox(&mut ea_mailbox, &runtime_domains, index, &event_channels, vm_exit);
             runtime_domains[index].pending_result = result;
+            continue;
+        }
+        #[cfg(feature = "ea-status-probe")]
+        if matches!(vm_exit.hypercall_number, ea_publication::CONTROL | ea_publication::SEAL) {
+            runtime.pending_result = handle_ea_publication(&mut ea_publication, runtime, vm_exit);
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::DeviceQuery as u64 {
@@ -3107,6 +3125,48 @@ fn abi_domain_role(role: DomainRole) -> u32 {
         DomainRole::Hardware => DOMAIN_ROLE_HARDWARE,
         DomainRole::Application => DOMAIN_ROLE_APPLICATION,
     }
+}
+
+#[cfg(feature = "ea-status-probe")]
+fn handle_ea_publication(
+    publication: &mut ea_publication::Publication,
+    caller: &RuntimeDomain,
+    exit: mboot::VmExit,
+) -> u64 {
+    if caller.domain.id().get() != ea_publication::IPM_DOMAIN
+        || caller.domain.role() != DomainRole::Application
+        || exit.arg1 != 0
+        || exit.arg2 != 0
+        || exit.arg0 == 0
+        || exit.arg0 > ea_publication::FRAME_LIMIT as u64
+    {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let memory = caller.domain.nested_pages();
+    let span = ea_publication::FRAME_LIMIT as u64;
+    if ea_publication::PAGE + span > device_window_start(memory) {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let Some(guest) = memory.guest_host_address(ea_publication::PAGE, span) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+    let mut message = [0; ea_publication::FRAME_LIMIT];
+    // SAFETY: The IPM's single vCPU is stopped on the measured entry. This
+    // dedicated page is private, below grant and device windows, and 1 page fits.
+    unsafe {
+        copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), exit.arg0 as usize)
+    };
+    if exit.hypercall_number == ea_publication::SEAL {
+        return publication
+            .seal(&message[..exit.arg0 as usize])
+            .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+    }
+    let Some(length) = publication.control(&mut message, exit.arg0 as usize) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+    // SAFETY: The same vCPU remains stopped and the response fits the checked page.
+    unsafe { copy_nonoverlapping(message.as_ptr(), guest as *mut u8, length) };
+    length as u64
 }
 
 #[cfg(feature = "ea-status-probe")]
