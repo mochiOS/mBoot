@@ -68,7 +68,7 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/intel-hardware.toml`はIntel実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
-### Effect ArchitectureのSTATUSとPUBLISH試験
+### Effect ArchitectureのSTATUS・PUBLISH・ページマッピング試験
 
 `scripts/test-ea-status.sh` は、CのIPMと2つの呼出し側を別々のDomainとして起動します。
 `IPM_DIR`、`MNU_ABI_DIR`、`BOOTUI_DIR`、`MBOOT_UI_LOGO` に、このワークスペースで固定した
@@ -83,7 +83,11 @@ Domainと世代を付けます。返信は起動マニフェストで結び付�
 現在の確定世代を保持し、候補のSHA-256、期待世代、ゲート状態を一つの処理で確認します。
 試験では応答を捨てたあとにSTATUSから確定内容を読み戻し、別主体からの照会、古い世代、
 不一致のダイジェスト、ゲート閉鎖後の確定を拒否することを確認します。
-診断構成は信頼時計を持たないため期限付きの要求を拒否します。実資源を操作する処理は別途検証します。
+確定した診断プランでIPMの1ページをSystem Domainに読み取り専用・実行不可で一度だけ公開します。
+ゲートが閉じるとmBootは元の物理ページを復元し、次の実行前に変換キャッシュを無効化します。
+IPMが停止した場合も閉鎖を適用します。試験ではSystem Domainが同じアドレスから共有ページを
+読み取り、閉鎖後は自分のページを読めることを確認します。
+この構成は固定の診断ページと各Domain 1 vCPUを対象とします。信頼時計が必要な期限付き要求は拒否します。
 
 ### ARM64の参照環境
 

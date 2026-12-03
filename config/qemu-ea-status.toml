@@ -58,3 +58,9 @@ domain_a = 3
 port_a = 12
 domain_b = 4
 port_b = 12
+
+[[channels]]
+domain_a = 1
+port_a = 13
+domain_b = 4
+port_b = 13

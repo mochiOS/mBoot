@@ -54,9 +54,10 @@ pid=$!
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if grep -Fq 'EA STATUS: own result received, foreign scope, port and protected control denied' "$log" 2>/dev/null &&
         grep -Fq '[Domain 4] EA PUBLISH: committed descriptor recovered; stale, invalid, and closed gate rejected' "$log" &&
+        grep -Fq '[Domain 1] EA MAP: shared backing read and replaced by private backing after gate closure' "$log" &&
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" && grep -Fq 'Domain 3 stopped: reason=0 ' "$log"; then
-        grep -E 'EA (STATUS|PUBLISH):|Domain [13] stopped: reason=0 ' "$log"
-        printf 'EA STATUS / PUBLISH PASS. Serial log: %s\n' "$log"
+        grep -E 'EA (STATUS|PUBLISH|MAP):|Domain [13] stopped: reason=0 ' "$log"
+        printf 'EA STATUS / PUBLISH / MAP PASS. Serial log: %s\n' "$log"
         exit 0
     fi
     if grep -Eq 'Domain [134] (stopped: reason=[1-9]|crashed)' "$log" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null; then

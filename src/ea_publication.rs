@@ -4,9 +4,18 @@ use sha2::{Digest, Sha256};
 pub const IPM_DOMAIN: u32 = 4;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
+pub const MAP: u64 = 0x4541_0104;
 pub const PAGE: u64 = 0x31000;
+pub const MAPPING_PAGE: u64 = 0x32000;
+pub const MAPPING_DOMAIN: u32 = 1;
 pub const FRAME_LIMIT: usize = 128;
 pub const CANDIDATE_LIMIT: usize = 64;
+
+// Diagnostic memory.map_region.v1 plan: target and resource references,
+// resource offset, 4 KiB length, target GPA, and read-only permission.
+const MAPPING_PLAN: [u8; 17] = [
+    0x86, 0x82, 1, 1, 0x82, 1, 1, 0, 0x19, 0x10, 0, 0x1a, 0, 3, 0x20, 0, 1,
+];
 
 const HEADER: usize = 24;
 const CLOSE_GATE: u16 = 3;
@@ -28,6 +37,7 @@ pub struct Publication {
     generation: u64,
     current: Option<u64>,
     gate_open: bool,
+    mapping_issued: bool,
     last_sequence: u64,
 }
 
@@ -38,6 +48,7 @@ impl Publication {
             generation: 1,
             current: None,
             gate_open: true,
+            mapping_issued: false,
             last_sequence: 0,
         }
     }
@@ -58,6 +69,34 @@ impl Publication {
 
     pub fn close(&mut self) {
         self.gate_open = false;
+    }
+
+    pub fn gate_open(&self) -> bool {
+        self.gate_open
+    }
+
+    pub fn issue_mapping(&mut self, generation: u64, tag: u64) -> bool {
+        if !self.gate_open
+            || self.mapping_issued
+            || self.generation != generation
+            || self.current != Some(tag)
+        {
+            return false;
+        }
+        let Some(candidate) = self.candidate(tag) else {
+            return false;
+        };
+        if candidate != MAPPING_PLAN {
+            return false;
+        }
+        self.mapping_issued = true;
+        true
+    }
+
+    fn candidate(&self, tag: u64) -> Option<&[u8]> {
+        let id = usize::try_from(tag.checked_sub(1)?).ok()?;
+        let candidate = self.store.get(id)?.as_ref()?;
+        Some(&candidate.data[..candidate.size])
     }
 
     pub fn control(&mut self, frame: &mut [u8; FRAME_LIMIT], size: usize) -> Option<usize> {
@@ -115,21 +154,16 @@ impl Publication {
             return (INVALID, false);
         };
         // The diagnostic does not have a trusted clock interval for publication.
-        if !self.gate_open || timed {
+        if !self.gate_open || self.mapping_issued || timed {
             return (DENIED, false);
         }
         if expected != self.generation {
             return (CONFLICT, false);
         }
-        let Some(candidate) = tag
-            .checked_sub(1)
-            .and_then(|id| usize::try_from(id).ok())
-            .and_then(|id| self.store.get(id))
-            .and_then(Option::as_ref)
-        else {
+        let Some(candidate) = self.candidate(tag) else {
             return (INVALID, false);
         };
-        if Sha256::digest(&candidate.data[..candidate.size]).as_slice() != digest {
+        if Sha256::digest(candidate).as_slice() != digest {
             return (INVALID, false);
         }
         let Some(next) = self.generation.checked_add(1) else {
