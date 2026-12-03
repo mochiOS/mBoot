@@ -101,6 +101,19 @@ impl EventChannelTable {
         Err(EventError::UnboundPort)
     }
 
+    #[cfg(feature = "ea-status-probe")]
+    pub fn peer(&self, domain: DomainId, port: u32) -> Option<(DomainId, u32)> {
+        self.channels.iter().flatten().find_map(|channel| {
+            if (channel.a.domain, channel.a.port) == (domain, port) {
+                Some((channel.b.domain, channel.b.port))
+            } else if (channel.b.domain, channel.b.port) == (domain, port) {
+                Some((channel.a.domain, channel.a.port))
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn receive(&mut self, receiver: DomainId) -> Option<u32> {
         for channel in self.channels.iter_mut().flatten() {
             for endpoint in [&mut channel.a, &mut channel.b] {

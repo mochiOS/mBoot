@@ -1,0 +1,60 @@
+version = 6
+toolchain = "nightly-2026-05-14"
+disk_size_mib = 96
+esp_size_mib = 64
+disk_guid = "6d426f6f-7400-4b00-8a00-00000000ea01"
+esp_guid = "6d426f6f-7400-4b00-8a00-00000000ea02"
+
+[[domains]]
+id = 1
+role = "system"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "system"
+path = '\EFI\MBOOT\SYSTEM.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 3
+role = "application"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "app"
+path = '\EFI\MBOOT\APP.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 4
+role = "application"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "ipm"
+path = '\EFI\MBOOT\IPM.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[channels]]
+domain_a = 1
+port_a = 11
+domain_b = 4
+port_b = 11
+
+[[channels]]
+domain_a = 3
+port_a = 12
+domain_b = 4
+port_b = 12

@@ -68,6 +68,17 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/intel-hardware.toml`はIntel実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
+### Effect ArchitectureのSTATUS試験
+
+`scripts/test-ea-status.sh` は、CのIPMと2つの呼出し側を別々のDomainとして起動します。
+`IPM_DIR`、`MNU_ABI_DIR`、`BOOTUI_DIR`、`MBOOT_UI_LOGO` に、このワークスペースで固定した
+入力を指定します。既存のRustとQEMUの環境を使い、結果は `EA_STATUS_LOG` に出力します。
+
+`ea-status-probe` を付けた診断ビルドでは、mBootがVM exitで要求をコピーし、送信元の
+Domainと世代を付けます。返信は起動マニフェストで結び付けた相手の専用ページへコピーします。
+試験構成は各Domainに1 vCPUを使い、PCIデバイスの割当とDomainの再起動を禁止します。
+呼出し側は検査専用のELFです。IPMの記録は試験開始時に固定します。
+
 ### ARM64の参照環境
 
 ARMのCPU・Stage-2・Domain実装はライブラリとして利用できます。製品のUEFI起動プログラムは現在もx86_64向けです。ARMの結合診断には`scripts/check-stage2.py`を使い、実際にビルドしたSystem ELF、最小initfs、mDriverのLinux Imageとinitramfsを明示します。

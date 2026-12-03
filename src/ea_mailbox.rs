@@ -1,0 +1,52 @@
+//! Copied messages on the measured EA STATUS fixture's manifest endpoints.
+use mboot::domain::DomainId;
+
+pub const SEND: u64 = 0x4541_0100;
+pub const RECEIVE: u64 = 0x4541_0101;
+pub const PAGE: u64 = 0x30000;
+pub const LIMIT: usize = 128;
+pub const PREFIX: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub domain: DomainId,
+    pub port: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Delivery {
+    recipient: Endpoint,
+    pub prefix: [u8; PREFIX],
+    pub frame: [u8; LIMIT],
+    pub size: usize,
+}
+
+pub struct Mailbox([Option<Delivery>; 4]);
+
+impl Mailbox {
+    pub const fn new() -> Self {
+        Self([None; 4])
+    }
+
+    pub fn send(&mut self, sender: DomainId, generation: u64, recipient: Endpoint, frame: &[u8]) -> bool {
+        if frame.is_empty() || frame.len() > LIMIT ||
+            self.0.iter().flatten().any(|delivery| delivery.recipient == recipient)
+        {
+            return false;
+        }
+        let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        let mut prefix = [0; PREFIX];
+        prefix[..8].copy_from_slice(&u64::from(sender.get()).to_le_bytes());
+        prefix[8..].copy_from_slice(&generation.to_le_bytes());
+        let mut data = [0; LIMIT];
+        data[..frame.len()].copy_from_slice(frame);
+        *slot = Some(Delivery { recipient, prefix, frame: data, size: frame.len() });
+        true
+    }
+
+    pub fn receive(&mut self, recipient: Endpoint) -> Option<Delivery> {
+        self.0.iter_mut().find(|slot| slot.is_some_and(|e| e.recipient == recipient))?.take()
+    }
+}

@@ -4,6 +4,8 @@
 extern crate alloc;
 
 mod display;
+#[cfg(feature = "ea-status-probe")]
+mod ea_mailbox;
 mod panic;
 mod serial;
 mod smp;
@@ -452,6 +454,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
     let mut runnable = Vec::with_capacity(manifest.domain_count());
     let mut system_domains = 0;
+    #[cfg(feature = "ea-status-probe")]
+    if manifest.device_count() != 0 {
+        log!("EA STATUS fixture requires a device-free manifest");
+        return Status::UNSUPPORTED;
+    }
     for index in 0..manifest.domain_count() {
         let config = match manifest.domain(index) {
             Ok(config) => config,
@@ -470,6 +477,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ManifestDomainRole::Application => DomainRole::Application,
         };
         let guest_pages = (config.memory_size / 4096) as usize;
+        #[cfg(feature = "ea-status-probe")]
+        if config.image_format != ManifestImageFormat::NativeElf
+            || config.restart_policy != ManifestRestartPolicy::Never
+            || config.capabilities != 0
+            || config.memory_size < 40 * 1024 * 1024
+        {
+            log!("EA STATUS fixture requires native private RAM and no restart or device authority");
+            return Status::UNSUPPORTED;
+        }
         if !config.auto_starts()
             || config.vcpu_count != 1
             || !(MIN_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES + 16..=MAX_GUEST_MEMORY_PAGES)
@@ -1120,6 +1136,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     let mut event_channels = EventChannelTable::new();
+    #[cfg(feature = "ea-status-probe")]
+    let mut ea_mailbox = ea_mailbox::Mailbox::new();
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
         let channel = match manifest.event_channel(index) {
@@ -1396,6 +1414,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // SAFETY: The vCPU just exited and remains stopped on this CPU.
         if unsafe { runtime.virtualization.guest_privilege_level() } != Ok(0) {
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
+            continue;
+        }
+        #[cfg(feature = "ea-status-probe")]
+        if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
+            let result = handle_ea_mailbox(&mut ea_mailbox, &runtime_domains, index, &event_channels, vm_exit);
+            runtime_domains[index].pending_result = result;
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::DeviceQuery as u64 {
@@ -3082,6 +3106,67 @@ fn abi_domain_role(role: DomainRole) -> u32 {
         DomainRole::System => DOMAIN_ROLE_SYSTEM,
         DomainRole::Hardware => DOMAIN_ROLE_HARDWARE,
         DomainRole::Application => DOMAIN_ROLE_APPLICATION,
+    }
+}
+
+#[cfg(feature = "ea-status-probe")]
+fn handle_ea_mailbox(
+    mailbox: &mut ea_mailbox::Mailbox,
+    domains: &[RuntimeDomain],
+    index: usize,
+    channels: &EventChannelTable,
+    exit: mboot::VmExit,
+) -> u64 {
+    let caller = &domains[index];
+    let domain = caller.domain.id();
+    let Some((port, peer, peer_port)) = u32::try_from(exit.arg0)
+        .ok()
+        .and_then(|port| channels.peer(domain, port).map(|(peer, recipient)| (port, peer, recipient)))
+    else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+    if exit.arg2 != 0 {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let memory = caller.domain.nested_pages();
+    let span = (ea_mailbox::PREFIX + ea_mailbox::LIMIT) as u64;
+    if ea_mailbox::PAGE + span > device_window_start(memory) {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, span) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+
+    if exit.hypercall_number == ea_mailbox::SEND {
+        if exit.arg1 == 0 || exit.arg1 > ea_mailbox::LIMIT as u64 || !domains.iter().any(|item| {
+            item.domain.id() == peer && item.domain.state() == DomainState::Running
+        }) {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+        // SAFETY: The caller's sole vCPU is stopped at VM exit. The fixed page
+        // is private RAM below the device and grant windows. The fixture has
+        // no assigned DMA devices. send copies the bytes before VM entry.
+        let frame = unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) };
+        let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
+        if mailbox.send(domain, u64::from(caller.restart_count) + 1, endpoint, frame) {
+            HYPERCALL_SUCCESS
+        } else {
+            HYPERCALL_INVALID_ARGUMENT
+        }
+    } else {
+        if exit.arg1 != 0 {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+        let Some(delivery) = mailbox.receive(ea_mailbox::Endpoint { domain, port }) else {
+            return 0;
+        };
+        // SAFETY: The same stopped-vCPU and private-page checks apply to the
+        // recipient. The fixed prefix and message fit in the checked span.
+        unsafe {
+            copy_nonoverlapping(delivery.prefix.as_ptr(), page as *mut u8, ea_mailbox::PREFIX);
+            copy_nonoverlapping(delivery.frame.as_ptr(), (page as *mut u8).add(ea_mailbox::PREFIX), ea_mailbox::LIMIT);
+        }
+        delivery.size as u64
     }
 }
 

@@ -26,6 +26,7 @@ required-features = ["arm-diagnostics"]
 default = []
 uefi-app = ["dep:uefi"]
 uefi-net = ["uefi-app"]
+ea-status-probe = ["uefi-app"]
 arm-diagnostics = []
 
 [dependencies]
