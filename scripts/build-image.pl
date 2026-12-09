@@ -224,13 +224,14 @@ for my $domain (@{$config->{domains}}) {
         };
     }
 }
+my $uefi_rustflags = '-C panic=abort --cfg curve25519_dalek_backend="serial"';
 my $network_bundle = "$output_dir/mboot.bundle";
 write_network_bundle($network_bundle, \@network_files);
 
 run_env(
     {
         MBOOT_LAUNCH_MANIFEST => $manifest,
-        RUSTFLAGS => '-C panic=abort',
+        RUSTFLAGS => $uefi_rustflags,
     },
     $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc,compiler_builtins',
     '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $target,
@@ -245,7 +246,7 @@ if (defined $uefi_net_stage) {
     run_env(
         {
             MBOOT_LAUNCH_MANIFEST => $manifest,
-            RUSTFLAGS => '-C panic=abort',
+            RUSTFLAGS => $uefi_rustflags,
         },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc,compiler_builtins',
         '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $network_target,

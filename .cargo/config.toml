@@ -1,0 +1,3 @@
+[target.x86_64-unknown-uefi]
+# The firmware build uses the scalar backend for Ed25519 verification.
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']
