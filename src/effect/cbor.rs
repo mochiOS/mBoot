@@ -32,8 +32,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub(super) fn array(&mut self) -> Result<u64> {
+        let length = self.argument_of(4)?;
+        if length > self.remaining.len() as u64 {
+            return Err(WireError::Malformed);
+        }
+        Ok(length)
+    }
+
     pub(super) fn fixed_array(&mut self, len: u64) -> Result<()> {
-        if self.argument_of(4)? == len {
+        if self.array()? == len {
             Ok(())
         } else {
             Err(WireError::Malformed)

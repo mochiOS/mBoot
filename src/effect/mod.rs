@@ -1,3 +1,4 @@
+mod boot;
 mod cbor;
 mod control;
 mod wire;
@@ -14,3 +15,5 @@ pub use control::{
 
 #[cfg(test)]
 mod tests;
+
+pub use boot::{BootAuthorizationError, ModuleCatalog, VerifiedModules};
