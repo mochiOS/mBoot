@@ -8,6 +8,7 @@ pub mod cpuid;
 #[cfg(target_arch = "x86_64")]
 pub mod device;
 pub mod domain;
+pub mod effect;
 pub mod event;
 pub mod fdt;
 pub mod grant;
