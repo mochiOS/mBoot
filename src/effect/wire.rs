@@ -5,7 +5,7 @@ use crate::domain::DomainId;
 use super::cbor::Decoder;
 
 const MAX_PAYLOAD: usize = 1024 * 1024;
-const HEADER_LEN: usize = 24;
+pub(super) const HEADER_LEN: usize = 24;
 type Result<T> = core::result::Result<T, WireError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

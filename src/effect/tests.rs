@@ -334,3 +334,108 @@ fn publishes_a_measured_candidate_only_at_the_expected_generation() {
         Err(ControlError::Conflict)
     );
 }
+
+struct DispatchBackend {
+    permits: usize,
+    handoff_result: Handoff,
+}
+
+impl ControlBackend for DispatchBackend {
+    fn validate_contract(&mut self, plan: &Plan<'_>) -> bool {
+        plan.contract == "memory.map_region.v1"
+    }
+
+    fn issue_timing(&mut self) -> Option<TimedBoundary> {
+        valid_clock().map(|sample| TimedBoundary {
+            sample,
+            max_delay: 2,
+        })
+    }
+
+    fn handoff(&mut self, frozen_plan: &[u8]) -> Handoff {
+        assert_eq!(frozen_plan, &register(0, 9, 1)[super::wire::HEADER_LEN..]);
+        self.permits += 1;
+        self.handoff_result
+    }
+
+    fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate> {
+        (reference == r(8)).then_some(FrozenCandidate {
+            reference,
+            digest: [0x47; 32],
+        })
+    }
+
+    fn publication_timing(&mut self) -> Option<TimedBoundary> {
+        self.issue_timing()
+    }
+}
+
+#[test]
+fn dispatched_frames_correlate_and_do_not_reissue_uncertain_operations() {
+    let mut scope = scope::<1, 64>();
+    scope.activate_initialized().unwrap();
+    let mut channel = channel();
+    let mut backend = DispatchBackend {
+        permits: 0,
+        handoff_result: Handoff::Unknown,
+    };
+    let mut dispatch = |input: &[u8], sequence, expected: &[u8]| {
+        let request = receive(&mut channel, input);
+        let reply = scope.dispatch(request, &mut backend);
+        assert_eq!(reply.as_bytes(), frame(6, sequence, expected));
+    };
+    dispatch(&register(0, 9, 1), 1, &[0x82, 0, 0]);
+    dispatch(&execute(0, 2), 2, &[0x82, 5, 0xf6]);
+    dispatch(&frame(4, 3, &[0x82, 0x82, 1, 1, 0]), 3, &[0x82, 5, 0xf6]);
+    dispatch(&execute(0, 4), 4, &[0x82, 3, 0xf6]);
+    dispatch(&close(5), 5, &[0x82, 0, 0xf6]);
+    dispatch(&execute(0, 6), 6, &[0x82, 1, 0xf6]);
+    assert_eq!(backend.permits, 1);
+}
+
+#[test]
+fn publication_status_recovers_the_descriptor_across_a_lost_reply() {
+    let mut scope = scope::<1, 64>();
+    scope.activate_initialized().unwrap();
+    let mut channel = channel();
+    let mut backend = DispatchBackend {
+        permits: 0,
+        handoff_result: Handoff::NotIssued,
+    };
+    let mut dispatch = |input: &[u8], sequence, expected: &[u8]| {
+        let request = receive(&mut channel, input);
+        assert_eq!(
+            scope.dispatch(request, &mut backend).as_bytes(),
+            frame(6, sequence, expected)
+        );
+    };
+    dispatch(&publish(1, 1), 1, &[0x82, 0, 0x82, 2, 0x82, 8, 1]);
+    dispatch(&publish(1, 2), 2, &[0x82, 3, 0xf6]);
+    dispatch(&close(3), 3, &[0x82, 0, 0xf6]);
+    dispatch(&publish(2, 4), 4, &[0x82, 1, 0xf6]);
+    dispatch(
+        &frame(4, 5, &[0x82, 0x82, 3, 1, 0xf6]),
+        5,
+        &[0x82, 0, 0x83, 2, 2, 0x82, 8, 1],
+    );
+    dispatch(&frame(4, 6, &[0x82, 0x82, 9, 1, 0xf6]), 6, &[0x82, 1, 0xf6]);
+    assert_eq!(backend.permits, 0);
+}
+
+#[test]
+fn dispatcher_denies_a_request_authenticated_for_another_channel() {
+    let mut scope = scope::<1, 64>();
+    scope.activate_initialized().unwrap();
+    let mut other_channel = ControlEndpoint::new(endpoint().ipm, n(12));
+    let data = close(1);
+    let request = other_channel.receive(endpoint().ipm, n(12), &data).unwrap();
+    let mut backend = DispatchBackend {
+        permits: 0,
+        handoff_result: Handoff::NotIssued,
+    };
+    assert_eq!(
+        scope.dispatch(request, &mut backend).as_bytes(),
+        frame(6, 1, &[0x82, 1, 0xf6])
+    );
+    assert_eq!(scope.phase(), ScopePhase::Ready);
+}

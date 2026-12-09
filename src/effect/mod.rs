@@ -1,6 +1,7 @@
 mod boot;
 mod cbor;
 mod control;
+mod dispatch;
 mod wire;
 
 pub use wire::{
@@ -12,6 +13,8 @@ pub use control::{
     ClockSample, ControlError, ControlScope, FrozenCandidate, Handoff, PermitState, PublishedState,
     ScopeBinding, ScopePhase,
 };
+
+pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 
 #[cfg(test)]
 mod tests;

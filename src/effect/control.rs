@@ -95,7 +95,7 @@ struct StoredPlan<const BYTES: usize> {
 /// Private state owned by the MBOOT dispatcher. The same exclusive borrow
 /// orders gate closure, physical issue and descriptor publication.
 pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
-    binding: ScopeBinding,
+    pub(super) binding: ScopeBinding,
     phase: ScopePhase,
     plans: [Option<StoredPlan<BYTES>>; PLANS],
     published: PublishedState,
@@ -303,7 +303,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         Ok(self.published)
     }
 
-    fn authenticate(&self, request: &AuthenticatedRequest<'_>) -> Result<()> {
+    pub(super) fn authenticate(&self, request: &AuthenticatedRequest<'_>) -> Result<()> {
         if request.endpoint() != self.binding.endpoint {
             return Err(ControlError::Denied);
         }
@@ -316,7 +316,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             .position(|slot| slot.as_ref().is_some_and(|plan| plan.key == key))
     }
 
-    fn check_gate(&self, epoch: NonZeroU64) -> Result<()> {
+    pub(super) fn check_gate(&self, epoch: NonZeroU64) -> Result<()> {
         if self.phase != ScopePhase::Ready || epoch != self.binding.issue_epoch {
             return Err(ControlError::Denied);
         }
