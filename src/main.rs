@@ -1453,6 +1453,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-status-probe")]
+        if vm_exit.hypercall_number == ea_publication::MAPPING_STOPPED {
+            // Clearing the active flag follows restoration and nested invalidation.
+            runtime.pending_result = if runtime.domain.id().get() == ea_publication::IPM_DOMAIN
+                && runtime.domain.role() == DomainRole::Application
+                && vm_exit.arg0 == u64::from(ea_publication::MAPPING_DOMAIN)
+                && vm_exit.arg1 == 1
+                && vm_exit.arg2 == 0
+                && !ea_publication.gate_open()
+                && !ea_mapping_active
+            {
+                HYPERCALL_SUCCESS
+            } else {
+                HYPERCALL_INVALID_ARGUMENT
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-status-probe")]
         if vm_exit.hypercall_number == ea_publication::MAP {
             let result = handle_ea_mapping(&mut ea_publication, &mut runtime_domains, index, vm_exit);
             ea_mapping_active |= result == HYPERCALL_SUCCESS;

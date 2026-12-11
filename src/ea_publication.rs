@@ -6,6 +6,7 @@ pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const MAP: u64 = 0x4541_0104;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
+pub const MAPPING_STOPPED: u64 = 0x4541_0106;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 pub const MAPPING_DOMAIN: u32 = 1;

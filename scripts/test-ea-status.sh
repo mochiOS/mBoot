@@ -123,6 +123,7 @@ exchange_passed() {
     if [[ $mode == ea01-submit ]]; then
         grep -Fq '[Domain 4] EA01 SUBMIT: exactly one protected mapping issued' "$log" &&
             grep -Fq '[Domain 1] EA01 SUBMIT: mapped page observed; replay and STATUS match' "$log" &&
+            grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log" &&
             grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log"
         return
     fi
@@ -141,7 +142,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     fi
     if [[ $mode == eap1-status || $mode == ea01-submit ]]; then
         if exchange_passed; then
-            grep -E 'EAP1 STATUS:|EA01 SUBMIT:|Domain [134] stopped: reason=0 ' "$log"
+            grep -E 'EAP1 STATUS:|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 ' "$log"
             printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
             exit 0
         fi
