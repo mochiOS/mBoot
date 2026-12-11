@@ -5,10 +5,12 @@ pub const IPM_DOMAIN: u32 = 4;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const MAP: u64 = 0x4541_0104;
+pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 pub const MAPPING_DOMAIN: u32 = 1;
 pub const FRAME_LIMIT: usize = 128;
+pub const STATUS_PREFIX: usize = 16;
 pub const CANDIDATE_LIMIT: usize = 64;
 
 // Diagnostic memory.map_region.v1 plan: target and resource references,
@@ -20,6 +22,7 @@ const MAPPING_PLAN: [u8; 17] = [
 const HEADER: usize = 24;
 const CLOSE_GATE: u16 = 3;
 const STATUS: u16 = 4;
+const STATUS_SELECTOR: [u8; 5] = [0x82, 0x82, 1, 1, 0xf6];
 const REPLY: u16 = 6;
 const PUBLISH: u16 = 7;
 const OK: u8 = 0;
@@ -39,6 +42,7 @@ pub struct Publication {
     gate_open: bool,
     mapping_issued: bool,
     last_sequence: u64,
+    last_status: Option<(u64, u64)>,
 }
 
 impl Publication {
@@ -50,6 +54,7 @@ impl Publication {
             gate_open: true,
             mapping_issued: false,
             last_sequence: 0,
+            last_status: None,
         }
     }
 
@@ -100,23 +105,16 @@ impl Publication {
     }
 
     pub fn control(&mut self, frame: &mut [u8; FRAME_LIMIT], size: usize) -> Option<usize> {
-        let message = frame.get(..size)?;
-        if message.len() <= HEADER
-            || &message[..8] != b"EAP1\x01\0\0\0"
-            || message[10..12] != [0, 0]
-            || u32::from_le_bytes(message[12..16].try_into().ok()?) as usize != size - HEADER
-        {
-            return None;
-        }
-        let kind = u16::from_le_bytes(message[8..10].try_into().ok()?);
-        let sequence = u64::from_le_bytes(message[16..24].try_into().ok()?);
+        let (kind, sequence, payload) = control_request(frame.get(..size)?)?;
         if sequence <= self.last_sequence {
             return None;
         }
-        let mut input = Input(&message[HEADER..]);
+        let mut input = Input(payload);
         let (status, descriptor) = match kind {
             PUBLISH => self.publish(&mut input),
-            STATUS if input.take(5)? == [0x82, 0x82, 1, 1, 0xf6] && input.finished() => (OK, true),
+            STATUS if input.take(STATUS_SELECTOR.len())? == STATUS_SELECTOR && input.finished() => {
+                (OK, true)
+            }
             CLOSE_GATE
                 if input.take(9)? == [0x84, 0x82, 1, 1, 0x82, 1, 1, 1, 0] && input.finished() =>
             {
@@ -126,6 +124,30 @@ impl Publication {
             _ => (INVALID, false),
         };
         self.last_sequence = sequence;
+        Some(self.reply(frame, sequence, status, descriptor))
+    }
+
+    pub fn exchange_status(
+        &mut self,
+        generation: u64,
+        frame: &mut [u8; FRAME_LIMIT],
+        size: usize,
+    ) -> Option<usize> {
+        let (kind, sequence, payload) = control_request(frame.get(..size)?)?;
+        if kind != STATUS || payload != STATUS_SELECTOR {
+            return None;
+        }
+        if self.last_status.is_some_and(|(previous_generation, previous_sequence)| {
+            generation < previous_generation
+                || (generation == previous_generation && sequence <= previous_sequence)
+        }) {
+            return None;
+        }
+        self.last_status = Some((generation, sequence));
+        Some(self.reply(frame, sequence, OK, true))
+    }
+
+    fn reply(&self, frame: &mut [u8; FRAME_LIMIT], sequence: u64, status: u8, descriptor: bool) -> usize {
         frame[..HEADER].fill(0);
         frame[..8].copy_from_slice(b"EAP1\x01\0\0\0");
         frame[8..10].copy_from_slice(&REPLY.to_le_bytes());
@@ -146,7 +168,7 @@ impl Publication {
             }
         }
         frame[12..16].copy_from_slice(&((end - HEADER) as u32).to_le_bytes());
-        Some(end)
+        end
     }
 
     fn publish(&mut self, input: &mut Input<'_>) -> (u8, bool) {
@@ -176,6 +198,20 @@ impl Publication {
         self.generation = next;
         (OK, true)
     }
+}
+
+fn control_request(frame: &[u8]) -> Option<(u16, u64, &[u8])> {
+    let (header, payload) = frame.split_at_checked(HEADER)?;
+    if payload.is_empty()
+        || &header[..8] != b"EAP1\x01\0\0\0"
+        || header[10..12] != [0, 0]
+        || u32::from_le_bytes(header[12..16].try_into().ok()?) as usize != payload.len()
+    {
+        return None;
+    }
+    let kind = u16::from_le_bytes(header[8..10].try_into().ok()?);
+    let sequence = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    (sequence != 0).then_some((kind, sequence, payload))
 }
 
 struct Input<'a>(&'a [u8]);

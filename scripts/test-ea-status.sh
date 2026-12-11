@@ -12,23 +12,38 @@ case $mode in
     mapping) system=SYSTEM.ELF; default_log=ea-status.log ;;
     write) system=SYSTEM-write.ELF; default_log=ea-status-write.log ;;
     execute) system=SYSTEM-execute.ELF; default_log=ea-status-execute.log ;;
-    *) printf 'Usage: %s [mapping|write|execute]\n' "$0" >&2; exit 2 ;;
+    eap1-status) system=SYSTEM.ELF; default_log=ea-eap1-status.log ;;
+    *) printf 'Usage: %s [mapping|write|execute|eap1-status]\n' "$0" >&2; exit 2 ;;
 esac
-log=${EA_STATUS_LOG:-"$root/output/$default_log"}
+result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
+log="$work/serial.log"
 pid=
 
 cleanup() {
+    local status=$?
+    trap - EXIT
     if [[ -n $pid ]]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     fi
+    if [[ -f $log ]] && ! cp -- "$log" "$result_log"; then
+        status=1
+    fi
     rm -rf -- "$work"
+    exit "$status"
 }
 trap cleanup EXIT
 
-mkdir -p "$(dirname "$log")"
-make -C "$ipm" BUILD_DIR="$work" "$work/$system" "$work/APP.ELF" "$work/IPM.ELF"
+mkdir -p "$(dirname "$result_log")"
+if [[ $mode == eap1-status ]]; then
+    cmake -S "$ipm" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON
+    cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
+    cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/ipm/IPM.ELF" "$work/"
+else
+    make -C "$ipm" BUILD_DIR="$work" "$work/$system" "$work/APP.ELF" "$work/IPM.ELF"
+fi
 perl "$root/scripts/create-launch-manifest.pl" --config "$root/config/qemu-ea-status.toml" \
     --image "system=$work/$system" --image "app=$work/APP.ELF" --image "ipm=$work/IPM.ELF" \
     --output "$work/LAUNCH.MF"
@@ -100,19 +115,40 @@ passed() {
     fi
 }
 
+status_exchange_passed() {
+    grep -Fq '[Domain 4] EAP1 STATUS: matched MBOOT reply; stale generation and replay rejected' "$log" &&
+        grep -Fq '[Domain 1] EAP1 STATUS: foreign domain denied' "$log" &&
+        grep -Fq '[Domain 3] EAP1 STATUS: foreign domain denied' "$log" &&
+        grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
+        grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
+        grep -Fq 'Domain 4 stopped: reason=0 ' "$log"
+}
+
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if grep -Eq 'Domain ([34] crashed|[134] stopped: reason=[1-9])' "$log" || ! kill -0 "$pid" 2>/dev/null; then
         break
     fi
     fault=$(read_fault_record)
     if [[ -n $fault ]]; then
-        [[ $mode != mapping ]] && expected_page_fault "$fault" || break
+        [[ $mode == write || $mode == execute ]] && expected_page_fault "$fault" || break
+    fi
+    if [[ $mode == eap1-status ]]; then
+        if status_exchange_passed; then
+            grep -E 'EAP1 STATUS:|Domain [134] stopped: reason=0 ' "$log"
+            printf 'EAP1 STATUS PASS. Serial log: %s\n' "$result_log"
+            exit 0
+        fi
+        if grep -Fq '[mBoot] bootstrap complete;' "$log"; then
+            break
+        fi
+        sleep 0.1
+        continue
     fi
     if passed &&
         grep -Fq '[Domain 4] EA PUBLISH: committed descriptor recovered; stale, invalid, and closed gate rejected' "$log" &&
         grep -Fq 'Domain 3 stopped: reason=0 ' "$log"; then
         grep -E 'EA (STATUS|PUBLISH|MAP):|Domain [13] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
-        printf 'EA %s PASS. Serial log: %s\n' "$mode" "$log"
+        printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
         exit 0
     fi
     sleep 0.1

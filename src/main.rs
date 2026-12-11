@@ -1448,6 +1448,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-status-probe")]
+        if vm_exit.hypercall_number == ea_publication::STATUS_EXCHANGE {
+            runtime.pending_result = handle_ea_status_exchange(&mut ea_publication, runtime, vm_exit);
+            continue;
+        }
+        #[cfg(feature = "ea-status-probe")]
         if vm_exit.hypercall_number == ea_publication::MAP {
             let result = handle_ea_mapping(&mut ea_publication, &mut runtime_domains, index, vm_exit);
             ea_mapping_active |= result == HYPERCALL_SUCCESS;
@@ -3142,26 +3147,33 @@ fn abi_domain_role(role: DomainRole) -> u32 {
 }
 
 #[cfg(feature = "ea-status-probe")]
+fn ea_control_page(caller: &RuntimeDomain, span: u64) -> Option<u64> {
+    if caller.domain.id().get() != ea_publication::IPM_DOMAIN
+        || caller.domain.role() != DomainRole::Application
+    {
+        return None;
+    }
+    let memory = caller.domain.nested_pages();
+    if ea_publication::PAGE + span > device_window_start(memory) {
+        return None;
+    }
+    memory.guest_host_address(ea_publication::PAGE, span)
+}
+
+#[cfg(feature = "ea-status-probe")]
 fn handle_ea_publication(
     publication: &mut ea_publication::Publication,
     caller: &RuntimeDomain,
     exit: mboot::VmExit,
 ) -> u64 {
-    if caller.domain.id().get() != ea_publication::IPM_DOMAIN
-        || caller.domain.role() != DomainRole::Application
-        || exit.arg1 != 0
+    if exit.arg1 != 0
         || exit.arg2 != 0
         || exit.arg0 == 0
         || exit.arg0 > ea_publication::FRAME_LIMIT as u64
     {
         return HYPERCALL_INVALID_ARGUMENT;
     }
-    let memory = caller.domain.nested_pages();
-    let span = ea_publication::FRAME_LIMIT as u64;
-    if ea_publication::PAGE + span > device_window_start(memory) {
-        return HYPERCALL_INVALID_ARGUMENT;
-    }
-    let Some(guest) = memory.guest_host_address(ea_publication::PAGE, span) else {
+    let Some(guest) = ea_control_page(caller, ea_publication::FRAME_LIMIT as u64) else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
     let mut message = [0; ea_publication::FRAME_LIMIT];
@@ -3181,6 +3193,49 @@ fn handle_ea_publication(
     // SAFETY: The same vCPU remains stopped and the response fits the checked page.
     unsafe { copy_nonoverlapping(message.as_ptr(), guest as *mut u8, length) };
     length as u64
+}
+
+#[cfg(feature = "ea-status-probe")]
+fn handle_ea_status_exchange(
+    publication: &mut ea_publication::Publication,
+    caller: &RuntimeDomain,
+    exit: mboot::VmExit,
+) -> u64 {
+    use ea_publication::{FRAME_LIMIT, STATUS_EXCHANGE, STATUS_PREFIX};
+
+    let generation = u64::from(caller.restart_count) + 1;
+    let binding = exit.arg0 == 0 && exit.arg1 == 0;
+    if exit.arg2 != 0
+        || (!binding && (exit.arg0 == 0 || exit.arg1 != generation))
+        || exit.arg0 > FRAME_LIMIT as u64
+    {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let Some(guest) = ea_control_page(caller, (FRAME_LIMIT + STATUS_PREFIX) as u64) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+    let mut message = [0; FRAME_LIMIT];
+    let length = if binding {
+        0
+    } else {
+        // SAFETY: The diagnostic IPM has one vCPU, stopped at VM exit. The
+        // checked page is private and the request fits within the validated span.
+        unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), exit.arg0 as usize) };
+        let Some(length) = publication.exchange_status(generation, &mut message, exit.arg0 as usize) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        length
+    };
+    let mut prefix = [0; STATUS_PREFIX];
+    prefix[..8].copy_from_slice(&STATUS_EXCHANGE.to_le_bytes());
+    prefix[8..].copy_from_slice(&generation.to_le_bytes());
+    // SAFETY: The same vCPU is still stopped. Both writes fit the checked span
+    // and the metadata comes from mBoot state, independently of guest bytes.
+    unsafe {
+        copy_nonoverlapping(prefix.as_ptr(), guest as *mut u8, STATUS_PREFIX);
+        copy_nonoverlapping(message.as_ptr(), (guest as *mut u8).add(STATUS_PREFIX), length);
+    }
+    (STATUS_PREFIX + length) as u64
 }
 
 #[cfg(feature = "ea-status-probe")]
