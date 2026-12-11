@@ -13,7 +13,8 @@ case $mode in
     write) system=SYSTEM-write.ELF; default_log=ea-status-write.log ;;
     execute) system=SYSTEM-execute.ELF; default_log=ea-status-execute.log ;;
     eap1-status) system=SYSTEM.ELF; default_log=ea-eap1-status.log ;;
-    *) printf 'Usage: %s [mapping|write|execute|eap1-status]\n' "$0" >&2; exit 2 ;;
+    ea01-submit) system=SYSTEM.ELF; default_log=ea-ea01-submit.log ;;
+    *) printf 'Usage: %s [mapping|write|execute|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -36,9 +37,9 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$(dirname "$result_log")"
-if [[ $mode == eap1-status ]]; then
+if [[ $mode == eap1-status || $mode == ea01-submit ]]; then
     cmake -S "$ipm" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON
+        -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=${mode#*-}"
     cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
     cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/ipm/IPM.ELF" "$work/"
 else
@@ -115,13 +116,19 @@ passed() {
     fi
 }
 
-status_exchange_passed() {
+exchange_passed() {
+    grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
+        grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
+        grep -Fq 'Domain 4 stopped: reason=0 ' "$log" || return 1
+    if [[ $mode == ea01-submit ]]; then
+        grep -Fq '[Domain 4] EA01 SUBMIT: exactly one protected mapping issued' "$log" &&
+            grep -Fq '[Domain 1] EA01 SUBMIT: mapped page observed; replay and STATUS match' "$log" &&
+            grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log"
+        return
+    fi
     grep -Fq '[Domain 4] EAP1 STATUS: matched MBOOT reply; stale generation and replay rejected' "$log" &&
         grep -Fq '[Domain 1] EAP1 STATUS: foreign domain denied' "$log" &&
-        grep -Fq '[Domain 3] EAP1 STATUS: foreign domain denied' "$log" &&
-        grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
-        grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
-        grep -Fq 'Domain 4 stopped: reason=0 ' "$log"
+        grep -Fq '[Domain 3] EAP1 STATUS: foreign domain denied' "$log"
 }
 
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
@@ -132,10 +139,10 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if [[ -n $fault ]]; then
         [[ $mode == write || $mode == execute ]] && expected_page_fault "$fault" || break
     fi
-    if [[ $mode == eap1-status ]]; then
-        if status_exchange_passed; then
-            grep -E 'EAP1 STATUS:|Domain [134] stopped: reason=0 ' "$log"
-            printf 'EAP1 STATUS PASS. Serial log: %s\n' "$result_log"
+    if [[ $mode == eap1-status || $mode == ea01-submit ]]; then
+        if exchange_passed; then
+            grep -E 'EAP1 STATUS:|EA01 SUBMIT:|Domain [134] stopped: reason=0 ' "$log"
+            printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
             exit 0
         fi
         if grep -Fq '[mBoot] bootstrap complete;' "$log"; then
