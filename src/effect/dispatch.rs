@@ -1,0 +1,227 @@
+use core::num::NonZeroU64;
+
+use super::{
+    wire::HEADER_LEN, AuthenticatedRequest, ClockSample, ControlError, ControlRequest,
+    ControlScope, FrozenCandidate, Handoff, PermitState, Plan, PlanKey, PublishedState, Reference,
+    ScopePhase,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimedBoundary {
+    pub sample: ClockSample,
+    /// Maximum ticks between this sample and the protected boundary.
+    pub max_delay: u64,
+}
+
+/// Implemented by the trusted dispatcher owner. All callbacks run in the
+/// protected scope; they must not wait for guests, device completion or I/O.
+/// Handoff may issue only the frozen plan, and uncertainty consumes it.
+pub trait ControlBackend {
+    fn validate_contract(&mut self, plan: &Plan<'_>) -> bool;
+    fn issue_timing(&mut self) -> Option<TimedBoundary>;
+    fn handoff(&mut self, frozen_plan: &[u8]) -> Handoff;
+    fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate>;
+    fn publication_timing(&mut self) -> Option<TimedBoundary>;
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplyStatus {
+    Ok = 0,
+    Denied = 1,
+    Invalid = 2,
+    Conflict = 3,
+    Limit = 4,
+    Unknown = 5,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplyValue {
+    None,
+    Permit(PermitState),
+    Published(NonZeroU64, Reference),
+    Scope(ScopePhase, PublishedState),
+}
+
+/// A bounded EAP1 reply tied to the sequence of an accepted request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlReply {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl ControlReply {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn new(sequence: NonZeroU64, result: Result<ReplyValue, ControlError>) -> Self {
+        let (status, value) = match result {
+            Ok(ReplyValue::Permit(PermitState::Issuing | PermitState::Unknown)) => {
+                (ReplyStatus::Unknown, ReplyValue::None)
+            }
+            Ok(value) => (ReplyStatus::Ok, value),
+            Err(error) => (ReplyStatus::from(error), ReplyValue::None),
+        };
+        let mut reply = Self {
+            bytes: [0; 64],
+            len: HEADER_LEN,
+        };
+        reply.append(&[0x82, status as u8]);
+        match value {
+            ReplyValue::None => reply.append(&[0xf6]),
+            ReplyValue::Permit(state) => reply.uint(u64::from(permit_value(state))),
+            ReplyValue::Published(generation, candidate) => {
+                reply.append(&[0x82]);
+                reply.uint(generation.get());
+                reply.reference(candidate);
+            }
+            ReplyValue::Scope(phase, state) => {
+                reply.append(&[0x83, phase_value(phase)]);
+                reply.uint(state.generation.get());
+                if let Some(candidate) = state.candidate {
+                    reply.reference(candidate.reference);
+                } else {
+                    reply.append(&[0xf6]);
+                }
+            }
+        }
+        let payload_len = (reply.len - HEADER_LEN) as u32;
+        reply.bytes[..12].copy_from_slice(b"EAP1\x01\0\0\0\x06\0\0\0");
+        reply.bytes[12..16].copy_from_slice(&payload_len.to_le_bytes());
+        reply.bytes[16..HEADER_LEN].copy_from_slice(&sequence.get().to_le_bytes());
+        reply
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        self.bytes[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
+    fn reference(&mut self, reference: Reference) {
+        self.append(&[0x82]);
+        self.uint(reference.id.get());
+        self.uint(reference.generation.get());
+    }
+
+    fn uint(&mut self, value: u64) {
+        let bytes = value.to_be_bytes();
+        match value {
+            0..=23 => self.append(&[value as u8]),
+            24..=255 => self.append(&[0x18, bytes[7]]),
+            256..=65_535 => {
+                self.append(&[0x19]);
+                self.append(&bytes[6..]);
+            }
+            65_536..=4_294_967_295 => {
+                self.append(&[0x1a]);
+                self.append(&bytes[4..]);
+            }
+            _ => {
+                self.append(&[0x1b]);
+                self.append(&bytes);
+            }
+        }
+    }
+}
+
+impl From<ControlError> for ReplyStatus {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Denied | ControlError::ClockUnavailable | ControlError::OutsideWindow => {
+                Self::Denied
+            }
+            ControlError::Invalid => Self::Invalid,
+            ControlError::Conflict => Self::Conflict,
+            ControlError::Limit => Self::Limit,
+        }
+    }
+}
+
+/// Successful permit replies carry the state number. Uncertain issuance uses
+/// the enclosing UNKNOWN status and a null value.
+fn permit_value(state: PermitState) -> u8 {
+    match state {
+        PermitState::Reserved => 0,
+        PermitState::Issuing => 1,
+        PermitState::HandedOff => 2,
+        PermitState::Unknown => 3,
+        PermitState::Done => 4,
+        PermitState::Cancelled => 5,
+    }
+}
+
+/// A scope reply describes its issuance gate and publication. A blocked gate
+/// does not assert that any existing CPU or device access has stopped.
+fn phase_value(phase: ScopePhase) -> u8 {
+    match phase {
+        ScopePhase::Preparing => 0,
+        ScopePhase::Ready => 1,
+        ScopePhase::Blocked => 2,
+    }
+}
+
+impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
+    pub fn dispatch(
+        &mut self,
+        request: AuthenticatedRequest<'_>,
+        backend: &mut impl ControlBackend,
+    ) -> ControlReply {
+        let result = self.dispatch_authenticated(&request, backend);
+        ControlReply::new(request.sequence(), result)
+    }
+
+    fn dispatch_authenticated(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        backend: &mut impl ControlBackend,
+    ) -> Result<ReplyValue, ControlError> {
+        self.authenticate(request)?;
+        match *request.request() {
+            ControlRequest::Register(_) => self
+                .register(request, |plan| backend.validate_contract(plan))
+                .map(ReplyValue::Permit),
+            ControlRequest::Execute(execute) => {
+                self.check_gate(execute.issue_epoch)?;
+                let timing = backend.issue_timing();
+                self.execute(
+                    request,
+                    || timing.map(|value| value.sample),
+                    timing.map(|value| value.max_delay),
+                    |plan| backend.handoff(plan),
+                )
+                .map(ReplyValue::Permit)
+            }
+            ControlRequest::Close { .. } => self.close(request).map(|()| ReplyValue::None),
+            ControlRequest::Status { reference, step } => {
+                if let Some(step) = step {
+                    self.status(PlanKey {
+                        operation: reference,
+                        step,
+                    })
+                    .map(ReplyValue::Permit)
+                    .ok_or(ControlError::Denied)
+                } else if reference == self.binding.control {
+                    Ok(ReplyValue::Scope(self.phase(), self.published()))
+                } else {
+                    Err(ControlError::Denied)
+                }
+            }
+            ControlRequest::Publish(publish) => {
+                self.check_gate(self.binding.issue_epoch)?;
+                let measured = backend
+                    .frozen_candidate(publish.candidate)
+                    .ok_or(ControlError::Denied)?;
+                let timing = publish.deadline.and_then(|_| backend.publication_timing());
+                let state = self.publish(
+                    request,
+                    measured,
+                    || timing.map(|value| value.sample),
+                    timing.map(|value| value.max_delay),
+                )?;
+                Ok(ReplyValue::Published(state.generation, measured.reference))
+            }
+        }
+    }
+}

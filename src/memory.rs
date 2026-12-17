@@ -20,6 +20,72 @@ const GUEST_LARGE_PAGE_FLAGS: u64 = GUEST_PAGE_TABLE_FLAGS | (1 << 7);
 const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 const NESTED_LARGE_PAGE: u64 = 1 << 7;
 
+/// A nonempty, page-aligned GPA range reserved for an EA memory mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectGuestRange {
+    start: u64,
+    end: u64,
+}
+
+impl EffectGuestRange {
+    pub fn new(start: u64, length: u64) -> Result<Self, Error> {
+        if length == 0 || (start | length) & (PAGE_SIZE - 1) != 0 {
+            return Err(Error::InvalidPage);
+        }
+        let end = start.checked_add(length).ok_or(Error::InvalidPage)?;
+        Ok(Self { start, end })
+    }
+
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    pub const fn length(self) -> u64 {
+        self.end - self.start
+    }
+}
+
+/// Exact EPT mapping of authorized normal RAM. The trusted resource allocator
+/// supplies the physical address and checked CPU address width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectRamMapping {
+    range: EffectGuestRange,
+    host: u64,
+    flags: u64,
+}
+
+impl EffectRamMapping {
+    pub fn new(
+        range: EffectGuestRange,
+        host: u64,
+        rights: u8,
+        physical_address_bits: u8,
+    ) -> Result<Self, Error> {
+        // Only R, R/W and R/X are supported. An execute-only leaf would
+        // require a separate EPT capability check.
+        if !matches!(rights, 0b001 | 0b011 | 0b101)
+            || !(32..=52).contains(&physical_address_bits)
+            || host == 0
+            || host & (PAGE_SIZE - 1) != 0
+        {
+            return Err(Error::InvalidPage);
+        }
+        let limit = 1u64 << physical_address_bits;
+        if host
+            .checked_add(range.length())
+            .filter(|end| *end <= limit)
+            .is_none()
+        {
+            return Err(Error::InvalidPage);
+        }
+        Ok(Self {
+            range,
+            host,
+            flags: (EPT_WRITE_BACK << 3) | u64::from(rights),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NestedPageResources {
     pub root: u64,
@@ -305,6 +371,99 @@ impl NestedPageTable {
             };
         }
         Ok(())
+    }
+
+    /// Makes a boot-reserved GPA aperture inaccessible before its first use.
+    ///
+    /// # Safety
+    /// The Domain has never run with this EPT. The range contains no live guest
+    /// state and must be excluded from its usual RAM and sharing contracts.
+    pub unsafe fn reserve_effect_range(&self, range: EffectGuestRange) -> Result<(), Error> {
+        let (entries, count) = self.effect_leaves(range)?;
+        let backing = self
+            .guest_base
+            .checked_add(range.start)
+            .ok_or(Error::InvalidPage)?;
+        if backing.checked_add(range.length()).is_none() {
+            return Err(Error::InvalidPage);
+        }
+        for index in 0..count {
+            let expected = (backing + index as u64 * PAGE_SIZE) | EPT_LEAF_WRITE_BACK;
+            // SAFETY: effect_leaves proves the range lies in allocated EPT
+            // leaves. The caller excludes vCPU execution and other editors.
+            if unsafe { read_volatile(entries.add(index)) } != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        for index in 0..count {
+            // SAFETY: All leaves were checked before writing any.
+            unsafe { write_volatile(entries.add(index), 0) };
+        }
+        Ok(())
+    }
+
+    /// Installs an authorized mapping into an empty EA aperture.
+    ///
+    /// # Safety
+    /// All vCPUs sharing this EPT must be stopped and MBOOT must exclusively
+    /// own its table. The host range must be initialized, allocated normal RAM
+    /// covered by the current claim. The caller must finish invalidation on all
+    /// relevant CPUs and recheck the issue gate before resuming any vCPU.
+    pub unsafe fn install_effect_mapping(&self, mapping: EffectRamMapping) -> Result<(), Error> {
+        let (entries, count) = self.effect_leaves(mapping.range)?;
+        for index in 0..count {
+            // SAFETY: The caller owns this previously reserved inactive EPT.
+            if unsafe { read_volatile(entries.add(index)) } != 0 {
+                return Err(Error::InvalidState);
+            }
+        }
+        for index in 0..count {
+            let entry = (mapping.host + index as u64 * PAGE_SIZE) | mapping.flags;
+            // SAFETY: The entire aperture was checked before writing any leaf.
+            unsafe { write_volatile(entries.add(index), entry) };
+        }
+        Ok(())
+    }
+
+    /// Clears exactly this EA mapping, without restoring access to the old
+    /// backing pages. An unrelated mapping leaves the whole range untouched.
+    ///
+    /// # Safety
+    /// The issue gate must be closed and all vCPUs sharing this EPT stopped.
+    /// Successful return does not prove cache invalidation or DMA revocation.
+    pub unsafe fn remove_effect_mapping(&self, mapping: EffectRamMapping) -> Result<(), Error> {
+        let (entries, count) = self.effect_leaves(mapping.range)?;
+        for index in 0..count {
+            let expected = (mapping.host + index as u64 * PAGE_SIZE) | mapping.flags;
+            // SAFETY: The caller owns the stopped Domain's EPT.
+            if unsafe { read_volatile(entries.add(index)) } != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        for index in 0..count {
+            // SAFETY: All leaves were verified as part of this mapping.
+            unsafe { write_volatile(entries.add(index), 0) };
+        }
+        Ok(())
+    }
+
+    fn effect_leaves(&self, range: EffectGuestRange) -> Result<(*mut u64, usize), Error> {
+        if self.backend != BackendKind::IntelVmx {
+            return Err(Error::UnsupportedCpu);
+        }
+        let start = usize::try_from(range.start / PAGE_SIZE).map_err(|_| Error::InvalidPage)?;
+        let end = usize::try_from(range.end / PAGE_SIZE).map_err(|_| Error::InvalidPage)?;
+        if end > self.guest_pages || end > self.level1_pages * ENTRY_COUNT {
+            return Err(Error::InvalidPage);
+        }
+        let byte_offset = start
+            .checked_mul(size_of::<u64>())
+            .ok_or(Error::InvalidPage)?;
+        let address = self
+            .level1
+            .checked_add(byte_offset as u64)
+            .ok_or(Error::InvalidPage)?;
+        Ok((address as *mut u64, end - start))
     }
 
     /// Maps one physical device page into a stopped Domain with non-executable,
@@ -630,6 +789,85 @@ mod tests {
 
     #[repr(align(4096))]
     struct TwoPages([u64; ENTRY_COUNT * 2]);
+
+    #[test]
+    fn effect_mapping_checks_rights_and_address_bounds() {
+        let range = EffectGuestRange::new(0, PAGE_SIZE * 2).unwrap();
+        assert_eq!(EffectGuestRange::new(1, PAGE_SIZE), Err(Error::InvalidPage));
+        assert_eq!(
+            EffectGuestRange::new(u64::MAX & !(PAGE_SIZE - 1), PAGE_SIZE),
+            Err(Error::InvalidPage)
+        );
+        assert_eq!(
+            EffectRamMapping::new(range, 1, 0b001, 48),
+            Err(Error::InvalidPage)
+        );
+        assert_eq!(
+            EffectRamMapping::new(range, (1 << 48) - PAGE_SIZE, 0b001, 48),
+            Err(Error::InvalidPage)
+        );
+        for rejected in [0, 0b010, 0b100, 0b110, 0b111, 0b1000] {
+            assert_eq!(
+                EffectRamMapping::new(range, 0x8000, rejected, 48),
+                Err(Error::InvalidPage)
+            );
+        }
+        for allowed in [0b001, 0b011, 0b101] {
+            assert!(EffectRamMapping::new(range, 0x8000, allowed, 48).is_ok());
+        }
+    }
+
+    #[test]
+    fn effect_mapping_has_an_empty_aperture_and_exact_atomic_leaf_checks() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let base = 0x20_0000;
+        let table =
+            NestedPageTable::test_new(BackendKind::IntelVmx, leaves.0.as_mut_ptr() as u64, base, 4);
+        let range = EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE * 2).unwrap();
+        let mapping = EffectRamMapping::new(range, 0x40_0000, 0b101, 48).unwrap();
+        for index in 0..4 {
+            leaves.0[index] = (base + index as u64 * PAGE_SIZE) | EPT_LEAF_WRITE_BACK;
+        }
+        // SAFETY: The test owns simulated EPT leaves with no running vCPU.
+        unsafe {
+            assert_eq!(
+                table.install_effect_mapping(mapping),
+                Err(Error::InvalidState)
+            );
+            assert_eq!(leaves.0[1], (base + PAGE_SIZE) | EPT_LEAF_WRITE_BACK);
+            table.reserve_effect_range(range).unwrap();
+            assert_eq!(
+                leaves.0[..4],
+                [
+                    base | EPT_LEAF_WRITE_BACK,
+                    0,
+                    0,
+                    (base + PAGE_SIZE * 3) | EPT_LEAF_WRITE_BACK
+                ]
+            );
+            // Leave a conflict only in the second page. The first must stay empty.
+            leaves.0[2] = (base + PAGE_SIZE * 2) | EPT_LEAF_WRITE_BACK;
+            assert_eq!(
+                table.install_effect_mapping(mapping),
+                Err(Error::InvalidState)
+            );
+            assert_eq!(leaves.0[1], 0);
+            leaves.0[2] = 0;
+            table.install_effect_mapping(mapping).unwrap();
+            assert_eq!(leaves.0[1], 0x40_0000 | (6 << 3) | 0b101);
+            assert_eq!(leaves.0[2], (0x40_0000 + PAGE_SIZE) | (6 << 3) | 0b101);
+            let second = leaves.0[2];
+            leaves.0[2] ^= 1 << 2;
+            assert_eq!(
+                table.remove_effect_mapping(mapping),
+                Err(Error::InvalidState)
+            );
+            assert_eq!(leaves.0[1], 0x40_0000 | (6 << 3) | 0b101);
+            leaves.0[2] = second;
+            table.remove_effect_mapping(mapping).unwrap();
+            assert_eq!(leaves.0[1..3], [0, 0]);
+        }
+    }
 
     #[test]
     fn ept_maps_only_configured_guest_pages() {
