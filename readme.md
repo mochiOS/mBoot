@@ -68,6 +68,32 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/intel-hardware.toml`はIntel実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
+### Effect ArchitectureのSTATUS・PUBLISH・ページマッピング試験
+
+`scripts/test-ea-status.sh` は、CのIPMと2つの呼出し側を別々のDomainとして起動します。
+`IPM_DIR`、`MNU_ABI_DIR`、`BOOTUI_DIR`、`MBOOT_UI_LOGO` に、このワークスペースで固定した
+入力を指定します。既存のRustとQEMUの環境を使い、結果は `EA_STATUS_LOG` に出力します。
+
+`ea-status-probe` を付けた診断ビルドでは、mBootがVM exitで要求をコピーし、送信元の
+Domainと世代を付けます。返信は起動マニフェストで結び付けた相手の専用ページへコピーします。
+試験構成は各Domainに1 vCPUを使い、PCIデバイスの割当とDomainの再起動を禁止します。
+呼出し側は検査専用のELFです。IPMの記録は試験開始時に固定します。
+
+別の保護入口ではIPMだけが候補を固定し、EAP1のPUBLISHで確定できます。mBootは候補本体と
+現在の確定世代を保持し、候補のSHA-256、期待世代、ゲート状態を一つの処理で確認します。
+試験では応答を捨てたあとにSTATUSから確定内容を読み戻し、別主体からの照会、古い世代、
+不一致のダイジェスト、ゲート閉鎖後の確定を拒否することを確認します。
+確定した診断プランでIPMの1ページをSystem Domainに読み取り専用・実行不可で一度だけ公開します。
+ゲートが閉じるとmBootは元の物理ページを復元し、次の実行前に変換キャッシュを無効化します。
+IPMが停止した場合も閉鎖を適用します。試験ではSystem Domainが同じアドレスから共有ページを
+読み取り、閉鎖後は自分のページを読めることを確認します。
+この構成は固定の診断ページと各Domain 1 vCPUを対象とします。信頼時計が必要な期限付き要求は拒否します。
+
+`scripts/test-ea-status.sh write` と `scripts/test-ea-status.sh execute` はSystem Domainが同じ
+共有ページに書き込む場合と、そこから命令を実行する場合を、別々の起動で確認します。それぞれ
+対象アドレスとアクセス種別が一致するネストページ違反、IPM側の元データの保持、もう一つの
+Application Domainの正常終了を合格条件とします。
+
 ### ARM64の参照環境
 
 ARMのCPU・Stage-2・Domain実装はライブラリとして利用できます。製品のUEFI起動プログラムは現在もx86_64向けです。ARMの結合診断には`scripts/check-stage2.py`を使い、実際にビルドしたSystem ELF、最小initfs、mDriverのLinux Imageとinitramfsを明示します。
