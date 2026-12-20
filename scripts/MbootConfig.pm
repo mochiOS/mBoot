@@ -153,6 +153,26 @@ sub read_mboot_config {
 
     $ipm_domains == $root{protected}
         or die "$path: protected boot requires exactly one IPM and legacy boot requires none\n";
+
+    my %device_keys = map { $_ => 1 } qw(
+        segment requester kind domain required profile
+        ephemeral read_only partitioned writable
+        storage_disk_guid storage_partition_type_guid storage_partition_guid
+    );
+    for my $device (@devices) {
+        for my $key (sort keys %$device) {
+            $device_keys{$key} or die "$path: unknown device key $key\n";
+        }
+        next unless exists $device->{profile};
+
+        # Version 6 can express only the fixed protected adapter contract.
+        $device->{profile} eq 'isolated-passthrough'
+            and die "$path: isolated-passthrough requires a verified isolation group and reset path; unsupported in version 6\n";
+        $device->{profile} eq 'mediated'
+            or die "$path: unknown device profile\n";
+        $root{protected} or die "$path: mediated devices require protected boot\n";
+    }
+
     if ($root{protected}) {
         my @owners = grep { $_->{role} eq 'hardware' || $_->{capabilities} } @domains;
         if (@devices || @owners) {
@@ -280,7 +300,8 @@ sub read_mboot_config {
             or die "$path: physical devices belong only to Hardware Domains\n";
         $owner->{capabilities} & 0x2
             or die "$path: device owner lacks DeviceClaim capability\n";
-        my $key = "$device->{segment}:$device->{requester}:$device->{kind}";
+        my $key = "$device->{segment}:$device->{requester}";
+        $key .= ":$device->{kind}" if $device->{requester} eq 'auto';
         !$requesters{$key}++
             or die "$path: duplicate device requester $key\n";
     }

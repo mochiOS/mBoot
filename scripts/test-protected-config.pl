@@ -41,6 +41,19 @@ my $disk = do { local $/; <$block> };
 close $block;
 
 ok(read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml")->{protected}, 'isolated block adapter');
+
+my $mediated = read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml");
+is($mediated->{devices}[0]{profile}, 'mediated', 'explicit adapter profile');
+
+my $implicit = File::Temp->new();
+print {$implicit} $disk =~ s/profile = "mediated"\n//r;
+close $implicit;
+ok(read_mboot_config($implicit->filename)->{protected}, 'legacy adapter profile');
+
+rejects($disk =~ s/"mediated"/"isolated-passthrough"/r, qr/unsupported in version 6/);
+rejects($disk =~ s/"mediated"/"raw"/r, qr/unknown device profile/);
+rejects($disk =~ s/profile =/profiel =/r, qr/unknown device key/);
+
 rejects($disk =~ s/image = "block-adapter"/image = "mdriver"/r, qr/unprivileged driver role/);
 rejects($disk =~ s/requester = 0x18/requester = 0x20/r, qr/direct device assignment/);
 rejects($disk =~ s/ephemeral = true/ephemeral = false/r, qr/direct device assignment/);

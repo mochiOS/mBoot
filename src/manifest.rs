@@ -857,6 +857,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unrecognized_device_authority_in_version_six() {
+        let mut bytes = manifest_with_device();
+        let device = MANIFEST_HEADER_SIZE + 2 * DOMAIN_ENTRY_SIZE;
+
+        for offset in [7, 60, 61, 62, 63] {
+            bytes[device + offset] = 1;
+            let digest = Sha256::digest(&bytes).into();
+            assert_eq!(
+                LaunchManifest::parse(&bytes, digest),
+                Err(Error::InvalidManifest)
+            );
+            bytes[device + offset] = 0;
+        }
+    }
+
+    #[test]
     fn rejects_a_block_policy_with_read_only_and_ephemeral_modes() {
         let mut bytes = manifest_with_device();
         let device = MANIFEST_HEADER_SIZE + 2 * DOMAIN_ENTRY_SIZE;

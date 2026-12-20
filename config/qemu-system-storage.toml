@@ -86,6 +86,7 @@ domain_b = 5
 port_b = 16
 
 [[devices]]
+profile = "mediated"
 segment = 0
 requester = 0x18
 kind = "block"
