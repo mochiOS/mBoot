@@ -3357,7 +3357,9 @@ fn handle_ea_publication(
     let reply = if exit.hypercall_number == READ_VIEW {
         publication.read_view(owner, exit.arg0, exit.arg1, &mut message)
     } else {
-        if exit.arg1 != 0 || exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 {
+        // SEAL with no output retains the original ID-only calling convention.
+        let return_digest = exit.hypercall_number == SEAL && exit.arg1 == 32;
+        if (exit.arg1 != 0 && !return_digest) || exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let size = exit.arg0 as usize;
@@ -3365,13 +3367,23 @@ fn handle_ea_publication(
         // checked page is private and the request fits in the dedicated buffer.
         unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), size) };
         if exit.hypercall_number == SEAL {
-            return publication
-                .seal(owner, &message[..size])
-                .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            let Some(candidate) = publication.seal(owner, &message[..size]) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            #[cfg(feature = "ea-reply-loss-test")]
+            serial::print(format_args!("[mBoot] EA recovery: SEAL\n"));
+            if return_digest {
+                let digest = &candidate.projection_digest;
+                // SAFETY: The checked control page still belongs to the stopped IPM.
+                unsafe { copy_nonoverlapping(digest.as_ptr(), guest as *mut u8, digest.len()) };
+            }
+            return candidate.reference.id.get();
         }
         if exit.hypercall_number == ea_publication::MEASURE {
             use sha2::{Digest, Sha256};
 
+            #[cfg(feature = "ea-reply-loss-test")]
+            serial::print(format_args!("[mBoot] EA recovery: MEASURE\n"));
             let digest = Sha256::digest(&message[..size]);
             message[..32].copy_from_slice(&digest);
             Some(32)

@@ -28,6 +28,7 @@ uefi-app = ["dep:uefi"]
 uefi-net = ["uefi-app"]
 ea-protected = ["uefi-app"]
 ea-status-probe = ["ea-protected"]
+ea-reply-loss-test = ["ea-protected"]
 arm-diagnostics = []
 
 [dependencies]

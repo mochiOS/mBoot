@@ -84,7 +84,7 @@ impl Publication {
         self.inspected_boot_state && self.scope.activate_initialized().is_ok()
     }
 
-    pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<u64> {
+    pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<&FrozenCandidate> {
         if owner.domain != DomainId::new(IPM_DOMAIN)
             || owner.generation != NonZeroU64::MIN
             || !self.gate_open()
@@ -134,8 +134,8 @@ impl Publication {
             projection: reference(2),
             projection_digest,
         };
-        self.sealed = Some(Registration { candidate, mapping });
-        Some(candidate.reference.id.get())
+        let sealed = self.sealed.insert(Registration { candidate, mapping });
+        Some(&sealed.candidate)
     }
 
     pub fn close(&mut self) {
@@ -187,6 +187,16 @@ impl Publication {
             sealed: self.sealed.as_ref(),
             map,
         };
+        #[cfg(feature = "ea-reply-loss-test")]
+        let probe = match request.request() {
+            ControlRequest::Publish(_) => Some(("PUBLISH", true)),
+            ControlRequest::Register(_) => Some(("PLAN_REGISTER", true)),
+            ControlRequest::Execute(_) => Some(("EXECUTE", true)),
+            ControlRequest::StateStatus => Some(("STATE_STATUS", false)),
+            ControlRequest::Status { step: Some(_), .. } => Some(("STATUS", false)),
+            _ => None,
+        };
+
         let reply = self.scope.dispatch(request, &mut backend);
         // A cancelled reservation never reached the mapping adapter. With
         // one non-reusable slot there is no earlier mapping to flush.
@@ -195,6 +205,15 @@ impl Publication {
         {
             self.mapping_revoked();
         }
+        // Suppress delivery only after dispatch and all host-side effects.
+        #[cfg(feature = "ea-reply-loss-test")]
+        if let Some((kind, discard)) = probe {
+            crate::serial::print(format_args!("[mBoot] EA recovery: {}\n", kind));
+            if discard {
+                return Some(0);
+            }
+        }
+
         let bytes = reply.as_bytes();
         frame[..bytes.len()].copy_from_slice(bytes);
         Some(bytes.len())

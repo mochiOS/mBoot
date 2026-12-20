@@ -7,15 +7,17 @@ abi=${MNU_ABI_DIR:-"$root/../core/crates/abi"}
 bootui=${BOOTUI_DIR:-"$root/../libraries/bootui"}
 logo=${MBOOT_UI_LOGO:-"$root/../resources/system/icons/mochimochi-kun.png"}
 qemu=${QEMU:-qemu-system-x86_64}
+features=ea-protected
 mode=${1:-mapping}
 case $mode in
     mapping) fixture=submit; default_log=ea-status.log ;;
     range|revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
+    reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|reply-loss|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -57,7 +59,7 @@ MBOOT_LAUNCH_MANIFEST="$work/LAUNCH.MF" MBOOT_UI_LOGO="$logo" \
     RUSTFLAGS='-C panic=abort -C debug-assertions=yes --cfg curve25519_dalek_backend="serial"' \
     cargo +nightly-2026-05-14 build --offline -Z build-std=core,alloc,compiler_builtins \
     --release --target x86_64-unknown-uefi --target-dir "$target" \
-    --manifest-path "$root/Cargo.toml" --bin mboot --features ea-protected \
+    --manifest-path "$root/Cargo.toml" --bin mboot --features "$features" \
     --config "patch.\"https://github.com/mochiOS/mnu\".mnu-abi.path=\"$abi\"" \
     --config "patch.\"https://github.com/mochiOS/BootUI\".bootui.path=\"$bootui\""
 
@@ -122,6 +124,11 @@ passed() {
     fi
 
     if [[ $fixture == service ]]; then
+        if [[ $mode == reply-loss ]]; then
+            local trace
+            trace=$(awk '/^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }' "$log")
+            [[ $trace == $'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS' ]] || return 1
+        fi
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
             grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" &&
             grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
@@ -177,7 +184,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         [[ $mode == write || $mode == execute ]] && expected_page_fault "$fault" || break
     fi
     if passed; then
-        grep -E 'EAP1 STATUS:|EA (PUBLISH|MAP):|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
+        grep -E 'EA recovery:|EAP1 STATUS:|EA (PUBLISH|MAP):|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
         printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
         exit 0
     fi
