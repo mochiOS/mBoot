@@ -44,4 +44,9 @@ rejects($disk =~ s/ephemeral = true/ephemeral = false/r, qr/direct device assign
 rejects($disk =~ s/domain_b = 5/domain_b = 3/r, qr/missing block data channel/);
 rejects($disk =~ s/domain_a = 5/domain_a = 3/r, qr/incorrect IPM peer/);
 
+rejects($disk =~ s/role = "driver"/role = "hardware"/r, qr/direct device assignment/);
+rejects($disk =~ s/role = "driver"\nmemory_mib = 512\nvcpus = 1\ncapabilities = 0/role = "driver"\nmemory_mib = 512\nvcpus = 1\ncapabilities = 3/r, qr/invalid protected mDriver/);
+rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=0/r, qr/invalid protected mDriver/);
+rejects($disk =~ s/initramfs = "mdriver"/initramfs = "other"/r, qr/invalid protected mDriver/);
+
 done_testing();

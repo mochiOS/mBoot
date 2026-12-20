@@ -36,6 +36,7 @@ pub enum ManifestDomainRole {
     Hardware = 2,
     Application = 3,
     Ipm = 4,
+    Driver = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -312,6 +313,7 @@ impl<'a> LaunchManifest<'a> {
             2 => ManifestDomainRole::Hardware,
             3 => ManifestDomainRole::Application,
             4 => ManifestDomainRole::Ipm,
+            5 => ManifestDomainRole::Driver,
             _ => return Err(Error::InvalidManifest),
         };
         let flags = read_u16(entry, 6)?;
@@ -394,7 +396,10 @@ impl<'a> LaunchManifest<'a> {
             || image_format == ManifestImageFormat::NativeElf
                 && (role != ManifestDomainRole::System && initramfs_path.is_some()
                     || !command_line.is_empty())
-            || image_format == ManifestImageFormat::LinuxPvh && role != ManifestDomainRole::Hardware
+            || image_format == ManifestImageFormat::LinuxPvh
+                && !matches!(role, ManifestDomainRole::Hardware | ManifestDomainRole::Driver)
+            || role == ManifestDomainRole::Driver
+                && (image_format != ManifestImageFormat::LinuxPvh || initramfs_path.is_none())
             || initramfs_path.is_none() && initramfs_sha256 != [0; 32]
         {
             return Err(Error::InvalidManifest);
@@ -851,6 +856,22 @@ mod tests {
     }
 
     #[test]
+    fn driver_requires_linux_and_initramfs() {
+        let mut bytes = manifest();
+        bytes[MANIFEST_HEADER_SIZE + 4..MANIFEST_HEADER_SIZE + 6]
+            .copy_from_slice(&(ManifestDomainRole::Driver as u16).to_le_bytes());
+
+        for format in [ManifestImageFormat::NativeElf, ManifestImageFormat::LinuxPvh] {
+            bytes[MANIFEST_HEADER_SIZE + 20] = format as u8;
+            let digest = Sha256::digest(bytes).into();
+            assert!(matches!(
+                LaunchManifest::parse(&bytes, digest),
+                Err(Error::InvalidManifest)
+            ));
+        }
+    }
+
+    #[test]
     fn parses_linux_pvh_boot_assets() {
         let mut bytes = manifest();
         let entry = &mut bytes[MANIFEST_HEADER_SIZE..];
@@ -872,5 +893,22 @@ mod tests {
         assert_eq!(domain.initramfs_path, Some("\\EFI\\MBOOT\\DRIVER.CPIO"));
         assert_eq!(domain.command_line, "console=ttyS0 init=/init");
         assert_eq!(domain.verify_initramfs(b"initramfs"), Ok(()));
+
+        bytes[MANIFEST_HEADER_SIZE + 4..MANIFEST_HEADER_SIZE + 6]
+            .copy_from_slice(&(ManifestDomainRole::Driver as u16).to_le_bytes());
+        let digest = Sha256::digest(bytes).into();
+        let driver = LaunchManifest::parse(&bytes, digest)
+            .unwrap()
+            .domain(0)
+            .unwrap();
+        assert_eq!(driver.role, ManifestDomainRole::Driver);
+
+        bytes[MANIFEST_HEADER_SIZE + 32..MANIFEST_HEADER_SIZE + 40]
+            .copy_from_slice(&DOMAIN_CAPABILITY_DEVICE_CLAIM.to_le_bytes());
+        let digest = Sha256::digest(bytes).into();
+        assert!(matches!(
+            LaunchManifest::parse(&bytes, digest),
+            Err(Error::InvalidManifest)
+        ));
     }
 }

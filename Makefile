@@ -1,6 +1,6 @@
 OUTPUT_DIR ?= $(CURDIR)/output
 CONFIG ?= $(CURDIR)/config/qemu.toml
-MNU_DIR ?= $(abspath $(CURDIR)/../mnu)
+MNU_DIR ?= $(abspath $(if $(wildcard $(CURDIR)/../core/crates/abi/Cargo.toml),$(CURDIR)/../core,$(CURDIR)/../mnu))
 MOCHIOS_SYSTEM_DIR ?= $(abspath $(CURDIR)/../boot)
 IMAGE ?= $(OUTPUT_DIR)/mochiOS.img
 PXE_DIR ?= $(OUTPUT_DIR)/pxe
@@ -89,6 +89,7 @@ device-io-test:
 		MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh
 
 protected-device-io-test:
+	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
 mdriver-test:

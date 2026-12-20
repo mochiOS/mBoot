@@ -490,10 +490,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ManifestDomainRole::Hardware => DomainRole::Hardware,
             ManifestDomainRole::Application => DomainRole::Application,
             ManifestDomainRole::Ipm => DomainRole::Ipm,
+            ManifestDomainRole::Driver if ipm_index.is_some() => DomainRole::Driver,
+            ManifestDomainRole::Driver => return Status::SECURITY_VIOLATION,
         };
         let guest_pages = (config.memory_size / 4096) as usize;
         #[cfg(feature = "ea-protected")]
-        if config.image_format != ManifestImageFormat::NativeElf
+        if (config.image_format == ManifestImageFormat::LinuxPvh) != (role == DomainRole::Driver)
+            || (role == DomainRole::Driver
+                && (!block_adapter
+                    || config.id != 5
+                    || !config.is_required()
+                    || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
+                    || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
             || (role == DomainRole::Hardware
@@ -1164,6 +1172,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut block_access = block_adapter.then_some(mboot::effect::BlockAccess::Closed);
     #[cfg(feature = "ea-protected")]
+    let adapter_index = runtime_domains.iter().position(|item| item.domain.role() == DomainRole::Hardware);
+    #[cfg(feature = "ea-protected")]
     let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_publication = ea_publication::Publication::new(&runtime_domains[0].entropy_root);
@@ -1470,11 +1480,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
+            let before = block_access;
             let result = if block_adapter && vm_exit.arg0 == 16 {
                 handle_ea_mailbox(&mut block_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
             } else {
                 handle_ea_mailbox(&mut ea_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
             };
+            if before != block_access && block_access == Some(mboot::effect::BlockAccess::Authorized) {
+                if let Some(adapter) = adapter_index {
+                    runnable[adapter] = true;
+                }
+            }
             runtime_domains[index].pending_result = result;
             continue;
         }
@@ -1754,11 +1770,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 if !block_access.as_mut().is_some_and(|access| access.released()) {
                     halt_with_error("Unexpected device release", mboot::Error::InvalidState);
                 }
-                log!(
-                    "PCI requester {:04x} returned to IOMMU deny-all by Hardware Domain {}",
+                serial::print(format_args!(
+                    "[mBoot] PCI requester {:04x} returned to IOMMU deny-all by Hardware Domain {}\n",
                     requester.unwrap_or(0),
                     domain_id
-                );
+                ));
                 HYPERCALL_SUCCESS
             } else {
                 HYPERCALL_INVALID_ARGUMENT
@@ -2261,7 +2277,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             number if number == HypercallNumber::Ready as u64 => {
                 if !matches!(
                     runtime.domain.role(),
-                    DomainRole::System | DomainRole::Hardware | DomainRole::Ipm
+                    DomainRole::System | DomainRole::Hardware | DomainRole::Ipm | DomainRole::Driver
                 ) || runtime.ready
                     || vm_exit.arg0 != 0
                     || vm_exit.arg1 != 0
@@ -2274,11 +2290,26 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                         continue;
                     }
+                    #[cfg(feature = "ea-protected")]
+                    if runtime.domain.role() == DomainRole::Driver
+                        && block_access != Some(mboot::effect::BlockAccess::Done)
+                    {
+                        runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                        continue;
+                    }
                     runtime.ready = true;
                     if runtime.domain.role() == DomainRole::Ipm {
                         // Only the measured IPM could run before this point.
                         runnable.fill(true);
+                        // Linux may take many slices to boot. Do not poll a device
+                        // queue before IPM has delivered an authorized request.
+                        #[cfg(feature = "ea-protected")]
+                        if let Some(adapter) = adapter_index {
+                            runnable[adapter] = false;
+                        }
                         serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));
+                    } else if runtime.domain.role() == DomainRole::Driver {
+                        serial::print(format_args!("[mBoot] mDriver protected block device ready\n"));
                     } else if runtime.domain.role() == DomainRole::System {
                         log!("mochiOS System Domain {} ready", runtime.domain.id().get());
                         display::mochios_ready();
@@ -2287,7 +2318,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             log!("firmware framebuffer ownership transferred to mochiOS");
                         }
                     } else {
-                        log!("Hardware Domain {} ready", runtime.domain.id().get());
+                        serial::print(format_args!(
+                            "[mBoot] Hardware Domain {} ready\n",
+                            runtime.domain.id().get()
+                        ));
                         if deferred_display.is_some() {
                             // Ready means that mDriver has registered a usable
                             // framebuffer backend.  GPU scene rendering has a
@@ -3246,6 +3280,7 @@ fn abi_domain_role(role: DomainRole) -> u32 {
         DomainRole::Hardware => DOMAIN_ROLE_HARDWARE,
         DomainRole::Application => DOMAIN_ROLE_APPLICATION,
         DomainRole::Ipm => DOMAIN_ROLE_IPM,
+        DomainRole::Driver => mnu_abi::hypervisor::DOMAIN_ROLE_DRIVER,
     }
 }
 
@@ -3464,15 +3499,19 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
-    if exit.arg2 != 0 {
-        return HYPERCALL_INVALID_ARGUMENT;
-    }
     let memory = caller.domain.nested_pages();
+    // Linux owns its low memory. It supplies a private page per transaction.
+    let address = match (caller.domain.role(), exit.arg2) {
+        (DomainRole::Driver, address) if address >= 4096 && address & 4095 == 0 => address,
+        (DomainRole::Driver, _) => return HYPERCALL_INVALID_ARGUMENT,
+        (_, 0) => ea_mailbox::PAGE,
+        _ => return HYPERCALL_INVALID_ARGUMENT,
+    };
     let span = (ea_mailbox::PREFIX + N) as u64;
-    if ea_mailbox::PAGE + span > device_window_start(memory) {
+    if address.checked_add(4096).is_none_or(|end| end > device_window_start(memory)) {
         return HYPERCALL_INVALID_ARGUMENT;
     }
-    let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, span) else {
+    let Some(page) = memory.guest_host_address(address, span) else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
 

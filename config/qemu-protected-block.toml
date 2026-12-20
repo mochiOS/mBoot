@@ -1,8 +1,8 @@
 version = 6
 protected = true
 toolchain = "nightly-2026-05-14"
-disk_size_mib = 96
-esp_size_mib = 64
+disk_size_mib = 288
+esp_size_mib = 256
 disk_guid = "6d426f6f-7400-4b00-8a00-00000000ea21"
 esp_guid = "6d426f6f-7400-4b00-8a00-00000000ea22"
 
@@ -62,13 +62,16 @@ port_b = 12
 
 [[domains]]
 id = 5
-role = "application"
-memory_mib = 40
+role = "driver"
+memory_mib = 512
 vcpus = 1
 capabilities = 0
-format = "native-elf"
-image = "block-client"
-path = '\EFI\MBOOT\CLIENT.ELF'
+format = "linux-pvh"
+image = "mdriver"
+path = '\EFI\MBOOT\MDRIVER.ELF'
+initramfs = "mdriver"
+initramfs_path = '\EFI\MBOOT\MDRIVER.CPIO'
+command_line = "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.protected_block=1"
 autostart = true
 required = true
 restart = "never"

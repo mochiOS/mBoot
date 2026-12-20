@@ -88,9 +88,19 @@ sub read_mboot_config {
             or die "$path: Domain path must stay below \\EFI\\MBOOT\n";
         $domain->{format} =~ /^(?:native-elf|linux-pvh)$/
             or die "$path: unsupported Domain image format\n";
+        if ($domain->{role} eq 'driver') {
+            $root{protected} && @devices && $domain->{id} == 5
+                && $domain->{required} && $domain->{restart} eq 'never'
+                && $domain->{capabilities} == 0 && $domain->{format} eq 'linux-pvh'
+                && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
+                && ($domain->{initramfs} // '') eq 'mdriver'
+                && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\MDRIVER.CPIO'
+                && ($domain->{command_line} // '') =~ /(?:^| )mboot\.protected_block=1(?: |$)/
+                or die "$path: invalid protected mDriver configuration\n";
+        }
         if ($domain->{format} eq 'linux-pvh') {
-            $domain->{role} eq 'hardware'
-                or die "$path: Linux PVH is only supported for a Hardware Domain\n";
+            $domain->{role} eq 'hardware' || $domain->{role} eq 'driver'
+                or die "$path: Linux PVH requires a hardware or driver role\n";
             for my $key (qw(initramfs initramfs_path command_line)) {
                 exists $domain->{$key} or die "$path: Linux PVH Domain is missing $key\n";
             }
@@ -175,7 +185,7 @@ sub read_mboot_config {
             or die "$path: IPM requires System 1 and Application 3\n";
         my %receivers = (11 => 1, 12 => 3);
         if (@devices) {
-            ($roles{5} // '') eq 'application' or die "$path: missing block client\n";
+            ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5
                     && $_->{port_a} == 16 && $_->{port_b} == 16 } @channels)
                 or die "$path: missing block data channel\n";
@@ -260,6 +270,7 @@ sub role_id {
     return 2 if $role eq 'hardware';
     return 3 if $role eq 'application';
     return 4 if $role eq 'ipm';
+    return 5 if $role eq 'driver';
     die "unknown Domain role: $role\n";
 }
 

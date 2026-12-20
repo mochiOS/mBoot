@@ -1,0 +1,182 @@
+Subject: [PATCH] mboot: expose an IPM-authorized sector as a read-only Linux disk
+
+Use the same kernel and initramfs for both boot modes. In protected mode
+never probe PCI devices, open legacy grants or start the GPU frontend.
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -3961,9 +3961,11 @@
+ 	return -EIO;
+ }
+ 
++#include "mboot_protected_block.h"
++
+ static int __init mboot_gpu_device_init(void)
+ {
+-	if (!mboot_arch_present())
++	if (!mboot_arch_present() || mboot_protected_block)
+ 		return 0;
+ 	return misc_register(&mboot_gpu_device);
+ }
+@@ -4120,6 +4122,9 @@
+ 	if (!mboot_arch_present())
+ 		return 0;
+ 
++	if (mboot_protected_block)
++		return mboot_sector_register();
++
+ 	mboot_boot_status("DISPLAY\nMDRIVER DEVICES");
+ 	if (mboot_query_and_claim_devices())
+ 		return -EIO;
+--- /dev/null
++++ b/drivers/virt/mboot/mboot_protected_block.h
+@@ -0,0 +1,149 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Read-only Linux frontend for the single-sector IPM storage profile. */
++#include <linux/bio.h>
++#include <linux/highmem.h>
++#include <linux/module.h>
++
++#define MBOOT_HYPERCALL_YIELD	1
++#define MBOOT_BLOCK_SEND	0x45410100
++#define MBOOT_BLOCK_RECEIVE	0x45410101
++#define MBOOT_BLOCK_CONTROL	14
++#define MBOOT_BLOCK_DATA	16
++#define MBOOT_BLOCK_IPM		4
++#define MBOOT_BLOCK_ADAPTER	2
++
++enum mboot_block_message {
++	MBOOT_SECTOR_READ = 1,
++	MBOOT_SECTOR_COMPLETED = 2,
++	MBOOT_SECTOR_ACK = 4,
++};
++
++struct mboot_sector_reply {
++	__le64 sender;
++	__le64 generation;
++	u8 data[SECTOR_SIZE];
++};
++
++static bool mboot_protected_block;
++static u8 mboot_sector[SECTOR_SIZE] __ro_after_init;
++
++static int __init mboot_protected_block_param(char *value)
++{
++	return value ? kstrtobool(value, &mboot_protected_block) : -EINVAL;
++}
++early_param("mboot.protected_block", mboot_protected_block_param);
++
++static int __init mboot_sector_send(void *page, u32 port, u8 message)
++{
++	*(u8 *)page = message;
++	return mboot_hypercall(MBOOT_BLOCK_SEND, port, 1, virt_to_phys(page)) ? -EIO : 0;
++}
++
++static int __init mboot_sector_receive(struct mboot_sector_reply *reply,
++				       u32 port, u64 sender, size_t expected)
++{
++	unsigned long deadline = jiffies + 10 * HZ;
++	unsigned long size;
++
++	do {
++		size = mboot_hypercall(MBOOT_BLOCK_RECEIVE, port, 0, virt_to_phys(reply));
++		if (size) {
++			if (size != expected || le64_to_cpu(reply->sender) != sender ||
++			    le64_to_cpu(reply->generation) != 1)
++				return -EPROTO;
++			return 0;
++		}
++		/* Yield the vCPU while IPM or the adapter owns the request. */
++		if (mboot_hypercall(MBOOT_HYPERCALL_YIELD, 0, 0, 0))
++			return -EIO;
++		cond_resched();
++	} while (time_before(jiffies, deadline));
++
++	return -ETIMEDOUT;
++}
++
++static int __init mboot_sector_fetch(struct mboot_sector_reply *reply)
++{
++	int error;
++
++	error = mboot_sector_send(reply, MBOOT_BLOCK_CONTROL, MBOOT_SECTOR_READ);
++	if (error)
++		return error;
++	error = mboot_sector_receive(reply, MBOOT_BLOCK_CONTROL, MBOOT_BLOCK_IPM, 1);
++	if (error)
++		return error;
++	if (reply->data[0] != MBOOT_SECTOR_COMPLETED)
++		return -EACCES;
++
++	error = mboot_sector_receive(reply, MBOOT_BLOCK_DATA, MBOOT_BLOCK_ADAPTER,
++				     sizeof(mboot_sector));
++	if (error)
++		return error;
++	memcpy(mboot_sector, reply->data, sizeof(mboot_sector));
++	return mboot_sector_send(reply, MBOOT_BLOCK_DATA, MBOOT_SECTOR_ACK);
++}
++
++static void mboot_sector_submit(struct bio *bio)
++{
++	struct bvec_iter iter;
++	struct bio_vec segment;
++	size_t offset = 0;
++
++	if (bio_op(bio) != REQ_OP_READ || bio->bi_iter.bi_sector ||
++	    bio->bi_iter.bi_size != sizeof(mboot_sector)) {
++		bio_io_error(bio);
++		return;
++	}
++
++	bio_for_each_segment(segment, bio, iter) {
++		void *address = bvec_kmap_local(&segment);
++
++		memcpy(address, mboot_sector + offset, segment.bv_len);
++		kunmap_local(address);
++		flush_dcache_page(segment.bv_page);
++		offset += segment.bv_len;
++	}
++	bio_endio(bio);
++}
++
++static const struct block_device_operations mboot_sector_ops = {
++	.owner = THIS_MODULE,
++	.submit_bio = mboot_sector_submit,
++};
++
++static int __init mboot_sector_register(void)
++{
++	struct mboot_sector_reply *reply;
++	struct gendisk *disk;
++	int error;
++
++	reply = (void *)get_zeroed_page(GFP_KERNEL);
++	if (!reply)
++		return -ENOMEM;
++	error = mboot_sector_fetch(reply);
++	memzero_explicit(reply, PAGE_SIZE);
++	free_page((unsigned long)reply);
++	if (error)
++		return error;
++
++	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
++	if (IS_ERR(disk))
++		return PTR_ERR(disk);
++	disk->fops = &mboot_sector_ops;
++	disk->flags |= GENHD_FL_NO_PART;
++	strscpy(disk->disk_name, "mboot0", sizeof(disk->disk_name));
++	set_capacity(disk, 1);
++	set_disk_ro(disk, true);
++
++	error = add_disk(disk);
++	if (error)
++		goto put;
++	if (!mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		return 0;
++
++	del_gendisk(disk);
++	error = -EIO;
++put:
++	put_disk(disk);
++	return error;
++}

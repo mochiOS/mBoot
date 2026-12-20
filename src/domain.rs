@@ -28,6 +28,7 @@ pub enum DomainRole {
     Hardware,
     Application,
     Ipm,
+    Driver,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
