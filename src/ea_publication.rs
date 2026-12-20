@@ -15,6 +15,7 @@ pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
 pub const READ_VIEW: u64 = 0x4541_0107;
+pub const MEASURE: u64 = 0x4541_0108;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 const MAPPING_WINDOW: u64 = 3 * 4096;
@@ -45,6 +46,7 @@ pub struct Publication {
     endpoint: ControlEndpoint,
     scope: ControlScope<1, 96>,
     sealed: Option<Registration>,
+    inspected_boot_state: bool,
 }
 
 impl Publication {
@@ -69,13 +71,17 @@ impl Publication {
             stop_reservation: reference(9),
             issue_epoch: NonZeroU64::MIN,
         };
-        let mut scope = ControlScope::new(binding, NonZeroU64::MIN);
-        scope.activate_initialized().unwrap();
+        let scope = ControlScope::new(binding, NonZeroU64::MIN);
         Self {
             endpoint: ControlEndpoint::new(endpoint.ipm, endpoint.channel),
             scope,
             sealed: None,
+            inspected_boot_state: false,
         }
+    }
+
+    pub fn activate(&mut self) -> bool {
+        self.inspected_boot_state && self.scope.activate_initialized().is_ok()
     }
 
     pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<u64> {
@@ -171,6 +177,12 @@ impl Publication {
             return None;
         }
 
+        if self.scope.phase() == ScopePhase::Preparing {
+            if !matches!(request.request(), ControlRequest::StateStatus) {
+                return None;
+            }
+            self.inspected_boot_state = true;
+        }
         let mut backend = MappingBackend {
             sealed: self.sealed.as_ref(),
             map,
@@ -178,7 +190,9 @@ impl Publication {
         let reply = self.scope.dispatch(request, &mut backend);
         // A cancelled reservation never reached the mapping adapter. With
         // one non-reusable slot there is no earlier mapping to flush.
-        if !self.gate_open() && self.scope.status(mapping_key()) == Some(PermitState::Cancelled) {
+        if self.scope.phase() == ScopePhase::Blocked
+            && matches!(self.scope.status(mapping_key()), None | Some(PermitState::Cancelled))
+        {
             self.mapping_revoked();
         }
         let bytes = reply.as_bytes();

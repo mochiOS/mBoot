@@ -11,9 +11,11 @@ mode=${1:-mapping}
 case $mode in
     mapping) fixture=submit; default_log=ea-status.log ;;
     range|revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
+    service) fixture=service; default_log=ea-ipm-service.log ;;
+    failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -39,7 +41,12 @@ mkdir -p "$(dirname "$result_log")"
 cmake -S "$ipm" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=$fixture"
 cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
-cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/ipm/IPM.ELF" "$work/"
+cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/"
+if [[ $fixture == service ]]; then
+    cp "$work/ipm/domain/IPM.ELF" "$work/"
+else
+    cp "$work/ipm/IPM.ELF" "$work/"
+fi
 
 perl "$root/scripts/create-launch-manifest.pl" --config "$root/config/qemu-ea-status.toml" \
     --image "system=$work/SYSTEM.ELF" --image "app=$work/APP.ELF" --image "ipm=$work/IPM.ELF" \
@@ -50,7 +57,7 @@ MBOOT_LAUNCH_MANIFEST="$work/LAUNCH.MF" MBOOT_UI_LOGO="$logo" \
     RUSTFLAGS='-C panic=abort -C debug-assertions=yes --cfg curve25519_dalek_backend="serial"' \
     cargo +nightly-2026-05-14 build --offline -Z build-std=core,alloc,compiler_builtins \
     --release --target x86_64-unknown-uefi --target-dir "$target" \
-    --manifest-path "$root/Cargo.toml" --bin mboot --features ea-status-probe \
+    --manifest-path "$root/Cargo.toml" --bin mboot --features ea-protected \
     --config "patch.\"https://github.com/mochiOS/mnu\".mnu-abi.path=\"$abi\"" \
     --config "patch.\"https://github.com/mochiOS/BootUI\".bootui.path=\"$bootui\""
 
@@ -102,6 +109,7 @@ read_fault_record() {
 }
 
 passed() {
+    grep -Fq 'IPM ready; protected dispatch enabled' "$log" || return 1
     grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
         grep -Fq 'Domain 4 stopped: reason=0 ' "$log" || return 1
 
@@ -110,6 +118,13 @@ passed() {
             grep -Fq '[Domain 4] EAP1 STATUS: matched MBOOT reply; stale generation and replay rejected' "$log" &&
             grep -Fq '[Domain 1] EAP1 STATUS: foreign domain denied' "$log" &&
             grep -Fq '[Domain 3] EAP1 STATUS: foreign domain denied' "$log"
+        return
+    fi
+
+    if [[ $fixture == service ]]; then
+        grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
+            grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" &&
+            grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
         return
     fi
 
@@ -141,6 +156,19 @@ passed() {
 }
 
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
+    if [[ $fixture == failure ]]; then
+        if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
+            grep -Fq 'Domain 4 stopped: reason=41 ' "$log" || break
+            if grep -Eq 'IPM ready;|\[Domain [13]\]|Domain [13] (stopped|crashed)' "$log"; then
+                break
+            fi
+            printf 'EA failure PASS. Serial log: %s\n' "$result_log"
+            exit 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        continue
+    fi
     if grep -Eq 'Domain ([34] crashed|[134] stopped: reason=[1-9])' "$log" || ! kill -0 "$pid" 2>/dev/null; then
         break
     fi

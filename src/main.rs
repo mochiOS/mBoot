@@ -4,9 +4,9 @@
 extern crate alloc;
 
 mod display;
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 mod ea_mailbox;
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 mod ea_publication;
 mod panic;
 mod serial;
@@ -40,7 +40,7 @@ use mnu_abi::hypervisor::{
     DomainBootInfo, DomainCrashInfo, HypercallNumber, PciDeviceInfo, PciDeviceResource,
     DOMAIN_CAPABILITY_DEVICE_CLAIM, DOMAIN_CAPABILITY_DEVICE_QUERY, DOMAIN_CRASH_STATUS_CRASHED,
     DOMAIN_CRASH_STATUS_RESTARTED, DOMAIN_MANAGEMENT_VECTOR, DOMAIN_ROLE_APPLICATION,
-    DOMAIN_ROLE_HARDWARE, DOMAIN_ROLE_SYSTEM, EVENT_CHANNEL_NO_EVENT, EVENT_CHANNEL_VECTOR,
+    DOMAIN_ROLE_HARDWARE, DOMAIN_ROLE_IPM, DOMAIN_ROLE_SYSTEM, EVENT_CHANNEL_NO_EVENT, EVENT_CHANNEL_VECTOR,
     GRANT_FLAG_WRITABLE, GRANT_RANGE_FLAGS_MASK, GRANT_RANGE_PAGE_COUNT_SHIFT,
     HYPERCALL_INVALID_ARGUMENT, HYPERCALL_SUCCESS, HYPERCALL_UNSUPPORTED,
     HYPERVISOR_BACKEND_AMD_SVM, HYPERVISOR_BACKEND_INTEL_VMX,
@@ -455,10 +455,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut prepared_domains = Vec::with_capacity(manifest.domain_count());
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
     let mut runnable = Vec::with_capacity(manifest.domain_count());
+    let Ok(ipm_index) = manifest.ipm_index(cfg!(feature = "ea-protected")) else {
+        log!("IPM role does not match the boot profile");
+        return Status::SECURITY_VIOLATION;
+    };
     let mut system_domains = 0;
-    #[cfg(feature = "ea-status-probe")]
+    #[cfg(feature = "ea-protected")]
     if manifest.device_count() != 0 {
-        log!("EA STATUS fixture requires a device-free manifest");
+        log!("protected boot requires a device-free manifest");
         return Status::UNSUPPORTED;
     }
     for index in 0..manifest.domain_count() {
@@ -477,17 +481,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             ManifestDomainRole::Hardware => DomainRole::Hardware,
             ManifestDomainRole::Application => DomainRole::Application,
+            ManifestDomainRole::Ipm => DomainRole::Ipm,
         };
         let guest_pages = (config.memory_size / 4096) as usize;
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if config.image_format != ManifestImageFormat::NativeElf
             || config.restart_policy != ManifestRestartPolicy::Never
             || config.capabilities != 0
             || config.memory_size < 40 * 1024 * 1024
+            || (config.id == ea_publication::IPM_DOMAIN) != (role == DomainRole::Ipm)
             || (config.id == ea_publication::IPM_DOMAIN
-                && (role != DomainRole::Application || config.image_path != "\\EFI\\MBOOT\\IPM.ELF"))
+                && config.image_path != "\\EFI\\MBOOT\\IPM.ELF")
         {
-            log!("EA STATUS fixture requires native private RAM and no restart or device authority");
+            log!("protected boot requires native private RAM and no restart or device authority");
             return Status::UNSUPPORTED;
         }
         if !config.auto_starts()
@@ -607,7 +613,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             msr_state_page,
             entropy_root: boot_entropy,
         });
-        runnable.push(true);
+        runnable.push(ipm_index.is_none() || ipm_index == Some(index));
     }
     if system_domains != 1 {
         log!("Launch Manifest must contain exactly one System Domain");
@@ -1140,9 +1146,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     let mut event_channels = EventChannelTable::new();
-    #[cfg(feature = "ea-status-probe")]
+    #[cfg(feature = "ea-protected")]
     let mut ea_mailbox = ea_mailbox::Mailbox::new();
-    #[cfg(feature = "ea-status-probe")]
+    #[cfg(feature = "ea-protected")]
     let mut ea_publication = ea_publication::Publication::new(&runtime_domains[0].entropy_root);
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
@@ -1179,17 +1185,28 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let slice_ticks = timer::tsc_frequency_hz().unwrap_or(0) / 1_000;
     loop {
         display::loading_tick();
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if !runtime_domains.iter().any(|runtime| {
             runtime.domain.id().get() == ea_publication::IPM_DOMAIN
                 && runtime.domain.state() == DomainState::Running
         }) {
             ea_publication.close();
         }
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if let Some(range) = ea_publication.residual_mapping() {
             revoke_ea_mapping(&mut runtime_domains, range);
             ea_publication.mapping_revoked();
+        }
+        if let Some(ipm) = ipm_index {
+            let monitor = &runtime_domains[ipm];
+            if monitor.domain.state() != DomainState::Running {
+                if !monitor.ready || runtime_domains.iter().any(|item| {
+                    item.domain.state() == DomainState::Running
+                }) {
+                    halt_with_error("IPM unavailable; protected dispatch stopped", mboot::Error::InvalidState);
+                }
+                break;
+            }
         }
         let pending_devices = pci::take_pending_device_interrupts();
         for (domain_id, vector) in pci_assignments.route_pending(pending_devices) {
@@ -1434,16 +1451,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
             continue;
         }
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
             let result = handle_ea_mailbox(&mut ea_mailbox, &runtime_domains, index, &event_channels, vm_exit);
             runtime_domains[index].pending_result = result;
             continue;
         }
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if matches!(
             vm_exit.hypercall_number,
-            ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW
+            ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW | ea_publication::MEASURE
         ) {
             runtime_domains[index].pending_result = handle_ea_publication(
                 &mut ea_publication,
@@ -1453,10 +1470,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             );
             continue;
         }
-        #[cfg(feature = "ea-status-probe")]
+        #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::STATUS_EXCHANGE {
             runtime.pending_result = handle_ea_status_exchange(&mut ea_publication, runtime, vm_exit);
             continue;
+        }
+        if ipm_index.is_some() {
+            // Protected guests cannot use legacy grants, device operations or
+            // management calls to bypass the authenticated control path.
+            let call = vm_exit.hypercall_number;
+            if call != HypercallNumber::ConsoleWrite as u64
+                && call != HypercallNumber::Yield as u64
+                && call != HypercallNumber::Shutdown as u64
+                && call != HypercallNumber::Ready as u64
+            {
+                runtime.pending_result = HYPERCALL_UNSUPPORTED;
+                continue;
+            }
         }
         if vm_exit.hypercall_number == HypercallNumber::DeviceQuery as u64 {
             let domain_id = runtime_domains[index].domain.id().get();
@@ -2187,7 +2217,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             number if number == HypercallNumber::Ready as u64 => {
                 if !matches!(
                     runtime.domain.role(),
-                    DomainRole::System | DomainRole::Hardware
+                    DomainRole::System | DomainRole::Hardware | DomainRole::Ipm
                 ) || runtime.ready
                     || vm_exit.arg0 != 0
                     || vm_exit.arg1 != 0
@@ -2195,8 +2225,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 {
                     HYPERCALL_INVALID_ARGUMENT
                 } else {
+                    #[cfg(feature = "ea-protected")]
+                    if runtime.domain.role() == DomainRole::Ipm && !ea_publication.activate() {
+                        runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                        continue;
+                    }
                     runtime.ready = true;
-                    if runtime.domain.role() == DomainRole::System {
+                    if runtime.domain.role() == DomainRole::Ipm {
+                        // Only the measured IPM could run before this point.
+                        runnable.fill(true);
+                        serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));
+                    } else if runtime.domain.role() == DomainRole::System {
                         log!("mochiOS System Domain {} ready", runtime.domain.id().get());
                         display::mochios_ready();
                         if firmware_framebuffer_fallback {
@@ -2252,10 +2291,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .filter(|domain| domain.domain.state() == DomainState::Stopped)
         .count();
     if waiting_domains == 0 && crashed_domains == 0 && recovered_crashes == 0 {
-        log!(
-            "bootstrap complete; {} Domains entered and stopped cleanly",
+        serial::print(format_args!(
+            "[mBoot] bootstrap complete; {} Domains entered and stopped cleanly\n",
             stopped_domains
-        );
+        ));
         display::bootstrap_success();
     } else if waiting_domains == 0 && crashed_domains == 0 {
         log!(
@@ -3142,13 +3181,14 @@ fn abi_domain_role(role: DomainRole) -> u32 {
         DomainRole::System => DOMAIN_ROLE_SYSTEM,
         DomainRole::Hardware => DOMAIN_ROLE_HARDWARE,
         DomainRole::Application => DOMAIN_ROLE_APPLICATION,
+        DomainRole::Ipm => DOMAIN_ROLE_IPM,
     }
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn ea_control_page(caller: &RuntimeDomain, span: u64) -> Option<u64> {
     if caller.domain.id().get() != ea_publication::IPM_DOMAIN
-        || caller.domain.role() != DomainRole::Application
+        || caller.domain.role() != DomainRole::Ipm
     {
         return None;
     }
@@ -3159,7 +3199,7 @@ fn ea_control_page(caller: &RuntimeDomain, span: u64) -> Option<u64> {
     memory.guest_host_address(ea_publication::PAGE, span)
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn ea_owner(caller: &RuntimeDomain) -> mboot::effect::DomainGeneration {
     mboot::effect::DomainGeneration {
         domain: caller.domain.id(),
@@ -3167,7 +3207,7 @@ fn ea_owner(caller: &RuntimeDomain) -> mboot::effect::DomainGeneration {
     }
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn handle_ea_publication(
     publication: &mut ea_publication::Publication,
     domains: &mut [RuntimeDomain],
@@ -3200,8 +3240,16 @@ fn handle_ea_publication(
                 .seal(owner, &message[..size])
                 .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
         }
-        let map = |range| handle_ea_mapping(domains, index, range);
-        publication.control(owner, &mut message, size, Some(map))
+        if exit.hypercall_number == ea_publication::MEASURE {
+            use sha2::{Digest, Sha256};
+
+            let digest = Sha256::digest(&message[..size]);
+            message[..32].copy_from_slice(&digest);
+            Some(32)
+        } else {
+            let map = |range| handle_ea_mapping(domains, index, range);
+            publication.control(owner, &mut message, size, Some(map))
+        }
     };
     let Some(length) = reply else {
         return HYPERCALL_INVALID_ARGUMENT;
@@ -3211,7 +3259,7 @@ fn handle_ea_publication(
     length as u64
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn handle_ea_status_exchange(
     publication: &mut ea_publication::Publication,
     caller: &RuntimeDomain,
@@ -3254,7 +3302,7 @@ fn handle_ea_status_exchange(
     (STATUS_PREFIX + length) as u64
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn handle_ea_mapping(
     domains: &mut [RuntimeDomain],
     caller_index: usize,
@@ -3271,7 +3319,7 @@ fn handle_ea_mapping(
     let caller = &domains[caller_index].domain;
     let source = caller.nested_pages();
     if caller.id().get() != IPM_DOMAIN
-        || caller.role() != DomainRole::Application
+        || caller.role() != DomainRole::Ipm
         || end > device_window_start(source)
     {
         return Handoff::NotIssued;
@@ -3308,7 +3356,7 @@ fn handle_ea_mapping(
     Handoff::HandedOff
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::EffectGuestRange) {
     use ea_publication::MAPPING_DOMAIN;
 
@@ -3335,7 +3383,7 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
     }
 }
 
-#[cfg(feature = "ea-status-probe")]
+#[cfg(feature = "ea-protected")]
 fn handle_ea_mailbox(
     mailbox: &mut ea_mailbox::Mailbox,
     domains: &[RuntimeDomain],

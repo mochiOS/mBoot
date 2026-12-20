@@ -1,4 +1,5 @@
 version = 6
+protected = true
 toolchain = "nightly-2026-05-14"
 disk_size_mib = 96
 esp_size_mib = 64
@@ -35,7 +36,7 @@ max_restarts = 0
 
 [[domains]]
 id = 4
-role = "application"
+role = "ipm"
 memory_mib = 40
 vcpus = 1
 capabilities = 0

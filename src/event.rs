@@ -101,7 +101,7 @@ impl EventChannelTable {
         Err(EventError::UnboundPort)
     }
 
-    #[cfg(feature = "ea-status-probe")]
+    #[cfg(feature = "ea-protected")]
     pub fn peer(&self, domain: DomainId, port: u32) -> Option<(DomainId, u32)> {
         self.channels.iter().flatten().find_map(|channel| {
             if (channel.a.domain, channel.a.port) == (domain, port) {

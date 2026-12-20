@@ -12,6 +12,7 @@ MEMORY_MIB=${HV_MEMORY_MIB:-1024}
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
 DOMAIN_COUNT=$($ROOT/scripts/config-value.pl "$CONFIG" domain_count)
+PROTECTED=$($ROOT/scripts/config-value.pl "$CONFIG" protected)
 SYSTEM_IMAGE=$($ROOT/scripts/config-value.pl "$CONFIG" system_image)
 HARDWARE_BOOTSTRAP_ID=$($ROOT/scripts/config-value.pl "$CONFIG" hardware_bootstrap_id)
 GPU_TEST=${HV_GPU_TEST:-0}
@@ -107,6 +108,10 @@ grep -Fq "$expected" "$SERIAL_LOG" || {
     echo "hypervisor image did not reach its expected Domain state" >&2
     exit 1
 }
+if [[ $PROTECTED == 1 ]] && ! grep -Fq '[mBoot] IPM ready; protected dispatch enabled' "$SERIAL_LOG"; then
+    echo "protected boot did not confirm IPM readiness" >&2
+    exit 1
+fi
 if [[ -n $DESKTOP_MARKER ]]; then
     grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" || {
         sed -n '1,260p' "$SERIAL_LOG" >&2

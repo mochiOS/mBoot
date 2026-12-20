@@ -35,6 +35,7 @@ pub enum ManifestDomainRole {
     System = 1,
     Hardware = 2,
     Application = 3,
+    Ipm = 4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,6 +166,17 @@ pub struct LaunchManifest<'a> {
 }
 
 impl<'a> LaunchManifest<'a> {
+    /// The measured image selects the profile. A missing IPM must never
+    /// silently downgrade a protected boot to an ordinary launch.
+    pub fn ipm_index(&self, protected: bool) -> Result<Option<usize>, Error> {
+        for index in 0..self.domain_count {
+            if self.domain(index)?.role == ManifestDomainRole::Ipm {
+                return if protected { Ok(Some(index)) } else { Err(Error::InvalidManifest) };
+            }
+        }
+        if protected { Err(Error::InvalidManifest) } else { Ok(None) }
+    }
+
     pub fn parse(bytes: &'a [u8], expected_sha256: [u8; 32]) -> Result<Self, Error> {
         let actual: [u8; 32] = Sha256::digest(bytes).into();
         if actual != expected_sha256 {
@@ -220,8 +232,19 @@ impl<'a> LaunchManifest<'a> {
             event_channel_count,
             device_count,
         };
+        let mut ipm = None;
         for index in 0..domain_count {
             let domain = manifest.domain(index)?;
+            if domain.role == ManifestDomainRole::Ipm
+                && (ipm.replace(index).is_some()
+                    || !domain.auto_starts()
+                    || !domain.is_required()
+                    || domain.restart_policy != ManifestRestartPolicy::Never
+                    || domain.image_format != ManifestImageFormat::NativeElf
+                    || domain.vcpu_count != 1)
+            {
+                return Err(Error::InvalidManifest);
+            }
             for previous in 0..index {
                 if manifest.domain(previous)?.id == domain.id {
                     return Err(Error::InvalidManifest);
@@ -288,6 +311,7 @@ impl<'a> LaunchManifest<'a> {
             1 => ManifestDomainRole::System,
             2 => ManifestDomainRole::Hardware,
             3 => ManifestDomainRole::Application,
+            4 => ManifestDomainRole::Ipm,
             _ => return Err(Error::InvalidManifest),
         };
         let flags = read_u16(entry, 6)?;
@@ -608,6 +632,36 @@ mod tests {
         bytes[16..20].copy_from_slice(&total_size.to_le_bytes());
         bytes[24..26].copy_from_slice(&1_u16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn protected_boot_requires_one_permanent_ipm() {
+        let mut bytes = manifest();
+        let parse = |data: &[u8], protected| {
+            LaunchManifest::parse(data, Sha256::digest(data).into())?.ipm_index(protected)
+        };
+        assert_eq!(parse(&bytes, false), Ok(None));
+        assert_eq!(parse(&bytes, true), Err(Error::InvalidManifest));
+        bytes[MANIFEST_HEADER_SIZE + 4] = ManifestDomainRole::Ipm as u8;
+        assert_eq!(parse(&bytes, true), Ok(Some(0)));
+        assert_eq!(parse(&bytes, false), Err(Error::InvalidManifest));
+        for (offset, value) in [(6, 1), (6, 2), (16, 2), (32, 1)] {
+            let mut invalid = bytes.clone();
+            invalid[MANIFEST_HEADER_SIZE + offset] = value;
+            assert_eq!(parse(&invalid, true), Err(Error::InvalidManifest));
+        }
+        let mut restarted = bytes.clone();
+        restarted[MANIFEST_HEADER_SIZE + 18] = ManifestRestartPolicy::OnFailure as u8;
+        restarted[MANIFEST_HEADER_SIZE + 19] = 1;
+        assert_eq!(parse(&restarted, true), Err(Error::InvalidManifest));
+
+        let mut duplicate = bytes.to_vec();
+        duplicate.extend_from_slice(&bytes[MANIFEST_HEADER_SIZE..]);
+        duplicate[14..16].copy_from_slice(&2u16.to_le_bytes());
+        let length = duplicate.len() as u32;
+        duplicate[16..20].copy_from_slice(&length.to_le_bytes());
+        duplicate[MANIFEST_HEADER_SIZE + DOMAIN_ENTRY_SIZE] = 4;
+        assert_eq!(parse(&duplicate, true), Err(Error::InvalidManifest));
     }
 
     #[test]

@@ -90,7 +90,10 @@ if (defined $uefi_net_output) {
 my $toolchain = "+$config->{toolchain}";
 my $mnu_abi = "$mnu_dir/crates/abi";
 my $system_manifest = "$system_dir/Cargo.toml";
+my $protected = $config->{protected};
+my $features = $protected ? 'ea-protected' : 'uefi-app';
 my %domain_images = (
+    ipm => { path => "$work/ipm/domain/IPM.ELF" },
     bootstrap => {
         bin => 'domain-bootstrap',
         path => "$system_dir/target/x86_64-unknown-none/release/domain-bootstrap",
@@ -136,6 +139,9 @@ if (exists $config->{payload_guid}) {
 my %required_images;
 my %required_initramfs;
 for my $domain (@{$config->{domains}}) {
+    if (($domain->{role} eq 'ipm') != ($domain->{image} eq 'ipm')) {
+        die "IPM image and role must be selected together\n";
+    }
     exists $domain_images{$domain->{image}}
         or die "no builder is available for Domain image '$domain->{image}'\n";
     $required_images{$domain->{image}} = 1;
@@ -161,6 +167,11 @@ for my $name (keys %required_initramfs) {
     defined $initramfs_images{$name} && length $initramfs_images{$name}
         or die "boot module '$name' is required but no image path was supplied\n";
     $initramfs_images{$name} = absolute_existing($initramfs_images{$name});
+}
+if ($protected) {
+    my $ipm = $ENV{IPM_DIR} // "$mboot_dir/../ipm";
+    run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release');
+    run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');
 }
 my @native_images = grep {
     defined $domain_images{$_}->{bin} && $_ ne 'mochios-system'
@@ -235,7 +246,7 @@ run_env(
     },
     $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc,compiler_builtins',
     '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $target,
-    '--package', 'mboot', '--features', 'uefi-app',
+    '--package', 'mboot', '--features', $features,
     '--manifest-path', "$mboot_dir/Cargo.toml",
     '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
 );
@@ -250,7 +261,7 @@ if (defined $uefi_net_stage) {
         },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc,compiler_builtins',
         '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $network_target,
-        '--package', 'mboot', '--features', 'uefi-app,uefi-net',
+        '--package', 'mboot', '--features', "$features,uefi-net",
         '--manifest-path', "$mboot_dir/Cargo.toml",
         '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
     );

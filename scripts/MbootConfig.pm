@@ -59,8 +59,12 @@ sub read_mboot_config {
     }
     @domains && @domains <= 8 or die "$path: domains must contain 1 to 8 entries\n";
 
+    $root{protected} //= 0;
+    $root{protected} =~ /^[01]$/ or die "$path: invalid protected flag\n";
+
     my %ids;
     my $system_domains = 0;
+    my $ipm_domains = 0;
     for my $domain (@domains) {
         for my $key (qw(id role memory_mib vcpus capabilities format image path autostart required restart max_restarts)) {
             exists $domain->{$key} or die "$path: Domain is missing $key\n";
@@ -68,6 +72,13 @@ sub read_mboot_config {
         $domain->{id} > 0 && !$ids{$domain->{id}}++
             or die "$path: Domain IDs must be nonzero and unique\n";
         role_id($domain->{role});
+        if ($domain->{role} eq 'ipm') {
+            $domain->{id} == 4 && $domain->{image} eq 'ipm' && $domain->{path} eq '\EFI\MBOOT\IPM.ELF'
+                or die "$path: invalid IPM identity or image\n";
+            ++$ipm_domains == 1 && $domain->{required} && $domain->{restart} eq 'never'
+                && $domain->{capabilities} == 0 && $domain->{format} eq 'native-elf'
+                or die "$path: IPM must be unique, required, native and non-restartable without device rights\n";
+        }
         ++$system_domains if $domain->{role} eq 'system';
         $domain->{memory_mib} > 0 && $domain->{memory_mib} <= 512
             or die "$path: Domain memory_mib range is 1 to 512\n";
@@ -118,6 +129,11 @@ sub read_mboot_config {
     }
     $system_domains == 1 or die "$path: exactly one System Domain is required\n";
 
+    $ipm_domains == $root{protected}
+        or die "$path: protected boot requires exactly one IPM and legacy boot requires none\n";
+    !$root{protected} || !@devices
+        or die "$path: protected boot does not support direct device assignment\n";
+
     @channels <= 64 or die "$path: channels may contain at most 64 entries\n";
     my %endpoints;
     for my $channel (@channels) {
@@ -137,6 +153,24 @@ sub read_mboot_config {
             !$endpoints{$endpoint}++
                 or die "$path: Event Channel endpoint $endpoint is duplicated\n";
         }
+    }
+
+    if ($root{protected}) {
+        # The current IPM policy binds the memory owner and its two receive ports.
+        my %roles = map { $_->{id} => $_->{role} } @domains;
+        ($roles{1} // '') eq 'system' && ($roles{3} // '') eq 'application'
+            or die "$path: IPM requires System 1 and Application 3\n";
+        my %receivers = (11 => 1, 12 => 3);
+        for my $channel (@channels) {
+            my ($a, $b) = $channel->{domain_a} == 4 ? qw(a b) : qw(b a);
+            next unless $channel->{"domain_$a"} == 4;
+            my $port = $channel->{"port_$a"};
+            next unless exists $receivers{$port};
+            $channel->{"domain_$b"} == $receivers{$port}
+                or die "$path: incorrect IPM peer on port $port\n";
+            delete $receivers{$port};
+        }
+        !%receivers or die "$path: missing IPM receive channel\n";
     }
 
     @devices <= 64 or die "$path: devices may contain at most 64 entries\n";
@@ -203,6 +237,7 @@ sub role_id {
     return 1 if $role eq 'system';
     return 2 if $role eq 'hardware';
     return 3 if $role eq 'application';
+    return 4 if $role eq 'ipm';
     die "unknown Domain role: $role\n";
 }
 

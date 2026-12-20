@@ -27,7 +27,12 @@ MNU_INPUTS := $(shell find $(MNU_DIR)/src $(MNU_DIR)/crates/abi/src \
 MOCHIOS_SYSTEM_INPUTS := $(shell find $(MOCHIOS_SYSTEM_DIR)/src $(MOCHIOS_SYSTEM_DIR)/crates \
 	-type f -print 2>/dev/null) \
 	$(wildcard $(MOCHIOS_SYSTEM_DIR)/Cargo.toml $(MOCHIOS_SYSTEM_DIR)/Cargo.lock)
-IMAGE_INPUTS := $(MBOOT_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
+IPM_DIR ?= $(abspath $(CURDIR)/../ipm)
+ifeq ($(shell $(CURDIR)/scripts/config-value.pl "$(CONFIG)" protected),1)
+IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 2>/dev/null) \
+	$(wildcard $(IPM_DIR)/CMakeLists.txt)
+endif
+IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
 
 .PHONY: all build clean device-io-test mdriver-test help image image-test qemu-test setup test
@@ -47,6 +52,7 @@ setup:
 build: image
 
 test:
+	@perl scripts/test-protected-config.pl
 	@test -n "$(CARGO)" || { echo 'cargo was not found' >&2; exit 1; }
 	$(CARGO) test --package mboot --lib $(MNU_ABI_PATCH)
 
@@ -59,6 +65,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS)
 	@test -f "$(MOCHIOS_SYSTEM_DIR)/Cargo.toml" || { \
 		echo 'mochiOS system repository was not found; set MOCHIOS_SYSTEM_DIR=/path/to/mochiOS' >&2; exit 1; \
 	}
+	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
 	MBOOT_OUTPUT_DIR="$(OUTPUT_DIR)" \
 	MBOOT_MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \
