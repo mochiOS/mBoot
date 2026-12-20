@@ -198,7 +198,7 @@ fn prepare_entry(runtime: &mut RuntimeDomain) -> smp::Entry {
         None
     } else {
         runtime.started = true;
-        if runtime.domain.role() == DomainRole::Hardware {
+        if runtime.image_format == ManifestImageFormat::LinuxPvh {
             serial::print(format_args!("[mBoot] starting mDriver Linux\n"));
         }
         Some(runtime.guest)
@@ -461,10 +461,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     };
     let mut system_domains = 0;
     #[cfg(feature = "ea-protected")]
-    if manifest.device_count() != 0 {
-        log!("protected boot requires a device-free manifest");
-        return Status::UNSUPPORTED;
-    }
+    let block_adapter = match manifest.device_count() {
+        0 => false,
+        1 if manifest.device(0).is_ok_and(|device| {
+            device.domain_id == 2
+                && device.segment == 0
+                && device.requester == 0x18
+                && device.kind == ManifestDeviceKind::Block
+                && device.is_required()
+                && device.is_ephemeral()
+        }) => true,
+        _ => return Status::SECURITY_VIOLATION,
+    };
     for index in 0..manifest.domain_count() {
         let config = match manifest.domain(index) {
             Ok(config) => config,
@@ -487,13 +495,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if config.image_format != ManifestImageFormat::NativeElf
             || config.restart_policy != ManifestRestartPolicy::Never
-            || config.capabilities != 0
+            || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
+            || (role == DomainRole::Hardware
+                && (config.image_path != "\\EFI\\MBOOT\\BLOCK.ELF"
+                    || !config.is_required()
+                    || config.capabilities
+                        != (DOMAIN_CAPABILITY_DEVICE_QUERY | DOMAIN_CAPABILITY_DEVICE_CLAIM)))
             || config.memory_size < 40 * 1024 * 1024
             || (config.id == ea_publication::IPM_DOMAIN) != (role == DomainRole::Ipm)
             || (config.id == ea_publication::IPM_DOMAIN
                 && config.image_path != "\\EFI\\MBOOT\\IPM.ELF")
         {
-            log!("protected boot requires native private RAM and no restart or device authority");
+            log!("invalid protected guest image, device authority or restart policy");
             return Status::UNSUPPORTED;
         }
         if !config.auto_starts()
@@ -635,7 +648,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let display_assignment_requested = device_policies
         .iter()
         .any(|policy| policy.kind == ManifestDeviceKind::Display);
-    let firmware_framebuffer_fallback = firmware_framebuffer.is_some()
+    let firmware_framebuffer_fallback = ipm_index.is_none() && firmware_framebuffer.is_some()
         && (iommu_topology.is_none() || !display_assignment_requested);
     if !device_policies.is_empty() && iommu_topology.is_none() {
         let automatic_fallback_is_safe = firmware_framebuffer_fallback
@@ -1147,7 +1160,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
-    let mut ea_mailbox = ea_mailbox::Mailbox::new();
+    let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
+    #[cfg(feature = "ea-protected")]
+    let mut block_access = block_adapter.then_some(mboot::effect::BlockAccess::Closed);
+    #[cfg(feature = "ea-protected")]
+    let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_publication = ea_publication::Publication::new(&runtime_domains[0].entropy_root);
     let mut grants = GrantTable::new();
@@ -1453,7 +1470,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
-            let result = handle_ea_mailbox(&mut ea_mailbox, &runtime_domains, index, &event_channels, vm_exit);
+            let result = if block_adapter && vm_exit.arg0 == 16 {
+                handle_ea_mailbox(&mut block_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
+            } else {
+                handle_ea_mailbox(&mut ea_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
+            };
             runtime_domains[index].pending_result = result;
             continue;
         }
@@ -1479,7 +1500,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             // Protected guests cannot use legacy grants, device operations or
             // management calls to bypass the authenticated control path.
             let call = vm_exit.hypercall_number;
-            if call != HypercallNumber::ConsoleWrite as u64
+            let adapter_call = runtime.domain.role() == DomainRole::Hardware
+                && [
+                    HypercallNumber::DeviceQuery,
+                    HypercallNumber::DeviceClaim,
+                    HypercallNumber::DeviceConfigRead,
+                    HypercallNumber::DeviceResourceQuery,
+                    HypercallNumber::DeviceActivate,
+                    HypercallNumber::DeviceRelease,
+                    HypercallNumber::IrqMask,
+                    HypercallNumber::IrqEoi,
+                ]
+                .iter()
+                .any(|number| *number as u64 == call);
+
+            if !adapter_call
+                && call != HypercallNumber::ConsoleWrite as u64
                 && call != HypercallNumber::Yield as u64
                 && call != HypercallNumber::Shutdown as u64
                 && call != HypercallNumber::Ready as u64
@@ -1540,6 +1576,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && vm_exit.arg1 == 0
                 && vm_exit.arg2 == 0
                 && requester.is_some_and(|requester| {
+                    #[cfg(feature = "ea-protected")]
+                    if !block_access.as_mut().is_some_and(|access| access.claim(domain_id, requester)) {
+                        return false;
+                    }
                     claim_pci_device(
                         index,
                         &mut runtime_domains,
@@ -1710,6 +1750,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     )
                 });
             runtime_domains[index].pending_result = if released {
+                #[cfg(feature = "ea-protected")]
+                if !block_access.as_mut().is_some_and(|access| access.released()) {
+                    halt_with_error("Unexpected device release", mboot::Error::InvalidState);
+                }
                 log!(
                     "PCI requester {:04x} returned to IOMMU deny-all by Hardware Domain {}",
                     requester.unwrap_or(0),
@@ -2290,6 +2334,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .iter()
         .filter(|domain| domain.domain.state() == DomainState::Stopped)
         .count();
+    #[cfg(feature = "ea-protected")]
+    if block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Done) {
+        halt_with_error("Incomplete block handoff", mboot::Error::InvalidState)
+    }
     if waiting_domains == 0 && crashed_domains == 0 && recovered_crashes == 0 {
         serial::print(format_args!(
             "[mBoot] bootstrap complete; {} Domains entered and stopped cleanly\n",
@@ -2892,12 +2940,13 @@ fn claim_pci_device(
         return false;
     }
     let window_start = external_device_window_start(runtime_domains[index].domain.nested_pages());
-    let bars = match assignments.insert(
-        domain_id,
-        descriptor,
-        window_start,
-        DEVICE_WINDOW_LIMIT - window_start,
-    ) {
+    let native = runtime_domains[index].image_format == ManifestImageFormat::NativeElf;
+    let resources = if native {
+        assignments.insert_native(domain_id, descriptor, window_start, DEVICE_WINDOW_BYTES)
+    } else {
+        assignments.insert(domain_id, descriptor, window_start, DEVICE_WINDOW_LIMIT - window_start)
+    };
+    let bars = match resources {
         Ok(bars) => {
             let mut copied = [pci::PciBar::default(); pci::MAX_DEVICE_BARS];
             copied[..bars.len()].copy_from_slice(bars);
@@ -2955,14 +3004,18 @@ fn claim_pci_device(
             display::mdriver_claim_failure(requester, b"EPT RANGE ERROR");
             return false;
         };
-        if unsafe {
-            runtime_domains[index]
-                .domain
-                .nested_pages()
-                .map_device_range(guest_start, host_start, mapped_len)
-        }
-        .is_err()
-        {
+        let nested = runtime_domains[index].domain.nested_pages();
+        // Native guests start with a minimal page table covering RAM only.
+        // Nested translation still controls every individual MMIO page.
+        let mapped = unsafe {
+            if native {
+                nested.map_guest_identity_device_range(guest_start, mapped_len)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| nested.map_device_range(guest_start, host_start, mapped_len))
+        };
+        if mapped.is_err() {
             if !rollback_pci_mapping(
                 index,
                 runtime_domains,
@@ -3051,6 +3104,17 @@ fn claim_pci_device(
         .domain
         .nested_pages()
         .guest_memory_size();
+    // The block adapter exposes only its six virtqueue and transfer pages at IOVA 0.
+    #[cfg(feature = "ea-protected")]
+    let (guest_base, guest_size) = {
+        let Some(start) = guest_base.checked_add(0x14_0000) else {
+            return false;
+        };
+        if guest_size < 0x14_6000 {
+            return false;
+        }
+        (start, 6 * 4096)
+    };
     if let Err(error) = unsafe { remapper.assign(0, requester, domain_id, guest_base, guest_size) } {
         log!(
             "PCI requester {:04x} DMA mapping failed for Domain {}: {:?}",
@@ -3384,8 +3448,9 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
 }
 
 #[cfg(feature = "ea-protected")]
-fn handle_ea_mailbox(
-    mailbox: &mut ea_mailbox::Mailbox,
+fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
+    mailbox: &mut ea_mailbox::Mailbox<N, SLOTS>,
+    block_access: &mut Option<mboot::effect::BlockAccess>,
     domains: &[RuntimeDomain],
     index: usize,
     channels: &EventChannelTable,
@@ -3403,7 +3468,7 @@ fn handle_ea_mailbox(
         return HYPERCALL_INVALID_ARGUMENT;
     }
     let memory = caller.domain.nested_pages();
-    let span = (ea_mailbox::PREFIX + ea_mailbox::LIMIT) as u64;
+    let span = (ea_mailbox::PREFIX + N) as u64;
     if ea_mailbox::PAGE + span > device_window_start(memory) {
         return HYPERCALL_INVALID_ARGUMENT;
     }
@@ -3412,17 +3477,26 @@ fn handle_ea_mailbox(
     };
 
     if exit.hypercall_number == ea_mailbox::SEND {
-        if exit.arg1 == 0 || exit.arg1 > ea_mailbox::LIMIT as u64 || !domains.iter().any(|item| {
+        if exit.arg1 == 0 || exit.arg1 > N as u64 || !domains.iter().any(|item| {
             item.domain.id() == peer && item.domain.state() == DomainState::Running
         }) {
             return HYPERCALL_INVALID_ARGUMENT;
         }
         // SAFETY: The caller's sole vCPU is stopped at VM exit. The fixed page
-        // is private RAM below the device and grant windows. The fixture has
-        // no assigned DMA devices. send copies the bytes before VM entry.
+        // is private RAM outside the grant, device and adapter DMA windows.
+        // send copies the bytes before VM entry.
         let frame = unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) };
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
+        let next = if let Some(access) = *block_access {
+            let Some(next) = access.on_send(domain.get(), peer.get(), port, peer_port, frame) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            Some(next)
+        } else {
+            None
+        };
         if mailbox.send(domain, u64::from(caller.restart_count) + 1, endpoint, frame) {
+            *block_access = next;
             HYPERCALL_SUCCESS
         } else {
             HYPERCALL_INVALID_ARGUMENT
@@ -3438,7 +3512,7 @@ fn handle_ea_mailbox(
         // recipient. The fixed prefix and message fit in the checked span.
         unsafe {
             copy_nonoverlapping(delivery.prefix.as_ptr(), page as *mut u8, ea_mailbox::PREFIX);
-            copy_nonoverlapping(delivery.frame.as_ptr(), (page as *mut u8).add(ea_mailbox::PREFIX), ea_mailbox::LIMIT);
+            copy_nonoverlapping(delivery.frame.as_ptr(), (page as *mut u8).add(ea_mailbox::PREFIX), delivery.size);
         }
         delivery.size as u64
     }

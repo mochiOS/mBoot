@@ -1,0 +1,115 @@
+version = 6
+protected = true
+toolchain = "nightly-2026-05-14"
+disk_size_mib = 96
+esp_size_mib = 64
+disk_guid = "6d426f6f-7400-4b00-8a00-00000000ea21"
+esp_guid = "6d426f6f-7400-4b00-8a00-00000000ea22"
+
+[[domains]]
+id = 1
+role = "system"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "bootstrap"
+path = '\EFI\MBOOT\SYSTEM.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 3
+role = "application"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "bootstrap"
+path = '\EFI\MBOOT\APP.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 4
+role = "ipm"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "ipm"
+path = '\EFI\MBOOT\IPM.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[channels]]
+domain_a = 1
+port_a = 11
+domain_b = 4
+port_b = 11
+
+[[channels]]
+domain_a = 3
+port_a = 12
+domain_b = 4
+port_b = 12
+
+[[domains]]
+id = 5
+role = "application"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "block-client"
+path = '\EFI\MBOOT\CLIENT.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 2
+role = "hardware"
+memory_mib = 40
+vcpus = 1
+capabilities = 3
+format = "native-elf"
+image = "block-adapter"
+path = '\EFI\MBOOT\BLOCK.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[channels]]
+domain_a = 5
+port_a = 14
+domain_b = 4
+port_b = 14
+
+[[channels]]
+domain_a = 2
+port_a = 15
+domain_b = 4
+port_b = 15
+
+[[channels]]
+domain_a = 2
+port_a = 16
+domain_b = 5
+port_b = 16
+
+[[devices]]
+segment = 0
+requester = 0x18
+kind = "block"
+domain = 2
+required = true
+ephemeral = true

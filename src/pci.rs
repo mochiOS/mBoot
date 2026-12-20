@@ -286,9 +286,33 @@ impl AssignmentTable {
     pub fn insert(
         &mut self,
         domain_id: u32,
+        descriptor: PciDescriptor,
+        window_start: u64,
+        window_size: u64,
+    ) -> Result<&[PciBar], PciError> {
+        self.insert_bars(domain_id, descriptor, window_start, window_size, false)
+    }
+
+    pub fn insert_native(
+        &mut self,
+        domain_id: u32,
+        descriptor: PciDescriptor,
+        window_start: u64,
+        window_size: u64,
+    ) -> Result<&[PciBar], PciError> {
+        if self.assignments.iter().any(|entry| entry.valid && entry.domain_id == domain_id) {
+            return Err(PciError::InvalidState);
+        }
+        self.insert_bars(domain_id, descriptor, window_start, window_size, true)
+    }
+
+    fn insert_bars(
+        &mut self,
+        domain_id: u32,
         mut descriptor: PciDescriptor,
         window_start: u64,
         window_size: u64,
+        compact: bool,
     ) -> Result<&[PciBar], PciError> {
         if domain_id == 0
             || descriptor.requester == 0
@@ -311,7 +335,18 @@ impl AssignmentTable {
         let window_end = window_start
             .checked_add(window_size)
             .ok_or(PciError::DeviceWindowExhausted)?;
+        let mut next = window_start;
         for bar in &mut descriptor.bars[..descriptor.bar_count] {
+            if compact {
+                // Native guests use the resource table, so high host BARs can
+                // occupy disjoint low guest pages without rewriting PCI config.
+                let (_, len) = bar.host_page_range().ok_or(PciError::InvalidBar)?;
+                bar.guest_address = next.checked_add(bar.physical_address & 0xfff)
+                    .ok_or(PciError::DeviceWindowExhausted)?;
+                next = next.checked_add(len).filter(|end| *end <= window_end)
+                    .ok_or(PciError::DeviceWindowExhausted)?;
+                continue;
+            }
             let end = bar
                 .physical_address
                 .checked_add(bar.length)
@@ -1614,6 +1649,23 @@ mod tests {
             descriptor.bar_count += 1;
         }
         descriptor
+    }
+
+    #[test]
+    fn native_device_windows_bound_high_bars_and_preserve_offsets() {
+        let mut assignments = AssignmentTable::new();
+        let mut device = descriptor(0x18, &[0x100, 0x4000]);
+        device.bars[0].physical_address += 0x180;
+        device.bars[1].physical_address = 0x3800_0000_4000;
+        assert!(matches!(
+            assignments.insert_native(2, device, 0x1000_0000, 0x4000),
+            Err(PciError::DeviceWindowExhausted)
+        ));
+        let bars = assignments.insert_native(2, device, 0x1000_0000, 0x5000).unwrap();
+        assert_eq!(bars[0].guest_address, 0x1000_0180);
+        assert_eq!(bars[1].guest_address, 0x1000_1000);
+        assert_eq!(bars[1].physical_address, 0x3800_0000_4000);
+        assert!(assignments.insert_native(2, descriptor(0x20, &[4096]), 0x1000_0000, 4096).is_err());
     }
 
     #[test]

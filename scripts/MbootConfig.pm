@@ -131,8 +131,21 @@ sub read_mboot_config {
 
     $ipm_domains == $root{protected}
         or die "$path: protected boot requires exactly one IPM and legacy boot requires none\n";
-    !$root{protected} || !@devices
-        or die "$path: protected boot does not support direct device assignment\n";
+    if ($root{protected}) {
+        my @owners = grep { $_->{role} eq 'hardware' || $_->{capabilities} } @domains;
+        if (@devices || @owners) {
+            my ($owner) = @owners;
+            my ($device) = @devices;
+            @owners == 1 && @devices == 1 && $owner->{role} eq 'hardware'
+                && $owner->{id} == 2 && $owner->{capabilities} == 3
+                && $owner->{image} eq 'block-adapter' && $owner->{path} eq '\EFI\MBOOT\BLOCK.ELF'
+                && $owner->{format} eq 'native-elf' && $owner->{required}
+                && $owner->{restart} eq 'never' && $device->{kind} eq 'block'
+                && $device->{segment} == 0 && $device->{requester} ne 'auto' && $device->{requester} == 0x18
+                && $device->{domain} == 2 && $device->{required} && $device->{ephemeral}
+                or die "$path: protected boot forbids direct device assignment outside the block adapter\n";
+        }
+    }
 
     @channels <= 64 or die "$path: channels may contain at most 64 entries\n";
     my %endpoints;
@@ -161,6 +174,14 @@ sub read_mboot_config {
         ($roles{1} // '') eq 'system' && ($roles{3} // '') eq 'application'
             or die "$path: IPM requires System 1 and Application 3\n";
         my %receivers = (11 => 1, 12 => 3);
+        if (@devices) {
+            ($roles{5} // '') eq 'application' or die "$path: missing block client\n";
+            (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5
+                    && $_->{port_a} == 16 && $_->{port_b} == 16 } @channels)
+                or die "$path: missing block data channel\n";
+            $receivers{14} = 5;
+            $receivers{15} = 2;
+        }
         for my $channel (@channels) {
             my ($a, $b) = $channel->{domain_a} == 4 ? qw(a b) : qw(b a);
             next unless $channel->{"domain_$a"} == 4;
@@ -168,6 +189,7 @@ sub read_mboot_config {
             next unless exists $receivers{$port};
             $channel->{"domain_$b"} == $receivers{$port}
                 or die "$path: incorrect IPM peer on port $port\n";
+            $channel->{"port_$b"} == $port or die "$path: incorrect peer port\n";
             delete $receivers{$port};
         }
         !%receivers or die "$path: missing IPM receive channel\n";

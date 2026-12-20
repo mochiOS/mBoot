@@ -1,3 +1,4 @@
+mod block;
 mod boot;
 mod cbor;
 mod control;
@@ -22,4 +23,5 @@ pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 #[cfg(test)]
 mod tests;
 
+pub use block::BlockAccess;
 pub use boot::{BootAuthorizationError, ModuleCatalog, VerifiedModules};

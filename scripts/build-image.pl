@@ -116,6 +116,14 @@ my %domain_images = (
     'mochios-system' => {
         path => "$system_dir/target/x86_64-unknown-none/release/mochios-system",
     },
+    'block-adapter' => {
+        bin => 'block-adapter',
+        path => "$system_dir/target/x86_64-unknown-none/release/block-adapter",
+    },
+    'block-client' => {
+        bin => 'block-client',
+        path => "$system_dir/target/x86_64-unknown-none/release/block-client",
+    },
     'hardware-bootstrap' => {
         bin => 'hardware-bootstrap',
         path => "$system_dir/target/x86_64-unknown-none/release/hardware-bootstrap",
@@ -236,6 +244,7 @@ for my $domain (@{$config->{domains}}) {
     }
 }
 my $uefi_rustflags = '-C panic=abort --cfg curve25519_dalek_backend="serial"';
+$uefi_rustflags .= ' -C debug-assertions=yes' if $ENV{MBOOT_TEST_DIAGNOSTICS};
 my $network_bundle = "$output_dir/mboot.bundle";
 write_network_bundle($network_bundle, \@network_files);
 

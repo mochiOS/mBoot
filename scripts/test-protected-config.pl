@@ -33,4 +33,15 @@ rejects($source =~ s/domain_a = 1/domain_a = 3/r, qr/incorrect IPM peer/);
 rejects($source =~ s/port_b = 12/port_b = 14/r, qr/missing IPM receive channel/);
 rejects($source . "\n[[devices]]\n", qr/direct device assignment/);
 
+open my $block, '<', "$FindBin::Bin/../config/qemu-protected-block.toml" or die "$!\n";
+my $disk = do { local $/; <$block> };
+close $block;
+
+ok(read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml")->{protected}, 'isolated block adapter');
+rejects($disk =~ s/image = "block-adapter"/image = "mdriver"/r, qr/direct device assignment/);
+rejects($disk =~ s/requester = 0x18/requester = 0x20/r, qr/direct device assignment/);
+rejects($disk =~ s/ephemeral = true/ephemeral = false/r, qr/direct device assignment/);
+rejects($disk =~ s/domain_b = 5/domain_b = 3/r, qr/missing block data channel/);
+rejects($disk =~ s/domain_a = 5/domain_a = 3/r, qr/incorrect IPM peer/);
+
 done_testing();
