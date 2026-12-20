@@ -31,6 +31,14 @@ impl BlockAccess {
     pub fn channels_connected(channels: &crate::event::EventChannelTable) -> bool {
         use crate::domain::DomainId;
 
+        // Each device-side guest has one control port and one data port.
+        // An extra peer would bypass the measured topology.
+        if channels.endpoint_count(DomainId::new(CLIENT)) != 2
+            || channels.endpoint_count(DomainId::new(ADAPTER)) != 2
+        {
+            return false;
+        }
+
         [(CLIENT, 14, IPM), (ADAPTER, 15, IPM), (ADAPTER, 16, CLIENT)]
             .into_iter()
             .all(|(owner, port, peer)| {
@@ -121,6 +129,14 @@ mod tests {
         assert!(!BlockAccess::channels_connected(&channels));
         channels.connect(client, 16, adapter, 16).unwrap();
         assert!(BlockAccess::channels_connected(&channels));
+
+        for owner in [client, adapter] {
+            let extra = DomainId::new(3);
+            channels.connect(extra, 17, owner, 17).unwrap();
+            assert!(!BlockAccess::channels_connected(&channels));
+            channels.disconnect_domain(extra);
+            assert!(BlockAccess::channels_connected(&channels));
+        }
 
         channels.disconnect_domain(client);
         channels.connect(ipm, 14, client, 14).unwrap();

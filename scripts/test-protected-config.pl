@@ -57,4 +57,9 @@ rejects($disk =~ s/pci=off/pci=off pci=on/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/mboot\.protected_block=1/-- mboot.protected_block=1/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=1 mboot.protected-block=0/r, qr/invalid protected mDriver/);
 
+for my $domain (2, 5) {
+    my $extra = "\n[[channels]]\ndomain_a = 3\nport_a = 17\ndomain_b = $domain\nport_b = 17\n";
+    rejects($disk . $extra, qr/unexpected protected device channel/);
+}
+
 done_testing();

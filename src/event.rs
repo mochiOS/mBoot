@@ -102,6 +102,15 @@ impl EventChannelTable {
     }
 
     #[cfg(any(test, feature = "ea-protected"))]
+    pub fn endpoint_count(&self, domain: DomainId) -> usize {
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|channel| channel.a.domain == domain || channel.b.domain == domain)
+            .count()
+    }
+
+    #[cfg(any(test, feature = "ea-protected"))]
     pub fn peer(&self, domain: DomainId, port: u32) -> Option<(DomainId, u32)> {
         self.channels.iter().flatten().find_map(|channel| {
             if (channel.a.domain, channel.a.port) == (domain, port) {

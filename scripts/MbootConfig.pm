@@ -212,6 +212,12 @@ sub read_mboot_config {
             delete $receivers{$port};
         }
         !%receivers or die "$path: missing IPM receive channel\n";
+        if (@devices) {
+            for my $domain (2, 5) {
+                my $count = grep { $_->{domain_a} == $domain || $_->{domain_b} == $domain } @channels;
+                $count == 2 or die "$path: unexpected protected device channel\n";
+            }
+        }
     }
 
     @devices <= 64 or die "$path: devices may contain at most 64 entries\n";
