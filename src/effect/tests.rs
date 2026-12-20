@@ -478,6 +478,43 @@ fn dispatched_frames_correlate_and_do_not_reissue_uncertain_operations() {
 }
 
 #[test]
+fn lost_operation_replies_are_observed_without_repeating_the_handoff() {
+    let mut scope = scope::<1, 64>();
+    scope.activate_initialized().unwrap();
+    let mut channel = channel();
+    let mut backend = DispatchBackend {
+        permits: 0,
+        handoff_result: Handoff::HandedOff,
+    };
+    let mut dispatch = |data: Vec<u8>| scope.dispatch(receive(&mut channel, &data), &mut backend);
+    let status = [0x82, 0x82, 1, 1, 1];
+
+    let _ = dispatch(publish(1, 1));
+    let mut descriptor = vec![0x82, 0, 0x88, 7, 2];
+    descriptor.extend_from_slice(&publish(1, 1)[26..100]);
+    descriptor.extend([0xf4, 0xf4]);
+    assert_eq!(
+        dispatch(frame(8, 2, &[0x80])).as_bytes(),
+        frame(6, 2, &descriptor)
+    );
+
+    let _ = dispatch(register(1, 9, 3));
+    assert_eq!(
+        dispatch(frame(4, 4, &status)).as_bytes(),
+        frame(6, 4, &[0x82, 0, 0x86, 0x82, 1, 1, 1, 5, 0, 0xf4, 0xf6])
+    );
+
+    let _ = dispatch(execute(1, 5));
+    for sequence in [6, 7] {
+        assert_eq!(
+            dispatch(frame(4, sequence, &status)).as_bytes(),
+            frame(6, sequence, &[0x82, 0, 0x86, 0x82, 1, 1, 1, 5, 2, 0xf5, 0xf6])
+        );
+    }
+    assert_eq!(backend.permits, 1);
+}
+
+#[test]
 fn publication_status_recovers_the_descriptor_across_a_lost_reply() {
     let mut scope = scope::<1, 64>();
     scope.activate_initialized().unwrap();
