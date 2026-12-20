@@ -1,4 +1,5 @@
 version = 6
+protected = true
 toolchain = "nightly-2026-05-14"
 disk_size_mib = 1536
 esp_size_mib = 256
@@ -22,91 +23,17 @@ required = true
 restart = "never"
 max_restarts = 0
 
-[[channels]]
-domain_a = 1
-port_a = 1
-domain_b = 2
-port_b = 1
-
-[[channels]]
-domain_a = 1
-port_a = 2
-domain_b = 2
-port_b = 2
-
-[[channels]]
-domain_a = 1
-port_a = 3
-domain_b = 2
-port_b = 3
-
-[[channels]]
-domain_a = 1
-port_a = 4
-domain_b = 2
-port_b = 4
-
+# No device or client channels until their adapters are available.
 [[domains]]
-id = 2
-role = "hardware"
-memory_mib = 512
+id = 4
+role = "ipm"
+memory_mib = 40
 vcpus = 1
-capabilities = 0x3
-format = "linux-pvh"
-image = "mdriver"
-path = '\EFI\MBOOT\MDRIVER.ELF'
-initramfs = "mdriver"
-initramfs_path = '\EFI\MBOOT\MDRIVER.CPIO'
-# Release boot: no console output; no diagnostic probe stops.
-# No DHCP or log receiver ACK is required.
-command_line = "loglevel=0 console=ttyS0 rdinit=/init pci=off acpi=off maxcpus=0 ip=off"
+capabilities = 0
+format = "native-elf"
+image = "ipm"
+path = '\EFI\MBOOT\IPM.ELF'
 autostart = true
 required = true
 restart = "never"
 max_restarts = 0
-
-# Select display-class PCI functions automatically. This is machine-independent:
-# mBoot discovers the actual requester and mDriver chooses the connected output.
-# When no IOMMU is available, mBoot drops this optional policy and keeps the
-# firmware framebuffer so the desktop can still start without GPU acceleration.
-[[devices]]
-segment = 0
-requester = "auto"
-kind = "display"
-domain = 2
-required = false
-
-# The wired NIC is optional diagnostic transport, not a GPU prerequisite.
-[[devices]]
-segment = 0
-requester = "auto"
-kind = "network"
-domain = 2
-required = false
-
-# mDriver is a trusted hardware Domain. It receives every matching controller
-# so Installer.app can show the machine's actual disks without a per-machine BDF.
-[[devices]]
-segment = 0
-requester = "auto"
-kind = "nvme"
-domain = 2
-required = false
-writable = true
-
-[[devices]]
-segment = 0
-requester = "auto"
-kind = "vmd"
-domain = 2
-required = false
-writable = true
-
-# The boot medium may be USB. mDriver needs its xHCI controller only to read the
-# immutable installer payload; the target remains an explicitly selected disk.
-[[devices]]
-segment = 0
-requester = "auto"
-kind = "usb"
-domain = 2
-required = false

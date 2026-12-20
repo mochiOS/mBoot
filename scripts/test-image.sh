@@ -81,20 +81,26 @@ mkdir -p "$(dirname "$SERIAL_LOG")"
     -no-shutdown &
 QEMU_PID=$!
 
+debug_expected=
 if [[ $SYSTEM_IMAGE == mochios-system ]]; then
-    expected='[Domain 1] [INFO]  Kernel initialization complete. Entering idle loop...'
+    expected='[Domain 1] [BOOT] Kernel initialization complete. Entering idle loop...'
+    debug_expected='[Domain 1] [INFO]  Kernel initialization complete. Entering idle loop...'
 elif [[ $SYSTEM_IMAGE == mochios ]]; then
     expected='[mBoot] mochiOS System Domain 1 ready'
 else
     expected="[mBoot] bootstrap complete; $DOMAIN_COUNT Domain"
 fi
+reached_expected_state() {
+    grep -Fq -e "$expected" -e "${debug_expected:-$expected}" "$SERIAL_LOG"
+}
+
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     marker_ready=1
     if [[ -n $DESKTOP_MARKER ]] \
         && ! grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" 2>/dev/null; then
         marker_ready=0
     fi
-    if grep -Fq "$expected" "$SERIAL_LOG" 2>/dev/null \
+    if reached_expected_state 2>/dev/null \
         && { [[ $HARDWARE_BOOTSTRAP_ID == 0 ]] \
             || grep -Fq "[mBoot] Hardware Domain $HARDWARE_BOOTSTRAP_ID ready" "$SERIAL_LOG" 2>/dev/null; } \
         && [[ $marker_ready == 1 ]]; then
@@ -103,14 +109,24 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     kill -0 "$QEMU_PID" 2>/dev/null || break
     sleep 0.1
 done
-grep -Fq "$expected" "$SERIAL_LOG" || {
+reached_expected_state || {
     sed -n '1,200p' "$SERIAL_LOG" >&2
     echo "hypervisor image did not reach its expected Domain state" >&2
     exit 1
 }
-if [[ $PROTECTED == 1 ]] && ! grep -Fq '[mBoot] IPM ready; protected dispatch enabled' "$SERIAL_LOG"; then
-    echo "protected boot did not confirm IPM readiness" >&2
-    exit 1
+if [[ $PROTECTED == 1 ]]; then
+    readiness='[mBoot] IPM ready; protected dispatch enabled'
+    if [[ $SYSTEM_IMAGE == mochios-system ]]; then
+        readiness='[mBoot] IPM ready; device dispatch disabled'
+        if grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"; then
+            echo 'unexpected mDriver launch in the isolated System profile' >&2
+            exit 1
+        fi
+    fi
+    grep -Fq "$readiness" "$SERIAL_LOG" || {
+        echo "protected boot did not confirm IPM readiness" >&2
+        exit 1
+    }
 fi
 if [[ -n $DESKTOP_MARKER ]]; then
     grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" || {

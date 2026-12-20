@@ -38,15 +38,11 @@ def main():
     root=Path(os.environ['MDP_CONTEXT']).resolve()
     project=Path(__file__).resolve().parents[1]
     domain=domain_input(root,project/'out/mdp/inputs/mochios-system')
-    jobs=os.environ.get('MMAKE_JOBS','4')
-    subprocess.run(['make','-C',str(project/'mdriver'),'build',f'JOBS={jobs}'],check=True)
     subprocess.run(['make','-C',str(project),'image',
         f'CONFIG={project}/config/intel-hardware.toml',f'MNU_DIR={root}/core',
         f'MOCHIOS_SYSTEM_DIR={root}/boot',f'MOCHIOS_SYSTEM_ELF={domain}',
         f'IMAGE={project}/out/mdp/hardware/mochiOS.img',f'PXE_DIR={project}/out/mdp/pxe',
         f'UEFI_NET_DIR={project}/out/mdp/uefi-net',
-        f'MDRIVER_KERNEL={project}/mdriver/output/artifacts/vmlinux',
-        f'MDRIVER_INITRAMFS={project}/mdriver/output/artifacts/initramfs.cpio',
         f'MOCHIOS_INITFS={root}/out/images/system/initfs.img',
         f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img'],check=True)
 

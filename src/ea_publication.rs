@@ -80,8 +80,8 @@ impl Publication {
         }
     }
 
-    pub fn activate(&mut self) -> bool {
-        self.inspected_boot_state && self.scope.activate_initialized().is_ok()
+    pub fn activate(&mut self, has_clients: bool) -> bool {
+        self.inspected_boot_state && (!has_clients || self.scope.activate_initialized().is_ok())
     }
 
     pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<&FrozenCandidate> {

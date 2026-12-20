@@ -41,13 +41,26 @@ my $disk = do { local $/; <$block> };
 close $block;
 
 ok(read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml")->{protected}, 'isolated block adapter');
-rejects($disk =~ s/image = "block-adapter"/image = "mdriver"/r, qr/direct device assignment/);
+rejects($disk =~ s/image = "block-adapter"/image = "mdriver"/r, qr/unprivileged driver role/);
 rejects($disk =~ s/requester = 0x18/requester = 0x20/r, qr/direct device assignment/);
 rejects($disk =~ s/ephemeral = true/ephemeral = false/r, qr/direct device assignment/);
 rejects($disk =~ s/domain_b = 5/domain_b = 3/r, qr/missing block data channel/);
 rejects($disk =~ s/domain_a = 5/domain_a = 3/r, qr/incorrect IPM peer/);
 
-rejects($disk =~ s/role = "driver"/role = "hardware"/r, qr/direct device assignment/);
+rejects($disk =~ s/role = "driver"/role = "hardware"/r, qr/unprivileged driver role/);
+
+for my $name (qw(intel-storage-probe qemu-mdriver qemu-mdriver-inspection)) {
+    eval { read_mboot_config("$FindBin::Bin/../config/$name.toml") };
+    like($@, qr/unprivileged driver role/, "$name cannot assign hardware to Linux");
+}
+
+for my $name (qw(intel-hardware qemu-system qemu-system-storage)) {
+    my $profile = read_mboot_config("$FindBin::Bin/../config/$name.toml");
+    ok($profile->{protected}, "$name requires IPM");
+    is_deeply([map { $_->{role} } @{$profile->{domains}}], [qw(system ipm)], "$name domains");
+    is(scalar @{$profile->{devices}}, 0, "$name has no devices");
+    is(scalar @{$profile->{channels}}, 0, "$name has no channels");
+}
 rejects($disk =~ s/role = "driver"\nmemory_mib = 512\nvcpus = 1\ncapabilities = 0/role = "driver"\nmemory_mib = 512\nvcpus = 1\ncapabilities = 3/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=0/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/initramfs = "mdriver"/initramfs = "other"/r, qr/invalid protected mDriver/);

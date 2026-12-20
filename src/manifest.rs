@@ -399,7 +399,7 @@ impl<'a> LaunchManifest<'a> {
                         && initramfs_path == Some("\\EFI\\MBOOT\\IPM.EAM"))
                     || !command_line.is_empty())
             || image_format == ManifestImageFormat::LinuxPvh
-                && !matches!(role, ManifestDomainRole::Hardware | ManifestDomainRole::Driver)
+                && role != ManifestDomainRole::Driver
             || role == ManifestDomainRole::Driver
                 && (image_format != ManifestImageFormat::LinuxPvh
                     || initramfs_path.is_none()
@@ -934,14 +934,10 @@ mod tests {
         entry[192..192 + initramfs.len()].copy_from_slice(initramfs);
         entry[272..272 + command_line.len()].copy_from_slice(command_line);
         let digest = Sha256::digest(bytes).into();
-        let domain = LaunchManifest::parse(&bytes, digest)
-            .unwrap()
-            .domain(0)
-            .unwrap();
-        assert_eq!(domain.image_format, ManifestImageFormat::LinuxPvh);
-        assert_eq!(domain.initramfs_path, Some("\\EFI\\MBOOT\\DRIVER.CPIO"));
-        assert_eq!(domain.command_line, "console=ttyS0 init=/init");
-        assert_eq!(domain.verify_initramfs(b"initramfs"), Ok(()));
+        assert!(matches!(
+            LaunchManifest::parse(&bytes, digest),
+            Err(Error::InvalidManifest)
+        ));
 
         bytes[MANIFEST_HEADER_SIZE + 4..MANIFEST_HEADER_SIZE + 6]
             .copy_from_slice(&(ManifestDomainRole::Driver as u16).to_le_bytes());
@@ -961,6 +957,10 @@ mod tests {
             .domain(0)
             .unwrap();
         assert_eq!(driver.role, ManifestDomainRole::Driver);
+        assert_eq!(driver.image_format, ManifestImageFormat::LinuxPvh);
+        assert_eq!(driver.initramfs_path, Some("\\EFI\\MBOOT\\DRIVER.CPIO"));
+        assert_eq!(driver.command_line, "pci=off mboot.protected_block=1");
+        assert_eq!(driver.verify_initramfs(b"initramfs"), Ok(()));
 
         bytes[MANIFEST_HEADER_SIZE + 32..MANIFEST_HEADER_SIZE + 40]
             .copy_from_slice(&DOMAIN_CAPABILITY_DEVICE_CLAIM.to_le_bytes());

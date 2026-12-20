@@ -98,9 +98,12 @@ sub read_mboot_config {
                 && valid_driver_command_line($domain->{command_line} // '')
                 or die "$path: invalid protected mDriver configuration\n";
         }
+        if ($domain->{image} eq 'mdriver' && $domain->{role} ne 'driver') {
+            die "$path: mDriver requires the unprivileged driver role\n";
+        }
         if ($domain->{format} eq 'linux-pvh') {
-            $domain->{role} eq 'hardware' || $domain->{role} eq 'driver'
-                or die "$path: Linux PVH requires a hardware or driver role\n";
+            $domain->{role} eq 'driver'
+                or die "$path: Linux PVH requires the unprivileged driver role\n";
             for my $key (qw(initramfs initramfs_path command_line)) {
                 exists $domain->{$key} or die "$path: Linux PVH Domain is missing $key\n";
             }
@@ -190,9 +193,13 @@ sub read_mboot_config {
     if ($root{protected}) {
         # The current IPM policy binds the memory owner and its two receive ports.
         my %roles = map { $_->{id} => $_->{role} } @domains;
-        ($roles{1} // '') eq 'system' && ($roles{3} // '') eq 'application'
+        my $isolated = @domains == 2 && !@channels && !@devices && ($roles{4} // '') eq 'ipm';
+        ($roles{1} // '') eq 'system' && ($isolated || ($roles{3} // '') eq 'application')
             or die "$path: IPM requires System 1 and Application 3\n";
-        my %receivers = (11 => 1, 12 => 3);
+        if (!$isolated && grep { $_->{role} eq 'system' && exists $_->{initramfs} } @domains) {
+            die "$path: protected System image requires isolated boot\n";
+        }
+        my %receivers = $isolated ? () : (11 => 1, 12 => 3);
         if (@devices) {
             ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5

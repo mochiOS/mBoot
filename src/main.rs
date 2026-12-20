@@ -501,6 +501,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && (!config.is_required()
                     || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
+            || (role == DomainRole::System && config.initramfs_path.is_some()
+                && (manifest.domain_count() != 2 || manifest.event_channel_count() != 0
+                    || manifest.device_count() != 0 || config.id != 1))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
             || (role == DomainRole::Hardware
@@ -2383,8 +2386,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 {
                     HYPERCALL_INVALID_ARGUMENT
                 } else {
+                    let has_clients = manifest.event_channel_count() != 0;
                     #[cfg(feature = "ea-protected")]
-                    if runtime.domain.role() == DomainRole::Ipm && !ea_publication.activate() {
+                    if runtime.domain.role() == DomainRole::Ipm && !ea_publication.activate(has_clients) {
                         runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                         continue;
                     }
@@ -2399,17 +2403,29 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     if runtime.domain.role() == DomainRole::Ipm {
                         // Only the measured IPM could run before this point.
                         runnable.fill(true);
+                        // Without any clients there is no mailbox work. Keep IPM
+                        // alive and the initial gate closed without polling.
+                        if !has_clients {
+                            runnable[index] = false;
+                        }
                         // Linux may take many slices to boot. Do not poll a device
                         // queue before IPM has delivered an authorized request.
                         #[cfg(feature = "ea-protected")]
                         if let Some(adapter) = adapter_index {
                             runnable[adapter] = false;
                         }
-                        serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));
+                        if has_clients {
+                            serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));
+                        } else {
+                            serial::print(format_args!("[mBoot] IPM ready; device dispatch disabled\n"));
+                        }
                     } else if runtime.domain.role() == DomainRole::Driver {
                         serial::print(format_args!("[mBoot] mDriver protected block device ready\n"));
                     } else if runtime.domain.role() == DomainRole::System {
-                        log!("mochiOS System Domain {} ready", runtime.domain.id().get());
+                        serial::print(format_args!(
+                            "[mBoot] mochiOS System Domain {} ready\n",
+                            runtime.domain.id().get()
+                        ));
                         display::mochios_ready();
                         if firmware_framebuffer_fallback {
                             display::handoff();
@@ -2899,12 +2915,22 @@ fn handle_console_write(
     let Some(host_address) = memory.guest_host_address(address, len) else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
-    if !cfg!(debug_assertions) {
-        return HYPERCALL_SUCCESS;
-    }
     // SAFETY: `guest_host_address` checked the complete immutable guest range and
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
+    if !cfg!(debug_assertions) {
+        // Preserve the System kernel's completion marker without enabling
+        // arbitrary guest console output in release images.
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"[BOOT] Kernel initialization complete. Entering idle loop...\n"
+        {
+            serial::print(format_args!(
+                "[Domain {}] [BOOT] Kernel initialization complete. Entering idle loop...\n",
+                domain_id.get()
+            ));
+        }
+        return HYPERCALL_SUCCESS;
+    }
     if allow_display && allow_device_status {
         if bytes == b"BOOT TEXT END\n" && detail == 0 {
             boot_log.finish_console();

@@ -96,21 +96,9 @@ protected-device-io-test:
 mdriver-test:
 	@test -n "$(MDRIVER_KERNEL)" || { echo 'set MDRIVER_KERNEL=/path/to/vmlinux' >&2; exit 1; }
 	@test -n "$(MDRIVER_INITRAMFS)" || { echo 'set MDRIVER_INITRAMFS=/path/to/initramfs.cpio' >&2; exit 1; }
-	$(MAKE) image \
-		CONFIG="$(CURDIR)/config/qemu-mdriver.toml" \
-		IMAGE="$(OUTPUT_DIR)/mdriver.img" \
-		MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \
-		MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)"
-	HV_DISK_IMAGE="$(OUTPUT_DIR)/mdriver.img" scripts/test-mdriver.sh
-	MDRIVER_STORAGE_CORRUPT=primary \
-		HV_DISK_IMAGE="$(OUTPUT_DIR)/mdriver.img" scripts/test-mdriver.sh
-	$(MAKE) image \
-		CONFIG="$(CURDIR)/config/qemu-mdriver-inspection.toml" \
-		IMAGE="$(OUTPUT_DIR)/mdriver-inspection.img" \
-		MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \
-		MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)"
-	MDRIVER_STORAGE_INSPECT=1 \
-		HV_DISK_IMAGE="$(OUTPUT_DIR)/mdriver-inspection.img" scripts/test-mdriver.sh
+	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
+		MDRIVER_KERNEL="$(MDRIVER_KERNEL)" MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)" \
+		scripts/test-device-io.sh protected
 
 qemu-test:
 	$(MAKE) image CONFIG="$(CURDIR)/config/qemu.toml" IMAGE="$(OUTPUT_DIR)/qemu.img"

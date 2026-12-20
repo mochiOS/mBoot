@@ -35,13 +35,15 @@ mochiOSワークスペースからは、ルートで`make mboot`を実行しま�
 
 ## mDriver
 
+実機用とQEMUのSystem構成では、IPMを起動し、機器の割り当てを停止しています。専用VM経由の読み取り試験は `make protected-device-io-test` で実行できます。
+
 mDriverはmBootの外でビルドします。mBootは完成済みのkernelとinitramfsを受け取ります。
 
 mDriverを含む設定でイメージを作る場合は、2つの成果物を渡します。
 
 ```sh
 make image \
-  CONFIG=config/qemu-mdriver.toml \
+  CONFIG=config/qemu-protected-block.toml \
   MDRIVER_KERNEL=/path/to/vmlinux \
   MDRIVER_INITRAMFS=/path/to/initramfs.cpio
 ```

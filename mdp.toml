@@ -4,5 +4,5 @@ format = 1
 inputs = ["out/images/system/initfs.img", "out/build/os/image/rootfs.img", "resources/system/icons/mochimochi-kun.png"]
 command = ["mdp", "pipeline", "--recipe", "mdp.recipe.json"]
 requires = ["boot-hardware"]
-sources = ["kernel", "bootui-source"]
+sources = ["kernel", "bootui-source", "ipm-source"]
 artifact = "out/mdp/mboot.tar.mdp"

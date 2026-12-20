@@ -17,8 +17,8 @@ case ${1:-} in
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         DRIVER_ARGS=(
-            "MDRIVER_KERNEL=$ROOT/mdriver/output/artifacts/vmlinux"
-            "MDRIVER_INITRAMFS=$ROOT/mdriver/output/artifacts/initramfs.cpio"
+            "MDRIVER_KERNEL=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}"
+            "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
     *) echo 'usage: test-device-io.sh [protected]' >&2; exit 2 ;;
