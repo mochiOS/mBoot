@@ -1,6 +1,6 @@
 version = 6
 toolchain = "nightly-2026-05-14"
-disk_size_mib = 1120
+disk_size_mib = 1536
 esp_size_mib = 256
 disk_guid = "6d426f6f-7400-4b00-8a00-000000000200"
 esp_guid = "6d426f6f-7400-4b00-8a00-000000000201"
