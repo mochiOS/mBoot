@@ -496,10 +496,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let guest_pages = (config.memory_size / 4096) as usize;
         #[cfg(feature = "ea-protected")]
         if (config.image_format == ManifestImageFormat::LinuxPvh) != (role == DomainRole::Driver)
+            || (role == DomainRole::Driver) != (block_adapter && config.id == 5)
             || (role == DomainRole::Driver
-                && (!block_adapter
-                    || config.id != 5
-                    || !config.is_required()
+                && (!config.is_required()
                     || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || config.restart_policy != ManifestRestartPolicy::Never
@@ -1203,6 +1202,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
+    #[cfg(feature = "ea-protected")]
+    if block_adapter && !mboot::effect::BlockAccess::channels_connected(&event_channels) {
+        halt_with_error("Protected block channels", mboot::Error::InvalidManifest)
+    }
+
     let mut scheduler = CooperativeScheduler::new();
     let mut owners = [None; mboot::manifest::MAX_DOMAIN_COUNT];
     for (slot, runtime) in owners.iter_mut().zip(&runtime_domains) {
@@ -1213,9 +1217,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     loop {
         display::loading_tick();
         #[cfg(feature = "ea-protected")]
-        if !runtime_domains.iter().any(|runtime| {
-            runtime.domain.id().get() == ea_publication::IPM_DOMAIN
-                && runtime.domain.state() == DomainState::Running
+        let interrupted = block_access.is_some_and(|access| {
+            runtime_domains.iter().any(|runtime| {
+                access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
+            })
+        });
+        #[cfg(feature = "ea-protected")]
+        if interrupted || ipm_index.is_none_or(|index| {
+            runtime_domains[index].domain.state() != DomainState::Running
         }) {
             ea_publication.close();
         }
@@ -1223,6 +1232,25 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if let Some(range) = ea_publication.residual_mapping() {
             revoke_ea_mapping(&mut runtime_domains, range);
             ea_publication.mapping_revoked();
+        }
+        #[cfg(feature = "ea-protected")]
+        if interrupted {
+            // Both vCPUs are stopped. Revoke any remaining device ownership
+            // before stopping dispatch, even if the failing peer was not the owner.
+            if let Some(adapter) = adapter_index.filter(|&index| {
+                runtime_domains[index].domain.state() == DomainState::Running
+            }) {
+                cleanup_domain_resources(
+                    adapter,
+                    &mut runtime_domains,
+                    &mut grants,
+                    &mut event_channels,
+                    &mut devices,
+                    &mut pci_assignments,
+                    &mut dma_remapper,
+                );
+            }
+            halt_with_error("Protected block peer unavailable", mboot::Error::InvalidState)
         }
         if let Some(ipm) = ipm_index {
             let monitor = &runtime_domains[ipm];
@@ -3554,6 +3582,9 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         unsafe {
             copy_nonoverlapping(delivery.prefix.as_ptr(), page as *mut u8, ea_mailbox::PREFIX);
             copy_nonoverlapping(delivery.frame.as_ptr(), (page as *mut u8).add(ea_mailbox::PREFIX), delivery.size);
+        }
+        if let Some(access) = block_access {
+            access.on_receive(domain.get(), port);
         }
         delivery.size as u64
     }

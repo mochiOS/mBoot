@@ -95,7 +95,7 @@ sub read_mboot_config {
                 && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
                 && ($domain->{initramfs} // '') eq 'mdriver'
                 && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\MDRIVER.CPIO'
-                && ($domain->{command_line} // '') =~ /(?:^| )mboot\.protected_block=1(?: |$)/
+                && valid_driver_command_line($domain->{command_line} // '')
                 or die "$path: invalid protected mDriver configuration\n";
         }
         if ($domain->{format} eq 'linux-pvh') {
@@ -262,6 +262,24 @@ sub read_mboot_config {
     $root{channels} = \@channels;
     $root{devices} = \@devices;
     return \%root;
+}
+
+sub valid_driver_command_line {
+    my ($line) = @_;
+    return 0 if $line =~ /["\0]/;
+
+    my ($protected, $pci_off) = (0, 0);
+    for my $argument (split /\s+/, $line) {
+        last if $argument eq '--';
+        if ($argument =~ /^mboot\.protected[_-]block(?:=|$)/) {
+            return 0 if $protected || $argument ne 'mboot.protected_block=1';
+            $protected = 1;
+        } elsif ($argument =~ /^pci(?:=|$)/) {
+            return 0 if $pci_off || $argument ne 'pci=off';
+            $pci_off = 1;
+        }
+    }
+    return $protected && $pci_off;
 }
 
 sub role_id {

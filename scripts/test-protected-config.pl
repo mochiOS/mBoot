@@ -49,4 +49,9 @@ rejects($disk =~ s/role = "driver"\nmemory_mib = 512\nvcpus = 1\ncapabilities = 
 rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=0/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/initramfs = "mdriver"/initramfs = "other"/r, qr/invalid protected mDriver/);
 
+rejects($disk =~ s/pci=off/pci=on/r, qr/invalid protected mDriver/);
+rejects($disk =~ s/pci=off/pci=off pci=on/r, qr/invalid protected mDriver/);
+rejects($disk =~ s/mboot\.protected_block=1/-- mboot.protected_block=1/r, qr/invalid protected mDriver/);
+rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=1 mboot.protected-block=0/r, qr/invalid protected mDriver/);
+
 done_testing();

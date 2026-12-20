@@ -399,7 +399,9 @@ impl<'a> LaunchManifest<'a> {
             || image_format == ManifestImageFormat::LinuxPvh
                 && !matches!(role, ManifestDomainRole::Hardware | ManifestDomainRole::Driver)
             || role == ManifestDomainRole::Driver
-                && (image_format != ManifestImageFormat::LinuxPvh || initramfs_path.is_none())
+                && (image_format != ManifestImageFormat::LinuxPvh
+                    || initramfs_path.is_none()
+                    || !valid_driver_command_line(command_line))
             || initramfs_path.is_none() && initramfs_sha256 != [0; 32]
         {
             return Err(Error::InvalidManifest);
@@ -534,6 +536,36 @@ impl<'a> LaunchManifest<'a> {
 fn endpoint_matches(domain: u32, port: u32, channel: ManifestEventChannel) -> bool {
     (channel.domain_a == domain && channel.port_a == port)
         || (channel.domain_b == domain && channel.port_b == port)
+}
+
+fn valid_driver_command_line(command_line: &str) -> bool {
+    // Only unquoted kernel arguments can select the protected storage profile.
+    if command_line.contains(['"', '\0']) {
+        return false;
+    }
+
+    let mut protected = false;
+    let mut pci_off = false;
+    for argument in command_line.split_ascii_whitespace() {
+        let key = argument.split('=').next().unwrap_or_default();
+        match key {
+            "--" => break,
+            "mboot.protected_block" | "mboot.protected-block" => {
+                if protected || argument != "mboot.protected_block=1" {
+                    return false;
+                }
+                protected = true;
+            }
+            "pci" => {
+                if pci_off || argument != "pci=off" {
+                    return false;
+                }
+                pci_off = true;
+            }
+            _ => {}
+        }
+    }
+    protected && pci_off
 }
 
 fn valid_uefi_path(path: &str) -> bool {
@@ -872,6 +904,21 @@ mod tests {
     }
 
     #[test]
+    fn driver_requires_unambiguous_kernel_options() {
+        assert!(valid_driver_command_line("rdinit=/init pci=off mboot.protected_block=1"));
+        for line in [
+            "pci=off -- mboot.protected_block=1",
+            "pci=off mboot.protected_block=1 mboot.protected-block=0",
+            "pci=off mboot.protected_block=1 pci=on",
+            "mboot.protected_block=1",
+            "pci=off\0 mboot.protected_block=1",
+            "pci=off other=\" mboot.protected_block=1 \"",
+        ] {
+            assert!(!valid_driver_command_line(line), "{line}");
+        }
+    }
+
+    #[test]
     fn parses_linux_pvh_boot_assets() {
         let mut bytes = manifest();
         let entry = &mut bytes[MANIFEST_HEADER_SIZE..];
@@ -896,6 +943,16 @@ mod tests {
 
         bytes[MANIFEST_HEADER_SIZE + 4..MANIFEST_HEADER_SIZE + 6]
             .copy_from_slice(&(ManifestDomainRole::Driver as u16).to_le_bytes());
+        let digest = Sha256::digest(bytes).into();
+        assert!(matches!(
+            LaunchManifest::parse(&bytes, digest),
+            Err(Error::InvalidManifest)
+        ));
+
+        let command_line = b"pci=off mboot.protected_block=1";
+        let entry = &mut bytes[MANIFEST_HEADER_SIZE..];
+        entry[76..78].copy_from_slice(&(command_line.len() as u16).to_le_bytes());
+        entry[272..272 + command_line.len()].copy_from_slice(command_line);
         let digest = Sha256::digest(bytes).into();
         let driver = LaunchManifest::parse(&bytes, digest)
             .unwrap()
