@@ -744,7 +744,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
     if quarantine.bus_masters_active != 0 {
-        let every_active_requester_is_reserved = quarantine.recorded_every_active_requester()
+        // Firmware reservations are not IPM permits. No bus master may
+        // survive quarantine before a protected adapter is authorized.
+        let every_active_requester_is_reserved = ipm_index.is_none()
+            && quarantine.recorded_every_active_requester()
             && iommu_topology.is_some_and(|topology| {
                 quarantine.active_requesters().iter().all(|requester| {
                     topology
@@ -773,11 +776,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             );
         }
     }
+    if ipm_index.is_some() {
+        serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
+    }
     // VT-d can retain only the firmware-declared GOP and stolen-memory ranges
     // while scanout remains active. AMD-Vi does not use that temporary Intel
     // context: quarantine its display until the Hardware Domain owns it.
     let deferred_display = quarantine.display_requester.filter(|requester| {
-        !quarantine.active_requesters().contains(requester)
+        ipm_index.is_none()
+            && !quarantine.active_requesters().contains(requester)
             && iommu_topology.is_some_and(|topology| {
                 topology.kind() == IommuKind::IntelVtd
                     && topology.covers_requester(0, *requester)

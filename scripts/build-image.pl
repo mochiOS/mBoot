@@ -338,6 +338,7 @@ run(
     $temporary,
 );
 run('dd', "if=$esp", "of=$temporary", 'bs=512', 'seek=2048', 'conv=notrunc', 'status=none');
+unlink $esp or die "cannot remove temporary EFI partition: $!\n";
 if (exists $config->{payload_guid}) {
     run('dd', "if=$mochios_rootfs", "of=$temporary", 'bs=512', "seek=$payload_start", 'conv=notrunc,sparse', 'status=none');
 }

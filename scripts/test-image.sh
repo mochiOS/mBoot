@@ -23,8 +23,12 @@ QEMU_GPU_ARGS=()
 QEMU_MACHINE=q35
 if [[ $GPU_TEST == 1 ]]; then
     if [[ $IOMMU_TEST == amd ]]; then
+        iommu=amd-iommu
+        if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
+            iommu+=,dma-remap=on
+        fi
         QEMU_GPU_ARGS+=(
-            -device amd-iommu,dma-remap=on
+            -device "$iommu"
             -vga none
             -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on
         )
@@ -115,6 +119,10 @@ reached_expected_state || {
     exit 1
 }
 if [[ $PROTECTED == 1 ]]; then
+    grep -Fq '[mBoot] PCI bus masters disabled before protected dispatch' "$SERIAL_LOG" || {
+        echo 'PCI isolation was not confirmed' >&2
+        exit 1
+    }
     readiness='[mBoot] IPM ready; protected dispatch enabled'
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         readiness='[mBoot] IPM ready; device dispatch disabled'
@@ -142,7 +150,7 @@ if [[ $HARDWARE_BOOTSTRAP_ID != 0 ]]; then
         exit 1
     }
 fi
-if [[ $GPU_TEST == 1 ]]; then
+if [[ $GPU_TEST == 1 && $PROTECTED != 1 ]]; then
     grep -Eq '\[mBoot\].*(display|Display).*(Hardware Domain|Domain 2|handed off)|mboot-pci.*display' "$SERIAL_LOG" || {
         sed -n '1,240p' "$SERIAL_LOG" >&2
         echo 'mDriver did not claim an automatically discovered display controller' >&2
