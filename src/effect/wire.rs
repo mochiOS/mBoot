@@ -297,11 +297,11 @@ fn decode_request(kind: u16, payload: &[u8]) -> Result<ControlRequest<'_>> {
     Ok(request)
 }
 
-fn nonzero(value: u64) -> Result<NonZeroU64> {
+pub(super) fn nonzero(value: u64) -> Result<NonZeroU64> {
     NonZeroU64::new(value).ok_or(WireError::Malformed)
 }
 
-fn reference(data: &mut Decoder<'_>) -> Result<Reference> {
+pub(super) fn reference(data: &mut Decoder<'_>) -> Result<Reference> {
     data.fixed_array(2)?;
     Ok(Reference {
         id: nonzero(data.uint()?)?,
@@ -317,7 +317,7 @@ fn step(data: &mut Decoder<'_>) -> Result<u32> {
     u32::try_from(nonzero(data.uint()?)?.get()).map_err(|_| WireError::Malformed)
 }
 
-fn plan_key(data: &mut Decoder<'_>) -> Result<PlanKey> {
+pub(super) fn plan_key(data: &mut Decoder<'_>) -> Result<PlanKey> {
     Ok(PlanKey {
         operation: reference(data)?,
         step: step(data)?,

@@ -15,6 +15,10 @@ impl<'a> Decoder<'a> {
         Self { remaining: bytes }
     }
 
+    pub(super) fn remaining_len(&self) -> usize {
+        self.remaining.len()
+    }
+
     pub(super) fn finish(self) -> Result<()> {
         if self.remaining.is_empty() {
             Ok(())

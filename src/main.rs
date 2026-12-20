@@ -3201,7 +3201,9 @@ fn handle_ea_publication(
         // checked page is private and the request fits in the dedicated buffer.
         unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), size) };
         if exit.hypercall_number == SEAL {
-            return publication.seal(&message[..size]).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            return publication
+                .seal(owner, &message[..size])
+                .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
         }
         let map = || {
             let result = handle_ea_mapping(domains, index);
@@ -3279,6 +3281,7 @@ fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboo
     };
     let Some(target) = domains.iter_mut().find(|runtime| {
         runtime.domain.id().get() == MAPPING_DOMAIN
+            && runtime.restart_count == 0
             && runtime.domain.role() == DomainRole::System
             && runtime.domain.state() == DomainState::Running
             && runtime.started

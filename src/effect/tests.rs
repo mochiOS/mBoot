@@ -705,3 +705,89 @@ fn replacement_closes_old_grants_without_erasing_their_status() {
     assert_eq!(scope.status(key(2)), Some(PermitState::Cancelled));
     assert_eq!(scope.published().generation, n(6));
 }
+
+#[test]
+fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
+    let profile = MappingProfile {
+        key: PlanKey {
+            operation: r(7),
+            step: 1,
+        },
+        issue_epoch: n(1),
+        principal: r(1),
+        space: r(3),
+        region: r(2),
+        resource: ResourceRef {
+            id: n(1),
+            generation: n(1),
+        },
+        resource_start: 0,
+        offset: 0,
+        length: 4096,
+        gpa: 0x32000,
+        reservation: r(9),
+        gates: &[
+            (r(11), 0),
+            (r(12), 1),
+            (r(13), 2),
+            (r(14), 2),
+            (r(15), 3),
+            (r(16), 4),
+            (r(17), 5),
+            (r(18), 6),
+        ],
+        authorities: &[(r(8), n(1)), (r(10), n(2))],
+    };
+    let arguments = [
+        0x86, 0x82, 3, 1, 0x82, 2, 1, 0x1a, 0, 3, 0x20, 0, 0, 0x19, 0x10, 0, 1,
+    ];
+    let envelope = [0x87, 0x82, 1, 1, 0, 0x19, 0x10, 0, 1, 0, 0x82, 1, 1, 0xf6];
+    let mut source = arguments.to_vec();
+    source.extend([0x83, 0x88]);
+    for (gate, class) in profile.gates {
+        source.extend([0x83, 0x82, gate.id.get() as u8, 1, 1, *class]);
+    }
+    source.extend([0x81, 0x8e, 0x82, 7, 1, 1, 1, 0x74]);
+    source.extend(b"memory.map_region.v1");
+    source.extend([
+        0x82, 1, 1, 0x82, 2, 1, 0xf6, 0x82, 0x82, 0x82, 8, 1, 1, 0x82, 0x82, 10, 1, 2, 0x88,
+    ]);
+    for id in 11..=18 {
+        source.extend([0x82, 0x82, id, 1, 1]);
+    }
+    source.extend([0xf6, 0x58, 32]);
+    source.extend(<sha2::Sha256 as sha2::Digest>::digest(arguments));
+    source.extend(envelope);
+    source.extend([0x82, 9, 1, 0, 0x80]);
+
+    let sealed = profile.seal::<256>(&source).unwrap();
+    for i in 0..source.len() {
+        source[i] ^= 1;
+        assert!(profile.seal::<256>(&source).is_err(), "offset {i}");
+        source[i] ^= 1;
+    }
+    source.push(0);
+    assert!(profile.seal::<256>(&source).is_err());
+
+    let mut payload = vec![0x88, 0x82, 7, 1, 1, 1, 0x74];
+    payload.extend(b"memory.map_region.v1");
+    payload.extend([0x82, 2, 1]);
+    payload.extend(arguments);
+    payload.extend(envelope);
+    payload.extend([0x82, 9, 1]);
+    let accepts = |bytes: &[u8]| {
+        let data = frame(1, 1, bytes);
+        let mut endpoint_channel = channel();
+        let id = endpoint();
+        let Ok(request) = endpoint_channel.receive(id.ipm, id.channel, &data) else {
+            return false;
+        };
+        matches!(request.request(), ControlRequest::Register(plan) if sealed.validate(plan).is_some())
+    };
+    assert!(accepts(&payload));
+    for i in 0..payload.len() {
+        payload[i] ^= 1;
+        assert!(!accepts(&payload), "offset {i}");
+        payload[i] ^= 1;
+    }
+}

@@ -4,8 +4,8 @@ use core::num::NonZeroU64;
 use mboot::domain::DomainId;
 use mboot::effect::{
     ControlBackend, ControlEndpoint, ControlRequest, ControlScope, DomainGeneration,
-    EndpointIdentity, FrozenCandidate, Handoff, Plan, PlanKey, Reference, ScopeBinding, ScopePhase,
-    TimedBoundary, ValidatedPlan,
+    EndpointIdentity, FrozenCandidate, Handoff, MappingProfile, PermitState, Plan, PlanKey,
+    Reference, ResourceRef, ScopeBinding, ScopePhase, SealedMapping, TimedBoundary, ValidatedPlan,
 };
 use sha2::{Digest, Sha256};
 
@@ -20,22 +20,6 @@ pub const MAPPING_DOMAIN: u32 = 1;
 pub const FRAME_LIMIT: usize = 256;
 pub const STATUS_PREFIX: usize = 16;
 
-// Diagnostic memory.map_region.v1 plan: target and resource references,
-// resource offset, 4 KiB length, target GPA, and read-only permission.
-const MAPPING_PLAN: [u8; 17] = [
-    0x86, 0x82, 1, 1, 0x82, 1, 1, 0, 0x19, 0x10, 0, 0x1a, 0, 3, 0x20, 0, 1,
-];
-
-// The only accepted projection has seven gate dependencies, one untimed
-// read-only mapping permit and no resume rows (tests/mboot_submit_fixture.h).
-const PROJECTION_DIGEST: [u8; 32] = [
-    0x38, 0x77, 0x3e, 0x95, 0x37, 0xe5, 0x74, 0xd5, 0xd7, 0xc0, 0x5a, 0xbe, 0x1b, 0x92, 0x93, 0x64,
-    0x24, 0x0b, 0x09, 0x27, 0xa0, 0xc1, 0x5f, 0x7a, 0x97, 0xbc, 0xdb, 0x20, 0x0f, 0xe9, 0xb7, 0x1c,
-];
-const ENVELOPE: [u8; 14] = [
-    0x87, 0x82, 0x01, 0x01, 0x00, 0x19, 0x10, 0x00, 0x01, 0x00, 0x82, 0x01, 0x01, 0xf6,
-];
-
 fn reference(id: u64) -> Reference {
     Reference {
         id: NonZeroU64::new(id).unwrap(),
@@ -43,16 +27,22 @@ fn reference(id: u64) -> Reference {
     }
 }
 
-struct SealedMapping {
+fn mapping_key() -> PlanKey {
+    PlanKey {
+        operation: reference(7),
+        step: 1,
+    }
+}
+
+struct Registration {
     candidate: FrozenCandidate,
-    // Keep the exact measured bytes pinned through reply loss and gate closure.
-    _projection: [u8; 173],
+    mapping: SealedMapping<FRAME_LIMIT>,
 }
 
 pub struct Publication {
     endpoint: ControlEndpoint,
     scope: ControlScope<1, 64>,
-    sealed: Option<SealedMapping>,
+    sealed: Option<Registration>,
 }
 
 impl Publication {
@@ -72,7 +62,7 @@ impl Publication {
         let binding = ScopeBinding {
             boot_epoch: NonZeroU64::new(epoch).expect("invalid EA boot epoch"),
             endpoint,
-            target: reference(1),
+            target: reference(2),
             control: reference(9),
             stop_reservation: reference(9),
             issue_epoch: NonZeroU64::MIN,
@@ -86,28 +76,57 @@ impl Publication {
         }
     }
 
-    pub fn seal(&mut self, source: &[u8]) -> Option<u64> {
-        if !self.gate_open() || self.sealed.is_some() {
-            return None;
-        }
-        let (plan, bytes) = source.split_at_checked(MAPPING_PLAN.len())?;
-        let projection: [u8; 173] = bytes.try_into().ok()?;
-        let projection_digest: [u8; 32] = Sha256::digest(projection).into();
-        if plan != MAPPING_PLAN || projection_digest != PROJECTION_DIGEST {
+    pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<u64> {
+        if owner.domain != DomainId::new(IPM_DOMAIN)
+            || owner.generation != NonZeroU64::MIN
+            || !self.gate_open()
+            || self.sealed.is_some()
+        {
             return None;
         }
 
+        // The launch profile reserves one page, one permit and a shared cutoff
+        // for every dependency, including both links in the delegation chain.
+        let profile = MappingProfile {
+            key: mapping_key(),
+            issue_epoch: NonZeroU64::MIN,
+            principal: reference(u64::from(MAPPING_DOMAIN)),
+            space: reference(3),
+            region: reference(2),
+            resource: ResourceRef {
+                id: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+            },
+            resource_start: 0,
+            offset: 0,
+            length: 4096,
+            gpa: MAPPING_PAGE,
+            reservation: reference(9),
+            gates: &[
+                (reference(11), 0),
+                (reference(12), 1),
+                (reference(13), 2),
+                (reference(14), 2),
+                (reference(15), 3),
+                (reference(16), 4),
+                (reference(17), 5),
+                (reference(18), 6),
+            ],
+            authorities: &[
+                (reference(8), NonZeroU64::MIN),
+                (reference(10), NonZeroU64::new(2)?),
+            ],
+        };
+        let mapping = profile.seal(source).ok()?;
+        let (digest, projection_digest) = mapping.digests();
         let candidate = FrozenCandidate {
             expected_generation: self.scope.published().generation,
             reference: reference(1),
-            digest: Sha256::digest(MAPPING_PLAN).into(),
+            digest,
             projection: reference(2),
             projection_digest,
         };
-        self.sealed = Some(SealedMapping {
-            candidate,
-            _projection: projection,
-        });
+        self.sealed = Some(Registration { candidate, mapping });
         Some(candidate.reference.id.get())
     }
 
@@ -117,7 +136,7 @@ impl Publication {
 
     pub fn mapping_revoked(&mut self) {
         self.scope
-            .record_stopped(reference(u64::from(MAPPING_DOMAIN)), NonZeroU64::MIN)
+            .record_stopped(reference(2), NonZeroU64::MIN)
             .expect("mapping revoked before gate closure");
     }
 
@@ -151,6 +170,11 @@ impl Publication {
             map,
         };
         let reply = self.scope.dispatch(request, &mut backend);
+        // A cancelled reservation never reached the mapping adapter. With
+        // one non-reusable slot there is no earlier mapping to flush.
+        if !self.gate_open() && self.scope.status(mapping_key()) == Some(PermitState::Cancelled) {
+            self.mapping_revoked();
+        }
         let bytes = reply.as_bytes();
         frame[..bytes.len()].copy_from_slice(bytes);
         Some(bytes.len())
@@ -176,10 +200,7 @@ impl Publication {
         let view = self.scope.view(endpoint, slot)?;
         let binding = view.binding();
         let state = view.published();
-        let plan = view.plan(PlanKey {
-            operation: reference(7),
-            step: 1,
-        });
+        let plan = view.plan(mapping_key());
         let issue = plan.as_ref().and_then(|row| row.issue_sequence);
 
         // Fixed-width little-endian header. Zero denotes an absent reference
@@ -228,7 +249,7 @@ impl Publication {
 }
 
 struct MappingBackend<'a, F> {
-    sealed: Option<&'a SealedMapping>,
+    sealed: Option<&'a Registration>,
     map: Option<F>,
 }
 
@@ -239,16 +260,10 @@ impl<F: FnMut() -> Handoff> ControlBackend for MappingBackend<'_, F> {
         plan: &Plan<'_>,
     ) -> Option<ValidatedPlan> {
         let sealed = self.sealed?;
-        if candidate != sealed.candidate
-            || plan.key.operation != reference(7)
-            || plan.key.step != 1
-            || plan.contract != "memory.map_region.v1"
-            || plan.arguments != MAPPING_PLAN
-            || plan.envelope != ENVELOPE
-        {
+        if candidate != sealed.candidate {
             return None;
         }
-        Some(ValidatedPlan { deadline: None })
+        sealed.mapping.validate(plan)
     }
 
     fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate> {

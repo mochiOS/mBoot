@@ -2,6 +2,7 @@ mod boot;
 mod cbor;
 mod control;
 mod dispatch;
+mod mapping;
 mod wire;
 
 pub use wire::{
@@ -13,6 +14,8 @@ pub use control::{
     ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
     PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
 };
+
+pub use mapping::{MappingProfile, ResourceRef, SealedMapping};
 
 pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 
