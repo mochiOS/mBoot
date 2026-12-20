@@ -1,7 +1,8 @@
-//! Platform adapter for the single-page diagnostic contract.
+//! Platform adapter for the diagnostic memory contract.
 use core::num::NonZeroU64;
 
 use mboot::domain::DomainId;
+use mboot::memory::EffectGuestRange;
 use mboot::effect::{
     ControlBackend, ControlEndpoint, ControlRequest, ControlScope, DomainGeneration,
     EndpointIdentity, FrozenCandidate, Handoff, MappingProfile, PermitState, Plan, PlanKey,
@@ -16,6 +17,7 @@ pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
 pub const READ_VIEW: u64 = 0x4541_0107;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
+const MAPPING_WINDOW: u64 = 3 * 4096;
 pub const MAPPING_DOMAIN: u32 = 1;
 pub const FRAME_LIMIT: usize = 256;
 pub const STATUS_PREFIX: usize = 16;
@@ -41,7 +43,7 @@ struct Registration {
 
 pub struct Publication {
     endpoint: ControlEndpoint,
-    scope: ControlScope<1, 64>,
+    scope: ControlScope<1, 96>,
     sealed: Option<Registration>,
 }
 
@@ -85,7 +87,7 @@ impl Publication {
             return None;
         }
 
-        // The launch profile reserves one page, one permit and a shared cutoff
+        // The launch profile reserves three pages, one permit and a shared cutoff
         // for every dependency, including both links in the delegation chain.
         let profile = MappingProfile {
             key: mapping_key(),
@@ -99,7 +101,7 @@ impl Publication {
             },
             resource_start: 0,
             offset: 0,
-            length: 4096,
+            length: MAPPING_WINDOW,
             gpa: MAPPING_PAGE,
             reservation: reference(9),
             gates: &[
@@ -117,7 +119,7 @@ impl Publication {
                 (reference(10), NonZeroU64::new(2)?),
             ],
         };
-        let mapping = profile.seal(source).ok()?;
+        let mapping = profile.seal_window(source).ok()?;
         let (digest, projection_digest) = mapping.digests();
         let candidate = FrozenCandidate {
             expected_generation: self.scope.published().generation,
@@ -132,6 +134,10 @@ impl Publication {
 
     pub fn close(&mut self) {
         self.scope.block();
+    }
+
+    pub fn residual_mapping(&self) -> Option<EffectGuestRange> {
+        self.scope.residual_mapping(mapping_key())
     }
 
     pub fn mapping_revoked(&mut self) {
@@ -149,7 +155,7 @@ impl Publication {
         owner: DomainGeneration,
         frame: &mut [u8; FRAME_LIMIT],
         size: usize,
-        map: Option<impl FnMut() -> Handoff>,
+        map: Option<impl FnMut(EffectGuestRange) -> Handoff>,
     ) -> Option<usize> {
         let channel = NonZeroU64::new(CONTROL).unwrap();
         let request = self
@@ -234,6 +240,17 @@ impl Publication {
         if let Some(row) = plan {
             out[end..end + row.encoded.len()].copy_from_slice(row.encoded);
             end += row.encoded.len();
+
+            // Optional plan trailer: pinned cutoff, live GPA and byte count.
+            let values = [
+                view.cutoff_sequence().map_or(0, NonZeroU64::get),
+                row.live_mapping.map_or(0, EffectGuestRange::start),
+                row.live_mapping.map_or(0, EffectGuestRange::length),
+            ];
+            for value in values {
+                out[end..end + 8].copy_from_slice(&value.to_le_bytes());
+                end += 8;
+            }
         }
         Some(end)
     }
@@ -244,7 +261,7 @@ impl Publication {
         frame: &mut [u8; FRAME_LIMIT],
         size: usize,
     ) -> Option<usize> {
-        self.control(owner, frame, size, None::<fn() -> Handoff>)
+        self.control(owner, frame, size, None::<fn(EffectGuestRange) -> Handoff>)
     }
 }
 
@@ -253,7 +270,7 @@ struct MappingBackend<'a, F> {
     map: Option<F>,
 }
 
-impl<F: FnMut() -> Handoff> ControlBackend for MappingBackend<'_, F> {
+impl<F: FnMut(EffectGuestRange) -> Handoff> ControlBackend for MappingBackend<'_, F> {
     fn validate_contract(
         &mut self,
         candidate: FrozenCandidate,
@@ -272,7 +289,10 @@ impl<F: FnMut() -> Handoff> ControlBackend for MappingBackend<'_, F> {
     }
 
     fn handoff(&mut self, _: &[u8]) -> Handoff {
-        self.map.as_mut().map_or(Handoff::NotIssued, |map| map())
+        match (self.sealed, self.map.as_mut()) {
+            (Some(sealed), Some(map)) => map(sealed.mapping.range()),
+            _ => Handoff::NotIssued,
+        }
     }
 
     fn issue_timing(&mut self) -> Option<TimedBoundary> {

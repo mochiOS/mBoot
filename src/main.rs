@@ -1144,8 +1144,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut ea_mailbox = ea_mailbox::Mailbox::new();
     #[cfg(feature = "ea-status-probe")]
     let mut ea_publication = ea_publication::Publication::new(&runtime_domains[0].entropy_root);
-    #[cfg(feature = "ea-status-probe")]
-    let mut ea_mapping_active = false;
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
         let channel = match manifest.event_channel(index) {
@@ -1189,9 +1187,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ea_publication.close();
         }
         #[cfg(feature = "ea-status-probe")]
-        if ea_mapping_active && !ea_publication.gate_open() {
-            revoke_ea_mapping(&mut runtime_domains);
-            ea_mapping_active = false;
+        if let Some(range) = ea_publication.residual_mapping() {
+            revoke_ea_mapping(&mut runtime_domains, range);
             ea_publication.mapping_revoked();
         }
         let pending_devices = pci::take_pending_device_interrupts();
@@ -1453,7 +1450,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runtime_domains,
                 index,
                 vm_exit,
-                &mut ea_mapping_active,
             );
             continue;
         }
@@ -3177,7 +3173,6 @@ fn handle_ea_publication(
     domains: &mut [RuntimeDomain],
     index: usize,
     exit: mboot::VmExit,
-    mapping_active: &mut bool,
 ) -> u64 {
     use ea_publication::{FRAME_LIMIT, READ_VIEW, SEAL};
 
@@ -3205,11 +3200,7 @@ fn handle_ea_publication(
                 .seal(owner, &message[..size])
                 .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
         }
-        let map = || {
-            let result = handle_ea_mapping(domains, index);
-            *mapping_active |= result == mboot::effect::Handoff::HandedOff;
-            result
-        };
+        let map = |range| handle_ea_mapping(domains, index, range);
         publication.control(owner, &mut message, size, Some(map))
     };
     let Some(length) = reply else {
@@ -3264,19 +3255,28 @@ fn handle_ea_status_exchange(
 }
 
 #[cfg(feature = "ea-status-probe")]
-fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboot::effect::Handoff {
+fn handle_ea_mapping(
+    domains: &mut [RuntimeDomain],
+    caller_index: usize,
+    range: mboot::memory::EffectGuestRange,
+) -> mboot::effect::Handoff {
     use mboot::effect::Handoff;
-    use ea_publication::{IPM_DOMAIN, MAPPING_DOMAIN, MAPPING_PAGE};
+    use ea_publication::{IPM_DOMAIN, MAPPING_DOMAIN};
+
+    let Ok(pages) = u32::try_from(range.length() / 4096) else {
+        return Handoff::NotIssued;
+    };
+    let end = range.start() + range.length();
 
     let caller = &domains[caller_index].domain;
     let source = caller.nested_pages();
     if caller.id().get() != IPM_DOMAIN
         || caller.role() != DomainRole::Application
-        || MAPPING_PAGE + 4096 > device_window_start(source)
+        || end > device_window_start(source)
     {
         return Handoff::NotIssued;
     }
-    let Some(host_page) = source.owned_page_host_address(MAPPING_PAGE) else {
+    let Some(host_page) = source.guest_host_address(range.start(), range.length()) else {
         return Handoff::NotIssued;
     };
     let Some(target) = domains.iter_mut().find(|runtime| {
@@ -3289,8 +3289,8 @@ fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboo
         return Handoff::NotIssued;
     };
     let memory = target.domain.nested_pages();
-    if MAPPING_PAGE + 4096 > device_window_start(memory)
-        || memory.owned_page_host_address(MAPPING_PAGE).is_none()
+    if end > device_window_start(memory)
+        || memory.guest_host_address(range.start(), range.length()).is_none()
     {
         return Handoff::NotIssued;
     }
@@ -3298,7 +3298,7 @@ fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboo
     // SAFETY: Both domains have one vCPU and only the dispatch loop can
     // enter them. The fixed pages sit in private, device-free guest RAM.
     unsafe {
-        if let Err(error) = memory.map_shared_page(MAPPING_PAGE, host_page, false) {
+        if let Err(error) = memory.map_shared_range(range.start(), host_page, pages, false) {
             halt_with_error("EA diagnostic mapping", error);
         }
         if let Err(error) = target.virtualization.flush_nested(memory.hardware_root()) {
@@ -3309,8 +3309,12 @@ fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboo
 }
 
 #[cfg(feature = "ea-status-probe")]
-fn revoke_ea_mapping(domains: &mut [RuntimeDomain]) {
-    use ea_publication::{MAPPING_DOMAIN, MAPPING_PAGE};
+fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::EffectGuestRange) {
+    use ea_publication::MAPPING_DOMAIN;
+
+    let Ok(pages) = u32::try_from(range.length() / 4096) else {
+        halt_with_error("EA diagnostic range", mboot::Error::InvalidPage);
+    };
 
     let Some(target) = domains
         .iter_mut()
@@ -3322,7 +3326,7 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain]) {
     // SAFETY: Dispatch remains stopped while the original backing is restored
     // and the nested translation is invalidated before the next guest entry.
     unsafe {
-        if let Err(error) = memory.restore_owned_page(MAPPING_PAGE) {
+        if let Err(error) = memory.restore_owned_range(range.start(), pages) {
             halt_with_error("EA diagnostic revocation", error);
         }
         if let Err(error) = target.virtualization.flush_nested(memory.hardware_root()) {

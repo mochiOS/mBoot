@@ -10,10 +10,10 @@ qemu=${QEMU:-qemu-system-x86_64}
 mode=${1:-mapping}
 case $mode in
     mapping) fixture=submit; default_log=ea-status.log ;;
-    revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
+    range|revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|revoke|write|execute|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -125,7 +125,10 @@ passed() {
         grep -Fq '[Domain 4] EA01 SUBMIT: exactly one protected mapping issued' "$log" &&
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
 
-    if [[ $fixture == submit ]]; then
+    if [[ $fixture == range ]]; then
+        grep -Fq '[Domain 1] EA MAP: two pages restored; adjacent page stayed private' "$log" || return 1
+    fi
+    if [[ $fixture == submit || $fixture == range ]]; then
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
             grep -Fq '[Domain 1] EA MAP: shared backing read and replaced by private backing after gate closure' "$log" &&
             grep -Fq '[Domain 1] EA01 SUBMIT: mapped page observed; replay and STATUS match' "$log" &&

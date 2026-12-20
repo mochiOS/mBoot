@@ -5,6 +5,8 @@ use core::ops::Range;
 
 use sha2::{Digest, Sha256};
 
+use crate::memory::EffectGuestRange;
+
 use super::cbor::Decoder;
 use super::wire::{nonzero, plan_key, reference};
 use super::{Plan, PlanKey, Reference, ValidatedPlan, WireError};
@@ -41,6 +43,7 @@ pub struct MappingProfile<'a> {
 
 pub struct SealedMapping<const SIZE: usize> {
     bytes: [u8; SIZE],
+    range: EffectGuestRange,
     arguments_len: usize,
     envelope: Range<usize>,
     key: PlanKey,
@@ -52,6 +55,10 @@ pub struct SealedMapping<const SIZE: usize> {
 }
 
 impl<const SIZE: usize> SealedMapping<SIZE> {
+    pub fn range(&self) -> EffectGuestRange {
+        self.range
+    }
+
     pub fn digests(&self) -> ([u8; 32], [u8; 32]) {
         (self.candidate_digest, self.projection_digest)
     }
@@ -64,7 +71,7 @@ impl<const SIZE: usize> SealedMapping<SIZE> {
             && plan.stop_reservation == self.reservation
             && plan.arguments == &self.bytes[..self.arguments_len]
             && plan.envelope == &self.bytes[self.envelope.clone()])
-            .then_some(ValidatedPlan { deadline: None })
+            .then_some(ValidatedPlan { deadline: None, mapping: Some(self.range) })
     }
 }
 
@@ -73,6 +80,26 @@ fn require(condition: bool) -> Result<()> {
 }
 
 impl MappingProfile<'_> {
+    /// Select an aligned subrange of a registered one-to-one GPA window.
+    /// Source and destination advance together, so a guest cannot substitute
+    /// a different backing page for an otherwise valid destination.
+    pub fn seal_window<const SIZE: usize>(mut self, source: &[u8]) -> Result<SealedMapping<SIZE>> {
+        require(source.len() <= SIZE)?;
+        let mut data = Decoder::new(source);
+        data.fixed_array(6)?;
+        require(reference(&mut data)? == self.space && reference(&mut data)? == self.region)?;
+        let gpa = data.uint()?;
+        let offset = data.uint()?;
+        let length = data.uint()?;
+        let delta = offset.checked_sub(self.offset).ok_or(WireError::Malformed)?;
+        require(self.gpa.checked_add(delta) == Some(gpa))?;
+        require(delta <= self.length && length <= self.length - delta)?;
+        self.offset = offset;
+        self.gpa = gpa;
+        self.length = length;
+        self.seal(source)
+    }
+
     /// Seal two canonical values copied from the authenticated IPM endpoint.
     /// No guest-provided address is used by the physical mapping adapter.
     pub fn seal<const SIZE: usize>(&self, source: &[u8]) -> Result<SealedMapping<SIZE>> {
@@ -120,6 +147,7 @@ impl MappingProfile<'_> {
         bytes[..source.len()].copy_from_slice(source);
         Ok(SealedMapping {
             bytes,
+            range: EffectGuestRange::new(self.gpa, self.length).map_err(|_| WireError::Malformed)?,
             arguments_len: arguments.len(),
             envelope: start..start + envelope.len(),
             key: self.key,

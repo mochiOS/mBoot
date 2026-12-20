@@ -1,5 +1,7 @@
 use core::num::NonZeroU64;
 
+use crate::memory::EffectGuestRange;
+
 use super::{
     AuthenticatedRequest, ControlRequest, Deadline, EndpointIdentity, Plan, PlanKey, Reference,
 };
@@ -100,6 +102,7 @@ pub struct PublishedState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ValidatedPlan {
     pub deadline: Option<Deadline>,
+    pub mapping: Option<EffectGuestRange>,
 }
 
 #[derive(Clone, Copy)]
@@ -124,12 +127,23 @@ struct StoredPlan<const BYTES: usize> {
     len: usize,
     bytes: [u8; BYTES],
     deadline: Option<Deadline>,
+    mapping: Option<EffectGuestRange>,
     registered_at: NonZeroU64,
     permit: Permit,
     previous: Option<(Reference, Permit)>,
 }
 
 impl<const BYTES: usize> StoredPlan<BYTES> {
+    // Completing the request does not remove a continuing CPU mapping.
+    // Only trusted stop evidence clears the issued range.
+    fn live_mapping(&self, permit: Permit, stop: Option<StopPhase>) -> Option<EffectGuestRange> {
+        permit.issue_sequence?;
+        if stop == Some(StopPhase::Stopped) {
+            return None;
+        }
+        self.mapping
+    }
+
     // Pin only the first version replaced during a read. The reserved slot
     // cannot be exhausted by an old reader or delay gate closure.
     fn preserve(&mut self, snapshot: Option<&Snapshot>) {
@@ -146,12 +160,14 @@ struct Snapshot {
     published: PublishedState,
     phase: ScopePhase,
     stop_phase: Option<StopPhase>,
+    cutoff: Option<NonZeroU64>,
 }
 
 pub struct PlanView<'a> {
     pub encoded: &'a [u8],
     pub state: PermitState,
     pub issue_sequence: Option<NonZeroU64>,
+    pub live_mapping: Option<EffectGuestRange>,
     pub completed_evidence: Option<[u8; 32]>,
 }
 
@@ -177,6 +193,10 @@ impl<const PLANS: usize, const BYTES: usize> ControlView<'_, PLANS, BYTES> {
         self.snapshot.stop_phase
     }
 
+    pub fn cutoff_sequence(&self) -> Option<NonZeroU64> {
+        self.snapshot.cutoff
+    }
+
     pub fn plan(&self, key: PlanKey) -> Option<PlanView<'_>> {
         let stored = self.scope.plans[self.scope.find(key)?].as_ref()?;
         if stored.registered_at > self.snapshot.published.generation {
@@ -190,6 +210,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlView<'_, PLANS, BYTES> {
             encoded: &stored.bytes[..stored.len],
             state: permit.state(self.snapshot.phase),
             issue_sequence: permit.issue_sequence,
+            live_mapping: stored.live_mapping(permit, self.snapshot.stop_phase),
             completed_evidence: permit.completed_evidence,
         })
     }
@@ -204,6 +225,7 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     published: PublishedState,
     permanent_closed: bool,
     stopped: bool,
+    last_issue: Option<NonZeroU64>,
     view_generation: u64,
     view: Option<Snapshot>,
 }
@@ -216,6 +238,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             plans: [const { None }; PLANS],
             permanent_closed: false,
             stopped: false,
+            last_issue: None,
             view_generation: 0,
             view: None,
             published: PublishedState {
@@ -295,6 +318,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             published: self.published,
             phase: self.phase,
             stop_phase: self.stop_phase(),
+            cutoff: self.cutoff_sequence(),
         });
         Ok(reference)
     }
@@ -348,6 +372,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             len: encoded.len(),
             bytes,
             deadline: row.deadline,
+            mapping: row.mapping,
             registered_at: self.published.generation,
             previous: None,
             permit: Permit {
@@ -389,9 +414,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         let plan = self.plans[index].as_mut().unwrap();
         plan.preserve(self.view.as_ref());
         plan.permit.state = PermitState::Issuing;
-        plan.permit.issue_sequence = Some(self.published.generation);
+        let previous_issue = self.last_issue;
+        self.last_issue = Some(self.published.generation);
+        plan.permit.issue_sequence = self.last_issue;
         plan.permit.state = match handoff(&plan.bytes[..plan.len]) {
             Handoff::NotIssued => {
+                self.last_issue = previous_issue;
                 plan.permit.issue_sequence = None;
                 PermitState::Cancelled
             }
@@ -517,6 +545,25 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
         Ok(())
+    }
+
+    // A scope never reopens within its epoch. Once blocked the last
+    // successful or uncertain handoff is the immutable cutoff.
+    pub fn cutoff_sequence(&self) -> Option<NonZeroU64> {
+        if self.phase == ScopePhase::Blocked {
+            self.last_issue
+        } else {
+            None
+        }
+    }
+
+    pub fn residual_mapping(&self, key: PlanKey) -> Option<EffectGuestRange> {
+        let cutoff = self.cutoff_sequence()?;
+        let stored = self.plans[self.find(key)?].as_ref()?;
+        if stored.permit.issue_sequence? > cutoff {
+            return None;
+        }
+        stored.live_mapping(stored.permit, self.stop_phase())
     }
 
     pub fn stop_phase(&self) -> Option<StopPhase> {

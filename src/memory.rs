@@ -315,7 +315,12 @@ impl NestedPageTable {
         page_count: u32,
         writable: bool,
     ) -> Result<(), Error> {
-        if page_count == 0 {
+        let last = u64::from(page_count.checked_sub(1).ok_or(Error::InvalidPage)?) * PAGE_SIZE;
+        // The leaf array and guest RAM are contiguous. Validate both ends
+        // before changing any entry, including a range crossing a table.
+        self.page_entry(guest_page)?;
+        self.page_entry(guest_page.checked_add(last).ok_or(Error::InvalidPage)?)?;
+        if host_page == 0 || host_page % PAGE_SIZE != 0 || host_page.checked_add(last).is_none() {
             return Err(Error::InvalidPage);
         }
         for index in 0..u64::from(page_count) {
@@ -359,9 +364,11 @@ impl NestedPageTable {
         guest_page: u64,
         page_count: u32,
     ) -> Result<(), Error> {
-        if page_count == 0 {
-            return Err(Error::InvalidPage);
-        }
+        let last = u64::from(page_count.checked_sub(1).ok_or(Error::InvalidPage)?) * PAGE_SIZE;
+        // The leaf array and guest RAM are contiguous. Validate both ends
+        // before changing any entry, including a range crossing a table.
+        self.page_entry(guest_page)?;
+        self.page_entry(guest_page.checked_add(last).ok_or(Error::InvalidPage)?)?;
         for index in 0..u64::from(page_count) {
             let offset = index.checked_mul(PAGE_SIZE).ok_or(Error::InvalidPage)?;
             unsafe {
@@ -789,6 +796,36 @@ mod tests {
 
     #[repr(align(4096))]
     struct TwoPages([u64; ENTRY_COUNT * 2]);
+
+    #[test]
+    fn invalid_shared_range_leaves_the_first_page_untouched() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let table = NestedPageTable::test_new(
+            BackendKind::IntelVmx,
+            leaves.0.as_mut_ptr() as u64,
+            0x20_0000,
+            2,
+        );
+        let mut backing = TwoPages([0; ENTRY_COUNT * 2]);
+        let host = backing.0.as_mut_ptr() as u64;
+        // SAFETY: Only the test owns these aligned pages and simulated leaves.
+        unsafe {
+            assert_eq!(
+                table.map_shared_range(PAGE_SIZE, host, 2, false),
+                Err(Error::InvalidPage)
+            );
+            assert_eq!(leaves.0[1], 0);
+            table.map_shared_range(0, host, 2, false).unwrap();
+            let shared = leaves.0[1];
+            assert_eq!(
+                table.restore_owned_range(PAGE_SIZE, 2),
+                Err(Error::InvalidPage)
+            );
+            assert_eq!(leaves.0[1], shared);
+            table.restore_owned_range(0, 2).unwrap();
+            assert_eq!(leaves.0[1], (0x20_0000 + PAGE_SIZE) | EPT_LEAF_WRITE_BACK);
+        }
+    }
 
     #[test]
     fn effect_mapping_checks_rights_and_address_bounds() {

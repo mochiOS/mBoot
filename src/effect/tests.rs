@@ -111,6 +111,7 @@ fn measured() -> FrozenCandidate {
 
 fn validate(candidate: FrozenCandidate, plan: &Plan<'_>) -> Option<ValidatedPlan> {
     (candidate == measured() && plan.contract == "memory.map_region.v1").then_some(ValidatedPlan {
+        mapping: Some(crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap()),
         deadline: Some(Deadline {
             clock_epoch: n(7),
             not_before: 10,
@@ -761,6 +762,16 @@ fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
     source.extend([0x82, 9, 1, 0, 0x80]);
 
     let sealed = profile.seal::<256>(&source).unwrap();
+    let wrong_base = MappingProfile {
+        gpa: 0x31000,
+        ..profile
+    };
+    assert!(wrong_base.seal_window::<256>(&source).is_err());
+    let too_short = MappingProfile {
+        length: 4095,
+        ..profile
+    };
+    assert!(too_short.seal_window::<256>(&source).is_err());
     for i in 0..source.len() {
         source[i] ^= 1;
         assert!(profile.seal::<256>(&source).is_err(), "offset {i}");
@@ -790,4 +801,52 @@ fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
         assert!(!accepts(&payload), "offset {i}");
         payload[i] ^= 1;
     }
+}
+
+#[test]
+fn residual_mapping_survives_completion_until_stop_evidence() {
+    let mut scope = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut scope, &mut channel);
+    for step in 1..=2 {
+        let data = register(step, 9, u64::from(step) + 1);
+        scope
+            .register(&receive(&mut channel, &data), validate)
+            .unwrap();
+    }
+    let range = crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap();
+    scope
+        .execute(
+            &receive(&mut channel, &execute(1, 4)),
+            valid_clock,
+            Some(1),
+            |_| Handoff::Unknown,
+        )
+        .unwrap();
+    let issued = scope.published().generation;
+    scope.record_completion(key(1), n(5), [3; 32]).unwrap();
+    assert_eq!(scope.residual_mapping(key(1)), None);
+    scope
+        .execute(
+            &receive(&mut channel, &execute(2, 5)),
+            valid_clock,
+            Some(1),
+            |_| Handoff::NotIssued,
+        )
+        .unwrap();
+    scope.close(&receive(&mut channel, &close(6))).unwrap();
+    assert_eq!(scope.cutoff_sequence(), Some(issued));
+    assert_eq!(scope.residual_mapping(key(1)), Some(range));
+    assert_eq!(scope.residual_mapping(key(2)), None);
+    let pinned = scope.acquire(scope.published().generation).unwrap();
+    scope.block();
+    assert_eq!(scope.record_stopped(r(2), n(6)), Err(ControlError::Denied));
+    assert_eq!(scope.residual_mapping(key(1)), Some(range));
+    scope.record_stopped(r(2), n(5)).unwrap();
+    assert_eq!(scope.residual_mapping(key(1)), None);
+    assert_eq!(scope.cutoff_sequence(), Some(issued));
+    let view = scope.view(endpoint(), pinned).unwrap();
+    assert_eq!(view.cutoff_sequence(), Some(issued));
+    assert_eq!(view.plan(key(1)).unwrap().live_mapping, Some(range));
+    assert_eq!(view.plan(key(2)).unwrap().live_mapping, None);
 }
