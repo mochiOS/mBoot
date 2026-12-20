@@ -12,9 +12,9 @@ static void write_message(long descriptor, const char *message, unsigned long le
     syscall5(SYS_WRITE, descriptor, (long)message, (long)length, 0, 0);
 }
 
-static void mount_filesystem(const char *source, const char *target, const char *type)
+static long mount_filesystem(const char *source, const char *target, const char *type)
 {
-    syscall5(SYS_MOUNT, (long)source, (long)target, (long)type, 0, 0);
+    return syscall5(SYS_MOUNT, (long)source, (long)target, (long)type, 0, 0);
 }
 
 /* Only the explicit RAM-boot profile exposes this root-writable endpoint.
@@ -71,6 +71,30 @@ out:
     return result;
 }
 
+/* Only the protected storage frontend exposes this acknowledgement. */
+static int prepare_protected_block(void)
+{
+    unsigned char sector[512];
+    long ready = open_output("/sys/kernel/mboot_block_ready");
+    long source;
+    int result = -1;
+
+    if (ready == -2)
+        return 0;
+    if (ready < 0)
+        return -1;
+
+    source = open_input("/dev/mboot0");
+    if (source >= 0) {
+        if (syscall5(SYS_READ, source, (long)sector, sizeof(sector), 0, 0) == sizeof(sector) &&
+            syscall5(SYS_WRITE, ready, (long)sector, sizeof(sector), 0, 0) == sizeof(sector))
+            result = 1;
+        syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+    }
+    syscall5(SYS_CLOSE, ready, 0, 0, 0, 0);
+    return result;
+}
+
 __attribute__((noreturn)) static void supervise_gpu(void)
 {
     static char *const argv[] = { "/usr/bin/mdriver-gpu", 0 };
@@ -99,11 +123,26 @@ __attribute__((noreturn)) static void supervise_gpu(void)
     }
 }
 
+static void start_device_services(void)
+{
+    if (fork_process() == 0) {
+        static char *const argv[] = { "/usr/bin/mdriver-log", 0 };
+        static char *const envp[] = { 0 };
+        syscall5(SYS_EXECVE, (long)argv[0], (long)argv, (long)envp, 0, 0);
+        syscall5(SYS_EXIT, 127, 0, 0, 0, 0);
+        for (;;)
+            ;
+    }
+    if (fork_process() == 0)
+        supervise_gpu();
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     static const char starting[] = "mDriver starting\n";
     static const char ready[] = "mDriver OK\n";
     long log;
+    int protected_block;
 
     mount_filesystem("devtmpfs", "/dev", "devtmpfs");
     log = open_output("/dev/kmsg");
@@ -117,24 +156,31 @@ __attribute__((noreturn)) void _start(void)
     duplicate_output(log, 1);
     duplicate_output(log, 2);
     mount_filesystem("proc", "/proc", "proc");
-    mount_filesystem("sysfs", "/sys", "sysfs");
-    if (prepare_boot_disk()) {
+    if (mount_filesystem("sysfs", "/sys", "sysfs") < 0) {
+        static const char error[] = "mDriver: cannot mount sysfs\n";
+        write_message(log, error, sizeof(error) - 1);
+    }
+
+    protected_block = prepare_protected_block();
+    if (protected_block < 0) {
+        static const char error[] = "mDriver: protected block initialization failed\n";
+        write_message(log, error, sizeof(error) - 1);
+        syscall5(SYS_EXIT, 1, 0, 0, 0, 0);
+        for (;;)
+            ;
+    }
+
+    if (!protected_block && prepare_boot_disk()) {
         static const char error[] = "mDriver: boot RAM disk initialization failed\n";
         write_message(log, error, sizeof(error) - 1);
         syscall5(SYS_EXIT, 1, 0, 0, 0, 0);
         for (;;)
             ;
     }
-    if (fork_process() == 0) {
-        static char *const argv[] = { "/usr/bin/mdriver-log", 0 };
-        static char *const envp[] = { 0 };
-        syscall5(SYS_EXECVE, (long)argv[0], (long)argv, (long)envp, 0, 0);
-        syscall5(SYS_EXIT, 127, 0, 0, 0, 0);
-        for (;;)
-            ;
-    }
-    if (fork_process() == 0)
-        supervise_gpu();
+
+    if (!protected_block)
+        start_device_services();
+
     write_message(log, ready, sizeof(ready) - 1);
 
     for (;;)

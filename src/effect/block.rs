@@ -22,6 +22,10 @@ pub enum BlockAccess {
 }
 
 impl BlockAccess {
+    pub fn waiting_for_reply(self) -> bool {
+        matches!(self, Self::Reported | Self::Delivered)
+    }
+
     /// Only commit the returned state once the frame has actually been queued.
     pub fn on_send(
         self,
@@ -95,12 +99,16 @@ mod tests {
         assert!(state.released());
         assert_eq!(state.on_send(ADAPTER, CLIENT, 16, 16, &data), None);
         state = state.on_send(ADAPTER, IPM, 15, 15, &[COMPLETED]).unwrap();
+        assert!(state.waiting_for_reply());
         state = state.on_send(IPM, ADAPTER, 15, 15, &[ACK]).unwrap();
+        assert!(!state.waiting_for_reply());
         assert_eq!(state.on_send(ADAPTER, CLIENT, 16, 16, &data[..511]), None);
         assert_eq!(state.on_send(ADAPTER, 3, 16, 16, &data), None);
         state = state.on_send(ADAPTER, CLIENT, 16, 16, &data).unwrap();
         assert_eq!(state.on_send(ADAPTER, CLIENT, 16, 16, &data), None);
+        assert!(state.waiting_for_reply());
         state = state.on_send(CLIENT, ADAPTER, 16, 16, &[ACK]).unwrap();
+        assert!(!state.waiting_for_reply());
         assert_eq!(state, BlockAccess::Done);
         assert_eq!(state.on_send(IPM, ADAPTER, 15, 15, &[READ]), None);
     }

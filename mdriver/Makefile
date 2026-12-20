@@ -46,12 +46,12 @@ prepare-local: $(SETUP_STAMP)
 	@$(MDRIVER_DIR)/scripts/prepare-local-inputs.sh
 
 $(ARTIFACTS_STAMP): $(SETUP_STAMP) $(LINUX_INPUT_STATE) $(LOCAL_INPUT_STATE) $(MDRIVER_INPUTS) $(MDRIVER_DIR)/Makefile
-	@$(BR2_MAKE) -j$(JOBS)
+	@$(BR2_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
 	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
 	@touch "$@"
 
 build-offline: defconfig
-	@$(BR2_MAKE) BR2_PRIMARY_SITE_ONLY=y -j$(JOBS)
+	@$(BR2_MAKE) BR2_PRIMARY_SITE_ONLY=y BR2_JLEVEL=$(JOBS) -j$(JOBS)
 	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
 	@touch "$(ARTIFACTS_STAMP)"
 

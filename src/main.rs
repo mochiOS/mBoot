@@ -1486,9 +1486,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             } else {
                 handle_ea_mailbox(&mut ea_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
             };
-            if before != block_access && block_access == Some(mboot::effect::BlockAccess::Authorized) {
-                if let Some(adapter) = adapter_index {
-                    runnable[adapter] = true;
+            // Stop polling after handing off a message. Only a queued reply
+            // can advance the adapter, even when Linux needs several slices.
+            if let (Some(adapter), Some(access)) = (adapter_index, block_access) {
+                if before != block_access {
+                    runnable[adapter] = !access.waiting_for_reply();
                 }
             }
             runtime_domains[index].pending_result = result;

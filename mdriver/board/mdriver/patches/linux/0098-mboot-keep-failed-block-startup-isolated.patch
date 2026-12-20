@@ -1,0 +1,47 @@
+Subject: [PATCH] mboot: keep a failed protected block startup isolated
+
+--- a/drivers/virt/mboot/mboot_protected_block.h
++++ b/drivers/virt/mboot/mboot_protected_block.h
+@@ -49,8 +49,12 @@
+ 		size = mboot_hypercall(MBOOT_BLOCK_RECEIVE, port, 0, virt_to_phys(reply));
+ 		if (size) {
+ 			if (size != expected || le64_to_cpu(reply->sender) != sender ||
+-			    le64_to_cpu(reply->generation) != 1)
++			    le64_to_cpu(reply->generation) != 1) {
++				pr_err("mboot: invalid block reply port=%u size=%lu peer=%llu generation=%llu\n",
++				       port, size, le64_to_cpu(reply->sender),
++				       le64_to_cpu(reply->generation));
+ 				return -EPROTO;
++			}
+ 			return 0;
+ 		}
+ 		/* Yield the vCPU while IPM or the adapter owns the request. */
+@@ -132,6 +136,13 @@
+ 	struct gendisk *disk;
+ 	int error;
+ 
++	/* Keep the storage profile visible to init even when the read fails.
++	 * It must not fall back to starting physical device services.
++	 */
++	error = sysfs_create_bin_file(kernel_kobj, &bin_attr_mboot_block_ready);
++	if (error)
++		return error;
++
+ 	reply = (void *)get_zeroed_page(GFP_KERNEL);
+ 	if (!reply)
+ 		return -ENOMEM;
+@@ -152,13 +163,6 @@
+ 
+ 	error = add_disk(disk);
+ 	if (error)
+-		goto put;
+-	error = sysfs_create_bin_file(kernel_kobj, &bin_attr_mboot_block_ready);
+-	if (!error)
+-		return 0;
+-
+-	del_gendisk(disk);
+-put:
+-	put_disk(disk);
++		put_disk(disk);
+ 	return error;
+ }

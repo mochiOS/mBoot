@@ -1,0 +1,40 @@
+Subject: [PATCH] mboot: defer protected block readiness until init reads the sector
+
+--- a/drivers/virt/mboot/mboot_protected_block.h
++++ b/drivers/virt/mboot/mboot_protected_block.h
+@@ -111,6 +111,21 @@
+ 	.submit_bio = mboot_sector_submit,
+ };
+ 
++/* Confirm that init read the published sector through the block layer. */
++static ssize_t mboot_block_ready_write(struct file *file, struct kobject *kobj,
++				       struct bin_attribute *attr, char *data,
++				       loff_t offset, size_t count)
++{
++	if (offset || count != sizeof(mboot_sector))
++		return -EINVAL;
++	if (memcmp(data, mboot_sector, count))
++		return -EIO;
++	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		return -EIO;
++	return count;
++}
++static BIN_ATTR_WO(mboot_block_ready, SECTOR_SIZE);
++
+ static int __init mboot_sector_register(void)
+ {
+ 	struct mboot_sector_reply *reply;
+@@ -138,11 +153,11 @@
+ 	error = add_disk(disk);
+ 	if (error)
+ 		goto put;
+-	if (!mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++	error = sysfs_create_bin_file(kernel_kobj, &bin_attr_mboot_block_ready);
++	if (!error)
+ 		return 0;
+ 
+ 	del_gendisk(disk);
+-	error = -EIO;
+ put:
+ 	put_disk(disk);
+ 	return error;
