@@ -30,7 +30,7 @@ MOCHIOS_SYSTEM_INPUTS := $(shell find $(MOCHIOS_SYSTEM_DIR)/src $(MOCHIOS_SYSTEM
 IPM_DIR ?= $(abspath $(CURDIR)/../ipm)
 ifeq ($(shell $(CURDIR)/scripts/config-value.pl "$(CONFIG)" protected),1)
 IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 2>/dev/null) \
-	$(wildcard $(IPM_DIR)/CMakeLists.txt)
+	$(wildcard $(IPM_DIR)/CMakeLists.txt) $(IPM_MODULES)
 endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
@@ -66,6 +66,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS)
 		echo 'mochiOS system repository was not found; set MOCHIOS_SYSTEM_DIR=/path/to/mochiOS' >&2; exit 1; \
 	}
 	IPM_DIR="$(IPM_DIR)" \
+	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
 	MBOOT_OUTPUT_DIR="$(OUTPUT_DIR)" \
 	MBOOT_MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \

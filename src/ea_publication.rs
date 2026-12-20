@@ -197,7 +197,15 @@ impl Publication {
             _ => None,
         };
 
+        #[cfg(feature = "ea-publish-close-test")]
+        let close_after_publish = matches!(request.request(), ControlRequest::Publish(_));
         let reply = self.scope.dispatch(request, &mut backend);
+
+        #[cfg(feature = "ea-publish-close-test")]
+        if close_after_publish {
+            self.scope.block();
+        }
+
         // A cancelled reservation never reached the mapping adapter. With
         // one non-reusable slot there is no earlier mapping to flush.
         if self.scope.phase() == ScopePhase::Blocked

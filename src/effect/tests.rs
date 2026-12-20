@@ -691,6 +691,43 @@ fn view_pins_the_first_version_of_a_permit_across_issue_and_completion() {
 }
 
 #[test]
+fn publication_and_stop_at_the_last_revision_never_reopen_the_gate() {
+    let binding = scope::<1, 64>().binding;
+    let mut candidate = measured();
+    candidate.expected_generation = n(u64::MAX - 1);
+    let mut payload = vec![0x86, 0x1b];
+    payload.extend(candidate.expected_generation.get().to_be_bytes());
+    payload.extend_from_slice(&publish(1, 1)[26..]);
+
+    for publish_first in [false, true] {
+        let mut state = ControlScope::<1, 64>::new(binding, candidate.expected_generation);
+        state.activate_initialized().unwrap();
+        let mut channel = channel();
+
+        if publish_first {
+            let data = frame(7, 1, &payload);
+            state
+                .publish(&receive(&mut channel, &data), candidate, || None, None)
+                .unwrap();
+        }
+        state.close(&receive(&mut channel, &close(2))).unwrap();
+        assert_eq!(state.published().generation, NonZeroU64::MAX);
+        assert_eq!(state.published().candidate, publish_first.then_some(candidate));
+
+        let replay = frame(7, 3, &payload);
+        assert_eq!(
+            state.publish(&receive(&mut channel, &replay), candidate, || None, None),
+            Err(ControlError::Denied)
+        );
+        state.record_stopped(r(2), n(5)).unwrap();
+        assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+        assert!(state.permanent_closed());
+        assert_eq!(state.published().generation, NonZeroU64::MAX);
+        assert_eq!(state.activate_initialized(), Err(ControlError::Conflict));
+    }
+}
+
+#[test]
 fn revision_exhaustion_closes_issuance_but_allows_stop_evidence() {
     let binding = scope::<1, 64>().binding;
     let mut scope = ControlScope::<1, 64>::new(binding, NonZeroU64::MAX);
@@ -837,6 +874,56 @@ fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
         payload[i] ^= 1;
         assert!(!accepts(&payload), "offset {i}");
         payload[i] ^= 1;
+    }
+}
+
+#[test]
+fn overlapping_stops_preserve_the_first_cutoff_and_the_pinned_causes() {
+    for causes in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let mut state = scope::<1, 64>();
+        let mut channel = channel();
+        activate(&mut state, &mut channel);
+        state
+            .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+            .unwrap();
+        state
+            .execute(
+                &receive(&mut channel, &execute(1, 3)),
+                valid_clock,
+                Some(1),
+                |_| Handoff::Unknown,
+            )
+            .unwrap();
+        let issued = state.published().generation;
+        let range = crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap();
+        let mut pinned = None;
+        for (i, cause) in causes.into_iter().enumerate() {
+            let mut data = close(i as u64 + 4);
+            *data.last_mut().unwrap() = cause;
+            let request = receive(&mut channel, &data);
+            state.close(&request).unwrap();
+            let revision = state.published().generation;
+            if i == 0 {
+                pinned = Some(state.acquire(revision).unwrap());
+            }
+            state.close(&request).unwrap();
+            assert_eq!(state.published().generation, revision);
+            assert_eq!(state.cutoff_sequence(), Some(issued));
+            assert_eq!(state.residual_mapping(key(1)), Some(range));
+        }
+        assert_eq!(state.stop_causes(), 7);
+        let view = state.view(endpoint(), pinned.unwrap()).unwrap();
+        assert_eq!(view.stop_causes(), 1 << causes[0]);
+
+        let mut unknown = close(7);
+        *unknown.last_mut().unwrap() = 0xf6;
+        state.close(&receive(&mut channel, &unknown)).unwrap();
+        assert_eq!(state.stop_causes(), (1 << 63) | 7);
+        assert_eq!(state.record_stopped(r(2), n(6)), Err(ControlError::Denied));
+        assert_eq!(state.residual_mapping(key(1)), Some(range));
+        state.record_stopped(r(2), n(5)).unwrap();
+        assert_eq!(state.residual_mapping(key(1)), None);
+        assert_eq!(state.cutoff_sequence(), Some(issued));
     }
 }
 

@@ -109,6 +109,15 @@ sub read_mboot_config {
             length($domain->{command_line}) <= 96 && $domain->{command_line} !~ /[^\x20-\x7e]/
                 or die "$path: Linux PVH command_line must be at most 96 ASCII characters\n";
         }
+        elsif ($domain->{role} eq 'ipm') {
+            if (exists $domain->{initramfs} || exists $domain->{initramfs_path}) {
+                ($domain->{initramfs} // '') eq 'eam'
+                    && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\IPM.EAM'
+                    or die "$path: invalid IPM boot module\n";
+            }
+            exists $domain->{command_line}
+                and die "$path: native ELF Domain cannot define command_line\n";
+        }
         elsif ($domain->{role} eq 'system') {
             my $has_image = exists $domain->{initramfs};
             my $has_path = exists $domain->{initramfs_path};
@@ -122,7 +131,7 @@ sub read_mboot_config {
                 and die "$path: native ELF Domain cannot define command_line\n";
         }
         elsif (grep { exists $domain->{$_} } qw(initramfs initramfs_path command_line)) {
-            die "$path: only the System Domain may define a native boot module\n";
+            die "$path: only System and IPM Domains may define a native boot module\n";
         }
         $domain->{autostart}
             or die "$path: current bootstrap requires autostart Domains\n";

@@ -4,6 +4,7 @@ pub enum WaitState {
     Running,
     Interrupt,
     EventChannel,
+    Mailbox(u64),
 }
 
 /// Select another runnable vCPU on a different physical owner, without changing
@@ -19,9 +20,38 @@ pub fn parallel_peer<T: PartialEq>(runnable: &[bool], owners: &[T], index: usize
 }
 
 impl WaitState {
+    /// Queue inspection and parking run on the same serialized exit path as send.
+    /// A disconnected port is ready so the receiver can retire the endpoint.
+    #[cfg(any(test, feature = "ea-protected"))]
+    pub fn wait_for_mailbox(&mut self, ports: u64, mut ready: impl FnMut(u32) -> bool) -> u64 {
+        let mut remaining = ports;
+        let mut available = 0;
+        while remaining != 0 {
+            let port = remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            if ready(port) {
+                available |= 1 << port;
+            }
+        }
+        *self = if available == 0 { Self::Mailbox(ports) } else { Self::Running };
+        available
+    }
+
+    #[cfg(any(test, feature = "ea-protected"))]
+    pub fn wake_for_mailbox(&mut self, ports: u64) -> u64 {
+        let Self::Mailbox(watched) = *self else {
+            return 0;
+        };
+        let ready = watched & ports;
+        if ready != 0 {
+            *self = Self::Running;
+        }
+        ready
+    }
+
     /// Device IRQs remain queued while an EventWait awaits a port result.
     pub fn wake_for_interrupt(&mut self) -> bool {
-        if *self == Self::EventChannel {
+        if matches!(self, Self::EventChannel | Self::Mailbox(_)) {
             return false;
         }
         *self = Self::Running;
@@ -126,6 +156,46 @@ mod tests {
         assert_eq!(scheduler.next_in_slice(&runnable, 10, 10), Some(1));
         // An explicit yield does not request slice continuation.
         assert_eq!(scheduler.next_in_slice(&runnable, 11, 10), Some(0));
+    }
+
+    #[test]
+    fn mailbox_wait_observes_queued_messages_and_disconnected_peers() {
+        let mut state = WaitState::Running;
+        let ports = (1 << 11) | (1 << 12) | (1 << 15);
+        let ready = state.wait_for_mailbox(ports, |port| port == 11 || port == 15);
+        assert_eq!(ready, (1 << 11) | (1 << 15));
+        assert_eq!(state, WaitState::Running);
+    }
+
+    #[test]
+    fn disconnected_peer_releases_a_parked_receiver() {
+        use crate::domain::DomainId;
+        use crate::event::EventChannelTable;
+
+        let mut channels = EventChannelTable::new();
+        let ipm = DomainId::new(4);
+        let peer = DomainId::new(1);
+        channels.connect(ipm, 11, peer, 11).unwrap();
+        channels.connect(ipm, 12, DomainId::new(3), 12).unwrap();
+
+        let mut state = WaitState::Running;
+        let ports = (1 << 11) | (1 << 12);
+        assert_eq!(state.wait_for_mailbox(ports, |p| channels.peer(ipm, p).is_none()), 0);
+        channels.disconnect_domain(peer);
+        let closed = state.wait_for_mailbox(ports, |p| channels.peer(ipm, p).is_none());
+        assert_eq!(closed, 1 << 11);
+        assert_eq!(state, WaitState::Running);
+    }
+
+    #[test]
+    fn mailbox_wait_wakes_once_for_a_watched_port() {
+        let mut state = WaitState::Running;
+        assert_eq!(state.wait_for_mailbox(1 << 14, |_| false), 0);
+        assert!(!state.wake_for_interrupt());
+        assert_eq!(state.wake_for_mailbox(1 << 15), 0);
+        assert_eq!(state.wake_for_mailbox(1 << 14), 1 << 14);
+        assert_eq!(state.wake_for_mailbox(1 << 14), 0);
+        assert_eq!(state, WaitState::Running);
     }
 
     #[test]

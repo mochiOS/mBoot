@@ -3,6 +3,7 @@ use mboot::domain::DomainId;
 
 pub const SEND: u64 = 0x4541_0100;
 pub const RECEIVE: u64 = 0x4541_0101;
+pub const WAIT: u64 = 0x4541_0109;
 pub const PAGE: u64 = 0x30000;
 pub const LIMIT: usize = 128;
 pub const PREFIX: usize = 16;
@@ -28,6 +29,10 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         Self([None; SLOTS])
     }
 
+    pub fn pending(&self, recipient: Endpoint) -> bool {
+        self.0.iter().flatten().any(|delivery| delivery.recipient == recipient)
+    }
+
     pub fn send(
         &mut self,
         sender: DomainId,
@@ -35,14 +40,7 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         recipient: Endpoint,
         frame: &[u8],
     ) -> bool {
-        if frame.is_empty()
-            || frame.len() > N
-            || self
-                .0
-                .iter()
-                .flatten()
-                .any(|delivery| delivery.recipient == recipient)
-        {
+        if frame.is_empty() || frame.len() > N || self.pending(recipient) {
             return false;
         }
         let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
@@ -65,7 +63,7 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     pub fn receive(&mut self, recipient: Endpoint) -> Option<Delivery<N>> {
         self.0
             .iter_mut()
-            .find(|slot| slot.is_some_and(|e| e.recipient == recipient))?
+            .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == recipient))?
             .take()
     }
 }

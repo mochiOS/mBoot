@@ -8,6 +8,16 @@ use super::{
 
 type Result<T> = core::result::Result<T, ControlError>;
 
+// Reserve the high bit for host faults and causes outside this profile.
+const FAULT_CAUSE: u64 = 1 << 63;
+
+fn cause_bit(encoded: &[u8]) -> u64 {
+    match super::cbor::Decoder::new(encoded).uint() {
+        Ok(index @ 0..=62) => 1 << index,
+        _ => FAULT_CAUSE,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlError {
     Denied,
@@ -160,6 +170,7 @@ struct Snapshot {
     published: PublishedState,
     phase: ScopePhase,
     stop_phase: Option<StopPhase>,
+    stop_causes: u64,
     cutoff: Option<NonZeroU64>,
 }
 
@@ -197,6 +208,10 @@ impl<const PLANS: usize, const BYTES: usize> ControlView<'_, PLANS, BYTES> {
         self.snapshot.cutoff
     }
 
+    pub fn stop_causes(&self) -> u64 {
+        self.snapshot.stop_causes
+    }
+
     pub fn plan(&self, key: PlanKey) -> Option<PlanView<'_>> {
         let stored = self.scope.plans[self.scope.find(key)?].as_ref()?;
         if stored.registered_at > self.snapshot.published.generation {
@@ -225,6 +240,7 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     published: PublishedState,
     permanent_closed: bool,
     stopped: bool,
+    stop_causes: u64,
     last_issue: Option<NonZeroU64>,
     view_generation: u64,
     view: Option<Snapshot>,
@@ -238,6 +254,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             plans: [const { None }; PLANS],
             permanent_closed: false,
             stopped: false,
+            stop_causes: 0,
             last_issue: None,
             view_generation: 0,
             view: None,
@@ -318,6 +335,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             published: self.published,
             phase: self.phase,
             stop_phase: self.stop_phase(),
+            stop_causes: self.stop_causes,
             cutoff: self.cutoff_sequence(),
         });
         Ok(reference)
@@ -435,7 +453,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             control,
             target,
             issue_epoch,
-            ..
+            cause,
         } = request.request()
         else {
             return Err(ControlError::Invalid);
@@ -449,7 +467,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         {
             return Err(ControlError::Denied);
         }
-        self.block();
+        self.block_for(cause_bit(cause));
         Ok(())
     }
 
@@ -472,6 +490,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             if previous != evidence_digest || plan.state != PermitState::Done {
                 plan.state = PermitState::Unknown;
                 self.phase = ScopePhase::Blocked;
+                self.stop_causes |= FAULT_CAUSE;
                 let _ = self.advance();
                 return Err(ControlError::Conflict);
             }
@@ -522,6 +541,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         // allocated in order and never recycled, so no scan is needed here.
         if self.plans.first().is_some_and(Option::is_some) {
             self.phase = ScopePhase::Blocked;
+            self.stop_causes |= FAULT_CAUSE;
         }
         self.published.candidate = Some(measured);
         Ok(self.published)
@@ -590,17 +610,29 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         Ok(())
     }
 
+    pub const fn stop_causes(&self) -> u64 {
+        self.stop_causes
+    }
+
     pub fn block(&mut self) {
-        if self.phase != ScopePhase::Blocked {
-            self.phase = ScopePhase::Blocked;
-            let _ = self.advance();
+        self.block_for(FAULT_CAUSE);
+    }
+
+    // All causes in this scope share the first cutoff and the same live records.
+    fn block_for(&mut self, cause: u64) {
+        if self.stop_causes & cause != 0 {
+            return;
         }
+        self.phase = ScopePhase::Blocked;
+        self.stop_causes |= cause;
+        let _ = self.advance();
     }
 
     fn advance(&mut self) -> Result<()> {
         let Some(next) = self.published.generation.checked_add(1) else {
             self.permanent_closed = true;
             self.phase = ScopePhase::Blocked;
+            self.stop_causes |= FAULT_CAUSE;
             return Err(ControlError::Limit);
         };
         self.published.generation = next;

@@ -568,7 +568,24 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             return status;
                         }
                     };
-                if let Err(error) = config.verify_initramfs(&image) {
+                if role == DomainRole::Ipm {
+                    // One reusable signature buffer, released before VM allocation.
+                    let mut scratch = Vec::new();
+                    let len = image.len().min(16 * 1024 * 1024);
+                    if scratch.try_reserve_exact(len).is_err() {
+                        return Status::OUT_OF_RESOURCES;
+                    }
+                    scratch.resize(len, 0);
+                    match mboot::effect::ModuleCatalog::verify_boot_image(
+                        &image, config.initramfs_sha256, &mut scratch,
+                    ) {
+                        Ok(count) => log!("IPM boot modules verified: {}", count),
+                        Err(error) => {
+                            log!("IPM boot module verification failed: {:?}", error);
+                            return Status::SECURITY_VIOLATION;
+                        }
+                    }
+                } else if let Err(error) = config.verify_initramfs(&image) {
                     log!(
                         "Domain {} initramfs verification failed: {:?}",
                         config.id,
@@ -1243,6 +1260,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 cleanup_domain_resources(
                     adapter,
                     &mut runtime_domains,
+                    &mut runnable,
                     &mut grants,
                     &mut event_channels,
                     &mut devices,
@@ -1507,12 +1525,37 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_mailbox::WAIT {
+            let ports = vm_exit.arg0;
+            let domain = runtime.domain.id();
+            if ipm_index != Some(index) || !runtime.ready || ports == 0
+                || ports & (1 | (1 << 63)) != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
+            {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
+
+            let ready = runtime.waiting.wait_for_mailbox(ports, |port| {
+                ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
+                    || event_channels.peer(domain, port).is_none()
+            });
+            runtime.pending_result = ready;
+            runnable[index] = ready != 0;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
             let before = block_access;
             let result = if block_adapter && vm_exit.arg0 == 16 {
-                handle_ea_mailbox(&mut block_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
+                handle_ea_mailbox(
+                    &mut block_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut runnable, index, &event_channels, vm_exit,
+                )
             } else {
-                handle_ea_mailbox(&mut ea_mailbox, &mut block_access, &runtime_domains, index, &event_channels, vm_exit)
+                handle_ea_mailbox(
+                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut runnable, index, &event_channels, vm_exit,
+                )
             };
             // Stop polling after handing off a message. Only a queued reply
             // can advance the adapter, even when Linux needs several slices.
@@ -1847,6 +1890,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             cleanup_domain_resources(
                 index,
                 &mut runtime_domains,
+                &mut runnable,
                 &mut grants,
                 &mut event_channels,
                 &mut devices,
@@ -2086,7 +2130,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     );
                 }
                 if let Some(target_index) = target_index {
-                    if runtime_domains[target_index].waiting != WaitState::Running {
+                    if matches!(
+                        runtime_domains[target_index].waiting,
+                        WaitState::EventChannel | WaitState::Interrupt
+                    ) {
                         let port = event_channels
                             .receive(delivery.domain)
                             .unwrap_or(delivery.port);
@@ -2496,6 +2543,7 @@ fn isolate_crashed_domain(
     cleanup_domain_resources(
         index,
         runtime_domains,
+        runnable,
         grants,
         event_channels,
         devices,
@@ -2525,6 +2573,7 @@ fn isolate_crashed_domain(
 fn cleanup_domain_resources(
     index: usize,
     runtime_domains: &mut [RuntimeDomain],
+    _runnable: &mut [bool],
     grants: &mut GrantTable,
     event_channels: &mut EventChannelTable,
     devices: &mut DeviceTable,
@@ -2596,6 +2645,19 @@ fn cleanup_domain_resources(
     }
     let disconnected = event_channels.disconnect_domain(domain_id);
     if disconnected != 0 {
+        #[cfg(feature = "ea-protected")]
+        for (runtime, active) in runtime_domains.iter_mut().zip(_runnable) {
+            if let WaitState::Mailbox(ports) = runtime.waiting {
+                let domain = runtime.domain.id();
+                let closed = runtime.waiting.wait_for_mailbox(ports, |port| {
+                    event_channels.peer(domain, port).is_none()
+                });
+                if closed != 0 {
+                    runtime.pending_result = closed;
+                    *active = true;
+                }
+            }
+        }
         log!(
             "Domain {} released {} Event Channel(s)",
             domain_id.get(),
@@ -3528,7 +3590,8 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
 fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     mailbox: &mut ea_mailbox::Mailbox<N, SLOTS>,
     block_access: &mut Option<mboot::effect::BlockAccess>,
-    domains: &[RuntimeDomain],
+    domains: &mut [RuntimeDomain],
+    runnable: &mut [bool],
     index: usize,
     channels: &EventChannelTable,
     exit: mboot::VmExit,
@@ -3558,11 +3621,14 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     };
 
     if exit.hypercall_number == ea_mailbox::SEND {
-        if exit.arg1 == 0 || exit.arg1 > N as u64 || !domains.iter().any(|item| {
-            item.domain.id() == peer && item.domain.state() == DomainState::Running
-        }) {
+        if exit.arg1 == 0 || exit.arg1 > N as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
+        let Some(target) = domains.iter().position(|item| {
+            item.domain.id() == peer && item.domain.state() == DomainState::Running
+        }) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
         // SAFETY: The caller's sole vCPU is stopped at VM exit. The fixed page
         // is private RAM outside the grant, device and adapter DMA windows.
         // send copies the bytes before VM entry.
@@ -3578,6 +3644,13 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         };
         if mailbox.send(domain, u64::from(caller.restart_count) + 1, endpoint, frame) {
             *block_access = next;
+            let receiver = &mut domains[target];
+            let port_mask = 1u64.checked_shl(peer_port).unwrap_or(0);
+            let ready = receiver.waiting.wake_for_mailbox(port_mask);
+            if ready != 0 {
+                receiver.pending_result = ready;
+                runnable[target] = true;
+            }
             HYPERCALL_SUCCESS
         } else {
             HYPERCALL_INVALID_ARGUMENT

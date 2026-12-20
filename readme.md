@@ -68,6 +68,16 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/intel-hardware.toml`はIntel実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
+### IPMの起動モジュール
+
+保護構成のIPMに `initramfs = "eam"` と `initramfs_path = '\EFI\MBOOT\IPM.EAM'` を指定し、
+`make image` に `IPM_MODULES=/path/to/IPM.EAM` を渡します。`IPM.EAM` は `eac catalog` の
+出力に、署名済みEAMをカタログ順で連結したものです。起動設定がファイル全体のハッシュを固定します。
+
+`scripts/test-ea-status.sh modules` と `modules-reject` は一時鍵で署名した起動条件を検査します。
+mBootが全署名を検証し、IPMが外部権限を持たない定数の不変条件を評価します。
+未対応の命令や権限要求があれば、一般のDomainを起動しません。
+
 ### Effect ArchitectureのSTATUS・PUBLISH・ページマッピング試験
 
 `scripts/test-ea-status.sh` は、CのIPMと2つの呼出し側を別々のDomainとして起動します。
@@ -82,6 +92,9 @@ Domainと世代を付けます。返信は起動マニフェストで結び付�
 `scripts/test-ea-status.sh reply-loss` はIPM本体を起動し、mBootが公開、登録、実行の
 処理を終えた直後に各応答を破棄します。IPMが同じ要求を再発行せず、状態照会だけで
 共有を完了することを確認します。応答の破棄と記録は `ea-reply-loss-test` 専用です。
+
+`scripts/test-ea-status.sh publish-close` は公開直後にゲートを閉じ、応答を破棄します。
+IPMが状態照会後に登録・発行せず、再送しても私有ページが保たれることを確認します。
 
 VM試験も本体の制御処理を使います。`eap1-status` では返信先の世代と再送拒否を確認します。
 `mapping` と `ea01-submit` では候補と強制射影を一緒に公開し、応答を失った後に

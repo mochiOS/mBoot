@@ -14,6 +14,8 @@ my $source = do { local $/; <$input> };
 close $input;
 
 ok(read_mboot_config($config)->{protected}, 'protected profile');
+ok(read_mboot_config("$FindBin::Bin/../config/qemu-ea-modules.toml")->{protected},
+    'signed IPM boot modules');
 ok(!read_mboot_config("$FindBin::Bin/../config/qemu.toml")->{protected}, 'legacy profile');
 
 sub rejects {
@@ -28,6 +30,7 @@ sub rejects {
 rejects($source =~ s/protected = true/protected = false/r, qr/protected boot requires/);
 rejects($source =~ s/\[\[domains\]\]\nid = 4.*//sr, qr/protected boot requires/);
 rejects($source =~ s/image = "ipm"/image = "bootstrap"/r, qr/invalid IPM identity/);
+rejects($source =~ s/image = "ipm"/image = "ipm"\ninitramfs = "eam"/r, qr/invalid IPM boot module/);
 rejects($source =~ s/id = 1\n/id = 2\n/r, qr/unknown Domain/);
 rejects($source =~ s/domain_a = 1/domain_a = 3/r, qr/incorrect IPM peer/);
 rejects($source =~ s/port_b = 12/port_b = 14/r, qr/missing IPM receive channel/);

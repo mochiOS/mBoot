@@ -395,6 +395,8 @@ impl<'a> LaunchManifest<'a> {
             || !command_line.is_ascii()
             || image_format == ManifestImageFormat::NativeElf
                 && (role != ManifestDomainRole::System && initramfs_path.is_some()
+                    && !(role == ManifestDomainRole::Ipm
+                        && initramfs_path == Some("\\EFI\\MBOOT\\IPM.EAM"))
                     || !command_line.is_empty())
             || image_format == ManifestImageFormat::LinuxPvh
                 && !matches!(role, ManifestDomainRole::Hardware | ManifestDomainRole::Driver)

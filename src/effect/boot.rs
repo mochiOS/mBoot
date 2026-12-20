@@ -5,6 +5,7 @@ use super::{cbor::Decoder, WireError};
 
 const HEADER_LEN: usize = 128;
 const SIGNATURE_LEN: usize = 64;
+const MAX_MODULES: usize = 64;
 const MAX_EAM_SIZE: usize = 16 * 1024 * 1024;
 const DOMAIN: &[u8] = b"EA-EAM-1.0\0";
 
@@ -66,8 +67,19 @@ impl<'a> ModuleCatalog<'a> {
         if sha256(bytes) != trusted_digest {
             return Err(BootAuthorizationError::CatalogDigest);
         }
+        let catalog = Self::read_prefix(bytes)?;
+        if catalog.bytes.len() != bytes.len() {
+            return Err(BootAuthorizationError::Format);
+        }
+        Ok(catalog)
+    }
+
+    fn read_prefix(bytes: &'a [u8]) -> Result<Self> {
         let mut reader = Decoder::new(bytes);
         let count = reader.array()?;
+        if count == 0 || count > MAX_MODULES as u64 {
+            return Err(BootAuthorizationError::Format);
+        }
         let mut preceding = None;
         for _ in 0..count {
             let pin = ModulePin::read(&mut reader)?;
@@ -76,8 +88,47 @@ impl<'a> ModuleCatalog<'a> {
             }
             preceding = Some(pin.name);
         }
-        reader.finish()?;
-        Ok(Self { bytes, count })
+        Ok(Self {
+            bytes: &bytes[..bytes.len() - reader.remaining_len()],
+            count,
+        })
+    }
+
+    /// The manifest pins the entire native boot module: the canonical catalog
+    /// followed by signed EAM files in catalog order. No file paths are resolved.
+    pub fn verify_boot_image(
+        bytes: &'a [u8],
+        trusted_digest: [u8; 32],
+        scratch: &mut [u8],
+    ) -> Result<usize> {
+        if sha256(bytes) != trusted_digest {
+            return Err(BootAuthorizationError::CatalogDigest);
+        }
+        let catalog = Self::read_prefix(bytes)?;
+        let mut remaining = &bytes[catalog.bytes.len()..];
+        if remaining.len() > 64 * 1024 * 1024 {
+            return Err(BootAuthorizationError::Format);
+        }
+        let mut files: [&[u8]; MAX_MODULES] = [&[]; MAX_MODULES];
+        let files = &mut files[..catalog.count as usize];
+        for slot in files.iter_mut() {
+            let length = remaining
+                .get(16..24)
+                .ok_or(BootAuthorizationError::MissingOrExtraModule)?;
+            let payload = u64::from_le_bytes(length.try_into().unwrap());
+            let size = usize::try_from(payload)
+                .ok()
+                .and_then(|len| len.checked_add(HEADER_LEN + SIGNATURE_LEN))
+                .ok_or(BootAuthorizationError::Format)?;
+            (*slot, remaining) = remaining
+                .split_at_checked(size)
+                .ok_or(BootAuthorizationError::Format)?;
+        }
+        if !remaining.is_empty() {
+            return Err(BootAuthorizationError::MissingOrExtraModule);
+        }
+        catalog.verify_all(files, scratch)?;
+        Ok(files.len())
     }
 
     /// Verify every file before exposing a set to the loader. The caller keeps
@@ -223,23 +274,31 @@ mod tests {
     const PAYLOAD: &[u8] = b"\x89\x66::demo\x83\x01\x00\x00\x80\x80\x80\x80\x80\x80\x80";
 
     fn signed(key: &SigningKey) -> Vec<u8> {
-        let mut file = vec![0; 128];
+        signed_payload(key, PAYLOAD)
+    }
+
+    fn signed_payload(key: &SigningKey, payload: &[u8]) -> Vec<u8> {
+        let mut file = vec![0; HEADER_LEN];
         file[..16].copy_from_slice(b"EAM1\x01\0\0\0\x80\0\0\0\0\0\0\0");
-        file[16..24].copy_from_slice(&(PAYLOAD.len() as u64).to_le_bytes());
-        file[24..56].copy_from_slice(&sha256(PAYLOAD));
+        file[16..24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        file[24..56].copy_from_slice(&sha256(payload));
         file[56..88].copy_from_slice(&sha256(key.verifying_key().as_bytes()));
         file[88..92].copy_from_slice(&[1, 0, 64, 0]);
-        file.extend(PAYLOAD);
+        file.extend(payload);
         let message = [DOMAIN, &file].concat();
         file.extend(key.sign(&message).to_bytes());
         file
     }
 
     fn entry(key: &SigningKey, name: &[u8; 6]) -> Vec<u8> {
+        pin(key, name, PAYLOAD)
+    }
+
+    fn pin(key: &SigningKey, name: &[u8; 6], payload: &[u8]) -> Vec<u8> {
         let mut entry = vec![0x84, 0x66];
         entry.extend(name);
         entry.extend([0x83, 1, 0, 0, 0x58, 32]);
-        entry.extend(sha256(PAYLOAD));
+        entry.extend(sha256(payload));
         entry.extend([0x58, 32]);
         entry.extend(key.verifying_key().as_bytes());
         entry
@@ -273,6 +332,66 @@ mod tests {
             wrong.verify_all(&files, &mut [0; 512]),
             Err(BootAuthorizationError::ModuleIdentity)
         ));
+    }
+
+    #[test]
+    fn invalid_second_module_rejects_the_entire_boot_set() {
+        use BootAuthorizationError::{Format, ModuleDigest, ModuleSignature};
+
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let mut payload = PAYLOAD.to_vec();
+        payload[2..8].copy_from_slice(b"::next");
+        let bytes = [
+            vec![0x82],
+            entry(&key, b"::demo"),
+            pin(&key, b"::next", &payload),
+        ]
+        .concat();
+        let catalog = ModuleCatalog::authenticate(&bytes, sha256(&bytes)).unwrap();
+        let first = signed(&key);
+        let mut second = signed_payload(&key, &payload);
+        let mut scratch = [0; 512];
+        let signature = second.len() - SIGNATURE_LEN;
+
+        for (offset, expected) in [
+            (0, Format),
+            (4, Format),
+            (8, Format),
+            (12, Format),
+            (16, Format),
+            (24, ModuleDigest),
+            (56, ModuleSignature),
+            (88, Format),
+            (90, Format),
+            (92, Format),
+            (HEADER_LEN - 1, Format),
+            (HEADER_LEN, ModuleDigest),
+            (signature, ModuleSignature),
+        ] {
+            second[offset] ^= 1;
+            let files = [first.as_slice(), second.as_slice()];
+            assert_eq!(catalog.verify_all(&files, &mut scratch).unwrap_err(), expected);
+            second[offset] ^= 1;
+        }
+
+        let files = [first.as_slice(), second.as_slice()];
+        assert_eq!(catalog.verify_all(&files, &mut scratch).unwrap().files(), files);
+
+        let mut image = [bytes.as_slice(), &first, &second].concat();
+        let verify = |data: &[u8]| ModuleCatalog::verify_boot_image(data, sha256(data), &mut [0; 512]);
+        assert_eq!(verify(&image), Ok(2));
+        assert_eq!(
+            verify(&image[..bytes.len() + first.len()]),
+            Err(BootAuthorizationError::MissingOrExtraModule)
+        );
+        let offset = bytes.len() + first.len() + signature;
+        image[offset] ^= 1;
+        assert_eq!(verify(&image), Err(ModuleSignature));
+        image[offset] ^= 1;
+        image.push(0);
+        assert_eq!(verify(&image), Err(BootAuthorizationError::MissingOrExtraModule));
+        image[bytes.len() + 16..bytes.len() + 24].fill(0xff);
+        assert_eq!(verify(&image), Err(Format));
     }
 
     #[test]

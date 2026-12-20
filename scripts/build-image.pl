@@ -127,6 +127,7 @@ my %domain_images = (
     'mdriver' => { path => $ENV{MBOOT_MDRIVER_KERNEL} },
 );
 my %initramfs_images = (
+    'eam' => $ENV{MBOOT_IPM_MODULES},
     'mdriver' => $ENV{MBOOT_MDRIVER_INITRAMFS},
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
@@ -166,6 +167,9 @@ if ($required_images{'mdriver'}) {
         = absolute_existing($domain_images{'mdriver'}->{path});
     $initramfs_images{'mdriver'}
         = absolute_existing($initramfs_images{'mdriver'});
+}
+if (length($initramfs_images{eam} // '') && !$required_initramfs{eam}) {
+    die "IPM_MODULES requires an IPM Domain with initramfs = \"eam\"\n";
 }
 for my $name (keys %required_initramfs) {
     defined $initramfs_images{$name} && length $initramfs_images{$name}

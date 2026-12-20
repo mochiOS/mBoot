@@ -14,10 +14,12 @@ case $mode in
     range|revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
+    publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
+    modules|modules-reject) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|reply-loss|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|reply-loss|publish-close|modules|modules-reject|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -44,13 +46,32 @@ cmake -S "$ipm" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=$fixture"
 cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
 cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/"
-if [[ $fixture == service ]]; then
+if [[ $fixture == service || $fixture == publish-close ]]; then
     cp "$work/ipm/domain/IPM.ELF" "$work/"
 else
     cp "$work/ipm/IPM.ELF" "$work/"
 fi
 
-perl "$root/scripts/create-launch-manifest.pl" --config "$root/config/qemu-ea-status.toml" \
+config="$root/config/qemu-ea-status.toml"
+modules=()
+if [[ $mode == modules || $mode == modules-reject ]]; then
+    config="$root/config/qemu-ea-modules.toml"
+    source=boot_pass.c
+    [[ $mode != modules-reject ]] || source=boot_reject.c
+
+    # Ephemeral test identity. Only the catalog and signed module enter the VM.
+    openssl genpkey -algorithm ED25519 -out "$work/test.pem"
+    openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
+    openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    eac compile --module ::boot --version 1.0.0 --idl "$ipm/tests/boot.idl" \
+        --source "$ipm/tests/$source" --output "$work/unsigned.eam"
+    eac sign --input "$work/unsigned.eam" --key "$work/seed" --output "$work/boot.eam"
+    eac catalog --output "$work/catalog" --module "$work/boot.eam" "$work/key"
+    cat "$work/catalog" "$work/boot.eam" > "$work/IPM.EAM"
+    modules=(--initramfs "eam=$work/IPM.EAM")
+fi
+
+perl "$root/scripts/create-launch-manifest.pl" --config "$config" "${modules[@]}" \
     --image "system=$work/SYSTEM.ELF" --image "app=$work/APP.ELF" --image "ipm=$work/IPM.ELF" \
     --output "$work/LAUNCH.MF"
 
@@ -70,6 +91,9 @@ mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/EFI/MBOOT
 mcopy -i "$esp" "$target/x86_64-unknown-uefi/release/mboot.efi" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$esp" "$work/LAUNCH.MF" "$work/IPM.ELF" "$work/APP.ELF" ::/EFI/MBOOT/
 mcopy -i "$esp" "$work/SYSTEM.ELF" ::/EFI/MBOOT/SYSTEM.ELF
+if [[ -f $work/IPM.EAM ]]; then
+    mcopy -i "$esp" "$work/IPM.EAM" ::/EFI/MBOOT/IPM.EAM
+fi
 cp "${OVMF_VARS:-"$root/firmware/OVMF_VARS_4M.fd"}" "$work/vars.fd"
 : > "$log"
 
@@ -123,15 +147,22 @@ passed() {
         return
     fi
 
-    if [[ $fixture == service ]]; then
-        if [[ $mode == reply-loss ]]; then
-            local trace
+    if [[ $fixture == service || $fixture == publish-close ]]; then
+        grep -Fq 'Domain 4 stopped: reason=0 yields=0 ' "$log" || return 1
+        grep -Fq 'Domain 1 stopped: reason=0 ' "$log" || return 1
+        grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
+        if [[ $mode == reply-loss || $mode == publish-close ]]; then
+            local trace publication
             trace=$(awk '/^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }' "$log")
-            [[ $trace == $'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS' ]] || return 1
+            publication=$'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS'
+            if [[ $mode == publish-close ]]; then
+                [[ $trace == "$publication" ]] &&
+                    grep -Fq 'EA MAP: publication closed before registration; private backing retained' "$log"
+                return
+            fi
+            [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS' ]] || return 1
         fi
-        grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
-            grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" &&
-            grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
+        grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
         return
     fi
 
@@ -163,13 +194,18 @@ passed() {
 }
 
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
-    if [[ $fixture == failure ]]; then
+    if [[ $fixture == failure || $mode == modules-reject ]]; then
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
-            grep -Fq 'Domain 4 stopped: reason=41 ' "$log" || break
+            reason=41
+            if [[ $mode == modules-reject ]]; then
+                grep -Fq 'IPM boot modules verified: 1' "$log" || break
+                reason=47
+            fi
+            grep -Fq "Domain 4 stopped: reason=$reason " "$log" || break
             if grep -Eq 'IPM ready;|\[Domain [13]\]|Domain [13] (stopped|crashed)' "$log"; then
                 break
             fi
-            printf 'EA failure PASS. Serial log: %s\n' "$result_log"
+            printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
             exit 0
         fi
         kill -0 "$pid" 2>/dev/null || break
@@ -184,6 +220,9 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         [[ $mode == write || $mode == execute ]] && expected_page_fault "$fault" || break
     fi
     if passed; then
+        if [[ $mode == modules ]]; then
+            grep -F 'IPM boot modules verified: 1' "$log" || break
+        fi
         grep -E 'EA recovery:|EAP1 STATUS:|EA (PUBLISH|MAP):|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
         printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
         exit 0
