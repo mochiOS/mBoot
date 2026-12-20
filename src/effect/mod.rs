@@ -10,8 +10,8 @@ pub use wire::{
 };
 
 pub use control::{
-    ClockSample, ControlError, ControlScope, FrozenCandidate, Handoff, PermitState, PublishedState,
-    ScopeBinding, ScopePhase,
+    ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
+    PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
 };
 
 pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};

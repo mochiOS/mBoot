@@ -1,18 +1,24 @@
-//! The descriptor and sealed candidates live in mBoot, separate from guest RAM.
+//! Platform adapter for the single-page diagnostic contract.
+use core::num::NonZeroU64;
+
+use mboot::domain::DomainId;
+use mboot::effect::{
+    ControlBackend, ControlEndpoint, ControlRequest, ControlScope, DomainGeneration,
+    EndpointIdentity, FrozenCandidate, Handoff, Plan, PlanKey, Reference, ScopeBinding, ScopePhase,
+    TimedBoundary, ValidatedPlan,
+};
 use sha2::{Digest, Sha256};
 
 pub const IPM_DOMAIN: u32 = 4;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
-pub const MAP: u64 = 0x4541_0104;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
-pub const MAPPING_STOPPED: u64 = 0x4541_0106;
+pub const READ_VIEW: u64 = 0x4541_0107;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 pub const MAPPING_DOMAIN: u32 = 1;
-pub const FRAME_LIMIT: usize = 128;
+pub const FRAME_LIMIT: usize = 256;
 pub const STATUS_PREFIX: usize = 16;
-pub const CANDIDATE_LIMIT: usize = 64;
 
 // Diagnostic memory.map_region.v1 plan: target and resource references,
 // resource offset, 4 KiB length, target GPA, and read-only permission.
@@ -20,281 +26,245 @@ const MAPPING_PLAN: [u8; 17] = [
     0x86, 0x82, 1, 1, 0x82, 1, 1, 0, 0x19, 0x10, 0, 0x1a, 0, 3, 0x20, 0, 1,
 ];
 
-const HEADER: usize = 24;
-const CLOSE_GATE: u16 = 3;
-const STATUS: u16 = 4;
-const STATUS_SELECTOR: [u8; 5] = [0x82, 0x82, 1, 1, 0xf6];
-const REPLY: u16 = 6;
-const PUBLISH: u16 = 7;
-const OK: u8 = 0;
-const DENIED: u8 = 1;
-const INVALID: u8 = 2;
-const CONFLICT: u8 = 3;
+// The only accepted projection has seven gate dependencies, one untimed
+// read-only mapping permit and no resume rows (tests/mboot_submit_fixture.h).
+const PROJECTION_DIGEST: [u8; 32] = [
+    0x38, 0x77, 0x3e, 0x95, 0x37, 0xe5, 0x74, 0xd5, 0xd7, 0xc0, 0x5a, 0xbe, 0x1b, 0x92, 0x93, 0x64,
+    0x24, 0x0b, 0x09, 0x27, 0xa0, 0xc1, 0x5f, 0x7a, 0x97, 0xbc, 0xdb, 0x20, 0x0f, 0xe9, 0xb7, 0x1c,
+];
+const ENVELOPE: [u8; 14] = [
+    0x87, 0x82, 0x01, 0x01, 0x00, 0x19, 0x10, 0x00, 0x01, 0x00, 0x82, 0x01, 0x01, 0xf6,
+];
 
-struct Candidate {
-    data: [u8; CANDIDATE_LIMIT],
-    size: usize,
+fn reference(id: u64) -> Reference {
+    Reference {
+        id: NonZeroU64::new(id).unwrap(),
+        generation: NonZeroU64::MIN,
+    }
+}
+
+struct SealedMapping {
+    candidate: FrozenCandidate,
+    // Keep the exact measured bytes pinned through reply loss and gate closure.
+    _projection: [u8; 173],
 }
 
 pub struct Publication {
-    store: [Option<Candidate>; 4],
-    generation: u64,
-    current: Option<u64>,
-    gate_open: bool,
-    mapping_issued: bool,
-    last_sequence: u64,
-    last_status: Option<(u64, u64)>,
+    endpoint: ControlEndpoint,
+    scope: ControlScope<1, 64>,
+    sealed: Option<SealedMapping>,
 }
 
 impl Publication {
-    pub const fn new() -> Self {
+    pub fn new(entropy: &[u8; 32]) -> Self {
+        let digest = Sha256::new()
+            .chain_update(b"EA boot epoch")
+            .chain_update(entropy)
+            .finalize();
+        let epoch = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        let endpoint = EndpointIdentity {
+            ipm: DomainGeneration {
+                domain: DomainId::new(IPM_DOMAIN),
+                generation: NonZeroU64::MIN,
+            },
+            channel: NonZeroU64::new(CONTROL).unwrap(),
+        };
+        let binding = ScopeBinding {
+            boot_epoch: NonZeroU64::new(epoch).expect("invalid EA boot epoch"),
+            endpoint,
+            target: reference(1),
+            control: reference(9),
+            stop_reservation: reference(9),
+            issue_epoch: NonZeroU64::MIN,
+        };
+        let mut scope = ControlScope::new(binding, NonZeroU64::MIN);
+        scope.activate_initialized().unwrap();
         Self {
-            store: [None, None, None, None],
-            generation: 1,
-            current: None,
-            gate_open: true,
-            mapping_issued: false,
-            last_sequence: 0,
-            last_status: None,
+            endpoint: ControlEndpoint::new(endpoint.ipm, endpoint.channel),
+            scope,
+            sealed: None,
         }
     }
 
     pub fn seal(&mut self, source: &[u8]) -> Option<u64> {
-        if !self.gate_open || source.is_empty() || source.len() > CANDIDATE_LIMIT {
+        if !self.gate_open() || self.sealed.is_some() {
             return None;
         }
-        let index = self.store.iter().position(Option::is_none)?;
-        let mut data = [0; CANDIDATE_LIMIT];
-        data[..source.len()].copy_from_slice(source);
-        self.store[index] = Some(Candidate {
-            data,
-            size: source.len(),
+        let (plan, bytes) = source.split_at_checked(MAPPING_PLAN.len())?;
+        let projection: [u8; 173] = bytes.try_into().ok()?;
+        let projection_digest: [u8; 32] = Sha256::digest(projection).into();
+        if plan != MAPPING_PLAN || projection_digest != PROJECTION_DIGEST {
+            return None;
+        }
+
+        let candidate = FrozenCandidate {
+            expected_generation: self.scope.published().generation,
+            reference: reference(1),
+            digest: Sha256::digest(MAPPING_PLAN).into(),
+            projection: reference(2),
+            projection_digest,
+        };
+        self.sealed = Some(SealedMapping {
+            candidate,
+            _projection: projection,
         });
-        Some(index as u64 + 1)
+        Some(candidate.reference.id.get())
     }
 
     pub fn close(&mut self) {
-        self.gate_open = false;
+        self.scope.block();
+    }
+
+    pub fn mapping_revoked(&mut self) {
+        self.scope
+            .record_stopped(reference(u64::from(MAPPING_DOMAIN)), NonZeroU64::MIN)
+            .expect("mapping revoked before gate closure");
     }
 
     pub fn gate_open(&self) -> bool {
-        self.gate_open
+        self.scope.phase() == ScopePhase::Ready
     }
 
-    pub fn issue_mapping(&mut self, generation: u64, tag: u64) -> bool {
-        if !self.gate_open
-            || self.mapping_issued
-            || self.generation != generation
-            || self.current != Some(tag)
+    pub fn control(
+        &mut self,
+        owner: DomainGeneration,
+        frame: &mut [u8; FRAME_LIMIT],
+        size: usize,
+        map: Option<impl FnMut() -> Handoff>,
+    ) -> Option<usize> {
+        let channel = NonZeroU64::new(CONTROL).unwrap();
+        let request = self
+            .endpoint
+            .receive(owner, channel, frame.get(..size)?)
+            .ok()?;
+        if map.is_none()
+            && !matches!(
+                request.request(),
+                ControlRequest::StateStatus | ControlRequest::Status { .. }
+            )
         {
-            return false;
-        }
-        let Some(candidate) = self.candidate(tag) else {
-            return false;
-        };
-        if candidate != MAPPING_PLAN {
-            return false;
-        }
-        self.mapping_issued = true;
-        true
-    }
-
-    fn candidate(&self, tag: u64) -> Option<&[u8]> {
-        let id = usize::try_from(tag.checked_sub(1)?).ok()?;
-        let candidate = self.store.get(id)?.as_ref()?;
-        Some(&candidate.data[..candidate.size])
-    }
-
-    pub fn control(&mut self, frame: &mut [u8; FRAME_LIMIT], size: usize) -> Option<usize> {
-        let (kind, sequence, payload) = control_request(frame.get(..size)?)?;
-        if sequence <= self.last_sequence {
             return None;
         }
-        let mut input = Input(payload);
-        let (status, descriptor) = match kind {
-            PUBLISH => self.publish(&mut input),
-            STATUS if input.take(STATUS_SELECTOR.len())? == STATUS_SELECTOR && input.finished() => {
-                (OK, true)
-            }
-            CLOSE_GATE
-                if input.take(9)? == [0x84, 0x82, 1, 1, 0x82, 1, 1, 1, 0] && input.finished() =>
-            {
-                self.close();
-                (OK, false)
-            }
-            _ => (INVALID, false),
+
+        let mut backend = MappingBackend {
+            sealed: self.sealed.as_ref(),
+            map,
         };
-        self.last_sequence = sequence;
-        Some(self.reply(frame, sequence, status, descriptor))
+        let reply = self.scope.dispatch(request, &mut backend);
+        let bytes = reply.as_bytes();
+        frame[..bytes.len()].copy_from_slice(bytes);
+        Some(bytes.len())
+    }
+
+    // This platform has one fixed contract. A reader gets a copy of the pinned
+    // slot, never a mapping of the live dispatcher or a writable host address.
+    pub fn read_view(
+        &self,
+        owner: DomainGeneration,
+        id: u64,
+        generation: u64,
+        out: &mut [u8; FRAME_LIMIT],
+    ) -> Option<usize> {
+        let endpoint = EndpointIdentity {
+            ipm: owner,
+            channel: NonZeroU64::new(CONTROL)?,
+        };
+        let slot = Reference {
+            id: NonZeroU64::new(id)?,
+            generation: NonZeroU64::new(generation)?,
+        };
+        let view = self.scope.view(endpoint, slot)?;
+        let binding = view.binding();
+        let state = view.published();
+        let plan = view.plan(PlanKey {
+            operation: reference(7),
+            step: 1,
+        });
+        let issue = plan.as_ref().and_then(|row| row.issue_sequence);
+
+        // Fixed-width little-endian header. Zero denotes an absent reference
+        // or issue sequence. The descriptor's digests follow the header.
+        let fields = [
+            binding.boot_epoch.get(),
+            state.generation.get(),
+            binding.issue_epoch.get(),
+            state.candidate.map_or(0, |c| c.reference.id.get()),
+            state.candidate.map_or(0, |c| c.reference.generation.get()),
+            state.candidate.map_or(0, |c| c.projection.id.get()),
+            state.candidate.map_or(0, |c| c.projection.generation.get()),
+            issue.map_or(0, NonZeroU64::get),
+        ];
+        let mut end = 0;
+        for value in fields {
+            out[end..end + 8].copy_from_slice(&value.to_le_bytes());
+            end += 8;
+        }
+        if let Some(candidate) = state.candidate {
+            out[end..end + 32].copy_from_slice(&candidate.digest);
+            out[end + 32..end + 64].copy_from_slice(&candidate.projection_digest);
+        } else {
+            out[end..end + 64].fill(0);
+        }
+        end += 64;
+        out[end] = u8::from(view.phase() != ScopePhase::Ready);
+        out[end + 1] = view.stop_phase().map_or(0xff, |phase| phase as u8);
+        out[end + 2] = plan.as_ref().map_or(0xff, |row| row.state as u8);
+        end += 3;
+        if let Some(row) = plan {
+            out[end..end + row.encoded.len()].copy_from_slice(row.encoded);
+            end += row.encoded.len();
+        }
+        Some(end)
     }
 
     pub fn exchange_status(
         &mut self,
-        generation: u64,
+        owner: DomainGeneration,
         frame: &mut [u8; FRAME_LIMIT],
         size: usize,
     ) -> Option<usize> {
-        let (kind, sequence, payload) = control_request(frame.get(..size)?)?;
-        if kind != STATUS || payload != STATUS_SELECTOR {
-            return None;
-        }
-        if self.last_status.is_some_and(|(previous_generation, previous_sequence)| {
-            generation < previous_generation
-                || (generation == previous_generation && sequence <= previous_sequence)
-        }) {
-            return None;
-        }
-        self.last_status = Some((generation, sequence));
-        Some(self.reply(frame, sequence, OK, true))
-    }
-
-    fn reply(&self, frame: &mut [u8; FRAME_LIMIT], sequence: u64, status: u8, descriptor: bool) -> usize {
-        frame[..HEADER].fill(0);
-        frame[..8].copy_from_slice(b"EAP1\x01\0\0\0");
-        frame[8..10].copy_from_slice(&REPLY.to_le_bytes());
-        frame[16..24].copy_from_slice(&sequence.to_le_bytes());
-        frame[HEADER..HEADER + 3].copy_from_slice(&[0x82, status, 0xf6]);
-        let mut end = HEADER + 3;
-        if descriptor {
-            frame[HEADER + 2] = 0x82;
-            end += write_uint(&mut frame[end..], self.generation);
-            if let Some(candidate) = self.current {
-                frame[end] = 0x82;
-                end += 1;
-                end += write_uint(&mut frame[end..], candidate);
-                end += write_uint(&mut frame[end..], 1);
-            } else {
-                frame[end] = 0xf6;
-                end += 1;
-            }
-        }
-        frame[12..16].copy_from_slice(&((end - HEADER) as u32).to_le_bytes());
-        end
-    }
-
-    fn publish(&mut self, input: &mut Input<'_>) -> (u8, bool) {
-        let Some((expected, tag, digest, timed)) = input.publication() else {
-            return (INVALID, false);
-        };
-        // The diagnostic does not have a trusted clock interval for publication.
-        if !self.gate_open || self.mapping_issued || timed {
-            return (DENIED, false);
-        }
-        if expected != self.generation {
-            return (CONFLICT, false);
-        }
-        let Some(candidate) = self.candidate(tag) else {
-            return (INVALID, false);
-        };
-        if Sha256::digest(candidate).as_slice() != digest {
-            return (INVALID, false);
-        }
-        let Some(next) = self.generation.checked_add(1) else {
-            self.close();
-            return (DENIED, false);
-        };
-        // Only the mBoot dispatcher can enter this method. Gate closure and
-        // both descriptor fields use that same serialized dispatch order.
-        self.current = Some(tag);
-        self.generation = next;
-        (OK, true)
+        self.control(owner, frame, size, None::<fn() -> Handoff>)
     }
 }
 
-fn control_request(frame: &[u8]) -> Option<(u16, u64, &[u8])> {
-    let (header, payload) = frame.split_at_checked(HEADER)?;
-    if payload.is_empty()
-        || &header[..8] != b"EAP1\x01\0\0\0"
-        || header[10..12] != [0, 0]
-        || u32::from_le_bytes(header[12..16].try_into().ok()?) as usize != payload.len()
-    {
-        return None;
-    }
-    let kind = u16::from_le_bytes(header[8..10].try_into().ok()?);
-    let sequence = u64::from_le_bytes(header[16..24].try_into().ok()?);
-    (sequence != 0).then_some((kind, sequence, payload))
+struct MappingBackend<'a, F> {
+    sealed: Option<&'a SealedMapping>,
+    map: Option<F>,
 }
 
-struct Input<'a>(&'a [u8]);
-
-impl<'a> Input<'a> {
-    fn take(&mut self, size: usize) -> Option<&'a [u8]> {
-        let (item, rest) = self.0.split_at_checked(size)?;
-        self.0 = rest;
-        Some(item)
-    }
-
-    fn finished(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn uint(&mut self) -> Option<u64> {
-        let tag = self.take(1)?[0];
-        if tag < 24 {
-            return Some(u64::from(tag));
-        }
-        let width = match tag {
-            24 => 1,
-            25 => 2,
-            26 => 4,
-            27 => 8,
-            _ => return None,
-        };
-        let value = self
-            .take(width)?
-            .iter()
-            .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
-        let minimum = match width {
-            1 => 24,
-            2 => 256,
-            4 => 65_536,
-            _ => 4_294_967_296,
-        };
-        (value >= minimum).then_some(value)
-    }
-
-    fn publication(&mut self) -> Option<(u64, u64, &'a [u8], bool)> {
-        if self.take(1)? != [0x84] {
+impl<F: FnMut() -> Handoff> ControlBackend for MappingBackend<'_, F> {
+    fn validate_contract(
+        &mut self,
+        candidate: FrozenCandidate,
+        plan: &Plan<'_>,
+    ) -> Option<ValidatedPlan> {
+        let sealed = self.sealed?;
+        if candidate != sealed.candidate
+            || plan.key.operation != reference(7)
+            || plan.key.step != 1
+            || plan.contract != "memory.map_region.v1"
+            || plan.arguments != MAPPING_PLAN
+            || plan.envelope != ENVELOPE
+        {
             return None;
         }
-        let generation = self.uint()?;
-        if generation == 0 || self.take(1)? != [0x82] {
-            return None;
-        }
-        let id = self.uint()?;
-        if id == 0 || self.uint()? != 1 || self.take(2)? != [0x58, 32] {
-            return None;
-        }
-        let digest = self.take(32)?;
-        let timed = match self.take(1)?[0] {
-            0xf6 => false,
-            0x83 => {
-                let epoch = self.uint()?;
-                let start = self.uint()?;
-                let end = self.uint()?;
-                if epoch == 0 || start >= end {
-                    return None;
-                }
-                true
-            }
-            _ => return None,
-        };
-        self.finished().then_some((generation, id, digest, timed))
+        Some(ValidatedPlan { deadline: None })
     }
-}
 
-fn write_uint(output: &mut [u8], value: u64) -> usize {
-    if value < 24 {
-        output[0] = value as u8;
-        return 1;
+    fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate> {
+        let sealed = self.sealed?;
+        (sealed.candidate.reference == reference).then_some(sealed.candidate)
     }
-    let (tag, width) = match value {
-        0..=255 => (24, 1),
-        256..=65_535 => (25, 2),
-        65_536..=4_294_967_295 => (26, 4),
-        _ => (27, 8),
-    };
-    output[0] = tag;
-    output[1..=width].copy_from_slice(&value.to_be_bytes()[8 - width..]);
-    width + 1
+
+    fn handoff(&mut self, _: &[u8]) -> Handoff {
+        self.map.as_mut().map_or(Handoff::NotIssued, |map| map())
+    }
+
+    fn issue_timing(&mut self) -> Option<TimedBoundary> {
+        None
+    }
+
+    fn publication_timing(&mut self) -> Option<TimedBoundary> {
+        None
+    }
 }

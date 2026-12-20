@@ -71,19 +71,19 @@ make device-io-test MNU_DIR=/path/to/mnu
 ### Effect ArchitectureのSTATUS・PUBLISH・ページマッピング試験
 
 `scripts/test-ea-status.sh` は、CのIPMと2つの呼出し側を別々のDomainとして起動します。
-`IPM_DIR`、`MNU_ABI_DIR`、`BOOTUI_DIR`、`MBOOT_UI_LOGO` に、このワークスペースで固定した
-入力を指定します。既存のRustとQEMUの環境を使い、結果は `EA_STATUS_LOG` に出力します。
+mochiOSワークスペースの `mboot/` で実行します。単体リポジトリでは `IPM_DIR`、`MNU_ABI_DIR`、
+`BOOTUI_DIR`、`MBOOT_UI_LOGO` で入力先を指定できます。
 
 `ea-status-probe` を付けた診断ビルドでは、mBootがVM exitで要求をコピーし、送信元の
 Domainと世代を付けます。返信は起動マニフェストで結び付けた相手の専用ページへコピーします。
 試験構成は各Domainに1 vCPUを使い、PCIデバイスの割当とDomainの再起動を禁止します。
 呼出し側は検査専用のELFです。IPMの記録は試験開始時に固定します。
 
-別の保護入口ではIPMだけが候補を固定し、EAP1のPUBLISHで確定できます。mBootは候補本体と
-現在の確定世代を保持し、候補のSHA-256、期待世代、ゲート状態を一つの処理で確認します。
-試験では応答を捨てたあとにSTATUSから確定内容を読み戻し、別主体からの照会、古い世代、
-不一致のダイジェスト、ゲート閉鎖後の確定を拒否することを確認します。
-確定した診断プランでIPMの1ページをSystem Domainに読み取り専用・実行不可で一度だけ公開します。
+VM試験も本体の制御処理を使います。`eap1-status` では返信先の世代と再送拒否を確認します。
+`mapping` と `ea01-submit` では候補と強制射影を一緒に公開し、応答を失った後に
+`STATE_STATUS` で両方の参照とダイジェストを照合します。操作と停止の確認には `STATUS` を使います。
+
+IPMの1ページをSystem Domainに読み取り専用・実行不可で一度だけ共有します。
 ゲートが閉じるとmBootは元の物理ページを復元し、次の実行前に変換キャッシュを無効化します。
 IPMが停止した場合も閉鎖を適用します。試験ではSystem Domainが同じアドレスから共有ページを
 読み取り、閉鎖後は自分のページを読めることを確認します。

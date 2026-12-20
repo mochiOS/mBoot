@@ -1143,7 +1143,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-status-probe")]
     let mut ea_mailbox = ea_mailbox::Mailbox::new();
     #[cfg(feature = "ea-status-probe")]
-    let mut ea_publication = ea_publication::Publication::new();
+    let mut ea_publication = ea_publication::Publication::new(&runtime_domains[0].entropy_root);
     #[cfg(feature = "ea-status-probe")]
     let mut ea_mapping_active = false;
     let mut grants = GrantTable::new();
@@ -1192,6 +1192,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if ea_mapping_active && !ea_publication.gate_open() {
             revoke_ea_mapping(&mut runtime_domains);
             ea_mapping_active = false;
+            ea_publication.mapping_revoked();
         }
         let pending_devices = pci::take_pending_device_interrupts();
         for (domain_id, vector) in pci_assignments.route_pending(pending_devices) {
@@ -1443,37 +1444,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-status-probe")]
-        if matches!(vm_exit.hypercall_number, ea_publication::CONTROL | ea_publication::SEAL) {
-            runtime.pending_result = handle_ea_publication(&mut ea_publication, runtime, vm_exit);
+        if matches!(
+            vm_exit.hypercall_number,
+            ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW
+        ) {
+            runtime_domains[index].pending_result = handle_ea_publication(
+                &mut ea_publication,
+                &mut runtime_domains,
+                index,
+                vm_exit,
+                &mut ea_mapping_active,
+            );
             continue;
         }
         #[cfg(feature = "ea-status-probe")]
         if vm_exit.hypercall_number == ea_publication::STATUS_EXCHANGE {
             runtime.pending_result = handle_ea_status_exchange(&mut ea_publication, runtime, vm_exit);
-            continue;
-        }
-        #[cfg(feature = "ea-status-probe")]
-        if vm_exit.hypercall_number == ea_publication::MAPPING_STOPPED {
-            // Clearing the active flag follows restoration and nested invalidation.
-            runtime.pending_result = if runtime.domain.id().get() == ea_publication::IPM_DOMAIN
-                && runtime.domain.role() == DomainRole::Application
-                && vm_exit.arg0 == u64::from(ea_publication::MAPPING_DOMAIN)
-                && vm_exit.arg1 == 1
-                && vm_exit.arg2 == 0
-                && !ea_publication.gate_open()
-                && !ea_mapping_active
-            {
-                HYPERCALL_SUCCESS
-            } else {
-                HYPERCALL_INVALID_ARGUMENT
-            };
-            continue;
-        }
-        #[cfg(feature = "ea-status-probe")]
-        if vm_exit.hypercall_number == ea_publication::MAP {
-            let result = handle_ea_mapping(&mut ea_publication, &mut runtime_domains, index, vm_exit);
-            ea_mapping_active |= result == HYPERCALL_SUCCESS;
-            runtime_domains[index].pending_result = result;
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::DeviceQuery as u64 {
@@ -3178,33 +3164,53 @@ fn ea_control_page(caller: &RuntimeDomain, span: u64) -> Option<u64> {
 }
 
 #[cfg(feature = "ea-status-probe")]
+fn ea_owner(caller: &RuntimeDomain) -> mboot::effect::DomainGeneration {
+    mboot::effect::DomainGeneration {
+        domain: caller.domain.id(),
+        generation: core::num::NonZeroU64::new(u64::from(caller.restart_count) + 1).unwrap(),
+    }
+}
+
+#[cfg(feature = "ea-status-probe")]
 fn handle_ea_publication(
     publication: &mut ea_publication::Publication,
-    caller: &RuntimeDomain,
+    domains: &mut [RuntimeDomain],
+    index: usize,
     exit: mboot::VmExit,
+    mapping_active: &mut bool,
 ) -> u64 {
-    if exit.arg1 != 0
-        || exit.arg2 != 0
-        || exit.arg0 == 0
-        || exit.arg0 > ea_publication::FRAME_LIMIT as u64
-    {
+    use ea_publication::{FRAME_LIMIT, READ_VIEW, SEAL};
+
+    let caller = &domains[index];
+    if exit.arg2 != 0 {
         return HYPERCALL_INVALID_ARGUMENT;
     }
-    let Some(guest) = ea_control_page(caller, ea_publication::FRAME_LIMIT as u64) else {
+    let Some(guest) = ea_control_page(caller, FRAME_LIMIT as u64) else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
-    let mut message = [0; ea_publication::FRAME_LIMIT];
-    // SAFETY: The IPM's single vCPU is stopped on the measured entry. This
-    // dedicated page is private, below grant and device windows, and 1 page fits.
-    unsafe {
-        copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), exit.arg0 as usize)
+    let owner = ea_owner(caller);
+    let mut message = [0; FRAME_LIMIT];
+    let reply = if exit.hypercall_number == READ_VIEW {
+        publication.read_view(owner, exit.arg0, exit.arg1, &mut message)
+    } else {
+        if exit.arg1 != 0 || exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+        let size = exit.arg0 as usize;
+        // SAFETY: The IPM's single vCPU is stopped on the measured entry. The
+        // checked page is private and the request fits in the dedicated buffer.
+        unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), size) };
+        if exit.hypercall_number == SEAL {
+            return publication.seal(&message[..size]).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+        }
+        let map = || {
+            let result = handle_ea_mapping(domains, index);
+            *mapping_active |= result == mboot::effect::Handoff::HandedOff;
+            result
+        };
+        publication.control(owner, &mut message, size, Some(map))
     };
-    if exit.hypercall_number == ea_publication::SEAL {
-        return publication
-            .seal(&message[..exit.arg0 as usize])
-            .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
-    }
-    let Some(length) = publication.control(&mut message, exit.arg0 as usize) else {
+    let Some(length) = reply else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
     // SAFETY: The same vCPU remains stopped and the response fits the checked page.
@@ -3238,7 +3244,7 @@ fn handle_ea_status_exchange(
         // SAFETY: The diagnostic IPM has one vCPU, stopped at VM exit. The
         // checked page is private and the request fits within the validated span.
         unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), exit.arg0 as usize) };
-        let Some(length) = publication.exchange_status(generation, &mut message, exit.arg0 as usize) else {
+        let Some(length) = publication.exchange_status(ea_owner(caller), &mut message, exit.arg0 as usize) else {
             return HYPERCALL_INVALID_ARGUMENT;
         };
         length
@@ -3256,25 +3262,20 @@ fn handle_ea_status_exchange(
 }
 
 #[cfg(feature = "ea-status-probe")]
-fn handle_ea_mapping(
-    publication: &mut ea_publication::Publication,
-    domains: &mut [RuntimeDomain],
-    caller_index: usize,
-    exit: mboot::VmExit,
-) -> u64 {
+fn handle_ea_mapping(domains: &mut [RuntimeDomain], caller_index: usize) -> mboot::effect::Handoff {
+    use mboot::effect::Handoff;
     use ea_publication::{IPM_DOMAIN, MAPPING_DOMAIN, MAPPING_PAGE};
 
     let caller = &domains[caller_index].domain;
     let source = caller.nested_pages();
     if caller.id().get() != IPM_DOMAIN
         || caller.role() != DomainRole::Application
-        || exit.arg2 != 0
         || MAPPING_PAGE + 4096 > device_window_start(source)
     {
-        return HYPERCALL_INVALID_ARGUMENT;
+        return Handoff::NotIssued;
     }
     let Some(host_page) = source.owned_page_host_address(MAPPING_PAGE) else {
-        return HYPERCALL_INVALID_ARGUMENT;
+        return Handoff::NotIssued;
     };
     let Some(target) = domains.iter_mut().find(|runtime| {
         runtime.domain.id().get() == MAPPING_DOMAIN
@@ -3282,14 +3283,13 @@ fn handle_ea_mapping(
             && runtime.domain.state() == DomainState::Running
             && runtime.started
     }) else {
-        return HYPERCALL_INVALID_ARGUMENT;
+        return Handoff::NotIssued;
     };
     let memory = target.domain.nested_pages();
     if MAPPING_PAGE + 4096 > device_window_start(memory)
         || memory.owned_page_host_address(MAPPING_PAGE).is_none()
-        || !publication.issue_mapping(exit.arg0, exit.arg1)
     {
-        return HYPERCALL_INVALID_ARGUMENT;
+        return Handoff::NotIssued;
     }
 
     // SAFETY: Both domains have one vCPU and only the dispatch loop can
@@ -3302,7 +3302,7 @@ fn handle_ea_mapping(
             halt_with_error("EA diagnostic mapping flush", error);
         }
     }
-    HYPERCALL_SUCCESS
+    Handoff::HandedOff
 }
 
 #[cfg(feature = "ea-status-probe")]

@@ -16,14 +16,15 @@ pub enum ControlError {
     OutsideWindow,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermitState {
-    Reserved,
-    Issuing,
-    HandedOff,
-    Unknown,
-    Done,
-    Cancelled,
+    Reserved = 0,
+    Issuing = 1,
+    HandedOff = 2,
+    Unknown = 3,
+    Done = 4,
+    Cancelled = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +32,13 @@ pub enum ScopePhase {
     Preparing,
     Ready,
     Blocked,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopPhase {
+    Blocked = 0,
+    Stopped = 2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +73,7 @@ impl ClockSample {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScopeBinding {
+    pub boot_epoch: NonZeroU64,
     pub endpoint: EndpointIdentity,
     pub target: Reference,
     pub control: Reference,
@@ -74,8 +83,11 @@ pub struct ScopeBinding {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrozenCandidate {
+    pub expected_generation: NonZeroU64,
     pub reference: Reference,
     pub digest: [u8; 32],
+    pub projection: Reference,
+    pub projection_digest: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,12 +96,103 @@ pub struct PublishedState {
     pub candidate: Option<FrozenCandidate>,
 }
 
+/// Returned only after matching the complete registration to a published row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValidatedPlan {
+    pub deadline: Option<Deadline>,
+}
+
+#[derive(Clone, Copy)]
+struct Permit {
+    state: PermitState,
+    issue_sequence: Option<NonZeroU64>,
+    completed_evidence: Option<[u8; 32]>,
+}
+
+impl Permit {
+    fn state(self, phase: ScopePhase) -> PermitState {
+        if self.state == PermitState::Reserved && phase == ScopePhase::Blocked {
+            PermitState::Cancelled
+        } else {
+            self.state
+        }
+    }
+}
+
 struct StoredPlan<const BYTES: usize> {
     key: PlanKey,
     len: usize,
     bytes: [u8; BYTES],
-    state: PermitState,
-    completed_evidence: Option<[u8; 32]>,
+    deadline: Option<Deadline>,
+    registered_at: NonZeroU64,
+    permit: Permit,
+    previous: Option<(Reference, Permit)>,
+}
+
+impl<const BYTES: usize> StoredPlan<BYTES> {
+    // Pin only the first version replaced during a read. The reserved slot
+    // cannot be exhausted by an old reader or delay gate closure.
+    fn preserve(&mut self, snapshot: Option<&Snapshot>) {
+        if let Some(view) = snapshot {
+            if self.previous.map(|(reference, _)| reference) != Some(view.reference) {
+                self.previous = Some((view.reference, self.permit));
+            }
+        }
+    }
+}
+
+struct Snapshot {
+    reference: Reference,
+    published: PublishedState,
+    phase: ScopePhase,
+    stop_phase: Option<StopPhase>,
+}
+
+pub struct PlanView<'a> {
+    pub encoded: &'a [u8],
+    pub state: PermitState,
+    pub issue_sequence: Option<NonZeroU64>,
+    pub completed_evidence: Option<[u8; 32]>,
+}
+
+pub struct ControlView<'a, const PLANS: usize, const BYTES: usize> {
+    snapshot: &'a Snapshot,
+    scope: &'a ControlScope<PLANS, BYTES>,
+}
+
+impl<const PLANS: usize, const BYTES: usize> ControlView<'_, PLANS, BYTES> {
+    pub fn binding(&self) -> ScopeBinding {
+        self.scope.binding
+    }
+
+    pub fn published(&self) -> PublishedState {
+        self.snapshot.published
+    }
+
+    pub fn phase(&self) -> ScopePhase {
+        self.snapshot.phase
+    }
+
+    pub fn stop_phase(&self) -> Option<StopPhase> {
+        self.snapshot.stop_phase
+    }
+
+    pub fn plan(&self, key: PlanKey) -> Option<PlanView<'_>> {
+        let stored = self.scope.plans[self.scope.find(key)?].as_ref()?;
+        if stored.registered_at > self.snapshot.published.generation {
+            return None;
+        }
+        let permit = match stored.previous {
+            Some((reference, previous)) if reference == self.snapshot.reference => previous,
+            _ => stored.permit,
+        };
+        Some(PlanView {
+            encoded: &stored.bytes[..stored.len],
+            state: permit.state(self.snapshot.phase),
+            issue_sequence: permit.issue_sequence,
+            completed_evidence: permit.completed_evidence,
+        })
+    }
 }
 
 /// Private state owned by the MBOOT dispatcher. The same exclusive borrow
@@ -99,6 +202,10 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     phase: ScopePhase,
     plans: [Option<StoredPlan<BYTES>>; PLANS],
     published: PublishedState,
+    permanent_closed: bool,
+    stopped: bool,
+    view_generation: u64,
+    view: Option<Snapshot>,
 }
 
 impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
@@ -107,6 +214,10 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             binding,
             phase: ScopePhase::Preparing,
             plans: [const { None }; PLANS],
+            permanent_closed: false,
+            stopped: false,
+            view_generation: 0,
+            view: None,
             published: PublishedState {
                 generation: publication_generation,
                 candidate: None,
@@ -133,14 +244,73 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
     }
 
     pub fn status(&self, key: PlanKey) -> Option<PermitState> {
-        self.find(key)
-            .map(|index| self.plans[index].as_ref().unwrap().state)
+        self.permit_status(key).map(|(state, _)| state)
+    }
+
+    pub(super) fn permit_status(&self, key: PlanKey) -> Option<(PermitState, bool)> {
+        let plan = self.plans[self.find(key)?].as_ref()?;
+        Some((
+            plan.permit.state(self.phase),
+            plan.permit.issue_sequence.is_some(),
+        ))
+    }
+
+    pub const fn permanent_closed(&self) -> bool {
+        self.permanent_closed
+    }
+
+    pub fn view(
+        &self,
+        endpoint: EndpointIdentity,
+        reference: Reference,
+    ) -> Option<ControlView<'_, PLANS, BYTES>> {
+        let snapshot = self.view.as_ref()?;
+        if endpoint != self.binding.endpoint || reference != snapshot.reference {
+            return None;
+        }
+        Some(ControlView {
+            snapshot,
+            scope: self,
+        })
+    }
+
+    pub(super) fn acquire(&mut self, revision: NonZeroU64) -> Result<Reference> {
+        if self.permanent_closed || revision != self.published.generation {
+            return Err(ControlError::Conflict);
+        }
+        if self.view.is_some() {
+            return Err(ControlError::Limit);
+        }
+
+        self.view_generation = self
+            .view_generation
+            .checked_add(1)
+            .ok_or(ControlError::Limit)?;
+        let reference = Reference {
+            id: self.binding.endpoint.channel,
+            generation: NonZeroU64::new(self.view_generation).unwrap(),
+        };
+        self.view = Some(Snapshot {
+            reference,
+            published: self.published,
+            phase: self.phase,
+            stop_phase: self.stop_phase(),
+        });
+        Ok(reference)
+    }
+
+    pub(super) fn release(&mut self, reference: Reference) -> Result<()> {
+        if self.view.as_ref().map(|view| view.reference) != Some(reference) {
+            return Err(ControlError::Denied);
+        }
+        self.view = None;
+        Ok(())
     }
 
     pub fn register(
         &mut self,
         request: &AuthenticatedRequest<'_>,
-        validate_contract: impl FnOnce(&Plan<'_>) -> bool,
+        validate_contract: impl FnOnce(FrozenCandidate, &Plan<'_>) -> Option<ValidatedPlan>,
     ) -> Result<PermitState> {
         self.authenticate(request)?;
         let ControlRequest::Register(plan) = request.request() else {
@@ -155,7 +325,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         if let Some(index) = self.find(plan.key) {
             let stored = self.plans[index].as_ref().unwrap();
             if stored.bytes[..stored.len] == *encoded {
-                return Ok(stored.state);
+                return Ok(stored.permit.state(self.phase));
             }
             return Err(ControlError::Conflict);
         }
@@ -163,22 +333,28 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         if encoded.len() > BYTES {
             return Err(ControlError::Limit);
         }
+        let candidate = self.published.candidate.ok_or(ControlError::Denied)?;
         let slot = self
             .plans
-            .iter_mut()
-            .find(|slot| slot.is_none())
+            .iter()
+            .position(Option::is_none)
             .ok_or(ControlError::Limit)?;
-        if !validate_contract(plan) {
-            return Err(ControlError::Denied);
-        }
+        let row = validate_contract(candidate, plan).ok_or(ControlError::Denied)?;
         let mut bytes = [0; BYTES];
         bytes[..encoded.len()].copy_from_slice(encoded);
-        *slot = Some(StoredPlan {
+        self.advance()?;
+        self.plans[slot] = Some(StoredPlan {
             key: plan.key,
             len: encoded.len(),
             bytes,
-            state: PermitState::Reserved,
-            completed_evidence: None,
+            deadline: row.deadline,
+            registered_at: self.published.generation,
+            previous: None,
+            permit: Permit {
+                state: PermitState::Reserved,
+                issue_sequence: None,
+                completed_evidence: None,
+            },
         });
         Ok(PermitState::Reserved)
     }
@@ -198,18 +374,31 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         };
         self.check_gate(execute.issue_epoch)?;
         let index = self.find(execute.key).ok_or(ControlError::Denied)?;
-        let plan = self.plans[index].as_mut().unwrap();
-        if plan.state != PermitState::Reserved {
+        let plan = self.plans[index].as_ref().unwrap();
+        if plan.permit.state != PermitState::Reserved {
             return Err(ControlError::Conflict);
         }
-        check_clock(execute.deadline, sample_clock, proven_issue_delay)?;
-        plan.state = PermitState::Issuing;
-        plan.state = match handoff(&plan.bytes[..plan.len]) {
-            Handoff::NotIssued => PermitState::Cancelled,
+        if plan.deadline != execute.deadline {
+            return Err(ControlError::Denied);
+        }
+        if let Some(deadline) = plan.deadline {
+            check_clock(deadline, sample_clock, proven_issue_delay)?;
+        }
+
+        self.advance()?;
+        let plan = self.plans[index].as_mut().unwrap();
+        plan.preserve(self.view.as_ref());
+        plan.permit.state = PermitState::Issuing;
+        plan.permit.issue_sequence = Some(self.published.generation);
+        plan.permit.state = match handoff(&plan.bytes[..plan.len]) {
+            Handoff::NotIssued => {
+                plan.permit.issue_sequence = None;
+                PermitState::Cancelled
+            }
             Handoff::HandedOff => PermitState::HandedOff,
             Handoff::Unknown => PermitState::Unknown,
         };
-        Ok(plan.state)
+        Ok(plan.permit.state)
     }
 
     pub fn close(&mut self, request: &AuthenticatedRequest<'_>) -> Result<()> {
@@ -248,11 +437,14 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
         let index = self.find(key).ok_or(ControlError::Denied)?;
-        let plan = self.plans[index].as_mut().unwrap();
+        let stored = self.plans[index].as_mut().unwrap();
+        stored.preserve(self.view.as_ref());
+        let plan = &mut stored.permit;
         if let Some(previous) = plan.completed_evidence {
             if previous != evidence_digest || plan.state != PermitState::Done {
                 plan.state = PermitState::Unknown;
-                self.block();
+                self.phase = ScopePhase::Blocked;
+                let _ = self.advance();
                 return Err(ControlError::Conflict);
             }
             return Ok(());
@@ -265,11 +457,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         }
         plan.completed_evidence = Some(evidence_digest);
         plan.state = PermitState::Done;
+        let _ = self.advance();
         Ok(())
     }
 
-    /// The owner supplies the identity and digest already measured from the
-    /// frozen, protected candidate allocation.
+    /// The owner measures both pinned allocations and binds them to the
+    /// expected revision before entering this commit point.
     pub fn publish(
         &mut self,
         request: &AuthenticatedRequest<'_>,
@@ -285,21 +478,24 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         if publish.expected_generation != self.published.generation {
             return Err(ControlError::Conflict);
         }
-        if measured.reference != publish.candidate || measured.digest != publish.digest {
+        if measured.expected_generation != publish.expected_generation
+            || measured.reference != publish.candidate
+            || measured.digest != publish.digest
+            || measured.projection != publish.projection
+            || measured.projection_digest != publish.projection_digest
+        {
             return Err(ControlError::Denied);
         }
-        let generation = self
-            .published
-            .generation
-            .checked_add(1)
-            .ok_or(ControlError::Limit)?;
         if let Some(deadline) = publish.deadline {
             check_clock(deadline, sample_clock, proven_publish_delay)?;
         }
-        self.published = PublishedState {
-            generation,
-            candidate: Some(measured),
-        };
+        self.advance()?;
+        // Without a proof of continuity, cut off all old grants. Slots are
+        // allocated in order and never recycled, so no scan is needed here.
+        if self.plans.first().is_some_and(Option::is_some) {
+            self.phase = ScopePhase::Blocked;
+        }
+        self.published.candidate = Some(measured);
         Ok(self.published)
     }
 
@@ -323,13 +519,45 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         Ok(())
     }
 
-    fn block(&mut self) {
-        self.phase = ScopePhase::Blocked;
-        for plan in self.plans.iter_mut().flatten() {
-            if plan.state == PermitState::Reserved {
-                plan.state = PermitState::Cancelled;
-            }
+    pub fn stop_phase(&self) -> Option<StopPhase> {
+        match self.phase {
+            ScopePhase::Blocked if self.stopped => Some(StopPhase::Stopped),
+            ScopePhase::Blocked => Some(StopPhase::Blocked),
+            _ => None,
         }
+    }
+
+    /// Called by the host after all access in this scope has been revoked.
+    /// A guest request or a completion notification is not stop evidence.
+    pub fn record_stopped(&mut self, target: Reference, epoch: NonZeroU64) -> Result<()> {
+        if target != self.binding.target || epoch != self.binding.issue_epoch {
+            return Err(ControlError::Denied);
+        }
+        if self.phase != ScopePhase::Blocked {
+            return Err(ControlError::Conflict);
+        }
+        if !self.stopped {
+            self.stopped = true;
+            let _ = self.advance();
+        }
+        Ok(())
+    }
+
+    pub fn block(&mut self) {
+        if self.phase != ScopePhase::Blocked {
+            self.phase = ScopePhase::Blocked;
+            let _ = self.advance();
+        }
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        let Some(next) = self.published.generation.checked_add(1) else {
+            self.permanent_closed = true;
+            self.phase = ScopePhase::Blocked;
+            return Err(ControlError::Limit);
+        };
+        self.published.generation = next;
+        Ok(())
     }
 }
 

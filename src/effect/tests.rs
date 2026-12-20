@@ -29,7 +29,7 @@ fn endpoint() -> EndpointIdentity {
     }
 }
 
-fn key(step: u64) -> PlanKey {
+fn key(step: u32) -> PlanKey {
     PlanKey {
         operation: r(1),
         step,
@@ -39,6 +39,7 @@ fn key(step: u64) -> PlanKey {
 fn scope<const PLANS: usize, const BYTES: usize>() -> ControlScope<PLANS, BYTES> {
     ControlScope::new(
         ScopeBinding {
+            boot_epoch: n(7),
             endpoint: endpoint(),
             target: r(2),
             control: r(3),
@@ -86,10 +87,46 @@ fn close(sequence: u64) -> Vec<u8> {
 }
 
 fn publish(generation: u8, sequence: u64) -> Vec<u8> {
-    let mut payload = vec![0x84, generation, 0x82, 8, 1, 0x58, 0x20];
+    publish_projection(generation, sequence, 9)
+}
+
+fn publish_projection(generation: u8, sequence: u64, projection: u8) -> Vec<u8> {
+    let mut payload = vec![0x86, generation, 0x82, 8, 1, 0x58, 0x20];
     payload.extend([0x47; 32]);
+    payload.extend([0x82, projection, 1, 0x58, 0x20]);
+    payload.extend([0x54; 32]);
     payload.push(0xf6);
     frame(7, sequence, &payload)
+}
+
+fn measured() -> FrozenCandidate {
+    FrozenCandidate {
+        expected_generation: n(1),
+        reference: r(8),
+        digest: [0x47; 32],
+        projection: r(9),
+        projection_digest: [0x54; 32],
+    }
+}
+
+fn validate(candidate: FrozenCandidate, plan: &Plan<'_>) -> Option<ValidatedPlan> {
+    (candidate == measured() && plan.contract == "memory.map_region.v1").then_some(ValidatedPlan {
+        deadline: Some(Deadline {
+            clock_epoch: n(7),
+            not_before: 10,
+            expires_at: 20,
+        }),
+    })
+}
+
+fn activate<const PLANS: usize, const BYTES: usize>(
+    state: &mut ControlScope<PLANS, BYTES>,
+    channel: &mut ControlEndpoint,
+) {
+    state.activate_initialized().unwrap();
+    state
+        .publish(&receive(channel, &publish(1, 1)), measured(), || None, None)
+        .unwrap();
 }
 
 fn valid_clock() -> Option<ClockSample> {
@@ -103,7 +140,7 @@ fn valid_clock() -> Option<ClockSample> {
 #[test]
 fn requires_the_authenticated_domain_and_channel_incarnation() {
     let mut channel = channel();
-    let data = execute(0, 1);
+    let data = execute(1, 1);
     let old_owner = DomainGeneration {
         generation: n(8),
         ..endpoint().ipm
@@ -132,6 +169,12 @@ fn rejects_wrong_direction_and_noncanonical_or_overlong_fields() {
         frame(5, 1, &[0x80]),
         frame(6, 1, &[0x82, 0, 0xf6]),
         frame(4, 1, &[0x82, 0x82, 0, 1, 0xf6]),
+        frame(4, 1, &[0x82, 0x82, 1, 1, 0]),
+        frame(4, 1, &[0x82, 0x82, 1, 1, 0x1b, 0, 0, 0, 1, 0, 0, 0, 0]),
+        frame(8, 1, &[0x81, 1]),
+        frame(9, 1, &[0x81, 0]),
+        frame(10, 1, &[0x81, 0x82, 1, 0]),
+        frame(2, 1, &[0x86, 0x82, 1, 1, 1, 5, 0xf6, 0xf6, 7]),
         frame(4, 1, &[0x82, 0x82, 1, 1, 0x18, 1]),
         frame(4, 1, &[0x82, 0x82, 1, 1, 0xf6, 0]),
         frame(4, 1, &[0x9f, 0x82, 1, 1, 0xf6, 0xff]),
@@ -142,7 +185,15 @@ fn rejects_wrong_direction_and_noncanonical_or_overlong_fields() {
             .receive(endpoint().ipm, endpoint().channel, &frame)
             .is_err());
     }
-    let mut flags = execute(0, 1);
+    let mut legacy = vec![0x84, 1, 0x82, 8, 1, 0x58, 32];
+    legacy.extend([0x47; 32]);
+    legacy.push(0xf6);
+    assert_eq!(
+        channel.receive(endpoint().ipm, endpoint().channel, &frame(7, 1, &legacy)),
+        Err(WireError::Malformed)
+    );
+
+    let mut flags = execute(1, 1);
     flags[10] = 1;
     assert_eq!(
         channel.receive(endpoint().ipm, endpoint().channel, &flags),
@@ -155,42 +206,57 @@ fn rejects_wrong_direction_and_noncanonical_or_overlong_fields() {
         channel.receive(endpoint().ipm, endpoint().channel, &frame(3, 1, &overdeep)),
         Err(WireError::Malformed)
     );
-    receive(&mut channel, &execute(0, 1));
+    receive(&mut channel, &execute(1, 1));
 }
 
 #[test]
 fn captures_the_exact_plan_and_consumes_the_permit_before_handoff() {
     let mut channel = channel();
     let mut state = scope::<2, 128>();
-    let data = register(0, 1, 1);
-    let request = receive(&mut channel, &data);
+    let before = register(1, 1, 1);
+    let request = receive(&mut channel, &before);
     assert_eq!(
-        state.register(&request, |_| true),
+        state.register(&request, validate),
         Err(ControlError::Denied)
     );
     state.activate_initialized().unwrap();
     assert_eq!(
-        state.register(&request, |plan| plan.contract == "memory.map_region.v1"),
+        state.register(&request, validate),
+        Err(ControlError::Denied)
+    );
+    state
+        .publish(
+            &receive(&mut channel, &publish(1, 2)),
+            measured(),
+            || None,
+            None,
+        )
+        .unwrap();
+
+    let data = register(1, 1, 3);
+    let request = receive(&mut channel, &data);
+    assert_eq!(
+        state.register(&request, validate),
         Ok(PermitState::Reserved)
     );
     assert_eq!(
-        state.register(&request, |_| panic!(
+        state.register(&request, |_, _| panic!(
             "duplicate plan must not be revalidated"
         )),
         Ok(PermitState::Reserved)
     );
 
-    let conflicting = register(0, 2, 2);
+    let conflicting = register(1, 2, 4);
     assert_eq!(
-        state.register(&receive(&mut channel, &conflicting), |_| true),
+        state.register(&receive(&mut channel, &conflicting), validate),
         Err(ControlError::Conflict)
     );
-    let data = execute(0, 3);
+    let data = execute(1, 5);
     let request = receive(&mut channel, &data);
     let mut calls = 0;
     assert_eq!(
         state.execute(&request, valid_clock, Some(1), |sealed| {
-            assert_eq!(sealed, &register(0, 1, 1)[24..]);
+            assert_eq!(sealed, &register(1, 1, 1)[24..]);
             calls += 1;
             Handoff::Unknown
         }),
@@ -205,30 +271,30 @@ fn captures_the_exact_plan_and_consumes_the_permit_before_handoff() {
     );
 
     assert_eq!(
-        state.record_completion(key(0), n(4), [3; 32]),
+        state.record_completion(key(1), n(4), [3; 32]),
         Err(ControlError::Denied)
     );
-    state.record_completion(key(0), n(5), [3; 32]).unwrap();
-    state.record_completion(key(0), n(5), [3; 32]).unwrap();
-    assert_eq!(state.status(key(0)), Some(PermitState::Done));
+    state.record_completion(key(1), n(5), [3; 32]).unwrap();
+    state.record_completion(key(1), n(5), [3; 32]).unwrap();
+    assert_eq!(state.status(key(1)), Some(PermitState::Done));
     assert_eq!(
-        state.record_completion(key(0), n(5), [4; 32]),
+        state.record_completion(key(1), n(5), [4; 32]),
         Err(ControlError::Conflict)
     );
     assert_eq!(state.phase(), ScopePhase::Blocked);
-    assert_eq!(state.status(key(0)), Some(PermitState::Unknown));
+    assert_eq!(state.status(key(1)), Some(PermitState::Unknown));
 }
 
 #[test]
 fn refuses_unproven_handoff_timing_without_consuming_the_plan() {
     let mut channel = channel();
     let mut state = scope::<1, 128>();
-    state.activate_initialized().unwrap();
-    let register = register(0, 1, 1);
+    activate(&mut state, &mut channel);
+    let register = register(1, 1, 2);
     state
-        .register(&receive(&mut channel, &register), |_| true)
+        .register(&receive(&mut channel, &register), validate)
         .unwrap();
-    let execute = execute(0, 2);
+    let execute = execute(1, 3);
     let request = receive(&mut channel, &execute);
     assert_eq!(
         state.execute(&request, valid_clock, None, |_| panic!("unbounded delay")),
@@ -253,7 +319,7 @@ fn refuses_unproven_handoff_timing_without_consuming_the_plan() {
         ),
         Err(ControlError::ClockUnavailable)
     );
-    assert_eq!(state.status(key(0)), Some(PermitState::Reserved));
+    assert_eq!(state.status(key(1)), Some(PermitState::Reserved));
     assert_eq!(
         state.execute(&request, valid_clock, Some(2), |_| Handoff::NotIssued),
         Ok(PermitState::Cancelled)
@@ -264,24 +330,24 @@ fn refuses_unproven_handoff_timing_without_consuming_the_plan() {
 fn closing_the_gate_remains_available_with_no_free_plan_slots() {
     let mut channel = channel();
     let mut state = scope::<1, 128>();
-    state.activate_initialized().unwrap();
-    let first = register(0, 1, 1);
+    activate(&mut state, &mut channel);
+    let first = register(1, 1, 2);
     state
-        .register(&receive(&mut channel, &first), |_| true)
+        .register(&receive(&mut channel, &first), validate)
         .unwrap();
-    let extra = register(1, 1, 2);
+    let extra = register(2, 1, 3);
     assert_eq!(
-        state.register(&receive(&mut channel, &extra), |_| true),
+        state.register(&receive(&mut channel, &extra), validate),
         Err(ControlError::Limit)
     );
 
-    let stopped = close(3);
+    let stopped = close(4);
     let request = receive(&mut channel, &stopped);
     state.close(&request).unwrap();
     state.close(&request).unwrap();
     assert_eq!(state.phase(), ScopePhase::Blocked);
-    assert_eq!(state.status(key(0)), Some(PermitState::Cancelled));
-    let at = execute(0, 4);
+    assert_eq!(state.status(key(1)), Some(PermitState::Cancelled));
+    let at = execute(1, 5);
     assert_eq!(
         state.execute(
             &receive(&mut channel, &at),
@@ -291,11 +357,8 @@ fn closing_the_gate_remains_available_with_no_free_plan_slots() {
         ),
         Err(ControlError::Denied)
     );
-    let next = publish(1, 5);
-    let candidate = FrozenCandidate {
-        reference: r(8),
-        digest: [0x47; 32],
-    };
+    let next = publish(1, 6);
+    let candidate = measured();
     assert_eq!(
         state.publish(&receive(&mut channel, &next), candidate, || None, None),
         Err(ControlError::Denied)
@@ -309,18 +372,30 @@ fn publishes_a_measured_candidate_only_at_the_expected_generation() {
     state.activate_initialized().unwrap();
     let data = publish(1, 1);
     let request = receive(&mut channel, &data);
-    let candidate = FrozenCandidate {
-        reference: r(8),
-        digest: [0x47; 32],
-    };
-    let bad = FrozenCandidate {
-        digest: [0; 32],
-        ..candidate
-    };
-    assert_eq!(
-        state.publish(&request, bad, || None, None),
-        Err(ControlError::Denied)
-    );
+    let candidate = measured();
+    for bad in [
+        FrozenCandidate {
+            expected_generation: n(2),
+            ..candidate
+        },
+        FrozenCandidate {
+            digest: [0; 32],
+            ..candidate
+        },
+        FrozenCandidate {
+            projection: r(10),
+            ..candidate
+        },
+        FrozenCandidate {
+            projection_digest: [0; 32],
+            ..candidate
+        },
+    ] {
+        assert_eq!(
+            state.publish(&request, bad, || None, None),
+            Err(ControlError::Denied)
+        );
+    }
     assert_eq!(state.published().generation, n(1));
     assert_eq!(
         state.publish(&request, candidate, || None, None),
@@ -341,8 +416,12 @@ struct DispatchBackend {
 }
 
 impl ControlBackend for DispatchBackend {
-    fn validate_contract(&mut self, plan: &Plan<'_>) -> bool {
-        plan.contract == "memory.map_region.v1"
+    fn validate_contract(
+        &mut self,
+        candidate: FrozenCandidate,
+        plan: &Plan<'_>,
+    ) -> Option<ValidatedPlan> {
+        validate(candidate, plan)
     }
 
     fn issue_timing(&mut self) -> Option<TimedBoundary> {
@@ -353,16 +432,13 @@ impl ControlBackend for DispatchBackend {
     }
 
     fn handoff(&mut self, frozen_plan: &[u8]) -> Handoff {
-        assert_eq!(frozen_plan, &register(0, 9, 1)[super::wire::HEADER_LEN..]);
+        assert_eq!(frozen_plan, &register(1, 9, 1)[super::wire::HEADER_LEN..]);
         self.permits += 1;
         self.handoff_result
     }
 
     fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate> {
-        (reference == r(8)).then_some(FrozenCandidate {
-            reference,
-            digest: [0x47; 32],
-        })
+        (reference == r(8)).then_some(measured())
     }
 
     fn publication_timing(&mut self) -> Option<TimedBoundary> {
@@ -384,12 +460,19 @@ fn dispatched_frames_correlate_and_do_not_reissue_uncertain_operations() {
         let reply = scope.dispatch(request, &mut backend);
         assert_eq!(reply.as_bytes(), frame(6, sequence, expected));
     };
-    dispatch(&register(0, 9, 1), 1, &[0x82, 0, 0]);
-    dispatch(&execute(0, 2), 2, &[0x82, 5, 0xf6]);
-    dispatch(&frame(4, 3, &[0x82, 0x82, 1, 1, 0]), 3, &[0x82, 5, 0xf6]);
-    dispatch(&execute(0, 4), 4, &[0x82, 3, 0xf6]);
-    dispatch(&close(5), 5, &[0x82, 0, 0xf6]);
-    dispatch(&execute(0, 6), 6, &[0x82, 1, 0xf6]);
+    let mut published = vec![0x82, 0, 0x85, 2];
+    published.extend_from_slice(&publish(1, 1)[26..100]);
+    dispatch(&publish(1, 1), 1, &published);
+    dispatch(&register(1, 9, 2), 2, &[0x82, 0, 0]);
+    dispatch(&execute(1, 3), 3, &[0x82, 5, 0xf6]);
+    dispatch(
+        &frame(4, 4, &[0x82, 0x82, 1, 1, 1]),
+        4,
+        &[0x82, 0, 0x86, 0x82, 1, 1, 1, 5, 3, 0xf5, 0xf6],
+    );
+    dispatch(&execute(1, 5), 5, &[0x82, 3, 0xf6]);
+    dispatch(&close(6), 6, &[0x82, 0, 0xf6]);
+    dispatch(&execute(1, 7), 7, &[0x82, 1, 0xf6]);
     assert_eq!(backend.permits, 1);
 }
 
@@ -402,23 +485,40 @@ fn publication_status_recovers_the_descriptor_across_a_lost_reply() {
         permits: 0,
         handoff_result: Handoff::NotIssued,
     };
-    let mut dispatch = |input: &[u8], sequence, expected: &[u8]| {
-        let request = receive(&mut channel, input);
-        assert_eq!(
-            scope.dispatch(request, &mut backend).as_bytes(),
-            frame(6, sequence, expected)
-        );
-    };
-    dispatch(&publish(1, 1), 1, &[0x82, 0, 0x82, 2, 0x82, 8, 1]);
-    dispatch(&publish(1, 2), 2, &[0x82, 3, 0xf6]);
-    dispatch(&close(3), 3, &[0x82, 0, 0xf6]);
-    dispatch(&publish(2, 4), 4, &[0x82, 1, 0xf6]);
-    dispatch(
-        &frame(4, 5, &[0x82, 0x82, 3, 1, 0xf6]),
-        5,
-        &[0x82, 0, 0x83, 2, 2, 0x82, 8, 1],
+    let mut dispatch = |data: Vec<u8>| scope.dispatch(receive(&mut channel, &data), &mut backend);
+    let initial = dispatch(frame(8, 1, &[0x80]));
+    assert_eq!(
+        initial.as_bytes(),
+        frame(
+            6,
+            1,
+            &[0x82, 0, 0x88, 7, 1, 0xf6, 0xf6, 0xf6, 0xf6, 0xf4, 0xf4]
+        )
     );
-    dispatch(&frame(4, 6, &[0x82, 0x82, 9, 1, 0xf6]), 6, &[0x82, 1, 0xf6]);
+
+    let _ = dispatch(publish(1, 2));
+    let mut descriptor = vec![0x82, 0, 0x88, 7, 2];
+    descriptor.extend_from_slice(&publish(1, 2)[26..100]);
+    descriptor.extend([0xf4, 0xf4]);
+    assert_eq!(
+        dispatch(frame(8, 3, &[0x80])).as_bytes(),
+        frame(6, 3, &descriptor)
+    );
+    assert_eq!(
+        dispatch(publish(1, 4)).as_bytes(),
+        frame(6, 4, &[0x82, 3, 0xf6])
+    );
+
+    let status = [0x82, 0x82, 3, 1, 0xf6];
+    assert_eq!(
+        dispatch(frame(4, 5, &status)).as_bytes(),
+        frame(6, 5, &[0x82, 1, 0xf6])
+    );
+    assert_eq!(dispatch(close(6)).as_bytes(), frame(6, 6, &[0x82, 0, 0xf6]));
+    assert_eq!(
+        dispatch(frame(4, 7, &status)).as_bytes(),
+        frame(6, 7, &[0x82, 0, 0x84, 0x82, 3, 1, 0x82, 2, 1, 5, 0])
+    );
     assert_eq!(backend.permits, 0);
 }
 
@@ -438,4 +538,170 @@ fn dispatcher_denies_a_request_authenticated_for_another_channel() {
         frame(6, 1, &[0x82, 1, 0xf6])
     );
     assert_eq!(scope.phase(), ScopePhase::Ready);
+}
+
+#[test]
+fn snapshots_pin_one_revision_without_blocking_a_stop() {
+    let mut scope = scope::<1, 64>();
+    let mut channel = channel();
+    activate(&mut scope, &mut channel);
+    scope
+        .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+        .unwrap();
+    let mut backend = DispatchBackend {
+        permits: 0,
+        handoff_result: Handoff::NotIssued,
+    };
+    let mut dispatch = |kind, sequence, payload: &[u8]| {
+        scope.dispatch(
+            receive(&mut channel, &frame(kind, sequence, payload)),
+            &mut backend,
+        )
+    };
+
+    assert_eq!(
+        dispatch(9, 3, &[0x81, 2]).as_bytes(),
+        frame(6, 3, &[0x82, 3, 0xf6])
+    );
+    assert_eq!(
+        dispatch(9, 4, &[0x81, 3]).as_bytes(),
+        frame(6, 4, &[0x82, 0, 0x82, 3, 0x82, 11, 1])
+    );
+    assert_eq!(
+        dispatch(9, 5, &[0x81, 3]).as_bytes(),
+        frame(6, 5, &[0x82, 4, 0xf6])
+    );
+    assert_eq!(
+        dispatch(10, 6, &[0x81, 0x82, 11, 2]).as_bytes(),
+        frame(6, 6, &[0x82, 1, 0xf6])
+    );
+
+    scope.close(&receive(&mut channel, &close(7))).unwrap();
+    assert_eq!(scope.published().generation, n(4));
+    assert_eq!(scope.status(key(1)), Some(PermitState::Cancelled));
+    let view = scope.view(endpoint(), r(11)).unwrap();
+    assert_eq!(view.published().generation, n(3));
+    assert_eq!(view.plan(key(1)).unwrap().state, PermitState::Reserved);
+    assert!(scope
+        .view(
+            EndpointIdentity {
+                channel: n(12),
+                ..endpoint()
+            },
+            r(11)
+        )
+        .is_none());
+
+    let release = frame(10, 8, &[0x81, 0x82, 11, 1]);
+    assert_eq!(
+        scope
+            .dispatch(receive(&mut channel, &release), &mut backend)
+            .as_bytes(),
+        frame(6, 8, &[0x82, 0, 0xf6])
+    );
+    assert!(scope.view(endpoint(), r(11)).is_none());
+}
+
+#[test]
+fn view_pins_the_first_version_of_a_permit_across_issue_and_completion() {
+    let mut scope = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut scope, &mut channel);
+    scope
+        .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+        .unwrap();
+    let slot = scope.acquire(n(3)).unwrap();
+    scope
+        .register(&receive(&mut channel, &register(2, 9, 3)), validate)
+        .unwrap();
+    let untimed = frame(2, 4, &[0x86, 0x82, 1, 1, 1, 5, 0xf6, 0xf6, 0xf6]);
+    assert_eq!(
+        scope.execute(
+            &receive(&mut channel, &untimed),
+            || None,
+            None,
+            |_| panic!("deadline removed")
+        ),
+        Err(ControlError::Denied)
+    );
+    scope
+        .execute(
+            &receive(&mut channel, &execute(1, 5)),
+            valid_clock,
+            Some(1),
+            |_| Handoff::HandedOff,
+        )
+        .unwrap();
+    scope.record_completion(key(1), n(5), [3; 32]).unwrap();
+
+    let pinned = scope.view(endpoint(), slot).unwrap();
+    assert!(pinned.plan(key(2)).is_none());
+    assert_eq!(pinned.plan(key(1)).unwrap().state, PermitState::Reserved);
+    assert_eq!(pinned.plan(key(1)).unwrap().completed_evidence, None);
+    scope.release(slot).unwrap();
+
+    let next = scope.acquire(n(6)).unwrap();
+    assert_ne!(next, slot);
+    assert_eq!(scope.release(slot), Err(ControlError::Denied));
+    let current = scope.view(endpoint(), next).unwrap();
+    assert_eq!(current.plan(key(1)).unwrap().state, PermitState::Done);
+    assert_eq!(current.plan(key(1)).unwrap().issue_sequence, Some(n(5)));
+    assert_eq!(
+        current.plan(key(1)).unwrap().completed_evidence,
+        Some([3; 32])
+    );
+}
+
+#[test]
+fn revision_exhaustion_closes_issuance_but_allows_stop_evidence() {
+    let binding = scope::<1, 64>().binding;
+    let mut scope = ControlScope::<1, 64>::new(binding, NonZeroU64::MAX);
+    let mut channel = channel();
+    scope.activate_initialized().unwrap();
+    assert_eq!(
+        scope.record_stopped(r(2), n(5)),
+        Err(ControlError::Conflict)
+    );
+    scope.close(&receive(&mut channel, &close(1))).unwrap();
+    assert!(scope.permanent_closed());
+    assert_eq!(scope.published().generation, NonZeroU64::MAX);
+    assert_eq!(scope.acquire(NonZeroU64::MAX), Err(ControlError::Conflict));
+    assert_eq!(scope.record_stopped(r(2), n(6)), Err(ControlError::Denied));
+    assert_eq!(scope.stop_phase(), Some(StopPhase::Blocked));
+    scope.record_stopped(r(2), n(5)).unwrap();
+    assert_eq!(scope.stop_phase(), Some(StopPhase::Stopped));
+    assert_eq!(scope.activate_initialized(), Err(ControlError::Conflict));
+}
+
+#[test]
+fn replacement_closes_old_grants_without_erasing_their_status() {
+    let mut channel = channel();
+    let mut scope = scope::<2, 64>();
+    activate(&mut scope, &mut channel);
+    scope
+        .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+        .unwrap();
+    scope
+        .register(&receive(&mut channel, &register(2, 9, 3)), validate)
+        .unwrap();
+    scope
+        .execute(
+            &receive(&mut channel, &execute(1, 4)),
+            valid_clock,
+            Some(1),
+            |_| Handoff::Unknown,
+        )
+        .unwrap();
+
+    let next = publish_projection(5, 5, 10);
+    let mut replacement = measured();
+    replacement.expected_generation = n(5);
+    replacement.projection = r(10);
+    scope
+        .publish(&receive(&mut channel, &next), replacement, || None, None)
+        .unwrap();
+    assert_eq!(scope.phase(), ScopePhase::Blocked);
+    assert_eq!(scope.status(key(1)), Some(PermitState::Unknown));
+    assert_eq!(scope.status(key(2)), Some(PermitState::Cancelled));
+    assert_eq!(scope.published().generation, n(6));
 }

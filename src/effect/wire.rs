@@ -31,7 +31,7 @@ pub struct Reference {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlanKey {
     pub operation: Reference,
-    pub step: u64,
+    pub step: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +76,7 @@ impl<'a> Plan<'a> {
 pub struct Execute {
     pub key: PlanKey,
     pub issue_epoch: NonZeroU64,
-    pub deadline: Deadline,
+    pub deadline: Option<Deadline>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +84,8 @@ pub struct Publish {
     pub expected_generation: NonZeroU64,
     pub candidate: Reference,
     pub digest: [u8; 32],
+    pub projection: Reference,
+    pub projection_digest: [u8; 32],
     pub deadline: Option<Deadline>,
 }
 
@@ -99,9 +101,12 @@ pub enum ControlRequest<'a> {
     },
     Status {
         reference: Reference,
-        step: Option<u64>,
+        step: Option<u32>,
     },
     Publish(Publish),
+    StateStatus,
+    ViewAcquire(NonZeroU64),
+    ViewRelease(Reference),
 }
 
 /// MBOOT-owned endpoint state. The caller supplies the VM-exit owner and the
@@ -211,13 +216,21 @@ fn decode_request(kind: u16, payload: &[u8]) -> Result<ControlRequest<'_>> {
             data.fixed_array(6)?;
             let key = plan_key(&mut data)?;
             let issue_epoch = nonzero(data.uint()?)?;
-            let not_before = data.uint()?;
-            let expires_at = data.uint()?;
-            let clock_epoch = nonzero(data.uint()?)?;
+            let deadline = if data.null() {
+                if !data.null() || !data.null() {
+                    return Err(WireError::Malformed);
+                }
+                None
+            } else {
+                let not_before = data.uint()?;
+                let expires_at = data.uint()?;
+                let clock_epoch = nonzero(data.uint()?)?;
+                Some(Deadline::new(clock_epoch, not_before, expires_at)?)
+            };
             ControlRequest::Execute(Execute {
                 key,
                 issue_epoch,
-                deadline: Deadline::new(clock_epoch, not_before, expires_at)?,
+                deadline,
             })
         }
         3 => {
@@ -235,15 +248,17 @@ fn decode_request(kind: u16, payload: &[u8]) -> Result<ControlRequest<'_>> {
             let step = if data.null() {
                 None
             } else {
-                Some(data.uint()?)
+                Some(step(&mut data)?)
             };
             ControlRequest::Status { reference, step }
         }
         7 => {
-            data.fixed_array(4)?;
+            data.fixed_array(6)?;
             let expected_generation = nonzero(data.uint()?)?;
             let candidate = reference(&mut data)?;
-            let digest = data.bytes()?.try_into().map_err(|_| WireError::Malformed)?;
+            let digest = digest32(&mut data)?;
+            let projection = reference(&mut data)?;
+            let projection_digest = digest32(&mut data)?;
             let deadline = if data.null() {
                 None
             } else {
@@ -258,8 +273,22 @@ fn decode_request(kind: u16, payload: &[u8]) -> Result<ControlRequest<'_>> {
                 expected_generation,
                 candidate,
                 digest,
+                projection,
+                projection_digest,
                 deadline,
             })
+        }
+        8 => {
+            data.fixed_array(0)?;
+            ControlRequest::StateStatus
+        }
+        9 => {
+            data.fixed_array(1)?;
+            ControlRequest::ViewAcquire(nonzero(data.uint()?)?)
+        }
+        10 => {
+            data.fixed_array(1)?;
+            ControlRequest::ViewRelease(reference(&mut data)?)
         }
         5 | 6 => return Err(WireError::WrongDirection),
         _ => return Err(WireError::Malformed),
@@ -280,9 +309,17 @@ fn reference(data: &mut Decoder<'_>) -> Result<Reference> {
     })
 }
 
+fn digest32(data: &mut Decoder<'_>) -> Result<[u8; 32]> {
+    data.bytes()?.try_into().map_err(|_| WireError::Malformed)
+}
+
+fn step(data: &mut Decoder<'_>) -> Result<u32> {
+    u32::try_from(nonzero(data.uint()?)?.get()).map_err(|_| WireError::Malformed)
+}
+
 fn plan_key(data: &mut Decoder<'_>) -> Result<PlanKey> {
     Ok(PlanKey {
         operation: reference(data)?,
-        step: data.uint()?,
+        step: step(data)?,
     })
 }
