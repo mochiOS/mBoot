@@ -779,6 +779,21 @@ fn replacement_closes_old_grants_without_erasing_their_status() {
     assert_eq!(scope.status(key(1)), Some(PermitState::Unknown));
     assert_eq!(scope.status(key(2)), Some(PermitState::Cancelled));
     assert_eq!(scope.published().generation, n(6));
+
+    // Neither a previously handed-off permit nor an unissued sibling can
+    // reach the device under the retired projection.
+    for step in [1, 2] {
+        let request = execute(step, 5 + u64::from(step));
+        let result = scope.execute(
+            &receive(&mut channel, &request),
+            valid_clock,
+            Some(1),
+            |_| panic!("retired projection reached handoff"),
+        );
+        assert!(result.is_err());
+    }
+    assert_eq!(scope.status(key(1)), Some(PermitState::Unknown));
+    assert_eq!(scope.status(key(2)), Some(PermitState::Cancelled));
 }
 
 #[test]

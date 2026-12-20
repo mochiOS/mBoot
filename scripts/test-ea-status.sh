@@ -8,18 +8,20 @@ bootui=${BOOTUI_DIR:-"$root/../libraries/bootui"}
 logo=${MBOOT_UI_LOGO:-"$root/../resources/system/icons/mochimochi-kun.png"}
 qemu=${QEMU:-qemu-system-x86_64}
 features=ea-protected
+measure=OFF
 mode=${1:-mapping}
 case $mode in
     mapping) fixture=submit; default_log=ea-status.log ;;
     range|revoke|write|execute) fixture=$mode; default_log=ea-status-$mode.log ;;
+    latency) fixture=service; measure=ON; default_log=ea-latency.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-reject) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-import|modules-reject) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|reply-loss|publish-close|modules|modules-reject|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|service|latency|reply-loss|publish-close|modules|modules-import|modules-reject|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -43,7 +45,7 @@ trap cleanup EXIT
 
 mkdir -p "$(dirname "$result_log")"
 cmake -S "$ipm" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=$fixture"
+    -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=$fixture" "-DIPM_MEASURE_STATUS=$measure"
 cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
 cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/"
 if [[ $fixture == service || $fixture == publish-close ]]; then
@@ -54,7 +56,7 @@ fi
 
 config="$root/config/qemu-ea-status.toml"
 modules=()
-if [[ $mode == modules || $mode == modules-reject ]]; then
+if [[ $mode == modules* ]]; then
     config="$root/config/qemu-ea-modules.toml"
     source=boot_pass.c
     [[ $mode != modules-reject ]] || source=boot_reject.c
@@ -63,11 +65,23 @@ if [[ $mode == modules || $mode == modules-reject ]]; then
     openssl genpkey -algorithm ED25519 -out "$work/test.pem"
     openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
     openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    imports=()
+    catalog=(--module "$work/boot.eam" "$work/key")
+    files=("$work/boot.eam")
+    if [[ $mode == modules-import ]]; then
+        eac compile --module ::provider --version 1.0.0 --idl "$ipm/tests/provider.idl" \
+            --source "$ipm/tests/provider.c" --output "$work/provider.unsigned"
+        eac sign --input "$work/provider.unsigned" --key "$work/seed" --output "$work/provider.eam"
+        imports=(--import "$work/provider.eam")
+        catalog+=(--module "$work/provider.eam" "$work/key")
+        files+=("$work/provider.eam")
+    fi
+
     eac compile --module ::boot --version 1.0.0 --idl "$ipm/tests/boot.idl" \
-        --source "$ipm/tests/$source" --output "$work/unsigned.eam"
+        --source "$ipm/tests/$source" "${imports[@]}" --output "$work/unsigned.eam"
     eac sign --input "$work/unsigned.eam" --key "$work/seed" --output "$work/boot.eam"
-    eac catalog --output "$work/catalog" --module "$work/boot.eam" "$work/key"
-    cat "$work/catalog" "$work/boot.eam" > "$work/IPM.EAM"
+    eac catalog --output "$work/catalog" "${catalog[@]}"
+    cat "$work/catalog" "${files[@]}" > "$work/IPM.EAM"
     modules=(--initramfs "eam=$work/IPM.EAM")
 fi
 
@@ -220,8 +234,13 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         [[ $mode == write || $mode == execute ]] && expected_page_fault "$fault" || break
     fi
     if passed; then
-        if [[ $mode == modules ]]; then
-            grep -F 'IPM boot modules verified: 1' "$log" || break
+        if [[ $mode == latency ]]; then
+            mapfile -t samples < <(awk '/EA01 STATUS ticks:/ { print $NF + 0 }' "$log" | sort -n)
+            [[ ${#samples[@]} == 9 && ${samples[0]} -gt 0 ]] || break
+            printf 'EA01 STATUS median %s TSC ticks per round trip (9 x 128)\n' "${samples[4]}"
+        fi
+        if [[ $mode == modules* ]]; then
+            grep -F "IPM boot modules verified: ${#files[@]}" "$log" || break
         fi
         grep -E 'EA recovery:|EAP1 STATUS:|EA (PUBLISH|MAP):|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
         printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"

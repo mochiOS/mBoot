@@ -1525,17 +1525,38 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if vm_exit.hypercall_number == ea_mailbox::WAIT {
-            let ports = vm_exit.arg0;
+        if matches!(vm_exit.hypercall_number, ea_mailbox::WAIT | ea_mailbox::SEND_WAIT) {
+            let send = vm_exit.hypercall_number == ea_mailbox::SEND_WAIT;
+            let ports = if send { vm_exit.arg2 } else { vm_exit.arg0 };
             let domain = runtime.domain.id();
-            if ipm_index != Some(index) || !runtime.ready || ports == 0
-                || ports & (1 | (1 << 63)) != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
+            let monitor = ipm_index == Some(index) && runtime.ready;
+            let client = send
+                && matches!(runtime.domain.role(), DomainRole::System | DomainRole::Application)
+                && vm_exit.arg0 < 63
+                && ports == 1 << vm_exit.arg0;
+            if !(monitor || client)
+                || ports == 0
+                || ports & (1 | (1 << 63)) != 0
+                || (send && ports >> ea_mailbox::SIZE_SHIFT != 0)
+                || (!send && (vm_exit.arg1 != 0 || vm_exit.arg2 != 0))
             {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
 
-            let ready = runtime.waiting.wait_for_mailbox(ports, |port| {
+            // Queue and park in one serialized exit. Never sleep on a failed send.
+            if send {
+                let result = handle_ea_mailbox(
+                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut runnable, index, &event_channels, vm_exit,
+                );
+                if result != HYPERCALL_SUCCESS {
+                    runtime_domains[index].pending_result = result;
+                    continue;
+                }
+            }
+            let runtime = &mut runtime_domains[index];
+            let ready = runtime.waiting.wait_for_mailbox(ports, send, |port| {
                 ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
                     || event_channels.peer(domain, port).is_none()
             });
@@ -2647,9 +2668,9 @@ fn cleanup_domain_resources(
     if disconnected != 0 {
         #[cfg(feature = "ea-protected")]
         for (runtime, active) in runtime_domains.iter_mut().zip(_runnable) {
-            if let WaitState::Mailbox(ports) = runtime.waiting {
+            if let WaitState::Mailbox { ports, deliver } = runtime.waiting {
                 let domain = runtime.domain.id();
-                let closed = runtime.waiting.wait_for_mailbox(ports, |port| {
+                let closed = runtime.waiting.wait_for_mailbox(ports, deliver, |port| {
                     event_channels.peer(domain, port).is_none()
                 });
                 if closed != 0 {
@@ -3609,6 +3630,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     let address = match (caller.domain.role(), exit.arg2) {
         (DomainRole::Driver, address) if address >= 4096 && address & 4095 == 0 => address,
         (DomainRole::Driver, _) => return HYPERCALL_INVALID_ARGUMENT,
+        (_, _) if exit.hypercall_number == ea_mailbox::SEND_WAIT => ea_mailbox::PAGE,
         (_, 0) => ea_mailbox::PAGE,
         _ => return HYPERCALL_INVALID_ARGUMENT,
     };
@@ -3620,7 +3642,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         return HYPERCALL_INVALID_ARGUMENT;
     };
 
-    if exit.hypercall_number == ea_mailbox::SEND {
+    if matches!(exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::SEND_WAIT) {
         if exit.arg1 == 0 || exit.arg1 > N as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
@@ -3629,6 +3651,15 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         }) else {
             return HYPERCALL_INVALID_ARGUMENT;
         };
+        if exit.hypercall_number == ea_mailbox::SEND_WAIT
+            && !matches!(
+                (caller.domain.role(), domains[target].domain.role()),
+                (DomainRole::Ipm, DomainRole::System | DomainRole::Application)
+                    | (DomainRole::System | DomainRole::Application, DomainRole::Ipm)
+            )
+        {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
         // SAFETY: The caller's sole vCPU is stopped at VM exit. The fixed page
         // is private RAM outside the grant, device and adapter DMA windows.
         // send copies the bytes before VM entry.
@@ -3642,19 +3673,45 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         } else {
             None
         };
-        if mailbox.send(domain, u64::from(caller.restart_count) + 1, endpoint, frame) {
-            *block_access = next;
-            let receiver = &mut domains[target];
-            let port_mask = 1u64.checked_shl(peer_port).unwrap_or(0);
-            let ready = receiver.waiting.wake_for_mailbox(port_mask);
-            if ready != 0 {
-                receiver.pending_result = ready;
-                runnable[target] = true;
+        let generation = u64::from(caller.restart_count) + 1;
+        let receiver = &mut domains[target];
+        let port_mask = 1u64.checked_shl(peer_port).unwrap_or(0);
+        let direct = exit.hypercall_number == ea_mailbox::SEND_WAIT
+            && matches!(
+                receiver.waiting,
+                WaitState::Mailbox { ports, deliver: true } if ports & port_mask != 0
+            );
+
+        let mut length = 0;
+        if direct {
+            // A parked receiver has no queued message on the watched port.
+            // Keep the ordinary backpressure check even on direct transfers.
+            if mailbox.pending(endpoint) {
+                return HYPERCALL_INVALID_ARGUMENT;
             }
-            HYPERCALL_SUCCESS
-        } else {
-            HYPERCALL_INVALID_ARGUMENT
+            let memory = receiver.domain.nested_pages();
+            if ea_mailbox::PAGE + 4096 > device_window_start(memory) {
+                return HYPERCALL_INVALID_ARGUMENT;
+            }
+            let Some(destination) = memory.guest_host_address(ea_mailbox::PAGE, span) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            let prefix = ea_mailbox::sender_prefix(domain, generation);
+            // SAFETY: Both vCPUs are stopped. Distinct roles and private pages
+            // exclude aliasing, and the destination holds PREFIX + N bytes.
+            unsafe { write_mailbox(destination, &prefix, frame) };
+            length = exit.arg1;
+        } else if !mailbox.send(domain, generation, endpoint, frame) {
+            return HYPERCALL_INVALID_ARGUMENT;
         }
+
+        *block_access = next;
+        let ready = receiver.waiting.wake_for_mailbox(port_mask);
+        if ready != 0 {
+            receiver.pending_result = ready | (length << ea_mailbox::SIZE_SHIFT);
+            runnable[target] = true;
+        }
+        HYPERCALL_SUCCESS
     } else {
         if exit.arg1 != 0 {
             return HYPERCALL_INVALID_ARGUMENT;
@@ -3662,16 +3719,22 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         let Some(delivery) = mailbox.receive(ea_mailbox::Endpoint { domain, port }) else {
             return 0;
         };
-        // SAFETY: The same stopped-vCPU and private-page checks apply to the
-        // recipient. The fixed prefix and message fit in the checked span.
-        unsafe {
-            copy_nonoverlapping(delivery.prefix.as_ptr(), page as *mut u8, ea_mailbox::PREFIX);
-            copy_nonoverlapping(delivery.frame.as_ptr(), (page as *mut u8).add(ea_mailbox::PREFIX), delivery.size);
-        }
+        // SAFETY: The caller exited and the private span was checked above.
+        unsafe { write_mailbox(page, &delivery.prefix, &delivery.frame[..delivery.size]) };
         if let Some(access) = block_access {
             access.on_receive(domain.get(), port);
         }
         delivery.size as u64
+    }
+}
+
+#[cfg(feature = "ea-protected")]
+unsafe fn write_mailbox(page: u64, prefix: &[u8; ea_mailbox::PREFIX], frame: &[u8]) {
+    // SAFETY: The caller supplies a stopped receiver's private, nonoverlapping
+    // destination checked for the prefix and the entire bounded frame.
+    unsafe {
+        copy_nonoverlapping(prefix.as_ptr(), page as *mut u8, prefix.len());
+        copy_nonoverlapping(frame.as_ptr(), (page as *mut u8).add(prefix.len()), frame.len());
     }
 }
 

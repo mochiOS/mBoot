@@ -4,6 +4,9 @@ use mboot::domain::DomainId;
 pub const SEND: u64 = 0x4541_0100;
 pub const RECEIVE: u64 = 0x4541_0101;
 pub const WAIT: u64 = 0x4541_0109;
+pub const SEND_WAIT: u64 = 0x4541_010a;
+// SEND_WAIT returns a ready port mask and an optional pre-delivered byte count.
+pub const SIZE_SHIFT: u32 = 48;
 pub const PAGE: u64 = 0x30000;
 pub const LIMIT: usize = 128;
 pub const PREFIX: usize = 16;
@@ -12,6 +15,13 @@ pub const PREFIX: usize = 16;
 pub struct Endpoint {
     pub domain: DomainId,
     pub port: u32,
+}
+
+pub fn sender_prefix(sender: DomainId, generation: u64) -> [u8; PREFIX] {
+    let mut prefix = [0; PREFIX];
+    prefix[..8].copy_from_slice(&u64::from(sender.get()).to_le_bytes());
+    prefix[8..].copy_from_slice(&generation.to_le_bytes());
+    prefix
 }
 
 #[derive(Clone, Copy)]
@@ -46,9 +56,7 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
             return false;
         };
-        let mut prefix = [0; PREFIX];
-        prefix[..8].copy_from_slice(&u64::from(sender.get()).to_le_bytes());
-        prefix[8..].copy_from_slice(&generation.to_le_bytes());
+        let prefix = sender_prefix(sender, generation);
         let mut data = [0; N];
         data[..frame.len()].copy_from_slice(frame);
         *slot = Some(Delivery {

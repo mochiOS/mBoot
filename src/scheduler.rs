@@ -4,7 +4,7 @@ pub enum WaitState {
     Running,
     Interrupt,
     EventChannel,
-    Mailbox(u64),
+    Mailbox { ports: u64, deliver: bool },
 }
 
 /// Select another runnable vCPU on a different physical owner, without changing
@@ -23,7 +23,12 @@ impl WaitState {
     /// Queue inspection and parking run on the same serialized exit path as send.
     /// A disconnected port is ready so the receiver can retire the endpoint.
     #[cfg(any(test, feature = "ea-protected"))]
-    pub fn wait_for_mailbox(&mut self, ports: u64, mut ready: impl FnMut(u32) -> bool) -> u64 {
+    pub fn wait_for_mailbox(
+        &mut self,
+        ports: u64,
+        deliver: bool,
+        mut ready: impl FnMut(u32) -> bool,
+    ) -> u64 {
         let mut remaining = ports;
         let mut available = 0;
         while remaining != 0 {
@@ -33,13 +38,17 @@ impl WaitState {
                 available |= 1 << port;
             }
         }
-        *self = if available == 0 { Self::Mailbox(ports) } else { Self::Running };
+        *self = if available == 0 {
+            Self::Mailbox { ports, deliver }
+        } else {
+            Self::Running
+        };
         available
     }
 
     #[cfg(any(test, feature = "ea-protected"))]
     pub fn wake_for_mailbox(&mut self, ports: u64) -> u64 {
-        let Self::Mailbox(watched) = *self else {
+        let Self::Mailbox { ports: watched, .. } = *self else {
             return 0;
         };
         let ready = watched & ports;
@@ -51,7 +60,7 @@ impl WaitState {
 
     /// Device IRQs remain queued while an EventWait awaits a port result.
     pub fn wake_for_interrupt(&mut self) -> bool {
-        if matches!(self, Self::EventChannel | Self::Mailbox(_)) {
+        if matches!(self, Self::EventChannel | Self::Mailbox { .. }) {
             return false;
         }
         *self = Self::Running;
@@ -162,7 +171,7 @@ mod tests {
     fn mailbox_wait_observes_queued_messages_and_disconnected_peers() {
         let mut state = WaitState::Running;
         let ports = (1 << 11) | (1 << 12) | (1 << 15);
-        let ready = state.wait_for_mailbox(ports, |port| port == 11 || port == 15);
+        let ready = state.wait_for_mailbox(ports, false, |port| port == 11 || port == 15);
         assert_eq!(ready, (1 << 11) | (1 << 15));
         assert_eq!(state, WaitState::Running);
     }
@@ -180,9 +189,9 @@ mod tests {
 
         let mut state = WaitState::Running;
         let ports = (1 << 11) | (1 << 12);
-        assert_eq!(state.wait_for_mailbox(ports, |p| channels.peer(ipm, p).is_none()), 0);
+        assert_eq!(state.wait_for_mailbox(ports, false, |p| channels.peer(ipm, p).is_none()), 0);
         channels.disconnect_domain(peer);
-        let closed = state.wait_for_mailbox(ports, |p| channels.peer(ipm, p).is_none());
+        let closed = state.wait_for_mailbox(ports, false, |p| channels.peer(ipm, p).is_none());
         assert_eq!(closed, 1 << 11);
         assert_eq!(state, WaitState::Running);
     }
@@ -190,9 +199,10 @@ mod tests {
     #[test]
     fn mailbox_wait_wakes_once_for_a_watched_port() {
         let mut state = WaitState::Running;
-        assert_eq!(state.wait_for_mailbox(1 << 14, |_| false), 0);
+        assert_eq!(state.wait_for_mailbox(1 << 14, true, |_| false), 0);
         assert!(!state.wake_for_interrupt());
         assert_eq!(state.wake_for_mailbox(1 << 15), 0);
+        assert_eq!(state, WaitState::Mailbox { ports: 1 << 14, deliver: true });
         assert_eq!(state.wake_for_mailbox(1 << 14), 1 << 14);
         assert_eq!(state.wake_for_mailbox(1 << 14), 0);
         assert_eq!(state, WaitState::Running);
