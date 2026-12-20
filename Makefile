@@ -35,7 +35,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
 
-.PHONY: all build clean device-io-test protected-device-io-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -93,6 +93,12 @@ protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
+system-device-io-test:
+	$(MAKE) -C mdriver build
+	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
+		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \
+		scripts/test-device-io.sh system
+
 mdriver-test:
 	@test -n "$(MDRIVER_KERNEL)" || { echo 'set MDRIVER_KERNEL=/path/to/vmlinux' >&2; exit 1; }
 	@test -n "$(MDRIVER_INITRAMFS)" || { echo 'set MDRIVER_INITRAMFS=/path/to/initramfs.cpio' >&2; exit 1; }
@@ -126,4 +132,5 @@ help:
 	@echo '  make qemu-test         Test scheduling and Domain recovery with QEMU'
 	@echo '  make device-io-test    Test PCI, DMA, IOMMU, and interrupt routing'
 	@echo '  make protected-device-io-test  Test an IPM-authorized sector read in a dedicated VM'
+	@echo '  make system-device-io-test Boot System with isolated mDriver and the block adapter'
 	@echo '  make mdriver-test Boot externally supplied mDriver artifacts'

@@ -193,13 +193,18 @@ sub read_mboot_config {
     if ($root{protected}) {
         # The current IPM policy binds the memory owner and its two receive ports.
         my %roles = map { $_->{id} => $_->{role} } @domains;
-        my $isolated = @domains == 2 && !@channels && !@devices && ($roles{4} // '') eq 'ipm';
-        ($roles{1} // '') eq 'system' && ($isolated || ($roles{3} // '') eq 'application')
-            or die "$path: IPM requires System 1 and Application 3\n";
-        if (!$isolated && grep { $_->{role} eq 'system' && exists $_->{initramfs} } @domains) {
-            die "$path: protected System image requires isolated boot\n";
+        my ($system) = grep { $_->{role} eq 'system' } @domains;
+        my $desktop = exists $system->{initramfs};
+        if ($desktop) {
+            my ($guests, $ports) = @devices ? (4, 3) : (2, 0);
+            $system->{id} == 1 && $system->{image} eq 'mochios-system'
+                && @domains == $guests && @channels == $ports
+                or die "$path: unexpected protected System topology\n";
+        } else {
+            ($roles{1} // '') eq 'system' && ($roles{3} // '') eq 'application'
+                or die "$path: IPM requires System 1 and Application 3\n";
         }
-        my %receivers = $isolated ? () : (11 => 1, 12 => 3);
+        my %receivers = $desktop ? () : (11 => 1, 12 => 3);
         if (@devices) {
             ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5

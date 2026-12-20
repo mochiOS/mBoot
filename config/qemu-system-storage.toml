@@ -22,7 +22,6 @@ required = true
 restart = "never"
 max_restarts = 0
 
-# No device or client channels until their adapters are available.
 [[domains]]
 id = 4
 role = "ipm"
@@ -36,3 +35,60 @@ autostart = true
 required = true
 restart = "never"
 max_restarts = 0
+
+[[domains]]
+id = 5
+role = "driver"
+memory_mib = 512
+vcpus = 1
+capabilities = 0
+format = "linux-pvh"
+image = "mdriver"
+path = '\EFI\MBOOT\MDRIVER.ELF'
+initramfs = "mdriver"
+initramfs_path = '\EFI\MBOOT\MDRIVER.CPIO'
+command_line = "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.protected_block=1"
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[domains]]
+id = 2
+role = "hardware"
+memory_mib = 40
+vcpus = 1
+capabilities = 3
+format = "native-elf"
+image = "block-adapter"
+path = '\EFI\MBOOT\BLOCK.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+[[channels]]
+domain_a = 5
+port_a = 14
+domain_b = 4
+port_b = 14
+
+[[channels]]
+domain_a = 2
+port_a = 15
+domain_b = 4
+port_b = 15
+
+[[channels]]
+domain_a = 2
+port_a = 16
+domain_b = 5
+port_b = 16
+
+[[devices]]
+segment = 0
+requester = 0x18
+kind = "block"
+domain = 2
+required = true
+ephemeral = true

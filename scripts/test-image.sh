@@ -14,10 +14,24 @@ OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
 DOMAIN_COUNT=$($ROOT/scripts/config-value.pl "$CONFIG" domain_count)
 PROTECTED=$($ROOT/scripts/config-value.pl "$CONFIG" protected)
 SYSTEM_IMAGE=$($ROOT/scripts/config-value.pl "$CONFIG" system_image)
+if [[ $($ROOT/scripts/config-value.pl "$CONFIG" protected_block) == 1 ]]; then
+    mode=protected
+    if [[ $SYSTEM_IMAGE == mochios-system ]]; then
+        mode=system
+    fi
+    exec "$ROOT/scripts/test-device-io.sh" "$mode" "$IMAGE"
+fi
 HARDWARE_BOOTSTRAP_ID=$($ROOT/scripts/config-value.pl "$CONFIG" hardware_bootstrap_id)
 GPU_TEST=${HV_GPU_TEST:-0}
 DESKTOP_MARKER=${HV_DESKTOP_MARKER:-}
-IOMMU_TEST=${HV_IOMMU_TEST:-intel}
+IOMMU_TEST=${HV_IOMMU_TEST:-auto}
+if [[ $IOMMU_TEST == auto ]]; then
+    if [[ $CPU == EPYC* ]] || { [[ $CPU == host ]] && grep -qw svm /proc/cpuinfo; }; then
+        IOMMU_TEST=amd
+    else
+        IOMMU_TEST=intel
+    fi
+fi
 
 QEMU_GPU_ARGS=()
 QEMU_MACHINE=q35

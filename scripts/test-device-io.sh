@@ -4,8 +4,19 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 MNU_DIR=${MNU_DIR:-"$ROOT/../core"}
 QEMU=${QEMU:-qemu-system-x86_64}
-ACCEL=${HV_ACCEL:-tcg}
-CPU=${HV_CPU:-EPYC}
+ACCEL=${HV_ACCEL:-auto}
+if [[ $ACCEL == auto ]]; then
+    if [[ -r /dev/kvm && -w /dev/kvm ]] && grep -qw svm /proc/cpuinfo; then
+        ACCEL=kvm
+    else
+        ACCEL=tcg
+    fi
+fi
+if [[ $ACCEL == kvm ]]; then
+    CPU=${HV_CPU:-host}
+else
+    CPU=${HV_CPU:-EPYC}
+fi
 TIMEOUT_SECONDS=${HV_TIMEOUT_SECONDS:-60}
 TRACE_EVENTS=${HV_TRACE_EVENTS:-}
 CONFIG="$ROOT/config/qemu-device-io.toml"
@@ -13,15 +24,19 @@ MEMORY_MIB=512
 DRIVER_ARGS=()
 case ${1:-} in
     '') ;;
-    protected)
+    protected|system)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
+        if [[ $1 == system ]]; then
+            CONFIG="$ROOT/config/qemu-system-storage.toml"
+            MEMORY_MIB=2048
+        fi
         DRIVER_ARGS=(
             "MDRIVER_KERNEL=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}"
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -48,8 +63,12 @@ BOOT_IMAGE="$WORK/mochiOS.img"
 TEST_DISK="$WORK/virtio-test.img"
 SERIAL="$WORK/serial.log"
 TRACE="$WORK/qemu.trace"
-make -C "$ROOT" image CONFIG="$CONFIG" MNU_DIR="$MNU_DIR" \
-    OUTPUT_DIR="$WORK/build" IMAGE="$BOOT_IMAGE" "${DRIVER_ARGS[@]}"
+if [[ -n ${2:-} ]]; then
+    cp --sparse=always "$2" "$BOOT_IMAGE"
+else
+    make -C "$ROOT" image CONFIG="$CONFIG" MNU_DIR="$MNU_DIR" \
+        OUTPUT_DIR="$WORK/build" IMAGE="$BOOT_IMAGE" "${DRIVER_ARGS[@]}"
+fi
 
 truncate -s 1M "$TEST_DISK"
 printf 'mochiOS virtio-blk DMA test\n' \
@@ -67,6 +86,7 @@ if [[ -n $TRACE_EVENTS ]]; then
     QEMU_TRACE_ARGS=(-trace "enable=$TRACE_EVENTS,file=$TRACE")
 fi
 
+printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
 "$QEMU" \
     -accel "$ACCEL" \
     -cpu "$CPU" \
@@ -94,13 +114,22 @@ verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if grep -Fq 'PCI requester 0018 returned to IOMMU deny-all by Hardware Domain 2' "$SERIAL" 2>/dev/null \
         && grep -Fq 'Hardware Domain 2 ready' "$SERIAL" 2>/dev/null; then
-        if [[ $CONFIG == */qemu-protected-block.toml ]]; then
+        if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
             if ! grep -Fq '[mBoot] mDriver protected block device ready' "$SERIAL"; then
                 sleep 0.1
                 continue
             fi
+            grep -Fq '[mBoot] virtualization: AmdSvm' "$SERIAL" || break
+            grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL" || break
             grep -Fq '[mBoot] IPM ready; protected dispatch enabled' "$SERIAL" || break
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL" || break
+            if [[ $CONFIG == */qemu-system-storage.toml ]]; then
+                grep -Fq '[mBoot] PCI bus masters disabled before protected dispatch' "$SERIAL" || break
+                if ! grep -Fq '[Domain 1] [BOOT] Kernel initialization complete. Entering idle loop...' "$SERIAL"; then
+                    sleep 0.1
+                    continue
+                fi
+            fi
         fi
         verified=1
         break
@@ -126,5 +155,5 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
 echo 'test-device-io: PASS'

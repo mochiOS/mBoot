@@ -54,7 +54,7 @@ for my $name (qw(intel-storage-probe qemu-mdriver qemu-mdriver-inspection)) {
     like($@, qr/unprivileged driver role/, "$name cannot assign hardware to Linux");
 }
 
-for my $name (qw(intel-hardware qemu-system qemu-system-storage)) {
+for my $name (qw(intel-hardware qemu-system)) {
     my $profile = read_mboot_config("$FindBin::Bin/../config/$name.toml");
     ok($profile->{protected}, "$name requires IPM");
     is_deeply([map { $_->{role} } @{$profile->{domains}}], [qw(system ipm)], "$name domains");
@@ -69,6 +69,19 @@ rejects($disk =~ s/pci=off/pci=on/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/pci=off/pci=off pci=on/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/mboot\.protected_block=1/-- mboot.protected_block=1/r, qr/invalid protected mDriver/);
 rejects($disk =~ s/mboot\.protected_block=1/mboot.protected_block=1 mboot.protected-block=0/r, qr/invalid protected mDriver/);
+
+my $storage_path = "$FindBin::Bin/../config/qemu-system-storage.toml";
+my $storage = read_mboot_config($storage_path);
+is_deeply([map { $_->{role} } @{$storage->{domains}}], [qw(system ipm driver hardware)],
+    'System boot with isolated storage');
+is(scalar @{$storage->{channels}}, 3, 'only block control and data channels');
+is($storage->{devices}[0]{domain}, 2, 'only adapter owns the device');
+open my $desktop, '<', $storage_path or die "$!\n";
+my $media = do { local $/; <$desktop> };
+close $desktop;
+rejects($media . "\n[[channels]]\ndomain_a = 1\nport_a = 11\ndomain_b = 4\nport_b = 11\n",
+    qr/unexpected protected System topology/);
+rejects($media =~ s/domain_b = 5/domain_b = 1/r, qr/missing block data channel/);
 
 for my $domain (2, 5) {
     my $extra = "\n[[channels]]\ndomain_a = 3\nport_a = 17\ndomain_b = $domain\nport_b = 17\n";

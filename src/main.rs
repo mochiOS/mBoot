@@ -327,6 +327,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         return Status::UNSUPPORTED;
     };
     display::backend(backend == BackendKind::IntelVmx);
+    serial::print(format_args!("[mBoot] virtualization: {:?}\n", backend));
     log!(
         "CPU {} backend={:?} nested-paging={:?} asids={}",
         vendor,
@@ -502,8 +503,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || (role == DomainRole::System && config.initramfs_path.is_some()
-                && (manifest.domain_count() != 2 || manifest.event_channel_count() != 0
-                    || manifest.device_count() != 0 || config.id != 1))
+                && (config.id != 1
+                    || manifest.domain_count() != if block_adapter { 4 } else { 2 }
+                    || manifest.event_channel_count() != if block_adapter { 3 } else { 0 }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
             || (role == DomainRole::Hardware
@@ -911,6 +913,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 "firmware-reserved-only"
             }
         );
+        serial::print(format_args!("[mBoot] DMA remapping: {:?}\n", topology.kind()));
         Some(remapper)
     } else {
         None

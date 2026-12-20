@@ -35,7 +35,16 @@ mochiOSワークスペースからは、ルートで`make mboot`を実行しま�
 
 ## mDriver
 
-実機用とQEMUのSystem構成では、IPMを起動し、機器の割り当てを停止しています。専用VM経由の読み取り試験は `make protected-device-io-test` で実行できます。
+通常の実機用構成と`qemu-system.toml`では、IPMを起動し、機器の割り当てを停止しています。専用VM経由の読み取り試験は `make protected-device-io-test` で実行できます。
+
+mochiOS本体と同時に試験する場合は、ワークスペースで作成済みの初期ファイルを指定します。
+AMD-VとKVMが利用できる環境ではホストCPUを使います。
+
+```sh
+make system-device-io-test MOCHIOS_INITFS="$PWD/../out/images/system/initfs.img"
+```
+
+対象は試験用virtioディスクの先頭512バイトです。実機のディスクは使用しません。
 
 mDriverはmBootの外でビルドします。mBootは完成済みのkernelとinitramfsを受け取ります。
 

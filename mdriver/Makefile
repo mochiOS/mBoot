@@ -45,7 +45,7 @@ prepare-linux: $(SETUP_STAMP)
 prepare-local: $(SETUP_STAMP)
 	@$(MDRIVER_DIR)/scripts/prepare-local-inputs.sh
 
-$(ARTIFACTS_STAMP): $(SETUP_STAMP) $(LINUX_INPUT_STATE) $(LOCAL_INPUT_STATE) $(MDRIVER_INPUTS) $(MDRIVER_DIR)/Makefile
+$(ARTIFACTS_STAMP): $(SETUP_STAMP) $(LINUX_INPUT_STATE) $(LOCAL_INPUT_STATE) $(MDRIVER_INPUTS) $(MDRIVER_DIR)/Makefile $(MDRIVER_DIR)/external.mk
 	@$(BR2_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
 	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
 	@touch "$@"
