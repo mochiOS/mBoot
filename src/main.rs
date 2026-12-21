@@ -1750,7 +1750,31 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
                     || event_channels.peer(domain, port).is_none()
             });
-            runtime.pending_result = ready;
+
+            // The sender can exit first in a paired run. Deliver an already
+            // queued notice through the same checked path as an explicit RECEIVE.
+            let port = ready.trailing_zeros();
+            let mut result = ready;
+            if receive && ready.is_power_of_two()
+                && matches!(runtime.stream, ea_stream::Binding::Connected(_, p) if p == port)
+            {
+                let delivery = mboot::VmExit {
+                    hypercall_number: ea_mailbox::RECEIVE,
+                    arg0: u64::from(port),
+                    arg1: 0,
+                    arg2: 0,
+                    ..vm_exit
+                };
+                let length = handle_ea_mailbox(
+                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut runnable, index, &event_channels, delivery,
+                );
+                if length <= ea_mailbox::LIMIT as u64 {
+                    result |= length << ea_mailbox::SIZE_SHIFT;
+                }
+            }
+
+            runtime_domains[index].pending_result = result;
             runnable[index] = ready != 0;
             continue;
         }
