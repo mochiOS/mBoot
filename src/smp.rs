@@ -3,7 +3,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{
     arch::{asm, global_asm},
     cell::UnsafeCell,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use mboot::arch::x86_64::{descriptor, timer};
 use uefi::{
@@ -86,6 +86,7 @@ struct Ap {
     resources: mboot::VirtualizationResources,
     // Accessed only on this AP. Backend state must never migrate to the BSP.
     virtualization: UnsafeCell<Option<mboot::Virtualization>>,
+    bsp_apic: AtomicU64,
     online: AtomicU32,
     work_state: AtomicU32,
     work: UnsafeCell<Option<Work>>,
@@ -160,9 +161,10 @@ impl Ap {
             });
         }
         self.work_state.store(REQUESTED, Ordering::Release);
+        let apic = self.bsp_apic.load(Ordering::Relaxed);
         // SAFETY: The destination was enumerated and booted by mBoot. The timer
         // vector's handler only acknowledges the local interrupt on this AP.
-        if unsafe { send_ipi(rdmsr(0x1b), self.id, u32::from(timer::VECTOR), self.tsc_hz) }.is_err()
+        if unsafe { send_ipi(apic, self.id, u32::from(timer::VECTOR), self.tsc_hz) }.is_err()
             && self
                 .work_state
                 .compare_exchange(REQUESTED, IDLE, Ordering::AcqRel, Ordering::Acquire)
@@ -449,6 +451,7 @@ impl HostCpus {
                     vcpu_control_page: control + 4096,
                 },
                 virtualization: UnsafeCell::new(None),
+                bsp_apic: AtomicU64::new(0),
                 online: AtomicU32::new(0),
                 work_state: AtomicU32::new(IDLE),
                 work: UnsafeCell::new(None),
@@ -482,6 +485,8 @@ impl HostCpus {
         if cr3 > u32::MAX as u64 || cr4 & ((1 << 12) | (1 << 17)) != 0 || apic & (1 << 11) == 0 {
             return Err(Status::UNSUPPORTED);
         }
+        // SAFETY: Firmware has exited and the BSP has not started its timer.
+        let apic = unsafe { timer::prepare_local_apic() };
         let start = core::ptr::addr_of!(mboot_ap_start) as usize;
         let size = core::ptr::addr_of!(mboot_ap_end) as usize - start;
         if size > PARAMS {
@@ -494,6 +499,9 @@ impl HostCpus {
             if apic & (1 << 10) == 0 && ap.id > 255 {
                 return Err(Status::UNSUPPORTED);
             }
+            // All work is dispatched by the BSP. Its LAPIC mode and base
+            // remain fixed after firmware teardown and are private to mBoot.
+            ap.bsp_apic.store(apic, Ordering::Relaxed);
             // SAFETY: Each AP has an exclusive reserved SIPI page, not yet used.
             let page = unsafe { core::slice::from_raw_parts_mut(ap.page as *mut u8, 4096) };
             page.fill(0);
@@ -556,6 +564,7 @@ unsafe extern "sysv64" fn ap_entry(ap: *const Ap) -> ! {
     unsafe {
         let ap = &*ap;
         descriptor::install(&mut *ap.tables);
+        timer::prepare_local_apic();
         match mboot::Virtualization::enable(ap.resources) {
             Ok(backend) => {
                 *ap.virtualization.get() = Some(backend);

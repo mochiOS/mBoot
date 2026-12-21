@@ -26,6 +26,42 @@ const INITIAL_COUNT: u32 = 1_000_000;
 
 static TSC_DEADLINE_INTERVAL: AtomicU64 = AtomicU64::new(0);
 
+fn kvm_x2apic(base: u64, features: u32, vendor: [u32; 3]) -> bool {
+    const X2APIC: u32 = 1 << 21;
+    const HYPERVISOR: u32 = 1 << 31;
+    const KVM: [u32; 3] = [
+        u32::from_le_bytes(*b"KVMK"),
+        u32::from_le_bytes(*b"VMKV"),
+        u32::from_le_bytes(*b"M\0\0\0"),
+    ];
+
+    base & (APIC_ENABLE | X2APIC_ENABLE) == APIC_ENABLE
+        && features & (X2APIC | HYPERVISOR) == X2APIC | HYPERVISOR
+        && vendor == KVM
+}
+
+/// Use a single ICR write for KVM wakeups. Keep firmware's APIC mode on
+/// physical systems, where interrupt remapping policy can restrict x2APIC.
+///
+/// # Safety
+/// Call on the owning host CPU after firmware teardown with interrupts
+/// disabled, before configuring its local timer or dispatching guest work.
+pub unsafe fn prepare_local_apic() -> u64 {
+    let base = unsafe { read_msr(IA32_APIC_BASE) };
+    let features = __cpuid(1).ecx;
+    let id = __cpuid(0x4000_0000);
+    if !kvm_x2apic(base, features, [id.ebx, id.ecx, id.edx]) {
+        return base;
+    }
+
+    // SAFETY: KVM advertises x2APIC and the local APIC is already enabled.
+    // Preserve the base and BSP flag. Use the actual mode for subsequent IPIs.
+    unsafe {
+        write_msr(IA32_APIC_BASE, base | X2APIC_ENABLE);
+        read_msr(IA32_APIC_BASE)
+    }
+}
+
 /// Starts a Local APIC timer for vCPU time slicing.
 ///
 /// A calibrated TSC deadline supplies 1 ms slices when the CPU reports enough
@@ -152,5 +188,24 @@ unsafe fn write_mmio(base: *mut u32, offset: usize, value: u32) {
     unsafe {
         base.byte_add(offset).write_volatile(value);
         asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_switch_enabled_legacy_apics_on_capable_kvm_hosts() {
+        let vendor = [0x4b4d564b, 0x564b4d56, 0x0000004d];
+        let features = (1 << 31) | (1 << 21);
+        let base = 0xfee0_0900;
+
+        assert!(kvm_x2apic(base, features, vendor));
+        assert!(!kvm_x2apic(base & !APIC_ENABLE, features, vendor));
+        assert!(!kvm_x2apic(base | X2APIC_ENABLE, features, vendor));
+        assert!(!kvm_x2apic(base, 1 << 21, vendor));
+        assert!(!kvm_x2apic(base, 1 << 31, vendor));
+        assert!(!kvm_x2apic(base, features, [0; 3]));
     }
 }
