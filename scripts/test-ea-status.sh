@@ -111,7 +111,7 @@ fi
 cp "${OVMF_VARS:-"$root/firmware/OVMF_VARS_4M.fd"}" "$work/vars.fd"
 : > "$log"
 
-"$qemu" -accel "${HV_ACCEL:-kvm}" -cpu "${HV_CPU:-host}" -machine q35 -smp 1 -m 512 \
+"$qemu" -accel "${HV_ACCEL:-kvm}" -cpu "${HV_CPU:-host}" -machine q35 -smp "${HV_CPUS:-1}" -m 512 \
     -boot menu=off,strict=on \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE:-"$root/firmware/OVMF_CODE_4M.fd"}" \
     -drive "if=pflash,format=raw,file=$work/vars.fd" \
@@ -237,6 +237,16 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         if [[ $mode == latency ]]; then
             mapfile -t samples < <(awk '/EA01 STATUS ticks:/ { print $NF + 0 }' "$log" | sort -n)
             [[ ${#samples[@]} == 9 && ${samples[0]} -gt 0 ]] || break
+            if [[ ${HV_CPUS:-1} -ge 3 ]]; then
+                grep -Fq 'EA stream: stale generation denied and mailbox resumed' "$log" || break
+                for scope in active inclusive; do
+                    mapfile -t times < <(awk -v key="$scope" '/EA stream .* ticks:/ && $5 == key { print $NF + 0 }' "$log" | sort -n)
+                    [[ ${#times[@]} == 9 && ${times[0]} -gt 0 ]] || break 2
+                    printf 'EA stream %s median %s TSC ticks per query\n' "$scope" "${times[4]}"
+                done
+            else
+                grep -Fq 'EA stream: mailbox fallback' "$log" || break
+            fi
             printf 'EA01 STATUS median %s TSC ticks per round trip (9 x 128)\n' "${samples[4]}"
         fi
         if [[ $mode == modules* ]]; then

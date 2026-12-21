@@ -8,6 +8,8 @@ mod display;
 mod ea_mailbox;
 #[cfg(feature = "ea-protected")]
 mod ea_publication;
+#[cfg(feature = "ea-protected")]
+mod ea_stream;
 mod panic;
 mod serial;
 mod smp;
@@ -139,6 +141,8 @@ struct PreparedDomain {
 
 
 struct RuntimeDomain {
+    #[cfg(feature = "ea-protected")]
+    stream: ea_stream::Binding,
     opregion_storage: Vec<u8>,
     domain: Domain<NestedPageTable>,
     virtualization: Virtualization,
@@ -1294,6 +1298,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             domain.nested_pages().guest_memory_size() / 1024
         );
         runtime_domains.push(RuntimeDomain {
+            #[cfg(feature = "ea-protected")]
+            stream: ea_stream::Binding::Unbound,
             guest: GuestConfig {
                 boot_mode: match prepared.image_format {
                     ManifestImageFormat::NativeElf => GuestBootMode::Long64,
@@ -1728,6 +1734,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if ipm_index.is_some() && vm_exit.hypercall_number == ea_stream::BIND {
+            let result = ea_stream::bind(&mut runtime_domains, &event_channels, index, vm_exit);
+            runtime_domains[index].pending_result = result;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if matches!(vm_exit.hypercall_number, ea_mailbox::WAIT | ea_mailbox::SEND_WAIT) {
             let send = vm_exit.hypercall_number == ea_mailbox::SEND_WAIT;
             let ports = if send { vm_exit.arg2 } else { vm_exit.arg0 };
@@ -1737,11 +1749,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && matches!(runtime.domain.role(), DomainRole::System | DomainRole::Application)
                 && vm_exit.arg0 < 63
                 && ports == 1 << vm_exit.arg0;
+
+            // After a stream burst the monitor has no pending mailbox reply.
+            // It can still opt into delivery while parked, as in SEND_WAIT.
+            let receive = !send && monitor && vm_exit.arg1 == 1
+                && runtime.stream != ea_stream::Binding::Unbound;
             if !(monitor || client)
                 || ports == 0
                 || ports & (1 | (1 << 63)) != 0
-                || (send && ports >> ea_mailbox::SIZE_SHIFT != 0)
-                || (!send && (vm_exit.arg1 != 0 || vm_exit.arg2 != 0))
+                || ((send || receive) && ports >> ea_mailbox::SIZE_SHIFT != 0)
+                || (!send && ((!receive && vm_exit.arg1 != 0) || vm_exit.arg2 != 0))
             {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
@@ -1759,7 +1776,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 }
             }
             let runtime = &mut runtime_domains[index];
-            let ready = runtime.waiting.wait_for_mailbox(ports, send, |port| {
+            let ready = runtime.waiting.wait_for_mailbox(ports, send || receive, |port| {
                 ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
                     || event_channels.peer(domain, port).is_none()
             });
@@ -2984,6 +3001,8 @@ fn cleanup_domain_resources(
     dma_remapper: &mut Option<iommu::DmaRemapper>,
 ) {
     let domain_id = runtime_domains[index].domain.id();
+    #[cfg(feature = "ea-protected")]
+    ea_stream::disconnect(runtime_domains, index);
     let crashed = runtime_domains[index].domain.state() == DomainState::Crashed;
     let mut released_devices = 0;
     loop {
@@ -4092,9 +4111,12 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             None
         };
         let generation = u64::from(caller.restart_count) + 1;
+        let notify = exit.hypercall_number == ea_mailbox::SEND
+            && caller.domain.role() == DomainRole::System
+            && caller.stream == ea_stream::Binding::Connected(peer, port);
         let receiver = &mut domains[target];
         let port_mask = 1u64.checked_shl(peer_port).unwrap_or(0);
-        let direct = exit.hypercall_number == ea_mailbox::SEND_WAIT
+        let direct = (exit.hypercall_number == ea_mailbox::SEND_WAIT || notify)
             && matches!(
                 receiver.waiting,
                 WaitState::Mailbox { ports, deliver: true } if ports & port_mask != 0
