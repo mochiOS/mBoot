@@ -5,6 +5,7 @@ use super::{
 };
 
 pub const BIND: u64 = 0x4541_010d;
+pub const NOTIFY: u64 = 0x4541_010e;
 const VERSION: u64 = 1;
 const PAGE: u64 = 4096;
 

@@ -1784,7 +1784,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE) {
+        if matches!(
+            vm_exit.hypercall_number,
+            ea_mailbox::SEND | ea_mailbox::RECEIVE | ea_stream::NOTIFY
+        ) {
             let before = block_access;
             let result = if block_adapter && vm_exit.arg0 == 16 {
                 handle_ea_mailbox(
@@ -4051,7 +4054,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     runnable: &mut [bool],
     index: usize,
     channels: &EventChannelTable,
-    exit: mboot::VmExit,
+    mut exit: mboot::VmExit,
 ) -> u64 {
     let caller = &domains[index];
     let domain = caller.domain.id();
@@ -4061,6 +4064,26 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
+
+    // A bound System can supply the 16 notice bytes in registers. Normalize
+    // the transport here so delivery, backpressure and sender identity use
+    // the same checks as a mailbox send. Only IPM interprets the notice.
+    let mut notice = [0u8; 16];
+    let inline = exit.hypercall_number == ea_stream::NOTIFY;
+    if inline {
+        if N != ea_mailbox::LIMIT
+            || caller.domain.role() != DomainRole::System
+            || caller.stream != ea_stream::Binding::Connected(peer, port)
+        {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+        notice[..8].copy_from_slice(&exit.arg1.to_le_bytes());
+        notice[8..].copy_from_slice(&exit.arg2.to_le_bytes());
+        exit.hypercall_number = ea_mailbox::SEND;
+        exit.arg1 = notice.len() as u64;
+        exit.arg2 = 0;
+    }
+
     let memory = caller.domain.nested_pages();
     // Linux owns its low memory. It supplies a private page per transaction.
     let address = match (caller.domain.role(), exit.arg2) {
@@ -4096,10 +4119,13 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         {
             return HYPERCALL_INVALID_ARGUMENT;
         }
-        // SAFETY: The caller's sole vCPU is stopped at VM exit. The fixed page
-        // is private RAM outside the grant, device and adapter DMA windows.
-        // send copies the bytes before VM entry.
-        let frame = unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) };
+        let frame = if inline {
+            notice.as_slice()
+        } else {
+            // SAFETY: The caller is stopped. The checked page is private RAM
+            // outside the grant, device and adapter DMA windows.
+            unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) }
+        };
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let next = if let Some(access) = *block_access {
             let Some(next) = access.on_send(domain.get(), peer.get(), port, peer_port, frame) else {
