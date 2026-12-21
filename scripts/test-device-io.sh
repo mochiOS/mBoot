@@ -22,21 +22,28 @@ TRACE_EVENTS=${HV_TRACE_EVENTS:-}
 CONFIG="$ROOT/config/qemu-device-io.toml"
 MEMORY_MIB=512
 DRIVER_ARGS=()
+ISOLATED=0
+DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system)
+    protected|system|nvme)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
             CONFIG="$ROOT/config/qemu-system-storage.toml"
             MEMORY_MIB=2048
+        elif [[ $1 == nvme ]]; then
+            CONFIG="$ROOT/config/qemu-isolated-nvme.toml"
+            MEMORY_MIB=2048
+            ISOLATED=1
+            DEVICE=nvme,drive=test,addr=0x3,serial=mochiOS-test,msix_qsize=2,max_ioqpairs=1
         fi
         DRIVER_ARGS=(
             "MDRIVER_KERNEL=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}"
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -71,7 +78,11 @@ else
 fi
 
 truncate -s 1M "$TEST_DISK"
-printf 'mochiOS virtio-blk DMA test\n' \
+signature='mochiOS virtio-blk DMA test'
+if ((ISOLATED)); then
+    signature='mochiOS isolated NVMe test'
+fi
+printf '%s\n' "$signature" \
     | dd of="$TEST_DISK" bs=1 conv=notrunc status=none
 disk_before=$(sha256sum "$TEST_DISK")
 cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
@@ -92,6 +103,9 @@ QEMU_TRACE_ARGS=()
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     QEMU_TRACE_ARGS=(-trace "enable=amdvi_ir*,file=$TRACE")
 fi
+if ((ISOLATED)); then
+    QEMU_TRACE_ARGS+=(-trace enable=pci_nvme_read -trace "enable=pci_nvme_io_cmd,file=$TRACE")
+fi
 if [[ -n $TRACE_EVENTS ]]; then
     QEMU_TRACE_ARGS+=(-trace "enable=$TRACE_EVENTS,file=$TRACE")
 fi
@@ -109,7 +123,7 @@ printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
     -drive "if=none,id=boot,format=raw,file=$BOOT_IMAGE" \
     -device virtio-blk-pci,drive=boot,addr=0x2,bootindex=1 \
     -drive "if=none,id=test,format=raw,file=$TEST_DISK" \
-    -device virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on \
+    -device "$DEVICE" \
     -device "$IOMMU" \
     -display none \
     -monitor none \
@@ -122,7 +136,15 @@ QEMU_PID=$!
 
 verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
-    if grep -Fq 'PCI requester 0018 returned to IOMMU deny-all by Hardware Domain 2' "$SERIAL" 2>/dev/null \
+    if ((ISOLATED)); then
+        if grep -Fq '[mBoot] isolated NVMe driver ready; DMA revoked' "$SERIAL" 2>/dev/null \
+            && grep -Fq '[Domain 1] [BOOT] Kernel initialization complete' "$SERIAL"; then
+            grep -Fq '[mBoot] IPM reserved isolated NVMe for Driver 5' "$SERIAL" || break
+            grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL" || break
+            verified=1
+            break
+        fi
+    elif grep -Fq 'PCI requester 0018 returned to IOMMU deny-all by Hardware Domain 2' "$SERIAL" 2>/dev/null \
         && grep -Fq 'Hardware Domain 2 ready' "$SERIAL" 2>/dev/null; then
         if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
             if ! grep -Fq '[mBoot] mDriver protected block device ready' "$SERIAL"; then
@@ -157,7 +179,13 @@ fi
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
-[[ $(grep -Fc 'PCI requester 0018 returned to IOMMU deny-all' "$SERIAL") == 1 ]] || verified=0
+if ((ISOLATED)); then
+    grep -Fq '[mBoot] PCI requester 0018 retired until reboot; FLR Responsive' "$SERIAL" || verified=0
+    grep -Fq 'pci_nvme_read ' "$TRACE" || verified=0
+    if grep -Fq 'Hardware Domain 2 ready' "$SERIAL"; then verified=0; fi
+else
+    [[ $(grep -Fc 'PCI requester 0018 returned to IOMMU deny-all' "$SERIAL") == 1 ]] || verified=0
+fi
 
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     # Check the actual MSI translation, not just the controller capability.
@@ -171,11 +199,11 @@ if [[ $verified -ne 1 ]]; then
     if [[ -s $TRACE ]]; then
         sed -n '1,240p' "$TRACE" >&2
     fi
-    echo 'test-device-io: virtio-blk DMA/IRQ verification failed' >&2
+    echo "test-device-io: $DEVICE DMA/IRQ verification failed" >&2
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated NVMe' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     grep -m1 'amdvi_ir_remap_msi .*data 0x1)' "$TRACE"
 fi

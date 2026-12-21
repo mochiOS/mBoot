@@ -5,6 +5,9 @@ use crate::Error;
 
 pub const MANIFEST_MAGIC: &[u8; 8] = b"MBLHV1\0\0";
 pub const MANIFEST_VERSION: u16 = 6;
+const ISOLATED_VERSION: u16 = 7;
+const ISOLATED_COMMAND: &str =
+    "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1";
 pub const MANIFEST_HEADER_SIZE: usize = 32;
 pub const DOMAIN_ENTRY_SIZE: usize = 384;
 pub const EVENT_CHANNEL_ENTRY_SIZE: usize = 32;
@@ -21,6 +24,7 @@ pub const DEVICE_FLAG_EPHEMERAL: u16 = 1 << 1;
 pub const DEVICE_FLAG_READ_ONLY: u16 = 1 << 2;
 pub const DEVICE_FLAG_PARTITIONED: u16 = 1 << 3;
 pub const DEVICE_FLAG_WRITABLE: u16 = 1 << 4;
+const DEVICE_FLAG_ISOLATED: u16 = 1 << 5;
 const DEVICE_FLAGS_KNOWN: u16 =
     DEVICE_FLAG_REQUIRED
         | DEVICE_FLAG_EPHEMERAL
@@ -106,6 +110,14 @@ pub struct ManifestDevice {
 }
 
 impl ManifestDevice {
+    pub const fn is_isolated_nvme(self) -> bool {
+        self.segment == 0
+            && self.requester == 0x18
+            && self.domain_id == 5
+            && matches!(self.kind, ManifestDeviceKind::Nvme)
+            && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_EPHEMERAL | DEVICE_FLAG_REQUIRED)
+    }
+
     pub const fn is_required(self) -> bool {
         self.flags & DEVICE_FLAG_REQUIRED != 0
     }
@@ -184,7 +196,7 @@ impl<'a> LaunchManifest<'a> {
             return Err(Error::ManifestDigestMismatch);
         }
         if bytes.get(..8) != Some(MANIFEST_MAGIC.as_slice())
-            || read_u16(bytes, 8)? != MANIFEST_VERSION
+            || !matches!(read_u16(bytes, 8)?, MANIFEST_VERSION | ISOLATED_VERSION)
             || usize::from(read_u16(bytes, 10)?) != MANIFEST_HEADER_SIZE
             || usize::from(read_u16(bytes, 12)?) != DOMAIN_ENTRY_SIZE
         {
@@ -193,6 +205,10 @@ impl<'a> LaunchManifest<'a> {
         let domain_count = usize::from(read_u16(bytes, 14)?);
         let event_channel_count = usize::from(read_u16(bytes, 20)?);
         let device_count = usize::from(read_u16(bytes, 24)?);
+        let isolated = read_u16(bytes, 8)? == ISOLATED_VERSION;
+        if isolated && (domain_count != 3 || device_count != 1 || event_channel_count != 0) {
+            return Err(Error::InvalidManifest);
+        }
         if domain_count == 0
             || domain_count > MAX_DOMAIN_COUNT
             || event_channel_count > MAX_EVENT_CHANNEL_COUNT
@@ -236,6 +252,20 @@ impl<'a> LaunchManifest<'a> {
         let mut ipm = None;
         for index in 0..domain_count {
             let domain = manifest.domain(index)?;
+            if isolated
+                && (!domain.is_required()
+                    || !domain.auto_starts()
+                    || domain.restart_policy != ManifestRestartPolicy::Never
+                    || domain.capabilities != 0
+                    || !matches!(
+                        (domain.id, domain.role),
+                        (1, ManifestDomainRole::System)
+                            | (4, ManifestDomainRole::Ipm)
+                            | (5, ManifestDomainRole::Driver)
+                    ))
+            {
+                return Err(Error::InvalidManifest);
+            }
             if domain.role == ManifestDomainRole::Ipm
                 && (ipm.replace(index).is_some()
                     || !domain.auto_starts()
@@ -271,7 +301,11 @@ impl<'a> LaunchManifest<'a> {
             let owner = manifest
                 .domain_by_id(device.domain_id)
                 .ok_or(Error::InvalidManifest)?;
-            if owner.role != ManifestDomainRole::Hardware
+            if isolated {
+                if !device.is_isolated_nvme() || owner.role != ManifestDomainRole::Driver {
+                    return Err(Error::InvalidManifest);
+                }
+            } else if owner.role != ManifestDomainRole::Hardware
                 || owner.capabilities & DOMAIN_CAPABILITY_DEVICE_CLAIM == 0
             {
                 return Err(Error::InvalidManifest);
@@ -403,7 +437,11 @@ impl<'a> LaunchManifest<'a> {
             || role == ManifestDomainRole::Driver
                 && (image_format != ManifestImageFormat::LinuxPvh
                     || initramfs_path.is_none()
-                    || !valid_driver_command_line(command_line))
+                    || if read_u16(self.bytes, 8)? == ISOLATED_VERSION {
+                        command_line != ISOLATED_COMMAND
+                    } else {
+                        !valid_driver_command_line(command_line)
+                    })
             || initramfs_path.is_none() && initramfs_sha256 != [0; 32]
         {
             return Err(Error::InvalidManifest);
@@ -487,7 +525,8 @@ impl<'a> LaunchManifest<'a> {
             ManifestDeviceKind::Block | ManifestDeviceKind::Nvme | ManifestDeviceKind::Vmd
         );
         if device.requester == 0
-            || device.flags & !DEVICE_FLAGS_KNOWN != 0
+            || (device.flags & !DEVICE_FLAGS_KNOWN != 0
+                && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme()))
             || device.domain_id == 0
             || (device.requester == AUTO_REQUESTER
                 && (device.segment != 0
@@ -552,6 +591,7 @@ fn valid_driver_command_line(command_line: &str) -> bool {
         let key = argument.split('=').next().unwrap_or_default();
         match key {
             "--" => break,
+            "mboot.isolated_pci" | "mboot.isolated-pci" => return false,
             "mboot.protected_block" | "mboot.protected-block" => {
                 if protected || argument != "mboot.protected_block=1" {
                     return false;

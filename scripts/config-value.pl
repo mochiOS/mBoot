@@ -14,7 +14,7 @@ if ($key eq 'domain_count') {
     exit 0;
 }
 if ($key eq 'protected_block') {
-    print(($config->{protected} && @{$config->{devices}}) ? "1\n" : "0\n");
+    print(($config->{protected} && $config->{version} == 6 && @{$config->{devices}}) ? "1\n" : "0\n");
     exit 0;
 }
 if ($key eq 'system_image') {

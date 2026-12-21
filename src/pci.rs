@@ -45,6 +45,7 @@ const INTEL_TOLUD: u8 = 0xbc;
 const INTEL_MEMORY_BASE_MASK: u32 = 0xfff0_0000;
 const MAX_INTEL_STOLEN_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const MAX_DEVICE_BARS: usize = 6;
+pub const NVME_REGISTER_BYTES: u64 = 2 * 4096;
 const MAX_BARS: usize = MAX_DEVICE_BARS;
 pub(crate) const MAX_ASSIGNMENTS: usize = 32;
 pub const DEVICE_VECTOR_FIRST: u8 = 0x50;
@@ -749,6 +750,52 @@ impl QuarantineReport {
     }
 }
 
+/// Check the endpoint layout used by the disposable Q35 NVMe profile.
+/// The physical controller's MSI-X table and PBA must occupy separate pages.
+///
+/// # Safety
+/// Only mBoot may access PCI configuration space during admission.
+pub unsafe fn isolated_nvme_layout(requester: u16) -> bool {
+    if requester != 0x18 || __cpuid(1).ecx & (1 << 31) == 0 {
+        return false;
+    }
+    let Ok(pcie) = (unsafe { find_capability(requester, CAPABILITY_PCIE) }) else {
+        return false;
+    };
+    let Ok(msix) = (unsafe { find_capability(requester, CAPABILITY_MSIX) }) else {
+        return false;
+    };
+    if !(0x40..=0xf4).contains(&pcie) || !(0x40..=0xf4).contains(&msix) {
+        return false;
+    }
+
+    // Q35 host bridge and QEMU's PCIe NVMe controller, not a host SSD.
+    unsafe {
+        read_u32(0, 0, 0, 0) == 0x29c0_8086
+            && read_u32(0, 3, 0, 0) == 0x0010_1b36
+            && read_u32(0, 3, 0, 0x2c) == 0x1100_1af4
+            && read_u32(0, 3, 0, pcie + 4) & PCIE_DEVICE_CAP_FLR != 0
+            && read_u16(0, 3, 0, msix + 2) & 0x07ff == 1
+            && read_u32(0, 3, 0, msix + 4) == 0x2000
+            && read_u32(0, 3, 0, msix + 8) == 0x3000
+    }
+}
+
+impl PciDescriptor {
+    /// Keep the interrupt pages in the host descriptor for MSI-X programming.
+    /// Only the controller and doorbell pages belong in the guest's NPT.
+    pub fn nvme_guest_bar(&self) -> Option<PciBar> {
+        let mut bar = self.bars[0];
+        if self.bar_count != 1 || bar.index != 0 || bar.length != 0x4000
+            || bar.physical_address & 0x3fff != 0
+        {
+            return None;
+        }
+        bar.length = NVME_REGISTER_BYTES;
+        Some(bar)
+    }
+}
+
 /// Reads and validates a Type-0 endpoint's assigned memory BARs while all
 /// decoding and bus mastering are disabled.
 ///
@@ -1306,9 +1353,10 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     if capabilities & PCIE_DEVICE_CAP_FLR == 0 {
         return ResetStatus::Unsupported;
     }
-    let Some(hz) = tsc_frequency_hz().filter(|hz| *hz != 0) else {
+    let wait = RESET_WAIT_TICKS.load(Ordering::Acquire);
+    if wait == 0 {
         return ResetStatus::Unverified;
-    };
+    }
     let identity = unsafe { read_u32(bus, device, function, 0) };
     let status = unsafe { read_u16(bus, device, function, cap + 10) };
     let command = unsafe { read_u16(bus, device, function, 4) };
@@ -1322,7 +1370,7 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     }
     unsafe { write_u16(bus, device, function, cap + 8, control | PCIE_DEVICE_CONTROL_FLR) };
     let start = timer::now();
-    while timer::now().wrapping_sub(start) < hz.div_ceil(10) {
+    while timer::now().wrapping_sub(start) < wait {
         spin_loop();
     }
 
@@ -1332,23 +1380,20 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     reset_response(identity, actual, command, status)
 }
 
-fn tsc_frequency_hz() -> Option<u64> {
-    let maximum_leaf = __cpuid(0).eax;
-    if maximum_leaf >= 0x15 {
-        let ratio = __cpuid(0x15);
-        if ratio.eax != 0 && ratio.ebx != 0 && ratio.ecx != 0 {
-            return u64::from(ratio.ecx)
-                .checked_mul(u64::from(ratio.ebx))?
-                .checked_div(u64::from(ratio.eax));
-        }
-    }
-    if maximum_leaf >= 0x16 {
-        let mhz = __cpuid(0x16).eax & 0xffff;
-        if mhz != 0 {
-            return Some(u64::from(mhz) * 1_000_000);
-        }
-    }
-    None
+static RESET_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Prepare the FLR delay before firmware timers disappear. A late return
+/// from Stall only lengthens the wait. Do not change scheduler timing.
+pub fn prepare_reset_delay(stall: impl FnOnce(usize)) {
+    let ticks = timer::tsc_frequency_hz().map_or_else(
+        || {
+            let start = timer::now();
+            stall(1_000);
+            timer::now().wrapping_sub(start).checked_mul(100).unwrap_or(0)
+        },
+        |hz| hz.div_ceil(10),
+    );
+    RESET_WAIT_TICKS.store(ticks, Ordering::Release);
 }
 
 unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
@@ -1741,6 +1786,23 @@ mod tests {
             descriptor.bar_count += 1;
         }
         descriptor
+    }
+
+    #[test]
+    fn isolated_nvme_keeps_high_msix_pages_out_of_guest_memory() {
+        let mut assignments = AssignmentTable::new();
+        let mut device = descriptor(0x18, &[0x4000]);
+        device.bars[0].physical_address = 0x3800_0000_4000;
+        let guest = device.nvme_guest_bar().unwrap();
+        assert_eq!(guest.length, 0x2000);
+
+        let bars = assignments.insert_native(5, device, 0x2000_0000, 0x4000).unwrap();
+        assert_eq!(bars[0].guest_address, 0x2000_0000);
+        assert_eq!(bars[0].length, 0x4000);
+        assert!(assignments.resource(1, 0x18, 0).is_none());
+
+        device.bars[0].length = 0x8000;
+        assert!(device.nvme_guest_bar().is_none());
     }
 
     #[test]

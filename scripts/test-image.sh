@@ -14,6 +14,9 @@ OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
 DOMAIN_COUNT=$($ROOT/scripts/config-value.pl "$CONFIG" domain_count)
 PROTECTED=$($ROOT/scripts/config-value.pl "$CONFIG" protected)
 SYSTEM_IMAGE=$($ROOT/scripts/config-value.pl "$CONFIG" system_image)
+if [[ $($ROOT/scripts/config-value.pl "$CONFIG" version) == 7 ]]; then
+    exec "$ROOT/scripts/test-device-io.sh" nvme "$IMAGE"
+fi
 if [[ $($ROOT/scripts/config-value.pl "$CONFIG" protected_block) == 1 ]]; then
     mode=protected
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then

@@ -4,6 +4,8 @@ mod cbor;
 mod control;
 mod dispatch;
 mod mapping;
+#[cfg(target_arch = "x86_64")]
+pub mod isolated;
 mod wire;
 
 pub use wire::{

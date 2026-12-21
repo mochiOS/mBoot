@@ -170,6 +170,18 @@ impl DeviceTable {
         Ok(table)
     }
 
+    pub fn query_assigned(&self, domain_id: u32, index: usize) -> Option<PciDeviceInfo> {
+        if domain_id == 0 {
+            return None;
+        }
+        let (slot, _) = self.devices[..self.count]
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.allowed_domain == domain_id)
+            .nth(index)?;
+        self.query(domain_id, slot)
+    }
+
     pub fn query(&self, domain_id: u32, index: usize) -> Option<PciDeviceInfo> {
         let record = self.devices.get(index).filter(|_| index < self.count)?;
         let mut info = record.info;

@@ -48,7 +48,8 @@ sub read_mboot_config {
     for my $key (qw(version toolchain disk_size_mib esp_size_mib disk_guid esp_guid)) {
         exists $root{$key} or die "$path: missing $key\n";
     }
-    $root{version} == 6 or die "$path: unsupported version $root{version}\n";
+    my $isolated = $root{version} == 7;
+    $root{version} == 6 || $isolated or die "$path: unsupported version $root{version}\n";
     $root{disk_size_mib} > $root{esp_size_mib} + 2
         or die "$path: disk_size_mib must exceed esp_size_mib by at least 2 MiB\n";
     if (exists $root{payload_guid}) {
@@ -95,7 +96,9 @@ sub read_mboot_config {
                 && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
                 && ($domain->{initramfs} // '') eq 'mdriver'
                 && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\MDRIVER.CPIO'
-                && valid_driver_command_line($domain->{command_line} // '')
+                && ($isolated
+                    ? ($domain->{command_line} // '') eq 'rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1'
+                    : valid_driver_command_line($domain->{command_line} // ''))
                 or die "$path: invalid protected mDriver configuration\n";
         }
         if ($domain->{image} eq 'mdriver' && $domain->{role} ne 'driver') {
@@ -154,6 +157,17 @@ sub read_mboot_config {
     $ipm_domains == $root{protected}
         or die "$path: protected boot requires exactly one IPM and legacy boot requires none\n";
 
+    if ($isolated) {
+        my ($device) = @devices;
+        $root{protected} && @domains == 3 && !@channels && @devices == 1
+            && ($device->{profile} // '') eq 'isolated-passthrough'
+            && ($device->{kind} // '') eq 'nvme' && $device->{required} && $device->{ephemeral}
+            && ($device->{segment} // -1) == 0 && ($device->{requester} // 'auto') ne 'auto'
+            && $device->{requester} == 0x18 && ($device->{domain} // 0) == 5
+            && !(grep { $_->{capabilities} } @domains)
+            or die "$path: invalid isolated NVMe contract\n";
+    }
+
     my %device_keys = map { $_ => 1 } qw(
         segment requester kind domain required profile
         ephemeral read_only partitioned writable
@@ -163,7 +177,7 @@ sub read_mboot_config {
         for my $key (sort keys %$device) {
             $device_keys{$key} or die "$path: unknown device key $key\n";
         }
-        next unless exists $device->{profile};
+        next if $isolated || !exists $device->{profile};
 
         # Version 6 can express only the fixed protected adapter contract.
         $device->{profile} eq 'isolated-passthrough'
@@ -173,7 +187,7 @@ sub read_mboot_config {
         $root{protected} or die "$path: mediated devices require protected boot\n";
     }
 
-    if ($root{protected}) {
+    if ($root{protected} && !$isolated) {
         my @owners = grep { $_->{role} eq 'hardware' || $_->{capabilities} } @domains;
         if (@devices || @owners) {
             my ($owner) = @owners;
@@ -215,8 +229,12 @@ sub read_mboot_config {
         my %roles = map { $_->{id} => $_->{role} } @domains;
         my ($system) = grep { $_->{role} eq 'system' } @domains;
         my $desktop = exists $system->{initramfs};
+        if ($isolated) {
+            $desktop && ($roles{5} // '') eq 'driver'
+                or die "$path: isolated NVMe requires System and Linux\n";
+        }
         if ($desktop) {
-            my ($guests, $ports) = @devices ? (4, 3) : (2, 0);
+            my ($guests, $ports) = $isolated ? (3, 0) : @devices ? (4, 3) : (2, 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -225,7 +243,7 @@ sub read_mboot_config {
                 or die "$path: IPM requires System 1 and Application 3\n";
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
-        if (@devices) {
+        if (@devices && !$isolated) {
             ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5
                     && $_->{port_a} == 16 && $_->{port_b} == 16 } @channels)
@@ -244,7 +262,7 @@ sub read_mboot_config {
             delete $receivers{$port};
         }
         !%receivers or die "$path: missing IPM receive channel\n";
-        if (@devices) {
+        if (@devices && !$isolated) {
             for my $domain (2, 5) {
                 my $count = grep { $_->{domain_a} == $domain || $_->{domain_b} == $domain } @channels;
                 $count == 2 or die "$path: unexpected protected device channel\n";
@@ -296,6 +314,7 @@ sub read_mboot_config {
         $ids{$device->{domain}}
             or die "$path: device refers to an unknown Domain\n";
         my ($owner) = grep { $_->{id} == $device->{domain} } @domains;
+        next if $isolated && $owner->{role} eq 'driver';
         $owner->{role} eq 'hardware'
             or die "$path: physical devices belong only to Hardware Domains\n";
         $owner->{capabilities} & 0x2
@@ -319,6 +338,7 @@ sub valid_driver_command_line {
     my ($protected, $pci_off) = (0, 0);
     for my $argument (split /\s+/, $line) {
         last if $argument eq '--';
+        return 0 if $argument =~ /^mboot\.isolated[_-]pci(?:=|$)/;
         if ($argument =~ /^mboot\.protected[_-]block(?:=|$)/) {
             return 0 if $protected || $argument ne 'mboot.protected_block=1';
             $protected = 1;

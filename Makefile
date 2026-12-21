@@ -35,7 +35,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
 
-.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -92,6 +92,12 @@ device-io-test:
 protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
+
+isolated-nvme-test:
+	$(MAKE) -C mdriver build
+	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
+		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \
+		scripts/test-device-io.sh nvme
 
 system-device-io-test:
 	$(MAKE) -C mdriver build

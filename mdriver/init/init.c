@@ -71,7 +71,47 @@ out:
     return result;
 }
 
-/* Only the protected storage frontend exposes this acknowledgement. */
+/* The isolated QEMU namespace is disposable and contains a known first sector. */
+static int prepare_isolated_nvme(void)
+{
+    static const struct kernel_timespec delay = { .nanoseconds = 10000000 };
+    unsigned char sector[512];
+    static const char signature[] = "mochiOS isolated NVMe test\n";
+    long ready = open_output("/sys/kernel/mboot_nvme_ready");
+    int result = -1;
+
+    if (ready == -2)
+        return 0;
+    if (ready < 0)
+        return -1;
+
+    /* Namespace discovery runs asynchronously after the controller binds. */
+    for (unsigned int attempt = 0; attempt < 1000; attempt++) {
+        long source = open_input("/dev/nvme0n1");
+
+        if (source == -2) {
+            syscall5(SYS_NANOSLEEP, (long)&delay, 0, 0, 0, 0);
+            continue;
+        }
+        if (source < 0)
+            break;
+
+        if (syscall5(SYS_READ, source, (long)sector, sizeof(sector), 0, 0) == sizeof(sector)) {
+            unsigned int i = 0;
+
+            while (i < sizeof(signature) - 1 && sector[i] == signature[i])
+                i++;
+            if (i == sizeof(signature) - 1 &&
+                syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
+                result = 1;
+        }
+        syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+        break;
+    }
+    syscall5(SYS_CLOSE, ready, 0, 0, 0, 0);
+    return result;
+}
+
 static int prepare_protected_block(void)
 {
     unsigned char sector[512];
@@ -162,6 +202,8 @@ __attribute__((noreturn)) void _start(void)
     }
 
     protected_block = prepare_protected_block();
+    if (!protected_block)
+        protected_block = prepare_isolated_nvme();
     if (protected_block < 0) {
         static const char error[] = "mDriver: protected block initialization failed\n";
         write_message(log, error, sizeof(error) - 1);

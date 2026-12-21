@@ -1,0 +1,128 @@
+Subject: [PATCH] mboot: use preassigned interrupts for isolated PCI endpoints
+
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -17,6 +17,7 @@
+ void *__init mboot_arch_pci_data(unsigned int bus);
+ int __init mboot_arch_intel_stolen(const u32 *config);
+ #ifdef CONFIG_MBOOT_GUEST
++int mboot_pci_fixed_irqs(struct pci_dev *pdev);
+ void __init mboot_early_console(void);
+ #else
+ static inline void mboot_early_console(void) {}
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -541,6 +541,24 @@
+ 	       device->info.flags & MBOOT_PCI_FLAG_READ_ONLY;
+ }
+ 
++static bool mboot_isolated_pci;
++
++static int __init mboot_isolated_pci_param(char *value)
++{
++	return value ? kstrtobool(value, &mboot_isolated_pci) : -EINVAL;
++}
++early_param("mboot.isolated_pci", mboot_isolated_pci_param);
++
++int mboot_pci_fixed_irqs(struct pci_dev *pdev)
++{
++	struct mboot_pci_frontend *device;
++
++	if (!mboot_isolated_pci || !mboot_arch_present())
++		return 0;
++	device = mboot_pci_find(pdev->bus->number, pdev->devfn);
++	return device ? device->irq_count : 0;
++}
++
+ int mboot_pci_irq_vector(struct pci_dev *pdev, unsigned int index)
+ {
+ 	struct mboot_pci_frontend *device;
+@@ -4115,6 +4133,21 @@
+ 	.notifier_call = mboot_fb_event,
+ };
+ 
++/* The host owns the MSI-X pages. Report readiness only after init has
++ * successfully used the assigned disk through the Linux block layer. */
++static ssize_t mboot_nvme_ready_store(struct kobject *kobj,
++				      struct kobj_attribute *attr,
++				      const char *buf, size_t count)
++{
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		return -EIO;
++	return count;
++}
++
++static struct kobj_attribute mboot_nvme_ready_attr = __ATTR_WO(mboot_nvme_ready);
++
+ static int __init mboot_report_ready(void)
+ {
+ 	int error;
+@@ -4132,6 +4165,11 @@
+ 	error = mboot_pci_device_count ? mboot_pci_publish_frontend() : 0;
+ 	if (error)
+ 		return error;
++	if (mboot_isolated_pci) {
++		if (mboot_pci_device_count != 1)
++			return -ENODEV;
++		return sysfs_create_file(kernel_kobj, &mboot_nvme_ready_attr.attr);
++	}
+ 	if (mboot_mmio_check) {
+ 		mboot_check_gpu_mmio();
+ 		/* Deliberate diagnostic stop: no GPU publication or release endpoint. */
+--- a/drivers/pci/msi/api.c
++++ b/drivers/pci/msi/api.c
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/export.h>
+ #include <linux/irq.h>
++#include <linux/mboot_guest.h>
+ 
+ #include "msi.h"
+ 
+@@ -257,6 +258,22 @@
+ {
+ 	struct irq_affinity msi_default_affd = {0};
+ 	int nvecs = -ENOSPC;
++#ifdef CONFIG_MBOOT_GUEST
++	int fixed = mboot_pci_fixed_irqs(dev);
++
++	/* mBoot retains ownership of the MSI-X table and allocates the
++	 * underlying IRQs for the lifetime of the PCI frontend. */
++	if (fixed) {
++		unsigned int count = min_t(unsigned int, fixed, max_vecs);
++
++		if (!(flags & PCI_IRQ_MSIX) || !min_vecs || count < min_vecs)
++			return -ENOSPC;
++		if (affd && affd->calc_sets)
++			affd->calc_sets(affd, count > affd->pre_vectors + affd->post_vectors ?
++					count - affd->pre_vectors - affd->post_vectors : 0);
++		return count;
++	}
++#endif
+ 
+ 	if (flags & PCI_IRQ_AFFINITY) {
+ 		if (!affd)
+@@ -314,6 +331,10 @@
+ {
+ 	unsigned int irq;
+ 
++#ifdef CONFIG_MBOOT_GUEST
++	if (mboot_pci_fixed_irqs(dev))
++		return mboot_pci_irq_vector(dev, nr);
++#endif
+ 	if (!dev->msi_enabled && !dev->msix_enabled)
+ 		return !nr ? dev->irq : -EINVAL;
+ 
+@@ -375,6 +396,10 @@
+  */
+ void pci_free_irq_vectors(struct pci_dev *dev)
+ {
++#ifdef CONFIG_MBOOT_GUEST
++	if (mboot_pci_fixed_irqs(dev))
++		return;
++#endif
+ 	pci_disable_msix(dev);
+ 	pci_disable_msi(dev);
+ }

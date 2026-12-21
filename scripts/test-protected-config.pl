@@ -101,4 +101,19 @@ for my $domain (2, 5) {
     rejects($disk . $extra, qr/unexpected protected device channel/);
 }
 
+my $direct_path = "$FindBin::Bin/../config/qemu-isolated-nvme.toml";
+my $direct = read_mboot_config($direct_path);
+is_deeply([map { $_->{role} } @{$direct->{domains}}], [qw(system ipm driver)],
+    'isolated NVMe keeps the driver unprivileged');
+is($direct->{devices}[0]{domain}, 5, 'exclusive driver owner');
+open my $nvme, '<', $direct_path or die "$!\n";
+my $isolated = do { local $/; <$nvme> };
+close $nvme;
+rejects($isolated =~ s/profile = "isolated-passthrough"/profile = "mediated"/r, qr/invalid isolated/);
+rejects($isolated =~ s/domain = 5/domain = 1/r, qr/invalid isolated/);
+rejects($isolated =~ s/ephemeral = true/writable = true/r, qr/invalid isolated/);
+rejects($isolated =~ s/requester = 0x18/requester = "auto"/r, qr/invalid isolated/);
+rejects($isolated =~ s/mboot.isolated_pci=1/mboot.protected_block=1/r, qr/invalid protected/);
+rejects($isolated =~ s/capabilities = 0/capabilities = 3/r, qr/invalid isolated/);
+
 done_testing();
