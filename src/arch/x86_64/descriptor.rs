@@ -97,7 +97,27 @@ global_asm!(
     "iretq",
 );
 
+// On x2APIC the timer and work IPI share a single write-only EOI.
+// No call into Rust or SIMD state change occurs on this path.
+global_asm!(
+    ".global mboot_x2apic_timer_stub",
+    "mboot_x2apic_timer_stub:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "mov ecx, {eoi}",
+    "xor eax, eax",
+    "xor edx, edx",
+    "wrmsr",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+    eoi = const super::timer::X2APIC_EOI,
+);
+
 unsafe extern "C" {
+    fn mboot_x2apic_timer_stub();
     fn mboot_exception_stub();
     fn mboot_timer_stub();
     fn mboot_device_interrupt_stub();
@@ -157,6 +177,23 @@ impl IdtEntry {
     }
 }
 
+/// Install an AP's tables before accessing the local APIC, then select
+/// the wakeup handler for the mode actually enabled on this CPU.
+///
+/// # Safety
+/// The requirements of install apply. The AP must not have started its
+/// timer and must retain its local APIC mode for the lifetime of the IDT.
+pub unsafe fn install_ap(tables: &'static mut HostTables) {
+    // SAFETY: The AP owns these permanent tables and has interrupts masked.
+    unsafe { load_tables(tables) };
+    let base = unsafe { super::timer::prepare_local_apic() };
+    if base & super::timer::X2APIC_ENABLE != 0 {
+        // No timer or work IPI can run until this AP enables interrupts.
+        tables.idt[super::timer::VECTOR as usize] =
+            IdtEntry::interrupt(mboot_x2apic_timer_stub as *const () as usize as u64);
+    }
+}
+
 /// Installs mBoot-owned descriptor tables after UEFI boot services are gone.
 ///
 /// # Safety
@@ -164,6 +201,11 @@ impl IdtEntry {
 /// firmware interrupt handlers after this function returns. Each CPU must use
 /// its own tables; the installed instance must never be moved or reclaimed.
 pub unsafe fn install(tables: &'static mut HostTables) {
+    // SAFETY: The caller supplies permanent storage owned by this CPU.
+    unsafe { load_tables(tables) };
+}
+
+unsafe fn load_tables(tables: &mut HostTables) {
     let handler = mboot_exception_stub as *const () as usize as u64;
     let idt_ptr = addr_of_mut!(tables.idt).cast::<IdtEntry>();
     for index in 0..256 {

@@ -563,8 +563,7 @@ unsafe extern "sysv64" fn ap_entry(ap: *const Ap) -> ! {
     // SAFETY: Bootstrap passes its unique persistent context and private tables.
     unsafe {
         let ap = &*ap;
-        descriptor::install(&mut *ap.tables);
-        timer::prepare_local_apic();
+        descriptor::install_ap(&mut *ap.tables);
         match mboot::Virtualization::enable(ap.resources) {
             Ok(backend) => {
                 *ap.virtualization.get() = Some(backend);
