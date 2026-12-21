@@ -239,10 +239,10 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
             [[ ${#samples[@]} == 9 && ${samples[0]} -gt 0 ]] || break
             if [[ ${HV_CPUS:-1} -ge 3 ]]; then
                 grep -Fq 'EA stream: stale generation denied and mailbox resumed' "$log" || break
-                for scope in active inclusive; do
-                    mapfile -t times < <(awk -v key="$scope" '/EA stream .* ticks:/ && $5 == key { print $NF + 0 }' "$log" | sort -n)
+                for scope in 'local' 'local matched' 'stream active' 'stream inclusive' 'stream width 2' 'stream width 8'; do
+                    mapfile -t times < <(awk -v key="EA $scope ticks:" 'index($0, key) { print $NF + 0 }' "$log" | sort -n)
                     [[ ${#times[@]} == 9 && ${times[0]} -gt 0 ]] || break 2
-                    printf 'EA stream %s median %s TSC ticks per query\n' "$scope" "${times[4]}"
+                    printf 'EA %s median %s TSC ticks per query\n' "$scope" "${times[4]}"
                 done
             else
                 grep -Fq 'EA stream: mailbox fallback' "$log" || break
