@@ -163,7 +163,8 @@ passed() {
 
     if [[ $fixture == service || $fixture == publish-close ]]; then
         if [[ $mode == latency && ${HV_CPUS:-1} -ge 3 ]]; then
-            # Ten rounds of three bursts. IPM may yield once per burst.
+            # Six deliberate stalls across three warmup bursts. Keep the
+            # run-wide limit at one yield per burst on average.
             grep -Eq 'Domain 4 stopped: reason=0 yields=([0-9]|[12][0-9]|30) ' "$log" || return 1
         else
             grep -Fq 'Domain 4 stopped: reason=0 yields=0 ' "$log" || return 1
@@ -245,7 +246,12 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
             if [[ ${HV_CPUS:-1} -ge 3 ]]; then
                 grep -Fq 'EA stream: register notice enabled' "$log" || break
                 grep -Fq 'EA stream: stale generation denied and mailbox resumed' "$log" || break
-                for scope in 'local' 'local matched' 'stream send' 'stream wait' 'stream first' 'stream active' 'stream inclusive' 'stream width 2' 'stream width 8'; do
+                scopes=(
+                    'local' 'local matched' 'stream send' 'stream wait' 'stream first'
+                    'stream active' 'stream inclusive' 'stream width 2' 'stream width 8'
+                    'stream single' 'mailbox single'
+                )
+                for scope in "${scopes[@]}"; do
                     mapfile -t times < <(awk -v key="EA $scope ticks:" 'index($0, key) { print $NF + 0 }' "$log" | sort -n)
                     [[ ${#times[@]} == 9 && ${times[0]} -gt 0 ]] || break 2
                     printf 'EA %s median %s TSC ticks per query\n' "$scope" "${times[4]}"
