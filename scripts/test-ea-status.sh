@@ -162,7 +162,12 @@ passed() {
     fi
 
     if [[ $fixture == service || $fixture == publish-close ]]; then
-        grep -Fq 'Domain 4 stopped: reason=0 yields=0 ' "$log" || return 1
+        if [[ $mode == latency && ${HV_CPUS:-1} -ge 3 ]]; then
+            # Ten rounds of three bursts. IPM may yield once per burst.
+            grep -Eq 'Domain 4 stopped: reason=0 yields=([0-9]|[12][0-9]|30) ' "$log" || return 1
+        else
+            grep -Fq 'Domain 4 stopped: reason=0 yields=0 ' "$log" || return 1
+        fi
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" || return 1
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
         if [[ $mode == reply-loss || $mode == publish-close ]]; then
