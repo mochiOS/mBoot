@@ -72,7 +72,40 @@ pub enum Assignment {
     Quarantined,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    Expired,
+    DriverStopped,
+    DriverCrashed,
+}
+
+impl StopReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Expired => "lease expired",
+            Self::DriverStopped => "driver stopped",
+            Self::DriverCrashed => "driver crashed",
+        }
+    }
+}
+
 impl Assignment {
+    /// A stopped driver stays stopped while IPM confirms quarantine. Never
+    /// start another revocation on an exit from the monitor itself.
+    pub fn stop_reason(self, driver: crate::domain::DomainState, expired: bool) -> Option<StopReason> {
+        use crate::domain::DomainState;
+
+        if matches!(self, Self::Retired | Self::Quarantined) {
+            return None;
+        }
+        match driver {
+            DomainState::Crashed => Some(StopReason::DriverCrashed),
+            DomainState::Stopped => Some(StopReason::DriverStopped),
+            _ if expired => Some(StopReason::Expired),
+            _ => None,
+        }
+    }
+
     pub fn offer(
         &mut self,
         inventory: &[PciFunction],
@@ -136,6 +169,22 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loss_of_a_driver_revokes_once_even_at_the_deadline() {
+        use crate::domain::DomainState::{Crashed, Running, Stopped};
+
+        for mut state in [Assignment::Reserved, Assignment::Claimed, Assignment::Active] {
+            assert_eq!(state.stop_reason(Running, false), None);
+            assert_eq!(state.stop_reason(Running, true), Some(StopReason::Expired));
+            assert_eq!(state.stop_reason(Stopped, false), Some(StopReason::DriverStopped));
+            assert_eq!(state.stop_reason(Crashed, true), Some(StopReason::DriverCrashed));
+            assert!(state.advance(Assignment::Retired));
+            assert_eq!(state.stop_reason(Crashed, true), None);
+            assert!(state.acknowledge(1, 1, SEQUENCE));
+            assert_eq!(state.stop_reason(Stopped, false), None);
+        }
+    }
 
     #[test]
     fn lease_requires_a_clock_and_expires_across_counter_wrap() {

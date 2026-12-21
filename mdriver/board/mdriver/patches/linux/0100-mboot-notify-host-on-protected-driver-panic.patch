@@ -1,0 +1,53 @@
+Subject: [PATCH] mboot: notify the host when a protected driver panics
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -24,6 +24,7 @@
+ #include <linux/mboot_guest.h>
+ #include <linux/numa.h>
+ #include <linux/overflow.h>
++#include <linux/panic_notifier.h>
+ #include <linux/pci.h>
+ #include <linux/random.h>
+ #include <linux/slab.h>
+@@ -41,6 +42,8 @@
+ #define MBOOT_BACKEND_INTEL_VMX 1
+ #define MBOOT_BACKEND_AMD_SVM 2
+ #define MBOOT_HYPERCALL_CONSOLE_WRITE 0
++#define MBOOT_HYPERCALL_SHUTDOWN 2
++#define MBOOT_SHUTDOWN_PANIC 2
+ #define MBOOT_HYPERCALL_READY 3
+ #define MBOOT_HYPERCALL_EVENT_SEND 5
+ #define MBOOT_HYPERCALL_EVENT_WAIT 6
+@@ -4148,12 +4151,31 @@
+ 
+ static struct kobj_attribute mboot_nvme_ready_attr = __ATTR_WO(mboot_nvme_ready);
+ 
++/* Stop only this VM. The host owns DMA teardown and reset. */
++static int mboot_driver_panic(struct notifier_block *nb, unsigned long event,
++			      void *data)
++{
++	mboot_hypercall(MBOOT_HYPERCALL_SHUTDOWN, MBOOT_SHUTDOWN_PANIC, 0, 0);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block mboot_panic_notifier = {
++	.notifier_call = mboot_driver_panic,
++};
++
+ static int __init mboot_report_ready(void)
+ {
+ 	int error;
+ 
+ 	if (!mboot_arch_present())
+ 		return 0;
++
++	if (mboot_isolated_pci || mboot_protected_block) {
++		error = atomic_notifier_chain_register(&panic_notifier_list,
++						       &mboot_panic_notifier);
++		if (error)
++			return error;
++	}
+ 
+ 	if (mboot_protected_block)
+ 		return mboot_sector_register();

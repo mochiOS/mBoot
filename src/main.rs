@@ -38,7 +38,7 @@ use mboot::{
     VirtualizationResources, VmExitReason,
 };
 use mnu_abi::hypervisor::{
-    DomainBootInfo, DomainCrashInfo, HypercallNumber, PciDeviceInfo, PciDeviceResource,
+    DomainBootInfo, DomainCrashInfo, HypercallNumber, PciDeviceInfo, PciDeviceResource, ShutdownReason,
     DOMAIN_CAPABILITY_DEVICE_CLAIM, DOMAIN_CAPABILITY_DEVICE_QUERY, DOMAIN_CRASH_STATUS_CRASHED,
     DOMAIN_CRASH_STATUS_RESTARTED, DOMAIN_MANAGEMENT_VECTOR, DOMAIN_ROLE_APPLICATION,
     DOMAIN_ROLE_HARDWARE, DOMAIN_ROLE_IPM, DOMAIN_ROLE_SYSTEM, EVENT_CHANNEL_NO_EVENT, EVENT_CHANNEL_VECTOR,
@@ -1262,7 +1262,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
-    let mut timed_out = false;
+    let mut pending_stop: Option<isolated::StopReason> = None;
     #[cfg(feature = "ea-protected")]
     let direct_index = runtime_domains.iter().position(|item| {
         isolated_nvme && item.domain.role() == DomainRole::Driver
@@ -1328,20 +1328,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     loop {
         display::loading_tick();
         #[cfg(feature = "ea-protected")]
-        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
-        #[cfg(feature = "ea-protected")]
-        let interrupted = expired || block_access.is_some_and(|access| {
-            runtime_domains.iter().any(|runtime| {
-                access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
-            })
-        }) || direct_index.is_some_and(|driver| {
-            runtime_domains[driver].domain.state() != DomainState::Running
-                || ipm_index.is_none_or(|ipm| runtime_domains[ipm].domain.state() != DomainState::Running)
+        let monitor_running = ipm_index.is_some_and(|ipm| {
+            runtime_domains[ipm].domain.state() == DomainState::Running
         });
         #[cfg(feature = "ea-protected")]
-        if interrupted || ipm_index.is_none_or(|index| {
-            runtime_domains[index].domain.state() != DomainState::Running
-        }) {
+        let stop = direct.zip(direct_index).and_then(|(access, driver)| {
+            let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
+            access.stop_reason(runtime_domains[driver].domain.state(), expired)
+        });
+        #[cfg(feature = "ea-protected")]
+        let interrupted = stop.is_some() || (direct.is_some() && !monitor_running)
+            || block_access.is_some_and(|access| {
+                runtime_domains.iter().any(|runtime| {
+                    access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
+                })
+            });
+        #[cfg(feature = "ea-protected")]
+        if interrupted || !monitor_running {
             ea_publication.close();
         }
         #[cfg(feature = "ea-protected")]
@@ -1367,12 +1370,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut dma_remapper,
                 );
             }
-            if expired {
-                serial::print(format_args!("[mBoot] isolated NVMe lease expired; DMA revoked\n"));
+            if let Some(reason) = stop.filter(|_| monitor_running) {
+                serial::print(format_args!("[mBoot] isolated NVMe {}; DMA revoked\n", reason.label()));
                 // Do not dispatch a queued exit after revocation. Only IPM
                 // may run, to record quarantine before the protected stop.
                 deadline = None;
-                timed_out = true;
+                pending_stop = Some(reason);
                 completed = None;
                 runnable.fill(false);
                 notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
@@ -1707,8 +1710,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
-            if timed_out {
-                halt_with_error("Isolated device timeout", mboot::Error::InvalidState);
+            if let Some(reason) = pending_stop {
+                halt_with_error(reason.label(), mboot::Error::InvalidState);
             }
             continue;
         }
@@ -2110,6 +2113,30 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::Shutdown as u64 {
+            // A panic report can surrender only the caller's own resources.
+            // It is not evidence that the device has stopped.
+            if runtime.domain.role() == DomainRole::Driver
+                && vm_exit.arg0 == ShutdownReason::Panic as u64
+                && vm_exit.arg1 == 0 && vm_exit.arg2 == 0
+            {
+                serial::print(format_args!("[mBoot] Driver {} reported panic\n", runtime.domain.id().get()));
+                isolate_crashed_domain(
+                    index,
+                    &mut runtime_domains,
+                    &mut runnable,
+                    &mut grants,
+                    &mut event_channels,
+                    &mut devices,
+                    &mut pci_assignments,
+                    &mut dma_remapper,
+                    manifest,
+                    vm_exit.raw_reason,
+                    0,
+                    vm_exit.arg0,
+                );
+                continue;
+            }
+
             cleanup_domain_resources(
                 index,
                 &mut runtime_domains,

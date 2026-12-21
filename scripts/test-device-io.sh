@@ -26,13 +26,13 @@ ISOLATED=0
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-timeout)
+    protected|system|nvme|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
             CONFIG="$ROOT/config/qemu-system-storage.toml"
             MEMORY_MIB=2048
-        elif [[ $1 == nvme || $1 == nvme-timeout ]]; then
+        elif [[ $1 == nvme || $1 == nvme-* ]]; then
             CONFIG="$ROOT/config/qemu-isolated-nvme.toml"
             MEMORY_MIB=2048
             ISOLATED=1
@@ -43,12 +43,12 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-timeout]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
 
-for command in "$QEMU" dd grep make mktemp printf sha256sum truncate; do
+for command in "$QEMU" awk dd grep make mktemp printf sha256sum truncate; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "test-device-io: missing command: $command" >&2
         exit 1
@@ -78,6 +78,7 @@ else
 fi
 
 truncate -s 1M "$TEST_DISK"
+backend=$TEST_DISK
 signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
@@ -86,6 +87,16 @@ if ((ISOLATED)); then
         # A mismatched sector suppresses the Linux readiness acknowledgement.
         signature='unexpected sector'
         expected='lease expired'
+    elif [[ $1 == nvme-failure ]]; then
+        # Exercise the normal Linux init error path on the disposable disk.
+        cat >"$WORK/read-error.conf" <<'EOF'
+[inject-error]
+event = "read_aio"
+errno = "5"
+sector = "0"
+EOF
+        backend="blkdebug:$WORK/read-error.conf:$TEST_DISK"
+        expected='driver crashed'
     fi
 fi
 printf '%s\n' "$signature" \
@@ -110,7 +121,7 @@ if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     QEMU_TRACE_ARGS=(-trace "enable=amdvi_ir*,file=$TRACE")
 fi
 if ((ISOLATED)); then
-    QEMU_TRACE_ARGS+=(-trace enable=pci_nvme_read -trace "enable=pci_nvme_io_cmd,file=$TRACE")
+    QEMU_TRACE_ARGS+=(-trace enable=pci_nvme_err_aio -trace enable=pci_nvme_read -trace "enable=pci_nvme_io_cmd,file=$TRACE")
 fi
 if [[ -n $TRACE_EVENTS ]]; then
     QEMU_TRACE_ARGS+=(-trace "enable=$TRACE_EVENTS,file=$TRACE")
@@ -128,7 +139,7 @@ printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
     -drive "if=pflash,format=raw,file=$WORK/OVMF_VARS.fd" \
     -drive "if=none,id=boot,format=raw,file=$BOOT_IMAGE" \
     -device virtio-blk-pci,drive=boot,addr=0x2,bootindex=1 \
-    -drive "if=none,id=test,format=raw,file=$TEST_DISK" \
+    -drive "if=none,id=test,format=raw,file=$backend" \
     -device "$DEVICE" \
     -device "$IOMMU" \
     -display none \
@@ -187,9 +198,33 @@ wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
 if ((ISOLATED)); then
-    grep -Fq '[mBoot] PCI requester 0018 retired until reboot; FLR Responsive' "$SERIAL" || verified=0
+    # Require a single ordered handoff. A later timeout must not mask a
+    # failed crash notification, and quarantine must follow host teardown.
+    awk -v expected="$expected" '
+        /Driver 5 reported panic/ {
+            if (expected != "driver crashed" || phase != 0) bad = 1
+            phase = 1
+        }
+        /PCI requester 0018 retired until reboot; FLR Responsive/ {
+            if (phase != (expected == "driver crashed" ? 1 : 0)) bad = 1
+            phase = 2
+        }
+        /; DMA revoked/ {
+            if (phase != 2 || !index($0, "isolated NVMe " expected "; DMA revoked")) bad = 1
+            phase = 3
+        }
+        /IPM confirmed device quarantine/ {
+            if (phase != 3) bad = 1
+            phase = 4
+        }
+        END { exit (bad || phase != 4) }
+    ' "$SERIAL" || verified=0
     grep -Fq 'pci_nvme_read ' "$TRACE" || verified=0
-    [[ $(grep -Fc '; DMA revoked' "$SERIAL") == 1 ]] || verified=0
+    if [[ $1 == nvme-failure ]]; then
+        grep -Fq 'pci_nvme_err_aio ' "$TRACE" || verified=0
+    elif grep -Fq 'pci_nvme_err_aio ' "$TRACE"; then
+        verified=0
+    fi
     if grep -Fq 'Hardware Domain 2 ready' "$SERIAL"; then verified=0; fi
 else
     [[ $(grep -Fc 'PCI requester 0018 returned to IOMMU deny-all' "$SERIAL") == 1 ]] || verified=0
@@ -211,8 +246,11 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated NVMe|IPM confirmed' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
+    if [[ ${1:-} == nvme-failure ]]; then
+        grep -m1 'pci_nvme_err_aio ' "$TRACE"
+    fi
     grep -m1 'amdvi_ir_remap_msi .*data 0x1)' "$TRACE"
 fi
 echo 'test-device-io: PASS'

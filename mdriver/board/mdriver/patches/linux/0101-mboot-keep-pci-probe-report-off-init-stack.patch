@@ -1,0 +1,14 @@
+Subject: [PATCH] mboot: keep the PCI failure report off the init stack
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -1004,7 +1004,8 @@
+ 					  const char *stage, int error,
+ 					  unsigned long detail)
+ {
+-	char report[2048];
++	/* Only the serial PCI publication initcall uses this buffer. */
++	static char report[2048] __initdata;
+ 	struct pci_dev *pdev;
+ 	unsigned int index;
+ 	u32 identity = device->config[PCI_VENDOR_ID / 4];
