@@ -1854,6 +1854,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             domain_id,
                             requester,
                             [config_vector, queue_vector],
+                            dma_remapper.as_mut(),
                         )
                     } {
                         Ok(activation) => {

@@ -46,7 +46,7 @@ const INTEL_MEMORY_BASE_MASK: u32 = 0xfff0_0000;
 const MAX_INTEL_STOLEN_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const MAX_DEVICE_BARS: usize = 6;
 const MAX_BARS: usize = MAX_DEVICE_BARS;
-const MAX_ASSIGNMENTS: usize = 32;
+pub(crate) const MAX_ASSIGNMENTS: usize = 32;
 pub const DEVICE_VECTOR_FIRST: u8 = 0x50;
 pub const DEVICE_VECTOR_LAST: u8 =
     DEVICE_VECTOR_FIRST + (MAX_ASSIGNMENTS * PCI_DEVICE_INTERRUPT_COUNT) as u8 - 1;
@@ -434,6 +434,7 @@ impl AssignmentTable {
         domain_id: u32,
         requester: u16,
         guest_vectors: [u8; PCI_DEVICE_INTERRUPT_COUNT],
+        remapper: Option<&mut crate::iommu::DmaRemapper>,
     ) -> Result<PciActivation, PciError> {
         let slot = self
             .assignments
@@ -456,7 +457,24 @@ impl AssignmentTable {
         ];
         let pending_mask = 0b11_u64 << (slot * PCI_DEVICE_INTERRUPT_COUNT);
         PENDING_DEVICE_INTERRUPTS.fetch_and(!pending_mask, Ordering::AcqRel);
-        unsafe { activate_descriptor(&self.assignments[slot].descriptor, physical_vectors, mode)? };
+        let destination = unsafe { local_apic_id()? };
+        let messages = if cfg!(feature = "ea-protected") {
+            let remapper = remapper.ok_or(PciError::InterruptUnavailable)?;
+            unsafe {
+                remapper.route_amd_interrupts(
+                    slot,
+                    requester,
+                    domain_id,
+                    destination,
+                    &physical_vectors[..interrupt_count],
+                )
+            }
+            .map_err(|_| PciError::InterruptUnavailable)?;
+            [0, 1]
+        } else {
+            physical_vectors
+        };
+        unsafe { activate_descriptor(&self.assignments[slot].descriptor, destination, messages, mode)? };
         self.assignments[slot].active = true;
         self.assignments[slot].guest_vectors = guest_vectors;
         self.assignments[slot].interrupt_count = interrupt_count as u8;
@@ -916,12 +934,7 @@ fn active_device_vector() -> Option<u8> {
     None
 }
 
-unsafe fn activate_descriptor(
-    descriptor: &PciDescriptor,
-    physical_vectors: [u8; PCI_DEVICE_INTERRUPT_COUNT],
-    mode: PciInterruptMode,
-) -> Result<(), PciError> {
-    let (bus, device, function) = requester_parts(descriptor.requester)?;
+unsafe fn local_apic_id() -> Result<u8, PciError> {
     let apic_base = unsafe { read_msr(IA32_APIC_BASE) };
     if apic_base & APIC_ENABLE == 0 {
         return Err(PciError::InterruptUnavailable);
@@ -931,7 +944,21 @@ unsafe fn activate_descriptor(
     } else {
         (__cpuid(1).ebx >> 24) as u8
     };
-    let message_address = 0xfee0_0000_u64 | (u64::from(apic_id) << 12);
+    Ok(apic_id)
+}
+
+unsafe fn activate_descriptor(
+    descriptor: &PciDescriptor,
+    apic_id: u8,
+    messages: [u8; PCI_DEVICE_INTERRUPT_COUNT],
+    mode: PciInterruptMode,
+) -> Result<(), PciError> {
+    let (bus, device, function) = requester_parts(descriptor.requester)?;
+    let message_address = if cfg!(feature = "ea-protected") {
+        0xfee0_0000
+    } else {
+        0xfee0_0000 | (u64::from(apic_id) << 12)
+    };
     let memory_command = (descriptor.original_command | COMMAND_MEMORY | COMMAND_INTERRUPT_DISABLE)
         & !COMMAND_BUS_MASTER;
     unsafe { write_u16(bus, device, function, 4, memory_command) };
@@ -947,14 +974,14 @@ unsafe fn activate_descriptor(
             enable_msi(
                 descriptor,
                 message_address,
-                physical_vectors[PCI_DEVICE_INTERRUPT_CONFIG],
+                messages[PCI_DEVICE_INTERRUPT_CONFIG],
             )?
         },
         PciInterruptMode::MsixShared | PciInterruptMode::MsixSplit => unsafe {
             enable_msix(
                 descriptor,
                 message_address,
-                physical_vectors,
+                messages,
                 mode.interrupt_count(),
             )?
         },

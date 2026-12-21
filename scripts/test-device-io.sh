@@ -76,21 +76,31 @@ printf 'mochiOS virtio-blk DMA test\n' \
 disk_before=$(sha256sum "$TEST_DISK")
 cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
 
+MACHINE=q35
 IOMMU=amd-iommu
+if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
+    IOMMU+=,intremap=on
+    if [[ $ACCEL == kvm ]]; then
+        MACHINE+=,kernel-irqchip=split
+    fi
+fi
 if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
     IOMMU+=,dma-remap=on
 fi
 
 QEMU_TRACE_ARGS=()
+if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
+    QEMU_TRACE_ARGS=(-trace "enable=amdvi_ir*,file=$TRACE")
+fi
 if [[ -n $TRACE_EVENTS ]]; then
-    QEMU_TRACE_ARGS=(-trace "enable=$TRACE_EVENTS,file=$TRACE")
+    QEMU_TRACE_ARGS+=(-trace "enable=$TRACE_EVENTS,file=$TRACE")
 fi
 
 printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
 "$QEMU" \
     -accel "$ACCEL" \
     -cpu "$CPU" \
-    -machine q35 \
+    -machine "$MACHINE" \
     -boot menu=off,strict=on \
     -smp 1 \
     -m "$MEMORY_MIB" \
@@ -149,6 +159,13 @@ QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
 [[ $(grep -Fc 'PCI requester 0018 returned to IOMMU deny-all' "$SERIAL") == 1 ]] || verified=0
 
+if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
+    # Check the actual MSI translation, not just the controller capability.
+    # Slot zero uses vector 0x51 for the queue. Bit 14 is the level bit.
+    grep -Eq 'amdvi_ir_remap_msi_req .*data 0x1 devid 0x18$' "$TRACE" || verified=0
+    grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?51\)' "$TRACE" || verified=0
+fi
+
 if [[ $verified -ne 1 ]]; then
     sed -n '1,240p' "$SERIAL" >&2
     if [[ -s $TRACE ]]; then
@@ -159,4 +176,7 @@ if [[ $verified -ne 1 ]]; then
 fi
 
 grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
+if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
+    grep -m1 'amdvi_ir_remap_msi .*data 0x1)' "$TRACE"
+fi
 echo 'test-device-io: PASS'

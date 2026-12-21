@@ -75,6 +75,15 @@ const AMD_PTE_READ_WRITE: u64 = (1 << 61) | (1 << 62);
 const AMD_COMMAND_COMPLETION_WAIT: u32 = 1;
 const AMD_COMMAND_INVALIDATE_DTE: u32 = 2;
 const AMD_COMMAND_INVALIDATE_PAGES: u32 = 3;
+const AMD_COMMAND_INVALIDATE_IRT: u32 = 5;
+const AMD_INTERRUPT_VALID: u64 = 1;
+const AMD_INTERRUPT_REMAP: u64 = 2 << 60;
+const AMD_INTERRUPT_TABLE_LENGTH: u64 = 9 << 1; // 512 legacy entries
+const AMD_INTERRUPT_BLOCKED: u64 = if cfg!(feature = "ea-protected") {
+    AMD_INTERRUPT_VALID
+} else {
+    0
+};
 const AMD_INVALIDATE_ALL_PAGES: u64 = 0x7fff_ffff_ffff_f000 | 3;
 const REGISTER_WAIT_LIMIT: usize = 1_000_000;
 const INTEL_ENABLE_WAIT_LIMIT: usize = 10_000;
@@ -474,6 +483,7 @@ const EMPTY_UNIT_RUNTIME: UnitRuntime = UnitRuntime {
 };
 
 pub struct DmaRemapper {
+    interrupt_tables: [u64; crate::pci::MAX_ASSIGNMENTS],
     topology: IommuTopology,
     units: [UnitRuntime; MAX_IOMMU_UNITS],
 }
@@ -538,6 +548,7 @@ impl DmaRemapper {
             return Err(Error::InvalidResources);
         }
         let mut remapper = Self {
+            interrupt_tables: [0; crate::pci::MAX_ASSIGNMENTS],
             topology,
             units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
         };
@@ -798,6 +809,59 @@ impl DmaRemapper {
             Ok(changed)
         } else {
             Err(Error::DeviceNotCovered)
+        }
+    }
+
+    /// The assignment slot and physical vectors are selected by mBoot.
+    /// A detached slot can reuse its page after the invalidation completes.
+    ///
+    /// # Safety
+    /// The caller must own this slot exclusively, with bus mastering disabled
+    /// and the interrupt sources masked until this call succeeds.
+    pub(crate) unsafe fn route_amd_interrupts(
+        &mut self,
+        slot: usize,
+        requester: u16,
+        domain: u32,
+        destination: u8,
+        vectors: &[u8],
+    ) -> Result<(), Error> {
+        if self.topology.kind != IommuKind::AmdVi || self.topology.unit_count != 1 {
+            return Err(Error::UnsupportedHardware);
+        }
+        if !self.unit_handles(0, 0, requester) {
+            return Err(Error::DeviceNotCovered);
+        }
+        let domain = u16::try_from(domain).ok().filter(|id| *id != 0)
+            .ok_or(Error::DomainIdUnavailable)?;
+        let runtime = &mut self.units[0];
+        let dte = (runtime.resources.remapping_table + u64::from(requester) * 32) as *mut u64;
+        if unsafe { read_volatile(dte) } & AMD_DTE_VALID == 0
+            || unsafe { read_volatile(dte.add(1)) } as u16 != domain
+            || unsafe { read_volatile(dte.add(2)) } != AMD_INTERRUPT_VALID
+        {
+            return Err(Error::InvalidResources);
+        }
+
+        let table = self.interrupt_tables.get_mut(slot).ok_or(Error::InvalidResources)?;
+        if *table == 0 {
+            let mut arena = TableArena {
+                base: runtime.resources.domain_tables,
+                next_page: runtime.next_domain_page,
+                page_count: DOMAIN_TABLE_PAGES,
+            };
+            *table = unsafe { arena.allocate()? };
+            runtime.next_domain_page = arena.next_page;
+        }
+        // Only detached slots are reused. The device cannot access this
+        // host-only page until its interrupt descriptor is published.
+        let entries = unsafe { &mut *(*table as *mut [u32; 512]) };
+        let control = amd_interrupt_table(entries, *table, destination, vectors)?;
+        unsafe {
+            dma_table_fence();
+            write_volatile(dte.add(2), control);
+            dma_table_fence();
+            invalidate_amd_requester(&self.topology.units[0], runtime, requester, None)
         }
     }
 
@@ -1655,9 +1719,36 @@ unsafe fn attach_amd_requester(
         dma_table_fence();
         write_volatile(dte, entry[0]);
         dma_table_fence();
-        invalidate_amd_requester(unit, runtime, requester, domain_id)?;
+        invalidate_amd_requester(unit, runtime, requester, Some(domain_id))?;
     }
     Ok(())
+}
+
+fn amd_interrupt_table(
+    entries: &mut [u32; 512],
+    address: u64,
+    destination: u8,
+    vectors: &[u8],
+) -> Result<u64, Error> {
+    let allowed = crate::pci::DEVICE_VECTOR_FIRST..=crate::pci::DEVICE_VECTOR_LAST;
+    if address == 0
+        || address & 0xfff != 0
+        || address >> 52 != 0
+        || destination == u8::MAX
+        || !(1..=2).contains(&vectors.len())
+        || vectors.iter().any(|v| !allowed.contains(v))
+        || (vectors.len() == 2 && vectors[0] == vectors[1])
+    {
+        return Err(Error::InvalidResources);
+    }
+
+    // Index zero is the configuration interrupt, index one the queue.
+    // Use fixed delivery and physical destination, with no guest mode.
+    entries.fill(0);
+    for (entry, &vector) in entries.iter_mut().zip(vectors) {
+        *entry = 1 | (u32::from(destination) << 8) | (u32::from(vector) << 16);
+    }
+    Ok(address | AMD_INTERRUPT_VALID | AMD_INTERRUPT_TABLE_LENGTH | AMD_INTERRUPT_REMAP)
 }
 
 fn amd_dte(root: u64, domain_id: u16) -> [u64; 4] {
@@ -1667,7 +1758,7 @@ fn amd_dte(root: u64, domain_id: u16) -> [u64; 4] {
             | AMD_DTE_MODE_4_LEVEL
             | AMD_DTE_READ_WRITE,
         u64::from(domain_id),
-        0,
+        AMD_INTERRUPT_BLOCKED,
         0,
     ]
 }
@@ -1690,10 +1781,10 @@ unsafe fn detach_amd_requester(
         write_volatile(dte, 0);
         dma_table_fence();
         write_volatile(dte.add(1), 0);
-        write_volatile(dte.add(2), 0);
+        write_volatile(dte.add(2), AMD_INTERRUPT_BLOCKED);
         write_volatile(dte.add(3), 0);
         dma_table_fence();
-        invalidate_amd_requester(unit, runtime, requester, domain_id)?;
+        invalidate_amd_requester(unit, runtime, requester, Some(domain_id))?;
     }
     Ok(())
 }
@@ -1779,21 +1870,26 @@ unsafe fn invalidate_amd_requester(
     unit: &IommuUnit,
     runtime: &mut UnitRuntime,
     requester: u16,
-    domain_id: u16,
+    dma_domain: Option<u16>,
 ) -> Result<(), Error> {
     runtime.completion_value = runtime.completion_value.wrapping_add(1).max(1);
     let completion = runtime.completion_value;
     unsafe { write_volatile(runtime.resources.completion as *mut u64, 0) };
     let commands = amd_invalidation_commands(
         requester,
-        domain_id,
+        dma_domain.unwrap_or_default(),
         runtime.resources.completion,
         completion,
     );
     unsafe {
-        for command in commands {
-            queue_amd_command(unit, runtime, command)?;
+        let [device, pages, interrupts, wait] = commands;
+        queue_amd_command(unit, runtime, device)?;
+        // Changing an interrupt route leaves the domain's DMA mappings intact.
+        if dma_domain.is_some() {
+            queue_amd_command(unit, runtime, pages)?;
         }
+        queue_amd_command(unit, runtime, interrupts)?;
+        queue_amd_command(unit, runtime, wait)?;
     }
     for _ in 0..REGISTER_WAIT_LIMIT {
         if unsafe { read_volatile(runtime.resources.completion as *const u64) } == completion {
@@ -1809,7 +1905,7 @@ fn amd_invalidation_commands(
     domain_id: u16,
     completion_address: u64,
     completion_value: u64,
-) -> [[u32; 4]; 3] {
+) -> [[u32; 4]; 4] {
     [
         [u32::from(requester), AMD_COMMAND_INVALIDATE_DTE << 28, 0, 0],
         [
@@ -1818,6 +1914,7 @@ fn amd_invalidation_commands(
             AMD_INVALIDATE_ALL_PAGES as u32,
             (AMD_INVALIDATE_ALL_PAGES >> 32) as u32,
         ],
+        [u32::from(requester), AMD_COMMAND_INVALIDATE_IRT << 28, 0, 0],
         [
             completion_address as u32 | 1,
             ((completion_address >> 32) as u32) | (AMD_COMMAND_COMPLETION_WAIT << 28),
@@ -2865,7 +2962,23 @@ mod tests {
         assert_ne!(entry[0] & AMD_DTE_TRANSLATION_VALID, 0);
         assert_eq!(entry[0] & AMD_DTE_READ_WRITE, AMD_DTE_READ_WRITE);
         assert_eq!(entry[1], 7);
-        assert_eq!(entry[2..], [0, 0]);
+        assert_eq!(entry[2..], [AMD_INTERRUPT_BLOCKED, 0]);
+    }
+
+    #[test]
+    fn interrupt_table_routes_only_the_assigned_vectors() {
+        let mut entries = [u32::MAX; 512];
+        let word = amd_interrupt_table(&mut entries, 0x1000, 3, &[0x50, 0x51]).unwrap();
+        assert_eq!(word, 0x2000_0000_0000_1013);
+        assert_eq!(&entries[..2], &[0x0050_0301, 0x0051_0301]);
+        assert!(entries[2..].iter().all(|value| *value == 0));
+
+        amd_interrupt_table(&mut entries, 0x1000, 0, &[0x52]).unwrap();
+        assert!(entries[1..].iter().all(|value| *value == 0));
+        assert!(amd_interrupt_table(&mut entries, 0x1000, 255, &[0x50]).is_err());
+        assert!(amd_interrupt_table(&mut entries, 0x1000, 1, &[0x10]).is_err());
+        assert!(amd_interrupt_table(&mut entries, 0x1000, 1, &[0x50, 0x50]).is_err());
+        assert!(amd_interrupt_table(&mut entries, 0x1001, 1, &[0x50]).is_err());
     }
 
     #[test]
@@ -2880,9 +2993,10 @@ mod tests {
             u64::from(commands[1][2]) | (u64::from(commands[1][3]) << 32),
             AMD_INVALIDATE_ALL_PAGES
         );
-        assert_eq!(commands[2][0], 0x2345_6001);
-        assert_eq!(commands[2][1], (AMD_COMMAND_COMPLETION_WAIT << 28) | 1);
-        assert_eq!(commands[2][2], 9);
-        assert_eq!(commands[2][3], 0);
+        assert_eq!(commands[2], [0x1234, AMD_COMMAND_INVALIDATE_IRT << 28, 0, 0]);
+        assert_eq!(commands[3][0], 0x2345_6001);
+        assert_eq!(commands[3][1], (AMD_COMMAND_COMPLETION_WAIT << 28) | 1);
+        assert_eq!(commands[3][2], 9);
+        assert_eq!(commands[3][3], 0);
     }
 }
