@@ -759,7 +759,7 @@ impl QuarantineReport {
 /// # Safety
 /// Only mBoot may access PCI configuration space during admission.
 pub unsafe fn isolated_nvme_layout(requester: u16) -> bool {
-    if requester != 0x18 || __cpuid(1).ecx & (1 << 31) == 0 {
+    if !crate::effect::isolated::valid_requester(requester) || __cpuid(1).ecx & (1 << 31) == 0 {
         return false;
     }
     let Ok(pcie) = (unsafe { find_capability(requester, CAPABILITY_PCIE) }) else {
@@ -772,16 +772,19 @@ pub unsafe fn isolated_nvme_layout(requester: u16) -> bool {
         return false;
     }
 
+    let Ok((bus, slot, function)) = requester_parts(requester) else {
+        return false;
+    };
     // Q35 host bridge and QEMU's PCIe NVMe controller, not a host SSD.
     unsafe {
         read_u32(0, 0, 0, 0) == 0x29c0_8086
-            && read_u32(0, 3, 0, 0) == 0x0010_1b36
-            && read_u32(0, 3, 0, 0x2c) == 0x1100_1af4
-            && read_u32(0, 3, 0, pcie + 4) & PCIE_DEVICE_CAP_FLR != 0
-            && (read_u16(0, 3, 0, msix + 2) & 0x07ff) + 1
+            && read_u32(bus, slot, function, 0) == 0x0010_1b36
+            && read_u32(bus, slot, function, 0x2c) == 0x1100_1af4
+            && read_u32(bus, slot, function, pcie + 4) & PCIE_DEVICE_CAP_FLR != 0
+            && (read_u16(bus, slot, function, msix + 2) & 0x07ff) + 1
                 == u16::from(crate::effect::isolated::NVME.interrupts)
-            && read_u32(0, 3, 0, msix + 4) == 0x2000
-            && read_u32(0, 3, 0, msix + 8) == 0x3000
+            && read_u32(bus, slot, function, msix + 4) == 0x2000
+            && read_u32(bus, slot, function, msix + 8) == 0x3000
     }
 }
 

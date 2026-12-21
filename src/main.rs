@@ -21,7 +21,7 @@ use mboot::arch::x86_64::{cpu, descriptor, timer};
 use mboot::bundle::NetworkBundle;
 use mboot::device::{DeviceError, DeviceTable};
 use mboot::domain::{Domain, DomainId, DomainRole, DomainState};
-use mboot::effect::isolated::{self, Assignment};
+use mboot::effect::isolated::{self, Assignment, Phase};
 use mboot::event::EventChannelTable;
 use mboot::grant::{GrantRef, GrantTable};
 use mboot::interrupt::VirtualLocalApic;
@@ -523,8 +523,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         return Status::SECURITY_VIOLATION;
     };
     let mut system_domains = 0;
-    let isolated_nvme = manifest.device_count() == 1
-        && manifest.device(0).is_ok_and(|device| device.is_isolated_nvme());
+    let mut direct = if manifest.device_count() == 1 {
+        manifest.device(0).ok()
+            .filter(|device| device.is_isolated_nvme())
+            .and_then(|device| Assignment::new(device.requester))
+    } else {
+        None
+    };
+    let isolated_nvme = direct.is_some();
     if isolated_nvme && ipm_index.is_none() {
         return Status::SECURITY_VIOLATION;
     }
@@ -846,11 +852,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
-    if isolated_nvme
-        && (!iommu_topology.as_ref().is_some_and(|t| {
+    if direct.is_some_and(|access| {
+        !iommu_topology.as_ref().is_some_and(|t| {
             t.kind() == IommuKind::AmdVi && t.unit_count() == 1
-        }) || !unsafe { pci::isolated_nvme_layout(isolated::REQUESTER) })
-    {
+        }) || !unsafe { pci::isolated_nvme_layout(access.requester()) }
+    }) {
         halt_with_error("Unsupported isolated PCI endpoint", mboot::Error::DeviceQuarantineFailed)
     }
 
@@ -1337,7 +1343,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         });
     }
 
-    let mut direct = isolated_nvme.then_some(Assignment::Pending);
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
@@ -1570,7 +1575,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             Err(error) => halt_with_error("vCPU entry", error),
         };
         #[cfg(feature = "ea-protected")]
-        if direct_index == Some(index) && direct == Some(Assignment::Active) {
+        if direct_index == Some(index) && direct.is_some_and(|access| access.phase() == Phase::Active) {
             driver_exits.record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
         }
 
@@ -1858,7 +1863,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         let direct_owner = runtime.domain.role() == DomainRole::Driver
-            && direct.is_some_and(|state| state.permits(runtime.domain.id().get(), isolated::REQUESTER));
+            && direct.is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
         let pci_owner = runtime.domain.role() == DomainRole::Hardware || direct_owner;
         if ipm_index.is_some() {
             // Protected guests cannot use legacy grants, device operations or
@@ -1944,7 +1949,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && requester.is_some_and(|requester| {
                     #[cfg(feature = "ea-protected")]
                     if let Some(access) = direct.as_mut() {
-                        if !access.permits(domain_id, requester) || !access.advance(Assignment::Claimed) {
+                        if !access.permits(domain_id, requester) || !access.advance(Phase::Claimed) {
                             return false;
                         }
                     } else if !block_access.as_mut().is_some_and(|access| access.claim(domain_id, requester)) {
@@ -2054,7 +2059,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     } {
                         Ok(activation) => {
                             if devices.activate(domain_id, requester).is_err()
-                                || direct.as_mut().is_some_and(|access| !access.advance(Assignment::Active))
+                                || direct.as_mut().is_some_and(|access| !access.advance(Phase::Active))
                             {
                                 halt_with_error(
                                     "PCI activation state",
@@ -2104,7 +2109,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         // Stop the driver at its acknowledgement and revoke DMA before reporting completion.
         if direct_owner && vm_exit.hypercall_number == HypercallNumber::Ready as u64 {
-            if direct != Some(Assignment::Active) || runtime.ready
+            let Some(access) = direct.filter(|access| access.phase() == Phase::Active) else {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+            if runtime.ready
                 || vm_exit.arg0 != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
             {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
@@ -2120,7 +2129,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
-                isolated::REQUESTER,
+                access.requester(),
             ) {
                 halt_with_error("Isolated device revocation", mboot::Error::InvalidState);
             }
@@ -2709,7 +2718,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     #[cfg(feature = "ea-protected")]
                     if runtime.domain.role() == DomainRole::Ipm {
                         if block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
-                            || direct.is_some_and(|access| access != Assignment::Offered)
+                            || direct.is_some_and(|access| access.phase() != Phase::Offered)
                             || !ea_publication.activate(has_clients)
                         {
                             runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
@@ -2717,7 +2726,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         }
                         if let Some(access) = direct.as_mut() {
                             deadline = isolated::Deadline::new(timer::now(), device_ticks_per_ms);
-                            if deadline.is_none() || !access.advance(Assignment::Reserved) {
+                            if deadline.is_none() || !access.advance(Phase::Reserved) {
                                 halt_with_error("IPM assignment", mboot::Error::InvalidState);
                             }
                             serial::print(format_args!("[mBoot] IPM reserved isolated NVMe for Driver 5\n"));
@@ -2955,7 +2964,7 @@ fn notify_revocation(
         halt_with_error("Missing IPM", mboot::Error::InvalidState);
     };
     if !domains[ipm].ready || domains[ipm].domain.state() != DomainState::Running
-        || !direct.as_mut().is_some_and(|access| access.advance(Assignment::Retired))
+        || !direct.as_mut().is_some_and(|access| access.advance(Phase::Retired))
     {
         halt_with_error("Unexpected device revocation", mboot::Error::InvalidState);
     }

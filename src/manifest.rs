@@ -113,7 +113,7 @@ pub struct ManifestDevice {
 impl ManifestDevice {
     pub const fn is_isolated_nvme(self) -> bool {
         self.segment == 0
-            && self.requester == 0x18
+            && crate::effect::isolated::valid_requester(self.requester)
             && self.domain_id == 5
             && matches!(self.kind, ManifestDeviceKind::Nvme)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_EPHEMERAL | DEVICE_FLAG_REQUIRED)

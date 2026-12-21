@@ -163,7 +163,8 @@ sub read_mboot_config {
             && ($device->{profile} // '') eq 'isolated-passthrough'
             && ($device->{kind} // '') eq 'nvme' && $device->{required} && $device->{ephemeral}
             && ($device->{segment} // -1) == 0 && ($device->{requester} // 'auto') ne 'auto'
-            && $device->{requester} == 0x18 && ($device->{domain} // 0) == 5
+            && $device->{requester} >= 0x18 && $device->{requester} <= 0xf0
+            && !($device->{requester} & 7) && ($device->{domain} // 0) == 5
             && !(grep { $_->{capabilities} } @domains)
             && !(grep { $_->{role} eq 'driver' && $_->{memory_mib} != 512 } @domains)
             or die "$path: invalid isolated NVMe contract\n";

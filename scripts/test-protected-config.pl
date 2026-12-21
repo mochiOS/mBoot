@@ -114,6 +114,9 @@ rejects($isolated =~ s/profile = "isolated-passthrough"/profile = "mediated"/r, 
 rejects($isolated =~ s/domain = 5/domain = 1/r, qr/invalid isolated/);
 rejects($isolated =~ s/ephemeral = true/writable = true/r, qr/invalid isolated/);
 rejects($isolated =~ s/requester = 0x18/requester = "auto"/r, qr/invalid isolated/);
+for my $requester (qw(0x10 0x19 0xf8 0x118)) {
+    rejects($isolated =~ s/requester = 0x18/requester = $requester/r, qr/invalid isolated/);
+}
 rejects($isolated =~ s/mboot.isolated_pci=1/mboot.protected_block=1/r, qr/invalid protected/);
 rejects($isolated =~ s/capabilities = 0/capabilities = 3/r, qr/invalid isolated/);
 

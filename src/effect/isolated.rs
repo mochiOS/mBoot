@@ -5,7 +5,6 @@ use crate::manifest::ISOLATED_DMA_BYTES;
 use crate::pci::PciFunction;
 
 pub const DRIVER: u32 = 5;
-pub const REQUESTER: u16 = 0x18;
 pub const LEASE_MS: u16 = 10_000;
 pub const OFFER_BYTES: usize = 48;
 
@@ -62,7 +61,13 @@ impl Deadline {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Assignment {
+pub struct Assignment {
+    requester: u16,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
     Pending,
     Offered,
     Reserved,
@@ -89,13 +94,40 @@ impl StopReason {
     }
 }
 
+/// Q35 root bus, function zero. Reserve slots 0–2 for the platform and
+/// boot disk, and slot 31 for the chipset. Never select a device by class.
+pub const fn valid_requester(requester: u16) -> bool {
+    requester >= 0x18 && requester <= 0xf0 && requester & 7 == 0
+}
+
 impl Assignment {
+    pub fn new(requester: u16) -> Option<Self> {
+        valid_requester(requester).then_some(Self {
+            requester,
+            phase: Phase::Pending,
+        })
+    }
+
+    pub fn requester(self) -> u16 {
+        self.requester
+    }
+
+    pub fn phase(self) -> Phase {
+        self.phase
+    }
+
+    // One slot per Q35 isolation group. Slot 3 retains the original ID 1.
+    fn group(self) -> u64 {
+        u64::from(self.requester >> 3) - 2
+    }
+
+
     /// A stopped driver stays stopped while IPM confirms quarantine. Never
     /// start another revocation on an exit from the monitor itself.
     pub fn stop_reason(self, driver: crate::domain::DomainState, expired: bool) -> Option<StopReason> {
         use crate::domain::DomainState;
 
-        if matches!(self, Self::Retired | Self::Quarantined) {
+        if matches!(self.phase, Phase::Retired | Phase::Quarantined) {
             return None;
         }
         match driver {
@@ -111,13 +143,17 @@ impl Assignment {
         inventory: &[PciFunction],
         private_bytes: u64,
     ) -> Option<[u8; OFFER_BYTES]> {
-        if *self != Self::Pending || inventory.len() > 256 || private_bytes != NVME.dma_bytes {
+        if self.phase != Phase::Pending || inventory.len() > 256 || private_bytes != NVME.dma_bytes {
             return None;
         }
-        let (index, function) = inventory
+        let mut matches = inventory
             .iter()
             .enumerate()
-            .find(|(_, f)| f.requester == REQUESTER)?;
+            .filter(|(_, f)| f.requester == self.requester);
+        let (index, function) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
         if (function.vendor, function.device, function.class, function.subclass)
             != (0x1b36, 0x0010, 1, 8)
         {
@@ -126,42 +162,44 @@ impl Assignment {
 
         let mut frame = [0; OFFER_BYTES];
         frame[..4].copy_from_slice(&[3, 2, index as u8, 1]);
-        frame[4..6].copy_from_slice(&REQUESTER.to_le_bytes());
+        frame[4..6].copy_from_slice(&self.requester.to_le_bytes());
         frame[6..8].copy_from_slice(&function.vendor.to_le_bytes());
         frame[8..10].copy_from_slice(&function.device.to_le_bytes());
         frame[10..12].copy_from_slice(&LEASE_MS.to_le_bytes());
         frame[12..16].copy_from_slice(&DRIVER.to_le_bytes());
         frame[16..24].copy_from_slice(&1_u64.to_le_bytes());
         NVME.encode(&mut frame);
-        *self = Self::Offered;
+        self.phase = Phase::Offered;
         Some(frame)
     }
 
+    pub fn permits_owner(self, owner: u32) -> bool {
+        owner == DRIVER && matches!(self.phase, Phase::Reserved | Phase::Claimed | Phase::Active)
+    }
+
     pub fn permits(self, owner: u32, requester: u16) -> bool {
-        owner == DRIVER
-            && requester == REQUESTER
-            && matches!(self, Self::Reserved | Self::Claimed | Self::Active)
+        self.permits_owner(owner) && requester == self.requester
     }
 
     pub fn acknowledge(&mut self, group: u64, generation: u64, sequence: u64) -> bool {
-        if *self != Self::Retired || (group, generation, sequence) != (1, 1, SEQUENCE) {
+        if self.phase != Phase::Retired || (group, generation, sequence) != (self.group(), 1, SEQUENCE) {
             return false;
         }
-        *self = Self::Quarantined;
+        self.phase = Phase::Quarantined;
         true
     }
 
-    pub fn advance(&mut self, next: Self) -> bool {
+    pub fn advance(&mut self, next: Phase) -> bool {
         if !matches!(
-            (*self, next),
-            (Self::Offered, Self::Reserved)
-                | (Self::Reserved, Self::Claimed)
-                | (Self::Claimed, Self::Active)
-                | (Self::Reserved | Self::Claimed | Self::Active, Self::Retired)
+            (self.phase, next),
+            (Phase::Offered, Phase::Reserved)
+                | (Phase::Reserved, Phase::Claimed)
+                | (Phase::Claimed, Phase::Active)
+                | (Phase::Reserved | Phase::Claimed | Phase::Active, Phase::Retired)
         ) {
             return false;
         }
-        *self = next;
+        self.phase = next;
         true
     }
 }
@@ -170,16 +208,19 @@ impl Assignment {
 mod tests {
     use super::*;
 
+    const REQUESTER: u16 = 0x18;
+
     #[test]
     fn loss_of_a_driver_revokes_once_even_at_the_deadline() {
         use crate::domain::DomainState::{Crashed, Running, Stopped};
 
-        for mut state in [Assignment::Reserved, Assignment::Claimed, Assignment::Active] {
+        for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
+            let mut state = Assignment { requester: REQUESTER, phase };
             assert_eq!(state.stop_reason(Running, false), None);
             assert_eq!(state.stop_reason(Running, true), Some(StopReason::Expired));
             assert_eq!(state.stop_reason(Stopped, false), Some(StopReason::DriverStopped));
             assert_eq!(state.stop_reason(Crashed, true), Some(StopReason::DriverCrashed));
-            assert!(state.advance(Assignment::Retired));
+            assert!(state.advance(Phase::Retired));
             assert_eq!(state.stop_reason(Crashed, true), None);
             assert!(state.acknowledge(1, 1, SEQUENCE));
             assert_eq!(state.stop_reason(Stopped, false), None);
@@ -196,9 +237,37 @@ mod tests {
     }
 
     #[test]
+    fn relocated_controller_keeps_its_identity_until_quarantine() {
+        for invalid in [0, 8, 0x10, 0x19, 0xf8, 0x118, u16::MAX] {
+            assert!(Assignment::new(invalid).is_none());
+        }
+
+        let mut state = Assignment::new(0x28).unwrap();
+        let disk = PciFunction {
+            requester: 0x28,
+            vendor: 0x1b36,
+            device: 0x10,
+            class: 1,
+            subclass: 8,
+            ..PciFunction::default()
+        };
+        let other = PciFunction { requester: REQUESTER, ..disk };
+        assert!(state.offer(&[other], ISOLATED_DMA_BYTES).is_none());
+        assert!(state.offer(&[disk, disk], ISOLATED_DMA_BYTES).is_none());
+        let frame = state.offer(&[other, disk], ISOLATED_DMA_BYTES).unwrap();
+        assert_eq!(&frame[2..6], &[1, 1, 0x28, 0]);
+        assert!(state.advance(Phase::Reserved));
+        assert!(!state.permits(DRIVER, REQUESTER));
+        assert!(state.permits(DRIVER, 0x28));
+        assert!(state.advance(Phase::Retired));
+        assert!(!state.acknowledge(1, 1, SEQUENCE));
+        assert!(state.acknowledge(3, 1, SEQUENCE));
+    }
+
+    #[test]
     fn only_the_reserved_owner_can_use_the_endpoint_until_retirement() {
-        let mut state = Assignment::Pending;
-        assert!(!state.advance(Assignment::Reserved));
+        let mut state = Assignment::new(REQUESTER).unwrap();
+        assert!(!state.advance(Phase::Reserved));
         let mut disk = PciFunction {
             requester: REQUESTER,
             class: 1,
@@ -215,15 +284,15 @@ mod tests {
         assert_eq!(&frame[40..], &[0, 2, 3, 1, 0, 0, 0, 0]);
         assert_eq!(&frame[..12], &[3, 2, 0, 1, 24, 0, 0x36, 0x1b, 16, 0, 0x10, 0x27]);
         assert!(!state.permits(DRIVER, REQUESTER));
-        assert!(state.advance(Assignment::Reserved));
+        assert!(state.advance(Phase::Reserved));
         assert!(!state.permits(2, REQUESTER));
         assert!(!state.permits(DRIVER, 0x10));
-        assert!(!state.advance(Assignment::Active));
-        assert!(state.advance(Assignment::Claimed));
-        assert!(state.advance(Assignment::Active));
+        assert!(!state.advance(Phase::Active));
+        assert!(state.advance(Phase::Claimed));
+        assert!(state.advance(Phase::Active));
         assert!(state.permits(DRIVER, REQUESTER));
         assert!(!state.acknowledge(1, 1, 1));
-        assert!(state.advance(Assignment::Retired));
+        assert!(state.advance(Phase::Retired));
         assert!(!state.acknowledge(2, 1, 1));
         assert!(!state.acknowledge(1, 2, 1));
         assert!(!state.acknowledge(1, 1, 2));

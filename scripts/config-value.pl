@@ -13,6 +13,11 @@ if ($key eq 'domain_count') {
     print scalar(@{$config->{domains}}), "\n";
     exit 0;
 }
+if ($key eq 'isolated_requester') {
+    $config->{version} == 7 or die "isolated NVMe profile required\n";
+    print $config->{devices}[0]{requester}, "\n";
+    exit 0;
+}
 if ($key eq 'protected_block') {
     print(($config->{protected} && $config->{version} == 6 && @{$config->{devices}}) ? "1\n" : "0\n");
     exit 0;

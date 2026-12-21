@@ -23,27 +23,36 @@ CONFIG="$ROOT/config/qemu-device-io.toml"
 MEMORY_MIB=512
 DRIVER_ARGS=()
 ISOLATED=0
+REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-reads|nvme-timeout|nvme-failure)
+    protected|system|nvme|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
             CONFIG="$ROOT/config/qemu-system-storage.toml"
             MEMORY_MIB=2048
         elif [[ $1 == nvme || $1 == nvme-* ]]; then
-            CONFIG="$ROOT/config/qemu-isolated-nvme.toml"
+            CONFIG="${HV_NVME_CONFIG:-$ROOT/config/qemu-isolated-nvme.toml}"
             MEMORY_MIB=2048
             ISOLATED=1
-            DEVICE=nvme,drive=test,addr=0x3,serial=mochiOS-test,msix_qsize=2,max_ioqpairs=1
+            requester=$("$ROOT/scripts/config-value.pl" "$CONFIG" isolated_requester)
+            printf -v REQUESTER '0x%x' "$requester"
+            printf -v retired '%04x' "$requester"
+            printf -v slot '0x%x' "$((requester >> 3))"
+            if [[ $1 == nvme-mismatch ]]; then
+                # Keep the manifest intact and move only the QEMU endpoint.
+                slot=$((requester == 0x18 ? 5 : 3))
+            fi
+            DEVICE=nvme,drive=test,addr=$slot,serial=mochiOS-test,msix_qsize=2,max_ioqpairs=1
         fi
         DRIVER_ARGS=(
             "MDRIVER_KERNEL=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}"
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-reads|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -158,7 +167,12 @@ QEMU_PID=$!
 verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if ((ISOLATED)); then
-        if grep -Fq "[mBoot] isolated NVMe $expected; DMA revoked" "$SERIAL" 2>/dev/null \
+        if [[ $1 == nvme-mismatch ]]; then
+            if grep -Fq '[mBoot] stopped at Unsupported isolated PCI endpoint' "$SERIAL" 2>/dev/null; then
+                verified=1
+                break
+            fi
+        elif grep -Fq "[mBoot] isolated NVMe $expected; DMA revoked" "$SERIAL" 2>/dev/null \
             && grep -Fq '[mBoot] IPM confirmed device quarantine' "$SERIAL" \
             && grep -Fq '[Domain 1] [BOOT] Kernel initialization complete' "$SERIAL"; then
             grep -Fq '[mBoot] IPM reserved isolated NVMe for Driver 5' "$SERIAL" || break
@@ -201,15 +215,27 @@ fi
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
+if [[ ${1:-} == nvme-mismatch ]]; then
+    if [[ $verified -ne 1 ]] || grep -Eq 'DMA remapping:|IPM reserved|starting mDriver Linux' "$SERIAL"; then
+        tail -n 32 "$SERIAL" >&2
+        echo 'test-device-io: expected rejection before DMA setup' >&2
+        exit 1
+    fi
+    grep -F '[mBoot] stopped at Unsupported isolated PCI endpoint' "$SERIAL"
+    echo 'test-device-io: PASS'
+    exit 0
+fi
+
 if ((ISOLATED)); then
     # Require a single ordered handoff. A later timeout must not mask a
     # failed crash notification, and quarantine must follow host teardown.
-    awk -v expected="$expected" '
+    awk -v expected="$expected" -v retired="$retired" '
         /Driver 5 reported panic/ {
             if (expected != "driver crashed" || phase != 0) bad = 1
             phase = 1
         }
-        /PCI requester 0018 retired until reboot; FLR Responsive/ {
+        /PCI requester .* retired until reboot; FLR Responsive/ {
+            if (!index($0, "PCI requester " retired " retired")) bad = 1
             if (phase != (expected == "driver crashed" ? 1 : 0)) bad = 1
             phase = 2
         }
@@ -252,7 +278,7 @@ fi
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     # Check the actual MSI translation, not just the controller capability.
     # Slot zero uses vector 0x51 for the queue. Bit 14 is the level bit.
-    grep -Eq 'amdvi_ir_remap_msi_req .*data 0x1 devid 0x18$' "$TRACE" || verified=0
+    grep -Eq "amdvi_ir_remap_msi_req .*data 0x1 devid $REQUESTER$" "$TRACE" || verified=0
     grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?51\)' "$TRACE" || verified=0
 fi
 
@@ -265,7 +291,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"
