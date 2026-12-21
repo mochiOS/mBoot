@@ -10,6 +10,7 @@ const IOMMU_TABLE_HEADER_SIZE: usize = 48;
 const MAX_ACPI_TABLE_SIZE: usize = 1024 * 1024;
 const MAX_IOMMU_UNITS: usize = 16;
 const MAX_UNIT_SCOPES: usize = 8;
+pub(crate) const MAX_ALIAS_RANGES: usize = 64;
 const MAX_RESERVED_MAPPINGS: usize = 32;
 // The same arena holds the root/context tables, the temporary firmware-display
 // address space, and Hardware Domain address spaces. The 512 MiB mDriver Domain
@@ -200,8 +201,18 @@ const EMPTY_UNIT: IommuUnit = IommuUnit {
     scope_count: 0,
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DmaAlias {
+    pub first: u16,
+    pub last: u16,
+    pub target: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IommuTopology {
+    aliases: [DmaAlias; MAX_ALIAS_RANGES],
+    alias_count: usize,
+    aliases_complete: bool,
     kind: IommuKind,
     intel_host_address_width: u8,
     units: [IommuUnit; MAX_IOMMU_UNITS],
@@ -214,11 +225,31 @@ impl IommuTopology {
     const fn new(kind: IommuKind) -> Self {
         Self {
             kind,
+            aliases: [DmaAlias { first: 0, last: 0, target: 0 }; MAX_ALIAS_RANGES],
+            alias_count: 0,
+            aliases_complete: matches!(kind, IommuKind::AmdVi),
             intel_host_address_width: 64,
             units: [EMPTY_UNIT; MAX_IOMMU_UNITS],
             unit_count: 0,
             reserved_mappings: [EMPTY_RESERVED_MAPPING; MAX_RESERVED_MAPPINGS],
             reserved_mapping_count: 0,
+        }
+    }
+
+    /// Segment zero only. None means the firmware description is incomplete.
+    pub fn dma_aliases(&self) -> Option<&[DmaAlias]> {
+        self.aliases_complete.then_some(&self.aliases[..self.alias_count])
+    }
+
+    fn record_alias(&mut self, alias: DmaAlias) {
+        if self.aliases[..self.alias_count].contains(&alias) {
+            return;
+        }
+        if let Some(slot) = self.aliases.get_mut(self.alias_count) {
+            *slot = alias;
+            self.alias_count += 1;
+        } else {
+            self.aliases_complete = false;
         }
     }
 
@@ -2108,6 +2139,46 @@ fn parse_rmrr(structure: &[u8], topology: &mut IommuTopology) -> Result<(), Erro
     Ok(())
 }
 
+// An IVHD range uses one start entry followed by an inclusive end entry.
+// Keep ranges compressed even when firmware describes an entire PCI bus.
+fn read_ivhd_aliases(mut entries: &[u8], topology: &mut IommuTopology) -> Result<(), Error> {
+    while let Some(&kind) = entries.first() {
+        let size = match kind {
+            0..=3 => 4,
+            0x40 | 0x42 | 0x43 | 0x46..=0x48 => 8,
+            4 => return Err(Error::InvalidTable),
+            _ => {
+                // Unknown layouts cannot be skipped by guessing an entry size.
+                topology.aliases_complete = false;
+                break;
+            }
+        };
+        let entry = entries.get(..size).ok_or(Error::InvalidTable)?;
+        entries = &entries[size..];
+        let first = read_u16(entry, 1)?;
+        let last = if matches!(kind, 3 | 0x43 | 0x47) {
+            let end = entries.get(..4).ok_or(Error::InvalidTable)?;
+            let last = read_u16(end, 1)?;
+            if end[0] != 4 || last < first {
+                return Err(Error::InvalidTable);
+            }
+            entries = &entries[4..];
+            last
+        } else {
+            first
+        };
+
+        if matches!(kind, 0x42 | 0x43) {
+            topology.record_alias(DmaAlias {
+                first,
+                last,
+                target: read_u16(entry, 5)?,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_ivrs(table: &[u8]) -> Result<IommuTopology, Error> {
     validate_acpi_table(table, b"IVRS", IOMMU_TABLE_HEADER_SIZE)?;
     let mut topology = IommuTopology::new(IommuKind::AmdVi);
@@ -2115,11 +2186,14 @@ pub fn parse_ivrs(table: &[u8]) -> Result<IommuTopology, Error> {
         if !matches!(kind as u8, 0x10 | 0x11 | 0x40) {
             return Ok(());
         }
-        if structure.len() < 24 {
-            return Err(Error::InvalidTable);
+        let header = if kind as u8 == 0x10 { 24 } else { 40 };
+        let entries = structure.get(header..).ok_or(Error::InvalidTable)?;
+        let segment = read_u16(structure, 16)?;
+        if segment == 0 {
+            read_ivhd_aliases(entries, &mut topology)?;
         }
         topology.push(IommuUnit {
-            segment: read_u16(structure, 16)?,
+            segment,
             register_base: read_u64(structure, 8)?,
             include_all: true,
             scope_requesters: [0; MAX_UNIT_SCOPES],
@@ -2383,6 +2457,50 @@ mod tests {
                 limit: 0x7bff_ffff,
             }]
         );
+    }
+
+    #[test]
+    fn parses_single_and_range_aliases_after_extended_ivhd_header() {
+        let mut table = [0_u8; 108];
+        table[48] = 0x11;
+        table[50] = 60;
+        table[56..64].copy_from_slice(&0xfeb8_0000_u64.to_le_bytes());
+        table[88..96].copy_from_slice(&[0x42, 8, 1, 0, 0, 16, 2, 0]);
+        table[96..104].copy_from_slice(&[0x43, 24, 3, 0, 0, 32, 4, 0]);
+        table[104..].copy_from_slice(&[4, 31, 3, 0]);
+        finish_table(&mut table, b"IVRS");
+
+        let topology = parse_ivrs(&table).unwrap();
+        assert_eq!(topology.dma_aliases().unwrap(), &[
+            DmaAlias { first: 0x108, last: 0x108, target: 0x210 },
+            DmaAlias { first: 0x318, last: 0x31f, target: 0x420 },
+        ]);
+    }
+
+    #[test]
+    fn rejects_truncated_and_reversed_ivhd_ranges() {
+        let mut topology = IommuTopology::new(IommuKind::AmdVi);
+        for entries in [
+            &[0x42, 1, 0, 0][..],
+            &[3, 8, 0, 0],
+            &[3, 8, 0, 0, 4, 7, 0, 0],
+            &[4, 8, 0, 0],
+        ] {
+            assert_eq!(read_ivhd_aliases(entries, &mut topology), Err(Error::InvalidTable));
+        }
+    }
+
+    #[test]
+    fn incomplete_alias_information_cannot_be_used_for_assignment() {
+        let mut topology = IommuTopology::new(IommuKind::AmdVi);
+        read_ivhd_aliases(&[0xf0, 0, 0, 0], &mut topology).unwrap();
+        assert!(topology.dma_aliases().is_none());
+
+        let mut topology = IommuTopology::new(IommuKind::AmdVi);
+        for target in 0..=MAX_ALIAS_RANGES as u16 {
+            topology.record_alias(DmaAlias { first: 8, last: 8, target });
+        }
+        assert!(topology.dma_aliases().is_none());
     }
 
     #[test]

@@ -57,6 +57,9 @@ const APIC_ISR_BASE: usize = 0x100;
 const MAX_ACTIVE_REQUESTERS: usize = 32;
 const MAX_INVENTORY_FUNCTIONS: usize = 256;
 
+mod groups;
+pub use groups::RequesterGroups;
+
 static PENDING_DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 static BAR_FAILURE_VALID: AtomicU8 = AtomicU8::new(0);
 static BAR_FAILURE_INDEX: AtomicU8 = AtomicU8::new(0);
@@ -609,6 +612,8 @@ pub struct QuarantineReport {
     active_requester_count: usize,
     inventory: [PciFunction; MAX_INVENTORY_FUNCTIONS],
     inventory_count: usize,
+    upstream: [Option<u16>; 256],
+    ambiguous_bus: bool,
 }
 
 /// Returns the Intel integrated graphics memory reserved below TOLUD.
@@ -698,6 +703,8 @@ impl Default for QuarantineReport {
             active_requester_count: 0,
             inventory: [PciFunction::default(); MAX_INVENTORY_FUNCTIONS],
             inventory_count: 0,
+            upstream: [None; 256],
+            ambiguous_bus: false,
         }
     }
 }
@@ -1366,6 +1373,10 @@ unsafe fn quarantine_bus(
             }
             // SAFETY: The vendor read proved that this function exists.
             if let Some(next_bus) = unsafe { quarantine_function(bus, device, function, report) } {
+                let bridge = requester_id(bus, device, function);
+                if report.upstream[usize::from(next_bus)].replace(bridge).is_some() {
+                    report.ambiguous_bus = true;
+                }
                 enqueue_bus(next_bus, queue, queued, tail);
             }
         }

@@ -121,6 +121,7 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
             fi
             grep -Fq '[mBoot] virtualization: AmdSvm' "$SERIAL" || break
             grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL" || break
+            grep -Eq 'AMD PCI requester groups: [1-9][0-9]*' "$SERIAL" || break
             grep -Fq '[mBoot] IPM ready; protected dispatch enabled' "$SERIAL" || break
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL" || break
             if [[ $CONFIG == */qemu-system-storage.toml ]]; then
@@ -155,5 +156,5 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM ready|mDriver protected block|starting mDriver Linux' "$SERIAL"
 echo 'test-device-io: PASS'

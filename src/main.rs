@@ -745,6 +745,30 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             requester & 7
         );
     }
+
+    if let Some(topology) = iommu_topology
+        .as_ref()
+        .filter(|t| ipm_index.is_some() && t.kind() == IommuKind::AmdVi)
+    {
+        let groups = topology
+            .dma_aliases()
+            .and_then(|aliases| quarantine.requester_groups(aliases));
+        if let Some(groups) = groups.as_ref() {
+            serial::print(format_args!(
+                "[mBoot] AMD PCI requester groups: {}\n",
+                groups.count()
+            ));
+        } else {
+            log!("AMD PCI requester groups unavailable");
+        }
+
+        for policy in &device_policies {
+            if !groups.as_ref().is_some_and(|g| g.single_requester(policy.requester)) {
+                halt_with_error("shared PCI requester", mboot::Error::DeviceQuarantineFailed)
+            }
+        }
+    }
+
     if quarantine.bus_masters_active != 0 {
         // Firmware reservations are not IPM permits. No bus master may
         // survive quarantine before a protected adapter is authorized.
