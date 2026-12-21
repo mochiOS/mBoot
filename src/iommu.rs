@@ -19,6 +19,8 @@ const MAX_RESERVED_MAPPINGS: usize = 32;
 const INTEL_TABLE_PAGES: usize = 544;
 const AMD_DEVICE_TABLE_PAGES: usize = 512;
 const DOMAIN_TABLE_PAGES: usize = 288;
+const DMA_LARGE_PAGE: u64 = 2 * 1024 * 1024;
+pub const DMA_ALIGNMENT_PAGES: usize = (DMA_LARGE_PAGE / 4096) as usize;
 const AMD_COMMAND_BUFFER_PAGES: usize = 2;
 const MAX_DOMAIN_MAPPINGS: usize = 8;
 const INTEL_VERSION: u64 = 0x00;
@@ -423,11 +425,27 @@ pub enum IntelTransitionStage {
 pub struct IommuResources {
     pub remapping_table: u64,
     pub domain_tables: u64,
+    pub domain_table_pages: usize,
     pub command_buffer: u64,
     pub completion: u64,
 }
 
 impl IommuResources {
+    /// One exclusive requester, starting at IOVA zero. Reserve one interrupt
+    /// table in addition to the root, level 3 and level 2 translation pages.
+    pub fn single_amd_domain_pages(host_base: u64, size: u64) -> usize {
+        if size == 0 || size > 1 << 30 {
+            return DOMAIN_TABLE_PAGES;
+        }
+
+        let small_tables = if host_base.is_multiple_of(DMA_LARGE_PAGE) {
+            usize::from(!size.is_multiple_of(DMA_LARGE_PAGE))
+        } else {
+            size.div_ceil(DMA_LARGE_PAGE) as usize
+        };
+        4 + small_tables
+    }
+
     pub const fn required_pages(kind: IommuKind) -> (usize, usize, usize, usize) {
         match kind {
             IommuKind::IntelVtd => (INTEL_TABLE_PAGES, 0, 0, 0),
@@ -469,6 +487,7 @@ struct UnitRuntime {
 const EMPTY_RESOURCES: IommuResources = IommuResources {
     remapping_table: 0,
     domain_tables: 0,
+    domain_table_pages: 0,
     command_buffer: 0,
     completion: 0,
 };
@@ -848,7 +867,7 @@ impl DmaRemapper {
             let mut arena = TableArena {
                 base: runtime.resources.domain_tables,
                 next_page: runtime.next_domain_page,
-                page_count: DOMAIN_TABLE_PAGES,
+                page_count: runtime.resources.domain_table_pages,
             };
             *table = unsafe { arena.allocate()? };
             runtime.next_domain_page = arena.next_page;
@@ -947,6 +966,7 @@ fn validate_resources(kind: IommuKind, resources: IommuResources) -> Result<(), 
     match kind {
         IommuKind::IntelVtd
             if resources.domain_tables == 0
+                && resources.domain_table_pages == 0
                 && resources.command_buffer == 0
                 && resources.completion == 0 =>
         {
@@ -954,6 +974,7 @@ fn validate_resources(kind: IommuKind, resources: IommuResources) -> Result<(), 
         }
         IommuKind::AmdVi
             if aligned(resources.domain_tables)
+                && (1..=DOMAIN_TABLE_PAGES).contains(&resources.domain_table_pages)
                 && aligned(resources.command_buffer)
                 && aligned(resources.completion) =>
         {
@@ -1390,7 +1411,7 @@ struct TableArena {
 
 impl TableArena {
     unsafe fn allocate(&mut self) -> Result<u64, Error> {
-        if self.next_page == self.page_count {
+        if self.next_page >= self.page_count {
             return Err(Error::TableExhausted);
         }
         let address = self.base + self.next_page as u64 * 4096;
@@ -1561,7 +1582,10 @@ fn ensure_domain_mapping(
         .ok_or(Error::TableExhausted)?;
     let (base, page_count) = match kind {
         IommuKind::IntelVtd => (runtime.resources.remapping_table, INTEL_TABLE_PAGES),
-        IommuKind::AmdVi => (runtime.resources.domain_tables, DOMAIN_TABLE_PAGES),
+        IommuKind::AmdVi => (
+            runtime.resources.domain_tables,
+            runtime.resources.domain_table_pages,
+        ),
     };
     let mut arena = TableArena {
         base,
@@ -1587,22 +1611,42 @@ unsafe fn map_domain_memory(
     size: u64,
     arena: &mut TableArena,
 ) -> Result<(), Error> {
+    if size == 0
+        || (size | host_base) & 0xfff != 0
+        || size > 1 << 48
+        || host_base.checked_add(size).is_none_or(|end| end > 1 << 52)
+    {
+        return Err(Error::InvalidResources);
+    }
+
+    let flags = match kind {
+        IommuKind::IntelVtd => 3,
+        IommuKind::AmdVi => AMD_PTE_PRESENT | AMD_PTE_READ_WRITE,
+    };
+    let large = kind == IommuKind::AmdVi && host_base.is_multiple_of(DMA_LARGE_PAGE);
     let mut iova = 0_u64;
     while iova < size {
         let level3 =
             unsafe { ensure_dma_page_entry(kind, level4, (iova >> 39) & 0x1ff, 3, arena)? };
         let level2 =
             unsafe { ensure_dma_page_entry(kind, level3, (iova >> 30) & 0x1ff, 2, arena)? };
-        let level1 =
-            unsafe { ensure_dma_page_entry(kind, level2, (iova >> 21) & 0x1ff, 1, arena)? };
-        let entry = (level1 + ((iova >> 12) & 0x1ff) * 8) as *mut u64;
-        let host = host_base.checked_add(iova).ok_or(Error::InvalidResources)?;
-        let flags = match kind {
-            IommuKind::IntelVtd => 3,
-            IommuKind::AmdVi => AMD_PTE_PRESENT | AMD_PTE_READ_WRITE,
-        };
-        unsafe { write_volatile(entry, host | flags) };
-        iova += 4096;
+        let index = (iova >> 21) & 0x1ff;
+        let span = (size - iova).min(DMA_LARGE_PAGE);
+        let host = host_base + iova;
+
+        // In AMD-Vi a zero next-level field terminates the walk at the
+        // current level. Never round a partial final leaf up to 2 MiB.
+        if large && span == DMA_LARGE_PAGE {
+            let entry = (level2 + index * 8) as *mut u64;
+            unsafe { write_volatile(entry, host | flags) };
+        } else {
+            let level1 = unsafe { ensure_dma_page_entry(kind, level2, index, 1, arena)? };
+            for page in 0..span / 4096 {
+                let entry = (level1 + page * 8) as *mut u64;
+                unsafe { write_volatile(entry, (host + page * 4096) | flags) };
+            }
+        }
+        iova += span;
     }
     Ok(())
 }
@@ -2923,6 +2967,68 @@ mod tests {
             .unwrap()
         };
         assert!(runtime.next_domain_page < INTEL_TABLE_PAGES);
+    }
+
+    #[test]
+    fn amd_full_driver_ram_needs_three_translation_tables_and_one_irq_page() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let host = 0x4000_0000;
+        let bytes = 512 * 1024 * 1024;
+        let pages = IommuResources::single_amd_domain_pages(host, bytes);
+        assert_eq!(pages, 4);
+        let mut arena = TableArena { base, next_page: 0, page_count: pages };
+        let root = unsafe { arena.allocate().unwrap() };
+        unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena).unwrap() };
+        assert_eq!(arena.next_page, 3);
+
+        let directory = (base + 8192) as *const u64;
+        for i in 0..256 {
+            let entry = unsafe { directory.add(i).read() };
+            let address = host + i as u64 * DMA_LARGE_PAGE;
+            assert_eq!(entry, address | AMD_PTE_READ_WRITE | AMD_PTE_PRESENT);
+        }
+        assert_eq!(unsafe { directory.add(256).read() }, 0);
+        assert_eq!(unsafe { arena.allocate() }, Ok(base + 3 * 4096));
+        assert_eq!(unsafe { arena.allocate() }, Err(Error::TableExhausted));
+    }
+
+    #[test]
+    fn amd_partial_or_unaligned_ram_stops_at_the_last_permitted_page() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        for host in [0x4000_0000, 0x4000_1000] {
+            let bytes = DMA_LARGE_PAGE + 4096;
+            let pages = IommuResources::single_amd_domain_pages(host, bytes);
+            let mut arena = TableArena { base, next_page: 0, page_count: pages };
+            let root = unsafe { arena.allocate().unwrap() };
+            unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena).unwrap() };
+            assert_eq!(arena.next_page + 1, pages);
+
+            let directory = (base + 8192) as *const u64;
+            let first = unsafe { directory.read() };
+            let tail = unsafe { directory.add(1).read() };
+            assert_eq!((tail >> 9) & 7, 1);
+            if host & (DMA_LARGE_PAGE - 1) != 0 {
+                assert_eq!((first >> 9) & 7, 1);
+                let entries = (first & 0x000f_ffff_ffff_f000) as *const u64;
+                let last = unsafe { entries.add(511).read() };
+                assert_eq!(
+                    last,
+                    (host + 511 * 4096) | AMD_PTE_READ_WRITE | AMD_PTE_PRESENT
+                );
+            } else {
+                assert_eq!((first >> 9) & 7, 0);
+            }
+            let entries = (tail & 0x000f_ffff_ffff_f000) as *const u64;
+            let last = unsafe { entries.read() };
+            assert_eq!(
+                last,
+                (host + DMA_LARGE_PAGE) | AMD_PTE_READ_WRITE | AMD_PTE_PRESENT
+            );
+            assert_eq!(unsafe { entries.add(1).read() }, 0);
+            assert_eq!(unsafe { directory.add(2).read() }, 0);
+        }
     }
 
     #[test]

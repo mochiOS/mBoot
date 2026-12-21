@@ -93,6 +93,7 @@ pub struct NestedPageResources {
     pub level3_pages: usize,
     pub level2: u64,
     pub level2_pages: usize,
+    /// A zero address and count select fixed 2 MiB leaves for private AMD RAM.
     pub level1: u64,
     pub level1_pages: usize,
     pub device_level1: u64,
@@ -108,7 +109,6 @@ impl NestedPageResources {
             self.root,
             self.level3,
             self.level2,
-            self.level1,
             self.device_level1,
             self.device_state,
             self.guest_base,
@@ -126,12 +126,45 @@ impl NestedPageResources {
             || self.level3_pages != required_level3_pages
             || self.level2_pages == 0
             || self.level2_pages > ENTRY_COUNT * ENTRY_COUNT
-            || self.level1_pages != required_level1_pages
             || self.device_level1_pages == 0
         {
             return Err(Error::InvalidPage);
         }
+        if self
+            .guest_base
+            .checked_add(self.guest_pages as u64 * PAGE_SIZE)
+            .is_none()
+        {
+            return Err(Error::InvalidPage);
+        }
+
+        if self.level1_pages == 0 {
+            if self.level1 != 0 || !Self::supports_large_ram(self.guest_base, self.guest_pages) {
+                return Err(Error::InvalidPage);
+            }
+        } else if self.level1 == 0
+            || self.level1 & (PAGE_SIZE - 1) != 0
+            || self.level1_pages != required_level1_pages
+        {
+            return Err(Error::InvalidPage);
+        }
         Ok(())
+    }
+
+    /// Table pages covering RAM from GPA zero and one compact external BAR window.
+    pub fn compact_device_tables(start: u64, bytes: u64) -> Option<(usize, usize, usize)> {
+        let last = start.checked_add(bytes.checked_sub(1)?)?;
+        if last >= 1 << 48 {
+            return None;
+        }
+
+        let level2 = 1 + (last >> 30) as usize;
+        let device_level1 = 1 + (last / LARGE_PAGE_SIZE - start / LARGE_PAGE_SIZE) as usize;
+        Some((level2.div_ceil(ENTRY_COUNT), level2, device_level1))
+    }
+
+    pub fn supports_large_ram(base: u64, pages: usize) -> bool {
+        base.is_multiple_of(LARGE_PAGE_SIZE) && pages.is_multiple_of(ENTRY_COUNT)
     }
 }
 
@@ -164,6 +197,10 @@ impl NestedPageTable {
         resources: NestedPageResources,
     ) -> Result<Self, Error> {
         resources.validate()?;
+        if resources.level1_pages == 0 && backend != BackendKind::AmdSvm {
+            return Err(Error::InvalidPage);
+        }
+
         // SAFETY: The function contract gives mBoot exclusive writable ownership.
         unsafe { write_bytes(resources.root as *mut u8, 0, PAGE_SIZE as usize) };
         unsafe {
@@ -184,15 +221,6 @@ impl NestedPageTable {
             );
             write_bytes(resources.device_state as *mut u8, 0, PAGE_SIZE as usize);
         }
-        // SAFETY: The complete contiguous leaf-table allocation is exclusively owned.
-        unsafe {
-            write_bytes(
-                resources.level1 as *mut u8,
-                0,
-                resources.level1_pages * PAGE_SIZE as usize,
-            )
-        };
-
         let link_flags = match backend {
             BackendKind::IntelVmx => EPT_READ_WRITE_EXECUTE,
             BackendKind::AmdSvm => NPT_PRESENT_WRITE_USER,
@@ -207,25 +235,46 @@ impl NestedPageTable {
                 );
             }
             write_entry(resources.level3, 0, resources.level2 | link_flags);
-            for index in 0..resources.level1_pages {
-                write_entry(
-                    resources.level2,
-                    index,
-                    (resources.level1 + index as u64 * PAGE_SIZE) | link_flags,
-                );
+            if resources.level1_pages == 0 {
+                for index in 0..resources.guest_pages / ENTRY_COUNT {
+                    let host = resources.guest_base + index as u64 * LARGE_PAGE_SIZE;
+                    write_entry(
+                        resources.level2,
+                        index,
+                        host | link_flags | NESTED_LARGE_PAGE,
+                    );
+                }
+            } else {
+                // Only the unused tail needs clearing. Every live entry is overwritten.
+                let unused = resources.level1_pages * ENTRY_COUNT - resources.guest_pages;
+                if unused != 0 {
+                    write_bytes(
+                        (resources.level1 as *mut u64).add(resources.guest_pages),
+                        0,
+                        unused,
+                    );
+                }
+                for index in 0..resources.level1_pages {
+                    write_entry(
+                        resources.level2,
+                        index,
+                        (resources.level1 + index as u64 * PAGE_SIZE) | link_flags,
+                    );
+                }
+                let leaf_flags = match backend {
+                    BackendKind::IntelVmx => EPT_LEAF_WRITE_BACK,
+                    BackendKind::AmdSvm => NPT_PRESENT_WRITE_USER,
+                };
+                for index in 0..resources.guest_pages {
+                    let table = resources.level1 + (index / ENTRY_COUNT) as u64 * PAGE_SIZE;
+                    write_entry(
+                        table,
+                        index % ENTRY_COUNT,
+                        (resources.guest_base + index as u64 * PAGE_SIZE) | leaf_flags,
+                    );
+                }
             }
-            let leaf_flags = match backend {
-                BackendKind::IntelVmx => EPT_LEAF_WRITE_BACK,
-                BackendKind::AmdSvm => NPT_PRESENT_WRITE_USER,
-            };
-            for index in 0..resources.guest_pages {
-                let table = resources.level1 + (index / ENTRY_COUNT) as u64 * PAGE_SIZE;
-                write_entry(
-                    table,
-                    index % ENTRY_COUNT,
-                    (resources.guest_base + index as u64 * PAGE_SIZE) | leaf_flags,
-                );
-            }
+
             write_bytes(
                 resources.guest_base as *mut u8,
                 0,
@@ -954,6 +1003,107 @@ mod tests {
             table.hardware_root() & 0xfff,
             EPT_WRITE_BACK | EPT_WALK_LENGTH_4
         );
+    }
+
+    #[test]
+    fn compact_window_counts_only_intersecting_device_tables() {
+        let count = NestedPageResources::compact_device_tables;
+        assert_eq!(count(512 << 20, 64 * PAGE_SIZE), Some((1, 1, 1)));
+        assert_eq!(count((1 << 30) - PAGE_SIZE, PAGE_SIZE), Some((1, 1, 1)));
+        assert_eq!(count((1 << 30) - PAGE_SIZE, 2 * PAGE_SIZE), Some((1, 2, 2)));
+        assert_eq!(count(1 << 39, PAGE_SIZE), Some((2, 513, 1)));
+        assert_eq!(count(1 << 48, PAGE_SIZE), None);
+        assert_eq!(count(u64::MAX, PAGE_SIZE), None);
+        assert_eq!(count(0, 0), None);
+    }
+
+    #[test]
+    fn private_npt_large_leaves_keep_ram_separate_from_device_mappings() {
+        extern crate std;
+
+        #[repr(align(2097152))]
+        struct Ram([u8; LARGE_PAGE_SIZE as usize]);
+
+        let mut ram = std::boxed::Box::<Ram>::new_uninit();
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([u64::MAX; ENTRY_COUNT]);
+        let mut device = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut page = Page([0; ENTRY_COUNT]);
+        let mut spare = Page([0; ENTRY_COUNT]);
+        let resources = NestedPageResources {
+            level1: 0,
+            level1_pages: 0,
+            guest_base: ram.as_mut_ptr() as u64,
+            guest_pages: ENTRY_COUNT,
+            ..resources(
+                &mut root,
+                &mut level3,
+                &mut level2,
+                &mut spare,
+                &mut device,
+                &mut state,
+                &mut page,
+            )
+        };
+
+        for invalid in [
+            NestedPageResources {
+                guest_base: resources.guest_base + PAGE_SIZE,
+                ..resources
+            },
+            NestedPageResources {
+                guest_pages: ENTRY_COUNT - 1,
+                ..resources
+            },
+            NestedPageResources {
+                level1: resources.root,
+                ..resources
+            },
+            NestedPageResources {
+                level1_pages: 1,
+                ..resources
+            },
+        ] {
+            assert_eq!(invalid.validate(), Err(Error::InvalidPage));
+        }
+
+        // SAFETY: All backing allocations remain private and live throughout the test.
+        unsafe {
+            assert_eq!(
+                NestedPageTable::initialize(BackendKind::IntelVmx, resources),
+                Err(Error::InvalidPage)
+            );
+            write_bytes(ram.as_mut_ptr(), 0xff, 1);
+            let table = NestedPageTable::initialize(BackendKind::AmdSvm, resources).unwrap();
+            assert!(ram.assume_init_ref().0.iter().all(|byte| *byte == 0));
+            let leaf = resources.guest_base | NPT_PRESENT_WRITE_USER | NESTED_LARGE_PAGE;
+            assert_eq!(level2.0[0], leaf);
+            assert_eq!(level2.0[1], 0);
+
+            let host = page.0.as_mut_ptr() as u64;
+            assert_eq!(
+                table.map_shared_page(0, host, true),
+                Err(Error::InvalidPage)
+            );
+            assert_eq!(table.map_device_page(0, host), Err(Error::InvalidPage));
+            assert_eq!(
+                table.map_device_range(0, host, PAGE_SIZE),
+                Err(Error::InvalidPage)
+            );
+            assert_eq!(
+                table.unmap_device_range(0, PAGE_SIZE),
+                Err(Error::InvalidPage)
+            );
+            table
+                .map_device_range(LARGE_PAGE_SIZE, host, PAGE_SIZE)
+                .unwrap();
+            table
+                .unmap_device_range(LARGE_PAGE_SIZE, PAGE_SIZE)
+                .unwrap();
+            assert_eq!(level2.0[0], leaf);
+        }
     }
 
     #[test]

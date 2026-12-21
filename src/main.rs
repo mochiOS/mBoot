@@ -343,7 +343,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Some(address) => match unsafe { iommu::discover(address) } {
             Ok(topology) => topology,
             Err(error) => {
-                log!("invalid ACPI IOMMU description: {:?}", error);
+                serial::print(format_args!(
+                    "[mBoot] invalid ACPI IOMMU description: {:?}\n",
+                    error
+                ));
                 display::failure(15);
                 return Status::SECURITY_VIOLATION;
             }
@@ -384,22 +387,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     let boot_services = system_table.boot_services();
     let Some(boot_entropy) = collect_boot_entropy(boot_services) else {
-        log!("no secure boot entropy source is available");
+        serial::print(format_args!(
+            "[mBoot] no secure boot entropy source is available\n"
+        ));
         display::failure(61);
         return Status::SECURITY_VIOLATION;
     };
     log!("secure boot entropy collected");
-    let iommu_resources = match iommu_topology {
-        Some(topology) => match allocate_iommu_resources(boot_services, topology) {
-            Ok(tables) => tables,
-            Err(status) => {
-                log!("failed to allocate deny-all IOMMU tables: {:?}", status);
-                display::failure(18);
-                return status;
-            }
-        },
-        None => Vec::new(),
-    };
     #[cfg(feature = "uefi-net")]
     let network_bundle = match load_network_bundle(boot_services, image_handle) {
         Ok(bytes) => {
@@ -431,7 +425,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let manifest = match LaunchManifest::parse(&manifest_bytes, EMBEDDED_LAUNCH_MANIFEST_SHA256) {
         Ok(manifest) => manifest,
         Err(error) => {
-            log!("Launch Manifest verification failed: {:?}", error);
+            serial::print(format_args!(
+                "[mBoot] Launch Manifest verification failed: {:?}\n",
+                error
+            ));
             display::failure(3);
             return Status::SECURITY_VIOLATION;
         }
@@ -472,7 +469,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
     let mut runnable = Vec::with_capacity(manifest.domain_count());
     let Ok(ipm_index) = manifest.ipm_index(cfg!(feature = "ea-protected")) else {
-        log!("IPM role does not match the boot profile");
+        serial::print(format_args!(
+            "[mBoot] IPM role does not match the boot profile\n"
+        ));
         return Status::SECURITY_VIOLATION;
     };
     let mut system_domains = 0;
@@ -570,11 +569,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         };
         if let Err(error) = config.verify_image(&image) {
-            log!(
-                "Domain {} image verification failed: {:?}",
-                config.id,
-                error
-            );
+            serial::print(format_args!(
+                "[mBoot] Domain {} image verification failed: {:?}\n",
+                config.id, error
+            ));
             display::failure(8);
             return Status::SECURITY_VIOLATION;
         }
@@ -607,16 +605,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     ) {
                         Ok(count) => log!("IPM boot modules verified: {}", count),
                         Err(error) => {
-                            log!("IPM boot module verification failed: {:?}", error);
+                            serial::print(format_args!(
+                                "[mBoot] IPM boot module verification failed: {:?}\n",
+                                error
+                            ));
                             return Status::SECURITY_VIOLATION;
                         }
                     }
                 } else if let Err(error) = config.verify_initramfs(&image) {
-                    log!(
-                        "Domain {} initramfs verification failed: {:?}",
-                        config.id,
-                        error
-                    );
+                    serial::print(format_args!(
+                        "[mBoot] Domain {} initramfs verification failed: {:?}\n",
+                        config.id, error
+                    ));
                     display::failure(8);
                     return Status::SECURITY_VIOLATION;
                 }
@@ -646,7 +646,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 return status;
             }
         };
-        let nested_pages = match allocate_nested_pages(boot_services, guest_pages) {
+        let private_driver =
+            isolated_nvme && role == DomainRole::Driver && backend == BackendKind::AmdSvm;
+        let nested_pages = match allocate_nested_pages(boot_services, guest_pages, private_driver) {
             Ok(pages) => pages,
             Err(status) => {
                 display::failure(13);
@@ -683,6 +685,29 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         display::failure(9);
         return Status::UNSUPPORTED;
     }
+    let isolated_memory = prepared_domains
+        .iter()
+        .find(|domain| isolated_nvme && domain.role == DomainRole::Driver)
+        .map(|domain| &domain.nested_pages);
+    let isolated_table_pages = isolated_memory.map(|memory| {
+        // Include the root and the sparse allocator state.
+        2 + memory.level3_pages
+            + memory.level2_pages
+            + memory.level1_pages
+            + memory.device_level1_pages
+    });
+    let iommu_resources = match iommu_topology {
+        Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_memory) {
+            Ok(tables) => tables,
+            Err(status) => {
+                log!("failed to allocate deny-all IOMMU tables: {:?}", status);
+                display::failure(18);
+                return status;
+            }
+        },
+        None => Vec::new(),
+    };
+
     let mut device_policies = Vec::with_capacity(manifest.device_count());
     for index in 0..manifest.device_count() {
         match manifest.device(index) {
@@ -973,6 +998,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         );
         serial::print(format_args!("[mBoot] DMA remapping: {:?}\n", topology.kind()));
+        if let Some(pages) = isolated_table_pages {
+            serial::print(format_args!(
+                "[mBoot] isolated DMA and IRQ table pages: {}; nested paging pages: {}\n",
+                iommu_resources[0].domain_table_pages, pages
+            ));
+        }
         Some(remapper)
     } else {
         None
@@ -4325,9 +4356,17 @@ fn grant_window_contains_range(
 fn allocate_iommu_resources(
     boot_services: &BootServices,
     topology: iommu::IommuTopology,
+    isolated: Option<&NestedPageResources>,
 ) -> Result<Vec<iommu::IommuResources>, Status> {
     let (remapping_pages, domain_pages, command_pages, completion_pages) =
         iommu::IommuResources::required_pages(topology.kind());
+    let domain_pages = match (topology.kind(), isolated) {
+        (IommuKind::AmdVi, Some(memory)) => iommu::IommuResources::single_amd_domain_pages(
+            memory.guest_base,
+            memory.guest_pages as u64 * 4096,
+        ),
+        _ => domain_pages,
+    };
     let mut resources = Vec::with_capacity(topology.unit_count());
     for _ in topology.units() {
         let remapping_table = allocate_zeroed_pages(boot_services, remapping_pages)?;
@@ -4337,6 +4376,7 @@ fn allocate_iommu_resources(
         resources.push(iommu::IommuResources {
             remapping_table,
             domain_tables,
+            domain_table_pages: domain_pages,
             command_buffer,
             completion,
         });
@@ -4486,49 +4526,92 @@ unsafe fn allow_guest_msr(bitmap: u64, backend: BackendKind, msr: u32) {
     }
 }
 
+fn allocate_guest_ram(
+    boot_services: &BootServices,
+    pages: usize,
+    private_driver: bool,
+) -> Result<u64, Status> {
+    let allocate = |count| boot_services
+        .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, count)
+        .map_err(|error| error.status());
+    if !private_driver {
+        return allocate(pages);
+    }
+
+    // Retain the 4 KiB fallback if contiguous memory is tight. Padding
+    // stays under firmware ownership and never enters the DMA aperture.
+    let padding = iommu::DMA_ALIGNMENT_PAGES - 1;
+    let base = match allocate(pages + padding) {
+        Ok(base) => base,
+        Err(Status::OUT_OF_RESOURCES) => return allocate(pages),
+        Err(status) => return Err(status),
+    };
+    let prefix = (base / 4096).wrapping_neg() as usize & padding;
+    let aligned = base + prefix as u64 * 4096;
+    // SAFETY: Neither unused end of this fresh allocation has any aliases.
+    unsafe {
+        if prefix != 0 {
+            boot_services
+                .free_pages(base, prefix)
+                .map_err(|error| error.status())?;
+        }
+        if prefix < padding {
+            boot_services
+                .free_pages(aligned + pages as u64 * 4096, padding - prefix)
+                .map_err(|error| error.status())?;
+        }
+    }
+    Ok(aligned)
+}
+
 fn allocate_nested_pages(
     boot_services: &BootServices,
     guest_pages: usize,
+    private_driver: bool,
 ) -> Result<NestedPageResources, Status> {
-    let level1_pages = guest_pages.div_ceil(512);
+    // The isolated driver receives only the compact window used by insert_native.
+    let (level3_pages, level2_pages, device_level1_pages) = if private_driver {
+        let start = (guest_pages as u64 * 4096).max(DEVICE_WINDOW_START);
+        NestedPageResources::compact_device_tables(start, DEVICE_WINDOW_BYTES)
+            .ok_or(Status::INVALID_PARAMETER)?
+    } else {
+        (
+            SPARSE_LEVEL3_PAGES,
+            SPARSE_LEVEL2_PAGES * SPARSE_LEVEL3_PAGES,
+            SPARSE_LEVEL1_PAGES,
+        )
+    };
+
+    let guest_base = allocate_guest_ram(boot_services, guest_pages, private_driver)?;
+    let level1_pages =
+        if private_driver && NestedPageResources::supports_large_ram(guest_base, guest_pages) {
+            0
+        } else {
+            guest_pages.div_ceil(512)
+        };
+
+    let allocate = |count| {
+        boot_services
+            .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, count)
+            .map_err(|error| error.status())
+    };
+
     Ok(NestedPageResources {
         root: allocate_page(boot_services)?,
-        level3: boot_services
-            .allocate_pages(
-                AllocateType::AnyPages,
-                MemoryType::LOADER_DATA,
-                SPARSE_LEVEL3_PAGES,
-            )
-            .map_err(|error| error.status())?,
-        level3_pages: SPARSE_LEVEL3_PAGES,
-        level2: boot_services
-            .allocate_pages(
-                AllocateType::AnyPages,
-                MemoryType::LOADER_DATA,
-                SPARSE_LEVEL2_PAGES * SPARSE_LEVEL3_PAGES,
-            )
-            .map_err(|error| error.status())?,
-        level2_pages: SPARSE_LEVEL2_PAGES * SPARSE_LEVEL3_PAGES,
-        level1: boot_services
-            .allocate_pages(
-                AllocateType::AnyPages,
-                MemoryType::LOADER_DATA,
-                level1_pages,
-            )
-            .map_err(|error| error.status())?,
+        level3: allocate(level3_pages)?,
+        level3_pages,
+        level2: allocate(level2_pages)?,
+        level2_pages,
+        level1: if level1_pages == 0 {
+            0
+        } else {
+            allocate(level1_pages)?
+        },
         level1_pages,
-        device_level1: boot_services
-            .allocate_pages(
-                AllocateType::AnyPages,
-                MemoryType::LOADER_DATA,
-                SPARSE_LEVEL1_PAGES,
-            )
-            .map_err(|error| error.status())?,
-        device_level1_pages: SPARSE_LEVEL1_PAGES,
+        device_level1: allocate(device_level1_pages)?,
+        device_level1_pages,
         device_state: allocate_page(boot_services)?,
-        guest_base: boot_services
-            .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, guest_pages)
-            .map_err(|error| error.status())?,
+        guest_base,
         guest_pages,
     })
 }
