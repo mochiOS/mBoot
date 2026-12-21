@@ -16,6 +16,7 @@ pub const SEAL: u64 = 0x4541_0103;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
 pub const READ_VIEW: u64 = 0x4541_0107;
 pub const MEASURE: u64 = 0x4541_0108;
+pub const DEVICE_INVENTORY: u64 = 0x4541_010b;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 const MAPPING_WINDOW: u64 = 3 * 4096;

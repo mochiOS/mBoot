@@ -1223,7 +1223,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
     #[cfg(feature = "ea-protected")]
-    let mut block_access = block_adapter.then_some(mboot::effect::BlockAccess::Closed);
+    let mut block_access = block_adapter.then_some(mboot::effect::BlockAccess::Pending);
     #[cfg(feature = "ea-protected")]
     let adapter_index = runtime_domains.iter().position(|item| item.domain.role() == DomainRole::Hardware);
     #[cfg(feature = "ea-protected")]
@@ -1626,6 +1626,30 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::DEVICE_INVENTORY {
+            runtime.pending_result = if ipm_index != Some(index) || runtime.ready
+                || runtime.restart_count != 0
+                || (vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) != (0, 0, 0)
+            {
+                HYPERCALL_INVALID_ARGUMENT
+            } else if let Some(access) = block_access.as_mut() {
+                let Some(page) = ea_control_page(runtime, 24) else {
+                    runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                    continue;
+                };
+                if let Some(frame) = access.offer(quarantine.inventory()) {
+                    // SAFETY: Only the stopped IPM vCPU owns this checked page.
+                    unsafe { copy_nonoverlapping(frame.as_ptr(), page as *mut u8, frame.len()) };
+                    frame.len() as u64
+                } else {
+                    HYPERCALL_INVALID_ARGUMENT
+                }
+            } else {
+                0
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if matches!(
             vm_exit.hypercall_number,
             ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW | ea_publication::MEASURE
@@ -1893,7 +1917,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         &mut pci_assignments,
                         &mut dma_remapper,
                         requester,
-                        true,
                     )
                 });
             runtime_domains[index].pending_result = if released {
@@ -2422,9 +2445,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 } else {
                     let has_clients = manifest.event_channel_count() != 0;
                     #[cfg(feature = "ea-protected")]
-                    if runtime.domain.role() == DomainRole::Ipm && !ea_publication.activate(has_clients) {
-                        runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
-                        continue;
+                    if runtime.domain.role() == DomainRole::Ipm {
+                        if block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
+                            || !ea_publication.activate(has_clients)
+                        {
+                            runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                            continue;
+                        }
+                        if let Some(access) = block_access.as_mut() {
+                            if !access.accept() {
+                                halt_with_error("IPM device acceptance", mboot::Error::InvalidState);
+                            }
+                            serial::print(format_args!("[mBoot] IPM accepted mediated PCI inventory\n"));
+                        }
                     }
                     #[cfg(feature = "ea-protected")]
                     if runtime.domain.role() == DomainRole::Driver
@@ -2669,7 +2702,6 @@ fn cleanup_domain_resources(
             pci_assignments,
             dma_remapper,
             requester,
-            true,
         ) {
             halt_with_error("PCI device cleanup", mboot::Error::InvalidState)
         }
@@ -3370,14 +3402,13 @@ fn release_pci_device(
     assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
     requester: u16,
-    reset: bool,
 ) -> bool {
     let domain_id = runtime_domains[index].domain.id().get();
     if devices.can_release(domain_id, requester).is_err() {
         return false;
     }
-    let bars = match unsafe { assignments.deactivate(domain_id, requester, reset) } {
-        Ok(bars) => bars,
+    let descriptor = match unsafe { assignments.deactivate(domain_id, requester) } {
+        Ok(descriptor) => descriptor,
         Err(error) => {
             log!(
                 "PCI requester {:04x} shutdown failed: {:?}",
@@ -3393,12 +3424,25 @@ fn release_pci_device(
     if unsafe { remapper.detach(0, requester, domain_id) }.is_err() {
         return false;
     }
-    if !restore_pci_mapping(index, runtime_domains, bars) {
+    if !restore_pci_mapping(index, runtime_domains, descriptor.bars) {
         halt_with_error("PCI mapping restore", mboot::Error::InvalidState)
     }
-    if assignments.remove(domain_id, requester).is_err()
-        || devices.release(domain_id, requester).is_err()
-    {
+
+    // DMA and guest register mappings are gone before the reset starts.
+    let reset = unsafe { pci::function_level_reset(&descriptor) };
+    let reusable = !cfg!(feature = "ea-protected")
+        && reset == pci::ResetStatus::Responsive
+        && unsafe { pci::restore_descriptor(&descriptor) }.is_ok();
+    let release = if !reusable {
+        serial::print(format_args!(
+            "[mBoot] PCI requester {:04x} retired until reboot; FLR {:?}\n",
+            requester, reset
+        ));
+        devices.retire(domain_id, requester)
+    } else {
+        devices.release(domain_id, requester)
+    };
+    if assignments.remove(domain_id, requester).is_err() || release.is_err() {
         halt_with_error("PCI release state", mboot::Error::InvalidState)
     }
     true
@@ -3412,7 +3456,9 @@ fn rollback_pci_mapping(
     bars: [pci::PciBar; pci::MAX_DEVICE_BARS],
 ) -> bool {
     let domain_id = runtime_domains[index].domain.id().get();
-    let deactivated = unsafe { assignments.deactivate(domain_id, requester, false) }.is_ok();
+    let deactivated = unsafe { assignments.deactivate(domain_id, requester) }
+        .and_then(|descriptor| unsafe { pci::restore_descriptor(&descriptor) })
+        .is_ok();
     let restored = restore_pci_mapping(index, runtime_domains, bars);
     let removed = assignments.remove(domain_id, requester).is_ok();
     deactivated && restored && removed

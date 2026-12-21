@@ -31,6 +31,7 @@ const MSIX_TABLE_OFFSET: u32 = 0xffff_fff8;
 const MSIX_ENTRY_MASKED: u32 = 1;
 const PCIE_DEVICE_CAP_FLR: u32 = 1 << 28;
 const PCIE_DEVICE_CONTROL_FLR: u16 = 1 << 15;
+const PCIE_TRANSACTIONS_PENDING: u16 = 1 << 5;
 const INTEL_VENDOR_ID: u16 = 0x8086;
 const PCI_CLASS_STORAGE_RAID: u16 = 0x0104;
 const VMD_VMCONFIG: u8 = 0x44;
@@ -245,6 +246,14 @@ pub enum PciError {
     DeviceWindowExhausted,
     InterruptUnavailable,
     RegisterWriteFailed,
+}
+
+/// A successful configuration read after FLR is not evidence of data erasure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResetStatus {
+    Unsupported,
+    Unverified,
+    Responsive,
 }
 
 pub struct AssignmentTable {
@@ -462,8 +471,7 @@ impl AssignmentTable {
         &mut self,
         domain_id: u32,
         requester: u16,
-        reset: bool,
-    ) -> Result<[PciBar; MAX_BARS], PciError> {
+    ) -> Result<PciDescriptor, PciError> {
         let slot = self
             .assignments
             .iter()
@@ -474,14 +482,14 @@ impl AssignmentTable {
             })
             .ok_or(PciError::InvalidState)?;
         let assignment = self.assignments[slot];
-        unsafe { disable_descriptor(&assignment.descriptor, reset)? };
+        unsafe { disable_descriptor(&assignment.descriptor)? };
         let pending_mask = 0b11_u64 << (slot * PCI_DEVICE_INTERRUPT_COUNT);
         PENDING_DEVICE_INTERRUPTS.fetch_and(!pending_mask, Ordering::AcqRel);
         self.assignments[slot].active = false;
         self.assignments[slot].guest_vectors = [0; PCI_DEVICE_INTERRUPT_COUNT];
         self.assignments[slot].interrupt_count = 0;
         self.assignments[slot].interrupt_mode = None;
-        Ok(assignment.descriptor.bars)
+        Ok(assignment.descriptor)
     }
 
     /// Keeps the physical MSI source in the same masked state as the guest
@@ -996,7 +1004,7 @@ const fn select_interrupt_mode(
     }
 }
 
-unsafe fn disable_descriptor(descriptor: &PciDescriptor, reset: bool) -> Result<(), PciError> {
+unsafe fn disable_descriptor(descriptor: &PciDescriptor) -> Result<(), PciError> {
     let (bus, device, function) = requester_parts(descriptor.requester)?;
     let command = unsafe { read_u16(bus, device, function, 4) };
     unsafe { write_u16(bus, device, function, 4, command & !COMMAND_BUS_MASTER) };
@@ -1004,9 +1012,13 @@ unsafe fn disable_descriptor(descriptor: &PciDescriptor, reset: bool) -> Result<
         return Err(PciError::RegisterWriteFailed);
     }
     unsafe { disable_interrupt(descriptor) };
-    if reset {
-        unsafe { function_level_reset(descriptor)? };
-    }
+    Ok(())
+}
+
+/// # Safety
+/// Configuration access must be exclusive and DMA must already be blocked.
+pub unsafe fn restore_descriptor(descriptor: &PciDescriptor) -> Result<(), PciError> {
+    let (bus, device, function) = requester_parts(descriptor.requester)?;
     unsafe {
         write_u16(
             bus,
@@ -1234,35 +1246,63 @@ unsafe fn disable_interrupt(descriptor: &PciDescriptor) {
     }
 }
 
-unsafe fn function_level_reset(descriptor: &PciDescriptor) -> Result<(), PciError> {
-    if descriptor.pcie_capability == 0 {
-        return Ok(());
+fn reset_response(expected: u32, actual: u32, command: u16, status: u16) -> ResetStatus {
+    if expected != actual
+        || matches!(actual as u16, 0 | 1 | 0xffff)
+        || command & COMMAND_BUS_MASTER != 0
+        || status & PCIE_TRANSACTIONS_PENDING != 0
+    {
+        ResetStatus::Unverified
+    } else {
+        ResetStatus::Responsive
     }
-    let (bus, device, function) = requester_parts(descriptor.requester)?;
-    let capabilities = unsafe { read_u32(bus, device, function, descriptor.pcie_capability + 4) };
-    if capabilities & PCIE_DEVICE_CAP_FLR == 0 {
-        return Ok(());
-    }
-    let control = unsafe { read_u16(bus, device, function, descriptor.pcie_capability + 8) };
-    unsafe {
-        write_u16(
-            bus,
-            device,
-            function,
-            descriptor.pcie_capability + 8,
-            control | PCIE_DEVICE_CONTROL_FLR,
-        )
-    };
-    wait_after_reset();
-    Ok(())
 }
 
-fn wait_after_reset() {
+/// # Safety
+/// The caller owns the function and has blocked DMA and interrupt delivery.
+pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
+    let cap = descriptor.pcie_capability;
+    if cap == 0 {
+        return ResetStatus::Unsupported;
+    }
+    let Ok((bus, device, function)) = requester_parts(descriptor.requester) else {
+        return ResetStatus::Unverified;
+    };
+    if cap > 0xf4 {
+        return ResetStatus::Unverified;
+    }
+
+    let capabilities = unsafe { read_u32(bus, device, function, cap + 4) };
+    if capabilities == u32::MAX {
+        return ResetStatus::Unverified;
+    }
+    if capabilities & PCIE_DEVICE_CAP_FLR == 0 {
+        return ResetStatus::Unsupported;
+    }
+    let Some(hz) = tsc_frequency_hz().filter(|hz| *hz != 0) else {
+        return ResetStatus::Unverified;
+    };
+    let identity = unsafe { read_u32(bus, device, function, 0) };
+    let status = unsafe { read_u16(bus, device, function, cap + 10) };
+    let command = unsafe { read_u16(bus, device, function, 4) };
+    if reset_response(identity, identity, command, status) != ResetStatus::Responsive {
+        return ResetStatus::Unverified;
+    }
+
+    let control = unsafe { read_u16(bus, device, function, cap + 8) };
+    if control == u16::MAX {
+        return ResetStatus::Unverified;
+    }
+    unsafe { write_u16(bus, device, function, cap + 8, control | PCIE_DEVICE_CONTROL_FLR) };
     let start = timer::now();
-    let ticks = tsc_frequency_hz().map_or(1_000_000_000, |frequency| frequency / 10);
-    while timer::now().wrapping_sub(start) < ticks {
+    while timer::now().wrapping_sub(start) < hz.div_ceil(10) {
         spin_loop();
     }
+
+    let actual = unsafe { read_u32(bus, device, function, 0) };
+    let command = unsafe { read_u16(bus, device, function, 4) };
+    let status = unsafe { read_u16(bus, device, function, cap + 10) };
+    reset_response(identity, actual, command, status)
 }
 
 fn tsc_frequency_hz() -> Option<u64> {
@@ -1597,6 +1637,20 @@ mod tests {
         };
         assert_eq!(bar.host_page_range(), Some((0x8000_0000, 0x1000)));
         assert_eq!(bar.guest_page_range(), Some((0x9000_0000, 0x1000)));
+    }
+
+    #[test]
+    fn reset_requires_a_matching_quiet_endpoint() {
+        let id = 0x1042_1af4;
+        assert_eq!(reset_response(id, id, 0, 0), ResetStatus::Responsive);
+        for (actual, command, status) in [
+            (u32::MAX, 0, 0),
+            (id + 1, 0, 0),
+            (id, COMMAND_BUS_MASTER, 0),
+            (id, 0, PCIE_TRANSACTIONS_PENDING),
+        ] {
+            assert_eq!(reset_response(id, actual, command, status), ResetStatus::Unverified);
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ const ACK: u8 = 4;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BlockAccess {
     #[default]
+    Pending,
+    Offered,
     Closed,
     Authorized,
     Claimed,
@@ -27,6 +29,44 @@ pub enum BlockAccess {
 }
 
 impl BlockAccess {
+    /// Export only the measured adapter's device. The client cannot supply
+    /// either the PCI identity or the index used by the IPM inventory bitmap.
+    #[cfg(target_arch = "x86_64")]
+    pub fn offer(&mut self, inventory: &[crate::pci::PciFunction]) -> Option<[u8; 24]> {
+        if *self != Self::Pending || inventory.len() > 256 {
+            return None;
+        }
+        let (index, function) = inventory
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.requester == REQUESTER)?;
+        if function.vendor != 0x1af4 || !matches!(function.device, 0x1001 | 0x1042) {
+            return None;
+        }
+
+        let mut frame = [0; 24];
+        frame[0] = 1; // version
+        frame[1] = 1; // mediated disposable block adapter
+        frame[2] = index as u8;
+        frame[3] = 1; // one inventory member
+        frame[4..6].copy_from_slice(&function.requester.to_le_bytes());
+        frame[6..8].copy_from_slice(&function.vendor.to_le_bytes());
+        frame[8..10].copy_from_slice(&function.device.to_le_bytes());
+        frame[12..16].copy_from_slice(&ADAPTER.to_le_bytes());
+        frame[16..24].copy_from_slice(&1_u64.to_le_bytes()); // non-restartable owner
+
+        *self = Self::Offered;
+        Some(frame)
+    }
+
+    pub fn accept(&mut self) -> bool {
+        if *self != Self::Offered {
+            return false;
+        }
+        *self = Self::Closed;
+        true
+    }
+
     #[cfg(any(test, feature = "ea-protected"))]
     pub fn channels_connected(channels: &crate::event::EventChannelTable) -> bool {
         use crate::domain::DomainId;
@@ -166,6 +206,26 @@ mod tests {
         state.on_receive(CLIENT, 14);
         state.on_receive(IPM, 16);
         assert_eq!(state, BlockAccess::DataQueued);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn requires_inventory_and_acceptance_before_read() {
+        let mut state = BlockAccess::Pending;
+        let mut functions = [crate::pci::PciFunction::default(); 2];
+        functions[1].requester = REQUESTER;
+        assert!(!state.accept());
+        assert!(state.offer(&functions).is_none());
+        functions[1].vendor = 0x1af4;
+        functions[1].device = 0x1042;
+        let frame = state.offer(&functions).unwrap();
+        assert_eq!(&frame[..12], &[1, 1, 1, 1, 24, 0, 0xf4, 0x1a, 0x42, 0x10, 0, 0]);
+        assert_eq!(&frame[12..], &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(state.offer(&functions).is_none());
+        assert!(state.on_send(IPM, ADAPTER, 15, 15, &[READ]).is_none());
+        assert!(state.accept());
+        assert!(!state.accept());
+        assert_eq!(state.on_send(IPM, ADAPTER, 15, 15, &[READ]), Some(BlockAccess::Authorized));
     }
 
     #[test]

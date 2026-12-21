@@ -173,7 +173,8 @@ impl DeviceTable {
     pub fn query(&self, domain_id: u32, index: usize) -> Option<PciDeviceInfo> {
         let record = self.devices.get(index).filter(|_| index < self.count)?;
         let mut info = record.info;
-        if record.allowed_domain == domain_id
+        if domain_id != 0
+            && record.allowed_domain == domain_id
             && matches!(
                 info.state,
                 PCI_DEVICE_STATE_QUARANTINED | PCI_DEVICE_STATE_FIRMWARE_DEFERRED
@@ -228,6 +229,13 @@ impl DeviceTable {
         Ok(())
     }
 
+    /// Permanently withhold this function until a new boot inventory is built.
+    pub fn retire(&mut self, domain_id: u32, requester: u16) -> Result<(), DeviceError> {
+        self.release(domain_id, requester)?;
+        self.record_mut(requester)?.allowed_domain = 0;
+        Ok(())
+    }
+
     pub fn activate(&mut self, domain_id: u32, requester: u16) -> Result<(), DeviceError> {
         self.can_activate(domain_id, requester)?;
         let record = self.record_mut(requester)?;
@@ -248,7 +256,7 @@ impl DeviceTable {
 
     pub fn can_claim(&self, domain_id: u32, requester: u16) -> Result<(), DeviceError> {
         let record = self.record(requester)?;
-        if record.allowed_domain != domain_id {
+        if domain_id == 0 || record.allowed_domain != domain_id {
             return Err(DeviceError::PermissionDenied);
         }
         if !matches!(
@@ -363,6 +371,22 @@ mod tests {
             storage_disk_guid: [0; 16],
             storage_partition_type_guid: [0; 16],
             storage_partition_guid: [0; 16],
+        }
+    }
+
+    #[test]
+    fn retirement_disables_reclaim_even_for_the_original_owner() {
+        let functions = [PciFunction { requester: 0x18, class: 2, ..PciFunction::default() }];
+        let mut table = DeviceTable::from_pci(
+            &functions, None, &[policy(0x18, ManifestDeviceKind::Network)],
+        ).unwrap();
+        table.claim(2, 0x18).unwrap();
+        assert!(table.retire(3, 0x18).is_err());
+        table.retire(2, 0x18).unwrap();
+
+        for domain in [0, 2, 3] {
+            assert!(table.claim(domain, 0x18).is_err());
+            assert_eq!(table.query(domain, 0).unwrap().flags & PCI_DEVICE_FLAG_CLAIMABLE, 0);
         }
     }
 

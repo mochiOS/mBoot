@@ -140,6 +140,10 @@ if [[ $PROTECTED == 1 ]]; then
     readiness='[mBoot] IPM ready; protected dispatch enabled'
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         readiness='[mBoot] IPM ready; device dispatch disabled'
+        if grep -Fq '[mBoot] IPM accepted mediated PCI inventory' "$SERIAL_LOG"; then
+            echo 'unexpected device inventory in the isolated System profile' >&2
+            exit 1
+        fi
         if grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"; then
             echo 'unexpected mDriver launch in the isolated System profile' >&2
             exit 1
