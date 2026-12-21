@@ -166,6 +166,54 @@ struct RuntimeDomain {
     boot_log: mboot::boot_log::BootLog,
 }
 
+// Count only the isolated Linux vCPU between device activation and Ready.
+// Never log in the measured path or use these counters to authorize access.
+#[cfg(feature = "ea-protected")]
+#[derive(Default)]
+struct DriverExits {
+    start: u64,
+    total: u64,
+    preemptions: u64,
+    halts: u64,
+    calls: u64,
+    eoi: u64,
+    msr: u64,
+    ports: u64,
+}
+
+#[cfg(feature = "ea-protected")]
+impl DriverExits {
+    fn record(&mut self, reason: VmExitReason, call: u64, msr: u32) {
+        self.total += 1;
+        match reason {
+            VmExitReason::Preempted => self.preemptions += 1,
+            VmExitReason::Halt => self.halts += 1,
+            VmExitReason::Hypercall => {
+                self.calls += 1;
+                if call == HypercallNumber::IrqEoi as u64 {
+                    self.eoi += 1;
+                }
+            }
+            VmExitReason::MsrRead | VmExitReason::MsrWrite => {
+                self.msr += 1;
+                if reason == VmExitReason::MsrWrite && msr == mboot::interrupt::X2APIC_EOI {
+                    self.eoi += 1;
+                }
+            }
+            VmExitReason::PortIo => self.ports += 1,
+            _ => {}
+        }
+    }
+
+    fn report(&self, end: u64) {
+        serial::print(format_args!(
+            "[mBoot] isolated NVMe exits={} preempt={} halt={} calls={} msr={} port={} eoi={} ticks={}\n",
+            self.total, self.preemptions, self.halts, self.calls, self.msr, self.ports,
+            self.eoi, end.wrapping_sub(self.start)
+        ));
+    }
+}
+
 fn prepare_entry(runtime: &mut RuntimeDomain) -> smp::Entry {
     if runtime.interrupts.update_timer(timer::now()).is_err() {
         halt_with_error("Virtual APIC timer", mboot::Error::InvalidState)
@@ -1293,6 +1341,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
+    let mut driver_exits = DriverExits::default();
+    #[cfg(feature = "ea-protected")]
     let mut pending_stop: Option<isolated::StopReason> = None;
     #[cfg(feature = "ea-protected")]
     let direct_index = runtime_domains.iter().position(|item| {
@@ -1352,9 +1402,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut completed = None;
     let frequency = timer::tsc_frequency_hz();
     let slice_ticks = frequency.unwrap_or(0) / 1_000;
-    let guest_tsc_khz = frequency
-        .and_then(|hz| u32::try_from(hz / 1_000).ok())
-        .unwrap_or(1_000_000);
+    let guest_tsc_khz = cpuid::guest_tsc_khz(frequency, device_ticks_per_ms);
+    if isolated_nvme {
+        serial::print(format_args!("[mBoot] isolated NVMe TSC kHz={}\n", guest_tsc_khz));
+    }
 
     loop {
         display::loading_tick();
@@ -1518,6 +1569,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             Err(error) => halt_with_error("vCPU entry", error),
         };
+        #[cfg(feature = "ea-protected")]
+        if direct_index == Some(index) && direct == Some(Assignment::Active) {
+            driver_exits.record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
+        }
+
         if matches!(
             vm_exit.reason,
             VmExitReason::InterruptWindow
@@ -2005,6 +2061,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                     mboot::Error::InvalidState,
                                 )
                             }
+                            #[cfg(feature = "ea-protected")]
+                            if direct_owner {
+                                driver_exits.start = timer::now();
+                            }
                             match activation.mode {
                                 pci::PciInterruptMode::MsixSplit => log!(
                                     "PCI requester {:04x} active: config IRQ {:#x} -> Domain {} vector {:#x}, queue IRQ {:#x} -> vector {:#x}",
@@ -2042,8 +2102,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             };
             continue;
         }
-        // The isolated test lease covers one read. Stop the driver at its
-        // acknowledgement and revoke DMA before reporting completion.
+        // Stop the driver at its acknowledgement and revoke DMA before reporting completion.
         if direct_owner && vm_exit.hypercall_number == HypercallNumber::Ready as u64 {
             if direct != Some(Assignment::Active) || runtime.ready
                 || vm_exit.arg0 != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
@@ -2052,6 +2111,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             }
 
+            #[cfg(feature = "ea-protected")]
+            let ready_ticks = timer::now();
             runnable[index] = false;
             if !release_pci_device(
                 index,
@@ -2067,6 +2128,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             {
                 deadline = None;
                 notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
+                driver_exits.report(ready_ticks);
             }
             runtime_domains[index].ready = true;
             serial::print(format_args!("[mBoot] isolated NVMe driver ready; DMA revoked\n"));

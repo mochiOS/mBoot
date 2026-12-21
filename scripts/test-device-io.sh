@@ -26,7 +26,7 @@ ISOLATED=0
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-timeout|nvme-failure)
+    protected|system|nvme|nvme-reads|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -43,7 +43,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-reads|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -83,7 +83,11 @@ signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
     expected='driver ready'
-    if [[ $1 == nvme-timeout ]]; then
+    if [[ $1 == nvme-reads ]]; then
+        # Number the last three bytes of every 4 KiB block, including block zero.
+        awk 'BEGIN { for (i = 0; i < 256; i++) printf "%4093s%03d", "", i }' >"$TEST_DISK"
+        signature+=$'\nR'
+    elif [[ $1 == nvme-timeout ]]; then
         # A mismatched sector suppresses the Linux readiness acknowledgement.
         signature='unexpected sector'
         expected='lease expired'
@@ -220,6 +224,21 @@ if ((ISOLATED)); then
         END { exit (bad || phase != 4) }
     ' "$SERIAL" || verified=0
     grep -Fq 'pci_nvme_read ' "$TRACE" || verified=0
+    if [[ $1 == nvme-reads ]]; then
+        # Discovery may add reads. Require the entire direct sequence in order.
+        awk '
+            /^pci_nvme_read / {
+                reads++
+                if ($5 == 1 && $7 == 8 && $9 == 4096 && $11 == sprintf("0x%x", block * 8))
+                    block++
+            }
+            END {
+                printf "test-device-io: NVMe reads=%d ordered=%d\n", reads, block
+                exit block != 256
+            }
+        ' "$TRACE" || verified=0
+        grep -Fq '[mBoot] isolated NVMe exits=' "$SERIAL" || verified=0
+    fi
     if [[ $1 == nvme-failure ]]; then
         grep -Fq 'pci_nvme_err_aio ' "$TRACE" || verified=0
     elif grep -Fq 'pci_nvme_err_aio ' "$TRACE"; then

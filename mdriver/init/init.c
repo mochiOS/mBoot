@@ -71,6 +71,34 @@ out:
     return result;
 }
 
+/* The read test stores a three-digit block number at the end of every page.
+ * Bypass the page cache, including the sector read during namespace discovery.
+ */
+static int read_isolated_blocks(void)
+{
+    static unsigned char page[4096] __attribute__((aligned(4096)));
+    const long direct = 040000;
+    long source = syscall5(SYS_OPEN, (long)"/dev/nvme0n1", direct, 0, 0, 0);
+    int result = -1;
+
+    if (source < 0)
+        return -1;
+
+    for (unsigned int block = 0; block < 256; block++) {
+        long length = syscall5(SYS_READ, source, (long)page, sizeof(page), 0, 0);
+
+        if (length != sizeof(page)
+            || page[4093] != '0' + block / 100
+            || page[4094] != '0' + block / 10 % 10
+            || page[4095] != '0' + block % 10)
+            goto out;
+    }
+    result = 0;
+out:
+    syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+    return result;
+}
+
 /* The isolated QEMU namespace is disposable and contains a known first sector. */
 static int prepare_isolated_nvme(void)
 {
@@ -106,6 +134,10 @@ static int prepare_isolated_nvme(void)
                  * host must revoke the device without guest cooperation. */
                 for (;;)
                     syscall5(SYS_PAUSE, 0, 0, 0, 0, 0);
+            }
+            if (sector[sizeof(signature) - 1] == 'R' && read_isolated_blocks() < 0) {
+                syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+                break;
             }
             if (syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
                 result = 1;

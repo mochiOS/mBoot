@@ -26,7 +26,7 @@ const X2APIC_ID: u32 = 0x802;
 const X2APIC_VERSION: u32 = 0x803;
 const X2APIC_TPR: u32 = 0x808;
 const X2APIC_PPR: u32 = 0x80a;
-const X2APIC_EOI: u32 = 0x80b;
+pub const X2APIC_EOI: u32 = 0x80b;
 const X2APIC_SIVR: u32 = 0x80f;
 const X2APIC_ISR_BASE: u32 = 0x810;
 const X2APIC_TMR_BASE: u32 = 0x818;
@@ -107,12 +107,8 @@ impl VirtualLocalApic {
     }
 
     pub fn next_pending(&self) -> Option<u8> {
-        let processor_priority = self.processor_priority();
-        (MIN_DEVICE_VECTOR..=u8::MAX).rev().find(|&vector| {
-            contains(&self.pending, vector)
-                && !contains(&self.masked, vector)
-                && vector & 0xf0 > processor_priority
-        })
+        let vector = highest_vector(|word| self.pending[word] & !self.masked[word])?;
+        (vector & 0xf0 > self.processor_priority()).then_some(vector)
     }
 
     pub fn accept(&mut self, vector: u8) -> Result<(), InterruptError> {
@@ -292,9 +288,7 @@ impl VirtualLocalApic {
     }
 
     fn highest_in_service(&self) -> Option<u8> {
-        (MIN_DEVICE_VECTOR..=u8::MAX)
-            .rev()
-            .find(|&vector| contains(&self.in_service, vector))
+        highest_vector(|word| self.in_service[word])
     }
 
     fn processor_priority(&self) -> u8 {
@@ -348,6 +342,18 @@ fn validate_vector(vector: u8) -> Result<(), InterruptError> {
     }
 }
 
+// Scan four words at most. An idle vCPU never needs to inspect its ISR.
+fn highest_vector(word_at: impl Fn(usize) -> u64) -> Option<u8> {
+    for index in (0..4).rev() {
+        let word = word_at(index);
+        if word != 0 {
+            let vector = (index * 64 + 63) as u8 - word.leading_zeros() as u8;
+            return (vector >= MIN_DEVICE_VECTOR).then_some(vector);
+        }
+    }
+    None
+}
+
 fn contains(bitmap: &[u64; 4], vector: u8) -> bool {
     bitmap[usize::from(vector / 64)] & (1_u64 << (vector % 64)) != 0
 }
@@ -381,6 +387,32 @@ fn timer_divisor(configuration: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_scan_preserves_priority_across_all_vectors_and_masks() {
+        let mut apic = VirtualLocalApic::new();
+        for vector in MIN_DEVICE_VECTOR..=u8::MAX {
+            apic.raise(vector).unwrap();
+        }
+
+        for vector in (MIN_DEVICE_VECTOR..=u8::MAX).rev() {
+            apic.set_task_priority(vector);
+            assert_eq!(apic.next_pending(), None);
+            apic.set_task_priority(0);
+            assert_eq!(apic.next_pending(), Some(vector));
+            apic.set_masked(vector, true).unwrap();
+        }
+        assert_eq!(apic.next_pending(), None);
+
+        for vector in (MIN_DEVICE_VECTOR..=u8::MAX).step_by(16) {
+            apic.set_masked(vector, false).unwrap();
+            apic.accept(vector).unwrap();
+        }
+        for vector in (MIN_DEVICE_VECTOR..=0xf0).rev().step_by(16) {
+            assert_eq!(apic.eoi(), Ok(vector));
+        }
+        assert_eq!(apic.eoi(), Err(InterruptError::NotInService));
+    }
 
     #[test]
     fn delivers_highest_priority_pending_vector() {

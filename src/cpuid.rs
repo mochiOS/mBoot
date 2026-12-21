@@ -26,6 +26,16 @@ const EXTENDED_EDX_NX: u32 = 1 << 20;
 const EXTENDED_EDX_LONG_MODE: u32 = 1 << 29;
 const EXTENDED_EDX_SYSCALL: u32 = 1 << 11;
 
+/// Linux programs its periodic APIC count from the reported TSC frequency.
+/// One tick per millisecond is one kHz. Prefer the architectural frequency.
+pub fn guest_tsc_khz(frequency_hz: Option<u64>, measured_ticks_per_ms: u64) -> u32 {
+    let usable = |khz| u32::try_from(khz).ok().filter(|value| *value != 0);
+    frequency_hz
+        .and_then(|hz| usable(hz / 1_000))
+        .or_else(|| usable(measured_ticks_per_ms))
+        .unwrap_or(1_000_000)
+}
+
 /// Returns the stable CPU model exposed to a mochiOS domain.
 ///
 /// `apic_id` and `vcpu_count` describe the domain, not the physical host.
@@ -230,6 +240,15 @@ mod tests {
             CpuidResult::default()
         );
         assert_eq!(test_query(7, 1, 0, 1, 2_400_000, 1), CpuidResult::default());
+    }
+
+    #[test]
+    fn prefers_architectural_frequency_then_firmware_calibration() {
+        assert_eq!(guest_tsc_khz(Some(3_700_000_000), 3_701_000), 3_700_000);
+        assert_eq!(guest_tsc_khz(None, 3_701_000), 3_701_000);
+        assert_eq!(guest_tsc_khz(Some(0), 3_701_000), 3_701_000);
+        assert_eq!(guest_tsc_khz(None, 0), 1_000_000);
+        assert_eq!(guest_tsc_khz(None, u64::MAX), 1_000_000);
     }
 
     #[test]
