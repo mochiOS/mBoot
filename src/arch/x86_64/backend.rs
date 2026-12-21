@@ -18,6 +18,7 @@ pub enum VmExitReason {
     Hypercall,
     Preempted,
     InterruptWindow,
+    PortIo,
     MsrRead,
     MsrWrite,
     Cpuid,
@@ -63,6 +64,7 @@ pub struct GuestConfig {
     pub entry: u64,
     pub stack: u64,
     pub boot_info: u64,
+    pub io_permission_map: u64,
     pub msr_permission_map: u64,
     pub msr_state_page: u64,
 }

@@ -101,8 +101,13 @@ static int prepare_isolated_nvme(void)
 
             while (i < sizeof(signature) - 1 && sector[i] == signature[i])
                 i++;
-            if (i == sizeof(signature) - 1 &&
-                syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
+            if (i != sizeof(signature) - 1) {
+                /* Withhold acknowledgement without panicking PID 1. The
+                 * host must revoke the device without guest cooperation. */
+                for (;;)
+                    syscall5(SYS_PAUSE, 0, 0, 0, 0, 0);
+            }
+            if (syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
                 result = 1;
         }
         syscall5(SYS_CLOSE, source, 0, 0, 0, 0);

@@ -966,6 +966,8 @@ mod tests {
         assert!(valid_driver_command_line("rdinit=/init pci=off mboot.protected_block=1"));
         for line in [
             "pci=off -- mboot.protected_block=1",
+            "pci=off mboot.protected_block=1 mboot.isolated_pci=1",
+            "pci=off mboot.protected_block=1 mboot.isolated-pci=1",
             "pci=off mboot.protected_block=1 mboot.protected-block=0",
             "pci=off mboot.protected_block=1 pci=on",
             "mboot.protected_block=1",

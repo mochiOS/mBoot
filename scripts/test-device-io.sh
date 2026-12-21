@@ -26,13 +26,13 @@ ISOLATED=0
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme)
+    protected|system|nvme|nvme-timeout)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
             CONFIG="$ROOT/config/qemu-system-storage.toml"
             MEMORY_MIB=2048
-        elif [[ $1 == nvme ]]; then
+        elif [[ $1 == nvme || $1 == nvme-timeout ]]; then
             CONFIG="$ROOT/config/qemu-isolated-nvme.toml"
             MEMORY_MIB=2048
             ISOLATED=1
@@ -43,7 +43,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-timeout]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -81,6 +81,12 @@ truncate -s 1M "$TEST_DISK"
 signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
+    expected='driver ready'
+    if [[ $1 == nvme-timeout ]]; then
+        # A mismatched sector suppresses the Linux readiness acknowledgement.
+        signature='unexpected sector'
+        expected='lease expired'
+    fi
 fi
 printf '%s\n' "$signature" \
     | dd of="$TEST_DISK" bs=1 conv=notrunc status=none
@@ -137,7 +143,7 @@ QEMU_PID=$!
 verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if ((ISOLATED)); then
-        if grep -Fq '[mBoot] isolated NVMe driver ready; DMA revoked' "$SERIAL" 2>/dev/null \
+        if grep -Fq "[mBoot] isolated NVMe $expected; DMA revoked" "$SERIAL" 2>/dev/null \
             && grep -Fq '[Domain 1] [BOOT] Kernel initialization complete' "$SERIAL"; then
             grep -Fq '[mBoot] IPM reserved isolated NVMe for Driver 5' "$SERIAL" || break
             grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL" || break
@@ -182,6 +188,7 @@ QEMU_PID=
 if ((ISOLATED)); then
     grep -Fq '[mBoot] PCI requester 0018 retired until reboot; FLR Responsive' "$SERIAL" || verified=0
     grep -Fq 'pci_nvme_read ' "$TRACE" || verified=0
+    [[ $(grep -Fc '; DMA revoked' "$SERIAL") == 1 ]] || verified=0
     if grep -Fq 'Hardware Domain 2 ready' "$SERIAL"; then verified=0; fi
 else
     [[ $(grep -Fc 'PCI requester 0018 returned to IOMMU deny-all' "$SERIAL") == 1 ]] || verified=0

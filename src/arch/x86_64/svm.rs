@@ -16,6 +16,7 @@ const VM_CR_SVMDIS: u64 = 1 << 4;
 
 const VMCB_INTERCEPT_MISC1: usize = 0x00c;
 const VMCB_INTERCEPT_MISC2: usize = 0x010;
+const VMCB_IOPM_BASE_PA: usize = 0x040;
 const VMCB_MSRPM_BASE_PA: usize = 0x048;
 const VMCB_GUEST_ASID: usize = 0x058;
 const VMCB_TLB_CONTROL: usize = 0x05c;
@@ -51,12 +52,15 @@ const VMCB_RAX: usize = 0x5f8;
 
 const INTERCEPT_HLT: u32 = 1 << 24;
 const INTERCEPT_CPUID: u32 = 1 << 18;
+const INTERCEPT_IOIO_PROT: u32 = 1 << 27;
 const INTERCEPT_MSR_PROT: u32 = 1 << 28;
+const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
 const INTERCEPT_VMRUN: u32 = 1;
 const INTERCEPT_VMMCALL: u32 = 1 << 1;
 const TLB_CONTROL_FLUSH_ALL: u8 = 1;
 const SVM_EXIT_HLT: u64 = 0x78;
 const SVM_EXIT_VMMCALL: u64 = 0x81;
+const SVM_EXIT_IOIO: u64 = 0x7b;
 const SVM_EXIT_MSR: u64 = 0x7c;
 const SVM_EXIT_INTR: u64 = 0x60;
 const SVM_EXIT_CPUID: u64 = 0x72;
@@ -313,6 +317,7 @@ impl Svm {
     /// accessible. The caller must execute on the CPU that called `enable`.
     pub unsafe fn run(&mut self, config: GuestConfig) -> Result<VmExit, Error> {
         validate_page(config.nested_root)?;
+        validate_page(config.io_permission_map)?;
         validate_page(config.msr_permission_map)?;
         if !self.active {
             return Err(Error::InvalidState);
@@ -547,8 +552,19 @@ impl Svm {
         // SAFETY: VMEXIT saved guest RAX in the VMCB state area.
         self.run_context.rax = unsafe { read_u64(self.vmcb_phys, VMCB_RAX) };
         match exit_code {
-            SVM_EXIT_INTR => Ok(VmExit {
-                reason: VmExitReason::Preempted,
+            SVM_EXIT_INTR | SVM_EXIT_IOIO => Ok(VmExit {
+                reason: if exit_code == SVM_EXIT_IOIO {
+                    // SAFETY: The intercepted scalar instruction is stopped.
+                    // EXITINFO2 contains the next RIP, including any prefixes.
+                    let info = unsafe { read_u64(self.vmcb_phys, VMCB_EXIT_INFO1) };
+                    let next = unsafe { read_u64(self.vmcb_phys, VMCB_EXIT_INFO2) };
+                    self.run_context.rax = absent_port(info, self.run_context.rax)
+                        .ok_or(Error::UnexpectedVmExit(exit_code))?;
+                    unsafe { write_u64(self.vmcb_phys, VMCB_RIP, next) };
+                    VmExitReason::PortIo
+                } else {
+                    VmExitReason::Preempted
+                },
                 raw_reason: exit_code,
                 hypercall_number: 0,
                 arg0: 0,
@@ -667,7 +683,8 @@ unsafe fn initialize_guest(vmcb: u64, guest_asid: u32, config: GuestConfig) {
         write_u32(
             vmcb,
             VMCB_INTERCEPT_MISC1,
-            INTERCEPT_INTR | INTERCEPT_CPUID | INTERCEPT_HLT | INTERCEPT_MSR_PROT,
+            INTERCEPT_INTR | INTERCEPT_CPUID | INTERCEPT_HLT | INTERCEPT_IOIO_PROT
+                | INTERCEPT_MSR_PROT | INTERCEPT_SHUTDOWN,
         );
         // VMRUN must never recurse into a guest-provided VMCB. AMD defines this
         // as a mandatory intercept for a valid first-level guest.
@@ -677,6 +694,7 @@ unsafe fn initialize_guest(vmcb: u64, guest_asid: u32, config: GuestConfig) {
             INTERCEPT_VMRUN | INTERCEPT_VMMCALL,
         );
         write_u32(vmcb, VMCB_GUEST_ASID, guest_asid);
+        write_u64(vmcb, VMCB_IOPM_BASE_PA, config.io_permission_map);
         write_u64(vmcb, VMCB_MSRPM_BASE_PA, config.msr_permission_map);
         write_u8(vmcb, VMCB_TLB_CONTROL, TLB_CONTROL_FLUSH_ALL);
         // Physical interrupts are governed by host RFLAGS.IF while the guest is
@@ -776,6 +794,24 @@ unsafe fn read_u64(base: u64, offset: usize) -> u64 {
     unsafe { ((base as *const u8).add(offset).cast::<u64>()).read_volatile() }
 }
 
+// Scalar reads see an absent device. Writes have no effect. String
+// transfers require guest memory access and are outside the MMIO profile.
+fn absent_port(info: u64, rax: u64) -> Option<u64> {
+    if info & (1 << 2) != 0 {
+        return None;
+    }
+    let value = match (info >> 4) & 7 {
+        // No CMOS is mapped. Return an invalid date with UIP clear so a
+        // guest probing the RTC can fall back without polling indefinitely.
+        1 if info >> 16 == 0x71 => rax & !0xff,
+        1 => rax | 0xff,
+        2 => rax | 0xffff,
+        4 => u64::from(u32::MAX),
+        _ => return None,
+    };
+    Some(if info & 1 != 0 { value } else { rax })
+}
+
 fn validate_page(phys: u64) -> Result<(), Error> {
     if phys == 0 || phys & 0xfff != 0 {
         Err(Error::InvalidPage)
@@ -802,6 +838,18 @@ const fn valid_guest_asid(asid: u32, address_space_ids: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_io_never_reaches_the_host() {
+        let rax = 0x1234_5678_1234_5678;
+        assert_eq!(absent_port(0x0cf9_0010, rax), Some(rax));
+        assert_eq!(absent_port(0x0071_0011, rax), Some(rax & !0xff));
+        assert_eq!(absent_port(0x0011, rax), Some(rax | 0xff));
+        assert_eq!(absent_port(0x0021, rax), Some(rax | 0xffff));
+        assert_eq!(absent_port(0x0041, rax), Some(0xffff_ffff));
+        assert_eq!(absent_port(0x0015, rax), None);
+        assert_eq!(absent_port(0x0031, rax), None);
+    }
 
     #[test]
     fn svm_control_pages_must_be_aligned() {

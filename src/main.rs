@@ -454,6 +454,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return status;
         }
     };
+    // All SVM guests share an immutable deny-all port bitmap. Device
+    // assignment grants MMIO only, never host PCI configuration ports.
+    let io_permission_map = if backend == BackendKind::AmdSvm {
+        let pages = match boot_services.allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, 3) {
+            Ok(address) => address,
+            Err(error) => return error.status(),
+        };
+        // SAFETY: All three contiguous pages belong to mBoot until shutdown.
+        unsafe { write_bytes(pages as *mut u8, 0xff, 3 * 4096) };
+        pages
+    } else {
+        0
+    };
+
     let mut prepared_domains = Vec::with_capacity(manifest.domain_count());
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
     let mut runnable = Vec::with_capacity(manifest.domain_count());
@@ -714,9 +728,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         animation.stop();
     }
     drop(loading_animation);
-    if !device_policies.is_empty() {
-        pci::prepare_reset_delay(|us| boot_services.stall(us));
-    }
+    let device_ticks_per_ms = if device_policies.is_empty() {
+        0
+    } else {
+        pci::prepare_device_clock(|us| boot_services.stall(us))
+    };
 
     // SAFETY: All required firmware allocations are complete and no boot service
     // is used after this call.
@@ -968,6 +984,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Err(_) => halt_with_error("host AP startup", mboot::Error::InvalidState),
     }
     let preemption_timer = unsafe { timer::initialize() };
+    if isolated_nvme && !preemption_timer {
+        halt_with_error("Isolated device timer", mboot::Error::InvalidState);
+    }
     log!(
         "vCPU preemption timer {}",
         if preemption_timer {
@@ -1204,6 +1223,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 } else {
                     guest_image.boot_info()
                 },
+                io_permission_map,
                 msr_permission_map: prepared.msr_permission_map,
                 msr_state_page: prepared.msr_state_page,
             },
@@ -1239,6 +1259,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     let mut direct = isolated_nvme.then_some(Assignment::Pending);
+    #[cfg(feature = "ea-protected")]
+    let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
     let direct_index = runtime_domains.iter().position(|item| {
         isolated_nvme && item.domain.role() == DomainRole::Driver
@@ -1300,7 +1322,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     loop {
         display::loading_tick();
         #[cfg(feature = "ea-protected")]
-        let interrupted = block_access.is_some_and(|access| {
+        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
+        #[cfg(feature = "ea-protected")]
+        let interrupted = expired || block_access.is_some_and(|access| {
             runtime_domains.iter().any(|runtime| {
                 access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
             })
@@ -1336,6 +1360,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut pci_assignments,
                     &mut dma_remapper,
                 );
+            }
+            if expired {
+                serial::print(format_args!("[mBoot] isolated NVMe lease expired; DMA revoked\n"));
+                halt_with_error("Isolated device timeout", mboot::Error::InvalidState);
             }
             halt_with_error("Protected device peer unavailable", mboot::Error::InvalidState)
         }
@@ -1471,7 +1499,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime.resume_kind = ResumeKind::WithoutAdvance;
             continue;
         }
-        if vm_exit.reason == VmExitReason::InterruptWindow {
+        if matches!(vm_exit.reason, VmExitReason::InterruptWindow | VmExitReason::PortIo) {
             runtime.resume_kind = ResumeKind::WithoutAdvance;
             continue;
         }
@@ -1968,6 +1996,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ) || !direct.as_mut().is_some_and(|access| access.advance(Assignment::Retired)) {
                 halt_with_error("Isolated device revocation", mboot::Error::InvalidState);
             }
+            #[cfg(feature = "ea-protected")]
+            {
+                deadline = None;
+            }
             runtime_domains[index].ready = true;
             serial::print(format_args!("[mBoot] isolated NVMe driver ready; DMA revoked\n"));
             continue;
@@ -1994,6 +2026,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[index].pending_result = if released {
                 #[cfg(feature = "ea-protected")]
                 if let Some(access) = direct.as_mut() {
+                    deadline = None;
                     if !access.advance(Assignment::Retired) {
                         halt_with_error("Unexpected direct release", mboot::Error::InvalidState);
                     }
@@ -2530,7 +2563,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             continue;
                         }
                         if let Some(access) = direct.as_mut() {
-                            if !access.advance(Assignment::Reserved) {
+                            deadline = isolated::Deadline::new(timer::now(), device_ticks_per_ms);
+                            if deadline.is_none() || !access.advance(Assignment::Reserved) {
                                 halt_with_error("IPM assignment", mboot::Error::InvalidState);
                             }
                             serial::print(format_args!("[mBoot] IPM reserved isolated NVMe for Driver 5\n"));
@@ -4572,6 +4606,7 @@ fn sibling_tftp_path(boot_file: &[u8], sibling: &[u8]) -> Result<Vec<u8>, Status
 }
 
 fn halt_with_error(stage: &str, error: mboot::Error) -> ! {
+    serial::print(format_args!("[mBoot] stopped at {}\n", stage));
     log!("{} initialization failed: {:?}", stage, error);
     match error {
         mboot::Error::VmcsWriteFailed(field) => display::vmcs_failure(field),

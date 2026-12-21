@@ -563,25 +563,22 @@ impl AssignmentTable {
         Ok(())
     }
 
-    pub fn route_pending(&self, pending: u64) -> impl Iterator<Item = (u32, u8)> + '_ {
-        self.assignments
-            .iter()
-            .enumerate()
-            .flat_map(move |(slot, assignment)| {
-                assignment
-                    .guest_vectors
-                    .iter()
-                    .copied()
-                    .take(usize::from(assignment.interrupt_count))
-                    .enumerate()
-                    .filter_map(move |(index, guest_vector)| {
-                        let pending_index = slot * PCI_DEVICE_INTERRUPT_COUNT + index;
-                        (pending & (1_u64 << pending_index) != 0
-                            && assignment.valid
-                            && assignment.active)
-                            .then_some((assignment.domain_id, guest_vector))
-                    })
-            })
+    pub fn route_pending(&self, mut pending: u64) -> impl Iterator<Item = (u32, u8)> + '_ {
+        core::iter::from_fn(move || {
+            while pending != 0 {
+                let bit = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+
+                let assignment = &self.assignments[bit / PCI_DEVICE_INTERRUPT_COUNT];
+                let index = bit % PCI_DEVICE_INTERRUPT_COUNT;
+                if assignment.valid && assignment.active
+                    && index < usize::from(assignment.interrupt_count)
+                {
+                    return Some((assignment.domain_id, assignment.guest_vectors[index]));
+                }
+            }
+            None
+        })
     }
 
     pub fn has_active(&self) -> bool {
@@ -950,6 +947,11 @@ fn record_device_interrupt(vector: u8) {
 }
 
 pub fn take_pending_device_interrupts() -> u64 {
+    // Avoid locking the cache line on exits unrelated to device I/O.
+    // An IRQ arriving after a zero load remains pending for the next pass.
+    if PENDING_DEVICE_INTERRUPTS.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
     PENDING_DEVICE_INTERRUPTS.swap(0, Ordering::AcqRel)
 }
 
@@ -1384,7 +1386,7 @@ static RESET_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Prepare the FLR delay before firmware timers disappear. A late return
 /// from Stall only lengthens the wait. Do not change scheduler timing.
-pub fn prepare_reset_delay(stall: impl FnOnce(usize)) {
+pub fn prepare_device_clock(stall: impl FnOnce(usize)) -> u64 {
     let ticks = timer::tsc_frequency_hz().map_or_else(
         || {
             let start = timer::now();
@@ -1394,6 +1396,7 @@ pub fn prepare_reset_delay(stall: impl FnOnce(usize)) {
         |hz| hz.div_ceil(10),
     );
     RESET_WAIT_TICKS.store(ticks, Ordering::Release);
+    ticks / 100
 }
 
 unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
@@ -1891,6 +1894,21 @@ mod tests {
             assignments.insert(2, descriptor(0x10, &[0x8_0000]), 0x1b_0000, 0x4_0000),
             Err(PciError::DeviceWindowExhausted)
         );
+    }
+
+    #[test]
+    fn sparse_interrupts_skip_unused_slots_and_keep_vector_order() {
+        let mut table = AssignmentTable::new();
+        let last = &mut table.assignments[MAX_ASSIGNMENTS - 1];
+        last.valid = true;
+        last.active = true;
+        last.domain_id = 5;
+        last.guest_vectors = [0x42, 0x43];
+        last.interrupt_count = 2;
+
+        assert!(table.route_pending(0).next().is_none());
+        assert!(table.route_pending(u64::MAX).eq([(5, 0x42), (5, 0x43)]));
+        assert!(table.route_pending(1 << 63 | 1).eq([(5, 0x43)]));
     }
 
     #[test]
