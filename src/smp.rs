@@ -228,7 +228,12 @@ pub struct Entry {
     pub result: u64,
 }
 
-type ExitResult = Result<mboot::VmExit, mboot::Error>;
+pub struct GuestExit {
+    pub exit: mboot::VmExit,
+    pub kernel_hypercall: bool,
+}
+
+type ExitResult = Result<GuestExit, mboot::Error>;
 
 impl Entry {
     /// The backend is stopped, exclusively borrowed, and on its owning CPU.
@@ -259,7 +264,12 @@ impl Entry {
             mboot::pci::acknowledge_vmexit_interrupt(exit.fault_info as u8);
             exit.fault_info &= !(1 << 31);
         }
-        Ok(exit)
+        // Read CPL on the owning CPU while this vCPU is stopped. Keep the
+        // decision with this exit, including when its peer is handled first.
+        let kernel_hypercall = exit.reason == mboot::VmExitReason::Hypercall
+            // SAFETY: The backend still owns the just-exited VMCS or VMCB.
+            && unsafe { backend.guest_privilege_level() } == Ok(0);
+        Ok(GuestExit { exit, kernel_hypercall })
     }
 }
 
@@ -349,10 +359,6 @@ impl PinnedVirtualization {
         write_guest_msr(msr: u32, value: u64) -> ();
     }
 
-    pub unsafe fn guest_privilege_level(&self) -> Result<u8, mboot::Error> {
-        // SAFETY: Dispatch the stopped-vCPU read to its owning CPU.
-        unsafe { self.with_ref(|backend| backend.guest_privilege_level()) }
-    }
     pub unsafe fn guest_instruction_pointer(&self) -> Result<u64, mboot::Error> {
         // SAFETY: Caller supplies a stopped vCPU.
         unsafe { self.with_ref(|backend| backend.guest_instruction_pointer()) }
