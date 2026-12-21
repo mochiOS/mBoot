@@ -165,6 +165,7 @@ sub read_mboot_config {
             && ($device->{segment} // -1) == 0 && ($device->{requester} // 'auto') ne 'auto'
             && $device->{requester} == 0x18 && ($device->{domain} // 0) == 5
             && !(grep { $_->{capabilities} } @domains)
+            && !(grep { $_->{role} eq 'driver' && $_->{memory_mib} != 512 } @domains)
             or die "$path: invalid isolated NVMe contract\n";
     }
 

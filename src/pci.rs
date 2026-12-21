@@ -45,7 +45,6 @@ const INTEL_TOLUD: u8 = 0xbc;
 const INTEL_MEMORY_BASE_MASK: u32 = 0xfff0_0000;
 const MAX_INTEL_STOLEN_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const MAX_DEVICE_BARS: usize = 6;
-pub const NVME_REGISTER_BYTES: u64 = 2 * 4096;
 const MAX_BARS: usize = MAX_DEVICE_BARS;
 pub(crate) const MAX_ASSIGNMENTS: usize = 32;
 pub const DEVICE_VECTOR_FIRST: u8 = 0x50;
@@ -202,6 +201,7 @@ pub struct PciDescriptor {
     msix_capability: u8,
     pcie_capability: u8,
     original_vmd_config: Option<u16>,
+    guest_window: Option<PciBar>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -291,6 +291,7 @@ impl AssignmentTable {
                     msix_capability: 0,
                     pcie_capability: 0,
                     original_vmd_config: None,
+                    guest_window: None,
                 },
             }; MAX_ASSIGNMENTS],
         }
@@ -373,6 +374,15 @@ impl AssignmentTable {
             // alignment required by large GPU apertures.
             bar.guest_address = bar.physical_address;
         }
+        if let Some(window) = descriptor.guest_window.as_mut() {
+            let bar = descriptor.bars[..descriptor.bar_count]
+                .iter()
+                .find(|bar| bar.index == window.index)
+                .ok_or(PciError::InvalidBar)?;
+            window.guest_address = bar.guest_address
+                .checked_add(window.physical_address - bar.physical_address)
+                .ok_or(PciError::DeviceWindowExhausted)?;
+        }
         self.assignments[slot] = Assignment {
             valid: true,
             active: false,
@@ -382,12 +392,12 @@ impl AssignmentTable {
             interrupt_mode: None,
             descriptor,
         };
-        Ok(&self.assignments[slot].descriptor.bars[..descriptor.bar_count])
+        Ok(self.assignments[slot].descriptor.guest_bars())
     }
 
     pub fn assigned_bar(&self, domain_id: u32, requester: u16, bar_index: u8) -> Option<PciBar> {
         let assignment = self.assignment(domain_id, requester)?;
-        assignment.descriptor.bars[..assignment.descriptor.bar_count]
+        assignment.descriptor.guest_bars()
             .iter().find(|bar| bar.index == bar_index).copied()
     }
 
@@ -398,11 +408,7 @@ impl AssignmentTable {
         index: usize,
     ) -> Option<PciDeviceResource> {
         let assignment = self.assignment(domain_id, requester)?;
-        let bar = assignment
-            .descriptor
-            .bars
-            .get(index)
-            .filter(|_| index < assignment.descriptor.bar_count)?;
+        let bar = assignment.descriptor.guest_bars().get(index)?;
         let resource = PciDeviceResource {
             requester,
             bar_index: bar.index,
@@ -772,24 +778,48 @@ pub unsafe fn isolated_nvme_layout(requester: u16) -> bool {
             && read_u32(0, 3, 0, 0) == 0x0010_1b36
             && read_u32(0, 3, 0, 0x2c) == 0x1100_1af4
             && read_u32(0, 3, 0, pcie + 4) & PCIE_DEVICE_CAP_FLR != 0
-            && read_u16(0, 3, 0, msix + 2) & 0x07ff == 1
+            && (read_u16(0, 3, 0, msix + 2) & 0x07ff) + 1
+                == u16::from(crate::effect::isolated::NVME.interrupts)
             && read_u32(0, 3, 0, msix + 4) == 0x2000
             && read_u32(0, 3, 0, msix + 8) == 0x3000
     }
 }
 
 impl PciDescriptor {
-    /// Keep the interrupt pages in the host descriptor for MSI-X programming.
-    /// Only the controller and doorbell pages belong in the guest's NPT.
-    pub fn nvme_guest_bar(&self) -> Option<PciBar> {
-        let mut bar = self.bars[0];
+    /// The host keeps the physical BARs for MSI-X and reset. Mapping, resource
+    /// queries and teardown must all use the same restricted guest view.
+    pub fn guest_bars(&self) -> &[PciBar] {
+        match &self.guest_window {
+            Some(window) => core::slice::from_ref(window),
+            None => &self.bars[..self.bar_count],
+        }
+    }
+
+    fn restrict_registers(&mut self, access: crate::effect::isolated::Access, limit: u64) -> Option<()> {
+        let mut bar = self.bars[..self.bar_count].iter().find(|bar| bar.index == access.bar).copied()?;
+        let offset = u64::from(access.mmio_offset);
+        if self.guest_window.is_some() || access.mmio_bytes == 0
+            || (bar.physical_address | offset | access.mmio_bytes) & 0xfff != 0
+            || offset.checked_add(access.mmio_bytes)? > limit.min(bar.length)
+        {
+            return None;
+        }
+
+        bar.physical_address = bar.physical_address.checked_add(offset)?;
+        bar.length = access.mmio_bytes;
+        bar.host_page_range()?;
+        self.guest_window = Some(bar);
+        Some(())
+    }
+
+    pub fn restrict_nvme(&mut self) -> Option<()> {
+        let bar = self.bars[0];
         if self.bar_count != 1 || bar.index != 0 || bar.length != 0x4000
             || bar.physical_address & 0x3fff != 0
         {
             return None;
         }
-        bar.length = NVME_REGISTER_BYTES;
-        Some(bar)
+        self.restrict_registers(crate::effect::isolated::NVME, 0x2000)
     }
 }
 
@@ -1792,20 +1822,48 @@ mod tests {
     }
 
     #[test]
+    fn register_window_excludes_other_bars_and_partial_pages() {
+        let mut device = descriptor(0x18, &[0x1000, 0x4000]);
+        let mut access = crate::effect::isolated::NVME;
+        access.bar = 1;
+        access.mmio_offset = 1;
+        assert!(device.restrict_registers(access, 0x3000).is_none());
+        access.mmio_offset = 0x2000;
+        assert!(device.restrict_registers(access, 0x3000).is_none());
+
+        access.mmio_offset = 0x1000;
+        device.restrict_registers(access, 0x3000).unwrap();
+        assert!(device.restrict_registers(access, 0x4000).is_none());
+
+        let mut table = AssignmentTable::new();
+        let bars = table.insert_native(5, device, 0x2000_0000, 0x5000).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].physical_address, 0x8010_1000);
+        assert_eq!(bars[0].guest_address, 0x2000_2000);
+        assert!(table.assigned_bar(5, 0x18, 0).is_none());
+        assert_eq!(table.resource(5, 0x18, 0).unwrap().bar_index, 1);
+        assert!(table.resource(5, 0x18, 1).is_none());
+    }
+
+    #[test]
     fn isolated_nvme_keeps_high_msix_pages_out_of_guest_memory() {
         let mut assignments = AssignmentTable::new();
         let mut device = descriptor(0x18, &[0x4000]);
         device.bars[0].physical_address = 0x3800_0000_4000;
-        let guest = device.nvme_guest_bar().unwrap();
-        assert_eq!(guest.length, 0x2000);
+        device.restrict_nvme().unwrap();
+        assert_eq!(device.guest_bars()[0].length, 0x2000);
 
         let bars = assignments.insert_native(5, device, 0x2000_0000, 0x4000).unwrap();
         assert_eq!(bars[0].guest_address, 0x2000_0000);
-        assert_eq!(bars[0].length, 0x4000);
+        assert_eq!(bars[0].length, 0x2000);
+        let resource = assignments.resource(5, 0x18, 0).unwrap();
+        assert_eq!(resource.length, 0x2000);
+        assert_eq!(assignments.assigned_bar(5, 0x18, 0).unwrap().length, 0x2000);
+        assert_eq!(assignments.assignments[0].descriptor.bars[0].length, 0x4000);
         assert!(assignments.resource(1, 0x18, 0).is_none());
 
         device.bars[0].length = 0x8000;
-        assert!(device.nvme_guest_bar().is_none());
+        assert!(device.restrict_nvme().is_none());
     }
 
     #[test]

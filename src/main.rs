@@ -1262,8 +1262,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
+    let mut timed_out = false;
+    #[cfg(feature = "ea-protected")]
     let direct_index = runtime_domains.iter().position(|item| {
         isolated_nvme && item.domain.role() == DomainRole::Driver
+    });
+    #[cfg(feature = "ea-protected")]
+    let private_bytes = direct_index.map(|index| {
+        runtime_domains[index].domain.nested_pages().guest_memory_size()
     });
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
@@ -1363,7 +1369,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             if expired {
                 serial::print(format_args!("[mBoot] isolated NVMe lease expired; DMA revoked\n"));
-                halt_with_error("Isolated device timeout", mboot::Error::InvalidState);
+                // Do not dispatch a queued exit after revocation. Only IPM
+                // may run, to record quarantine before the protected stop.
+                deadline = None;
+                timed_out = true;
+                completed = None;
+                runnable.fill(false);
+                notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
+                continue;
             }
             halt_with_error("Protected device peer unavailable", mboot::Error::InvalidState)
         }
@@ -1684,6 +1697,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::DEVICE_QUARANTINED {
+            if ipm_index != Some(index) || !runtime.ready || !direct.as_mut().is_some_and(|access| {
+                access.acknowledge(vm_exit.arg0, vm_exit.arg1, vm_exit.arg2)
+            }) {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
+
+            runnable[index] = false;
+            serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
+            if timed_out {
+                halt_with_error("Isolated device timeout", mboot::Error::InvalidState);
+            }
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::DEVICE_INVENTORY {
             runtime.pending_result = if ipm_index != Some(index) || runtime.ready
                 || runtime.restart_count != 0
@@ -1691,13 +1720,21 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             {
                 HYPERCALL_INVALID_ARGUMENT
             } else if block_access.is_some() || direct.is_some() {
-                let Some(page) = ea_control_page(runtime, 24) else {
+                let Some(page) = ea_control_page(runtime, isolated::OFFER_BYTES as u64) else {
                     runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                     continue;
                 };
-                let offer = match (&mut block_access, &mut direct) {
-                    (Some(access), None) => access.offer(quarantine.inventory()),
-                    (None, Some(access)) => access.offer(quarantine.inventory()),
+                let mediated;
+                let isolated;
+                let offer = match (&mut block_access, &mut direct, private_bytes) {
+                    (Some(access), None, None) => {
+                        mediated = access.offer(quarantine.inventory());
+                        mediated.as_ref().map(|frame| frame.as_slice())
+                    }
+                    (None, Some(access), Some(bytes)) => {
+                        isolated = access.offer(quarantine.inventory(), bytes);
+                        isolated.as_ref().map(|frame| frame.as_slice())
+                    }
                     _ => None,
                 };
                 if let Some(frame) = offer {
@@ -1889,11 +1926,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let resource = requester
                 .zip(resource_index)
                 .and_then(|(requester, resource_index)| {
-                    let mut resource = pci_assignments.resource(domain_id, requester, resource_index)?;
-                    if direct_owner {
-                        resource.length = pci::NVME_REGISTER_BYTES;
-                    }
-                    Some(resource)
+                    pci_assignments.resource(domain_id, requester, resource_index)
                 });
             runtime_domains[index].pending_result = match (resource, destination) {
                 (Some(resource), Some(destination))
@@ -1993,12 +2026,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut pci_assignments,
                 &mut dma_remapper,
                 isolated::REQUESTER,
-            ) || !direct.as_mut().is_some_and(|access| access.advance(Assignment::Retired)) {
+            ) {
                 halt_with_error("Isolated device revocation", mboot::Error::InvalidState);
             }
             #[cfg(feature = "ea-protected")]
             {
                 deadline = None;
+                notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
             }
             runtime_domains[index].ready = true;
             serial::print(format_args!("[mBoot] isolated NVMe driver ready; DMA revoked\n"));
@@ -2025,11 +2059,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 });
             runtime_domains[index].pending_result = if released {
                 #[cfg(feature = "ea-protected")]
-                if let Some(access) = direct.as_mut() {
+                if direct.is_some() {
                     deadline = None;
-                    if !access.advance(Assignment::Retired) {
-                        halt_with_error("Unexpected direct release", mboot::Error::InvalidState);
-                    }
+                    runnable[index] = false;
+                    notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
                 } else if !block_access.as_mut().is_some_and(|access| access.released()) {
                     halt_with_error("Unexpected device release", mboot::Error::InvalidState);
                 }
@@ -2791,6 +2824,26 @@ fn isolate_crashed_domain(
     notify_system_domain(runtime_domains);
 }
 
+#[cfg(feature = "ea-protected")]
+fn notify_revocation(
+    direct: &mut Option<Assignment>,
+    ipm_index: Option<usize>,
+    domains: &mut [RuntimeDomain],
+    runnable: &mut [bool],
+) {
+    let Some(ipm) = ipm_index else {
+        halt_with_error("Missing IPM", mboot::Error::InvalidState);
+    };
+    if !domains[ipm].ready || domains[ipm].domain.state() != DomainState::Running
+        || !direct.as_mut().is_some_and(|access| access.advance(Assignment::Retired))
+    {
+        halt_with_error("Unexpected device revocation", mboot::Error::InvalidState);
+    }
+
+    domains[ipm].pending_result = isolated::SEQUENCE;
+    runnable[ipm] = true;
+}
+
 fn cleanup_domain_resources(
     index: usize,
     runtime_domains: &mut [RuntimeDomain],
@@ -3254,7 +3307,7 @@ fn claim_pci_device(
         display::mdriver_claim_failure(requester, b"POLICY ERROR");
         return false;
     }
-    let descriptor = match unsafe { pci::probe_descriptor(requester) } {
+    let mut descriptor = match unsafe { pci::probe_descriptor(requester) } {
         Ok(descriptor) => descriptor,
         Err(error) => {
             log!(
@@ -3298,7 +3351,8 @@ fn claim_pci_device(
     let window_start = external_device_window_start(runtime_domains[index].domain.nested_pages());
     let native = runtime_domains[index].image_format == ManifestImageFormat::NativeElf;
     let isolated_driver = runtime_domains[index].domain.role() == DomainRole::Driver;
-    if isolated_driver && (descriptor.nvme_guest_bar().is_none()
+    if isolated_driver && (descriptor.restrict_nvme().is_none()
+        || runtime_domains[index].domain.nested_pages().guest_memory_size() != isolated::NVME.dma_bytes
         || !unsafe { pci::isolated_nvme_layout(requester) })
     {
         return false;
@@ -3314,10 +3368,6 @@ fn claim_pci_device(
         Ok(bars) => {
             let mut copied = [pci::PciBar::default(); pci::MAX_DEVICE_BARS];
             copied[..bars.len()].copy_from_slice(bars);
-            if isolated_driver {
-                // The last two pages hold the host MSI-X table and PBA.
-                copied[0].length = pci::NVME_REGISTER_BYTES;
-            }
             copied
         }
         Err(error) => {
@@ -3557,11 +3607,7 @@ fn release_pci_device(
     if unsafe { remapper.detach(0, requester, domain_id) }.is_err() {
         return false;
     }
-    let mut bars = descriptor.bars;
-    if runtime_domains[index].domain.role() == DomainRole::Driver {
-        bars[0].length = pci::NVME_REGISTER_BYTES;
-    }
-    if !restore_pci_mapping(index, runtime_domains, bars) {
+    if !restore_pci_mapping(index, runtime_domains, descriptor.guest_bars()) {
         halt_with_error("PCI mapping restore", mboot::Error::InvalidState)
     }
 
@@ -3596,7 +3642,7 @@ fn rollback_pci_mapping(
     let deactivated = unsafe { assignments.deactivate(domain_id, requester) }
         .and_then(|descriptor| unsafe { pci::restore_descriptor(&descriptor) })
         .is_ok();
-    let restored = restore_pci_mapping(index, runtime_domains, bars);
+    let restored = restore_pci_mapping(index, runtime_domains, &bars);
     let removed = assignments.remove(domain_id, requester).is_ok();
     deactivated && restored && removed
 }
@@ -3604,7 +3650,7 @@ fn rollback_pci_mapping(
 fn restore_pci_mapping(
     index: usize,
     runtime_domains: &mut [RuntimeDomain],
-    bars: [pci::PciBar; pci::MAX_DEVICE_BARS],
+    bars: &[pci::PciBar],
 ) -> bool {
     let nested_root = runtime_domains[index].domain.nested_pages().hardware_root();
     for bar in bars.iter().filter(|bar| bar.length != 0) {

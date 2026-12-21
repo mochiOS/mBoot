@@ -144,6 +144,7 @@ verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if ((ISOLATED)); then
         if grep -Fq "[mBoot] isolated NVMe $expected; DMA revoked" "$SERIAL" 2>/dev/null \
+            && grep -Fq '[mBoot] IPM confirmed device quarantine' "$SERIAL" \
             && grep -Fq '[Domain 1] [BOOT] Kernel initialization complete' "$SERIAL"; then
             grep -Fq '[mBoot] IPM reserved isolated NVMe for Driver 5' "$SERIAL" || break
             grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL" || break
@@ -210,7 +211,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated NVMe' "$SERIAL"
+grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester 0018|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated NVMe|IPM confirmed' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     grep -m1 'amdvi_ir_remap_msi .*data 0x1)' "$TRACE"
 fi

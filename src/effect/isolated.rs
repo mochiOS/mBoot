@@ -1,11 +1,48 @@
 //! A dedicated untrusted PCI owner has no legacy hardware capability.
 //! Only the authenticated IPM boot transaction can open this gate.
 
+use crate::manifest::ISOLATED_DMA_BYTES;
 use crate::pci::PciFunction;
 
 pub const DRIVER: u32 = 5;
 pub const REQUESTER: u16 = 0x18;
 pub const LEASE_MS: u16 = 10_000;
+pub const OFFER_BYTES: usize = 48;
+
+// The current profile binds one group once per boot. Neither owner can restart.
+pub const SEQUENCE: u64 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Access {
+    pub dma_bytes: u64,
+    pub mmio_bytes: u64,
+    pub bar: u8,
+    pub interrupts: u8,
+    pub mmio_offset: u32,
+}
+
+pub const NVME: Access = Access {
+    dma_bytes: ISOLATED_DMA_BYTES,
+    mmio_bytes: 2 * 4096,
+    bar: 0,
+    interrupts: 2,
+    mmio_offset: 0,
+};
+
+impl Access {
+    fn encode(self, frame: &mut [u8; OFFER_BYTES]) {
+        const DMA_READ_WRITE: u8 = 3;
+        const FUNCTION_LEVEL_RESET: u8 = 1;
+
+        frame[24..32].copy_from_slice(&self.dma_bytes.to_le_bytes());
+        frame[32..40].copy_from_slice(&self.mmio_bytes.to_le_bytes());
+        frame[40] = self.bar;
+        frame[41] = self.interrupts;
+        frame[42] = DMA_READ_WRITE;
+        frame[43] = FUNCTION_LEVEL_RESET;
+        frame[44..].copy_from_slice(&self.mmio_offset.to_le_bytes());
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Deadline {
@@ -32,11 +69,16 @@ pub enum Assignment {
     Claimed,
     Active,
     Retired,
+    Quarantined,
 }
 
 impl Assignment {
-    pub fn offer(&mut self, inventory: &[PciFunction]) -> Option<[u8; 24]> {
-        if *self != Self::Pending || inventory.len() > 256 {
+    pub fn offer(
+        &mut self,
+        inventory: &[PciFunction],
+        private_bytes: u64,
+    ) -> Option<[u8; OFFER_BYTES]> {
+        if *self != Self::Pending || inventory.len() > 256 || private_bytes != NVME.dma_bytes {
             return None;
         }
         let (index, function) = inventory
@@ -49,14 +91,15 @@ impl Assignment {
             return None;
         }
 
-        let mut frame = [0; 24];
-        frame[..4].copy_from_slice(&[2, 2, index as u8, 1]);
+        let mut frame = [0; OFFER_BYTES];
+        frame[..4].copy_from_slice(&[3, 2, index as u8, 1]);
         frame[4..6].copy_from_slice(&REQUESTER.to_le_bytes());
         frame[6..8].copy_from_slice(&function.vendor.to_le_bytes());
         frame[8..10].copy_from_slice(&function.device.to_le_bytes());
         frame[10..12].copy_from_slice(&LEASE_MS.to_le_bytes());
         frame[12..16].copy_from_slice(&DRIVER.to_le_bytes());
-        frame[16..].copy_from_slice(&1_u64.to_le_bytes());
+        frame[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        NVME.encode(&mut frame);
         *self = Self::Offered;
         Some(frame)
     }
@@ -67,13 +110,21 @@ impl Assignment {
             && matches!(self, Self::Reserved | Self::Claimed | Self::Active)
     }
 
+    pub fn acknowledge(&mut self, group: u64, generation: u64, sequence: u64) -> bool {
+        if *self != Self::Retired || (group, generation, sequence) != (1, 1, SEQUENCE) {
+            return false;
+        }
+        *self = Self::Quarantined;
+        true
+    }
+
     pub fn advance(&mut self, next: Self) -> bool {
         if !matches!(
             (*self, next),
             (Self::Offered, Self::Reserved)
                 | (Self::Reserved, Self::Claimed)
                 | (Self::Claimed, Self::Active)
-                | (Self::Claimed | Self::Active, Self::Retired)
+                | (Self::Reserved | Self::Claimed | Self::Active, Self::Retired)
         ) {
             return false;
         }
@@ -105,11 +156,15 @@ mod tests {
             subclass: 8,
             ..PciFunction::default()
         };
-        assert!(state.offer(&[disk]).is_none());
+        assert!(state.offer(&[disk], ISOLATED_DMA_BYTES).is_none());
         disk.vendor = 0x1b36;
         disk.device = 0x10;
-        let frame = state.offer(&[disk]).unwrap();
-        assert_eq!(&frame[..12], &[2, 2, 0, 1, 24, 0, 0x36, 0x1b, 16, 0, 0x10, 0x27]);
+        assert!(state.offer(&[disk], ISOLATED_DMA_BYTES - 4096).is_none());
+        let frame = state.offer(&[disk], ISOLATED_DMA_BYTES).unwrap();
+        assert_eq!(&frame[24..32], &ISOLATED_DMA_BYTES.to_le_bytes());
+        assert_eq!(&frame[32..40], &8192_u64.to_le_bytes());
+        assert_eq!(&frame[40..], &[0, 2, 3, 1, 0, 0, 0, 0]);
+        assert_eq!(&frame[..12], &[3, 2, 0, 1, 24, 0, 0x36, 0x1b, 16, 0, 0x10, 0x27]);
         assert!(!state.permits(DRIVER, REQUESTER));
         assert!(state.advance(Assignment::Reserved));
         assert!(!state.permits(2, REQUESTER));
@@ -118,8 +173,14 @@ mod tests {
         assert!(state.advance(Assignment::Claimed));
         assert!(state.advance(Assignment::Active));
         assert!(state.permits(DRIVER, REQUESTER));
+        assert!(!state.acknowledge(1, 1, 1));
         assert!(state.advance(Assignment::Retired));
+        assert!(!state.acknowledge(2, 1, 1));
+        assert!(!state.acknowledge(1, 2, 1));
+        assert!(!state.acknowledge(1, 1, 2));
+        assert!(state.acknowledge(1, 1, 1));
+        assert!(!state.acknowledge(1, 1, 1));
         assert!(!state.permits(DRIVER, REQUESTER));
-        assert!(state.offer(&[disk]).is_none());
+        assert!(state.offer(&[disk], ISOLATED_DMA_BYTES).is_none());
     }
 }

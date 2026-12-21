@@ -6,6 +6,7 @@ use crate::Error;
 pub const MANIFEST_MAGIC: &[u8; 8] = b"MBLHV1\0\0";
 pub const MANIFEST_VERSION: u16 = 6;
 const ISOLATED_VERSION: u16 = 7;
+pub const ISOLATED_DMA_BYTES: u64 = 512 * 1024 * 1024;
 const ISOLATED_COMMAND: &str =
     "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1";
 pub const MANIFEST_HEADER_SIZE: usize = 32;
@@ -302,7 +303,10 @@ impl<'a> LaunchManifest<'a> {
                 .domain_by_id(device.domain_id)
                 .ok_or(Error::InvalidManifest)?;
             if isolated {
-                if !device.is_isolated_nvme() || owner.role != ManifestDomainRole::Driver {
+                if !device.is_isolated_nvme()
+                    || owner.role != ManifestDomainRole::Driver
+                    || owner.memory_size != ISOLATED_DMA_BYTES
+                {
                     return Err(Error::InvalidManifest);
                 }
             } else if owner.role != ManifestDomainRole::Hardware

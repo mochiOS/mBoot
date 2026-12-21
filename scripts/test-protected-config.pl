@@ -109,6 +109,7 @@ is($direct->{devices}[0]{domain}, 5, 'exclusive driver owner');
 open my $nvme, '<', $direct_path or die "$!\n";
 my $isolated = do { local $/; <$nvme> };
 close $nvme;
+rejects($isolated =~ s/(role = "driver"\s+memory_mib = )512/${1}256/r, qr/invalid isolated/);
 rejects($isolated =~ s/profile = "isolated-passthrough"/profile = "mediated"/r, qr/invalid isolated/);
 rejects($isolated =~ s/domain = 5/domain = 1/r, qr/invalid isolated/);
 rejects($isolated =~ s/ephemeral = true/writable = true/r, qr/invalid isolated/);
