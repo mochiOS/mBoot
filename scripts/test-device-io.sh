@@ -23,11 +23,13 @@ CONFIG="$ROOT/config/qemu-device-io.toml"
 MEMORY_MIB=512
 DRIVER_ARGS=()
 ISOLATED=0
+PAIR=0
+EXTRA_DEVICES=()
 REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
+    protected|system|nvme|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -37,6 +39,11 @@ case ${1:-} in
             CONFIG="${HV_NVME_CONFIG:-$ROOT/config/qemu-isolated-nvme.toml}"
             MEMORY_MIB=2048
             ISOLATED=1
+            if [[ $1 == nvme-pair || $1 == nvme-pair-failure ]]; then
+                PAIR=1
+                CONFIG="$ROOT/config/qemu-isolated-pair.toml"
+                MEMORY_MIB=3072
+            fi
             requester=$("$ROOT/scripts/config-value.pl" "$CONFIG" isolated_requester)
             printf -v REQUESTER '0x%x' "$requester"
             printf -v retired '%04x' "$requester"
@@ -52,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -92,7 +99,7 @@ signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
     expected='driver ready'
-    if [[ $1 == nvme-reads ]]; then
+    if [[ $1 == nvme-reads || $PAIR == 1 ]]; then
         # Number the last three bytes of every 4 KiB block, including block zero.
         awk 'BEGIN { for (i = 0; i < 256; i++) printf "%4093s%03d", "", i }' >"$TEST_DISK"
         signature+=$'\nR'
@@ -115,6 +122,29 @@ fi
 printf '%s\n' "$signature" \
     | dd of="$TEST_DISK" bs=1 conv=notrunc status=none
 disk_before=$(sha256sum "$TEST_DISK")
+if ((PAIR)); then
+    SECOND_DISK="$WORK/second.img"
+    cp "$TEST_DISK" "$SECOND_DISK"
+    second_before=$(sha256sum "$SECOND_DISK")
+    second_backend=$SECOND_DISK
+    if [[ $1 == nvme-pair-failure ]]; then
+        # Keep the first owner active until the second fails halfway through I/O.
+        printf 'unexpected sector\n' | dd of="$TEST_DISK" bs=1 conv=notrunc status=none
+        disk_before=$(sha256sum "$TEST_DISK")
+        expected='driver crashed'
+        cat >"$WORK/second-error.conf" <<'EOF'
+[inject-error]
+event = "read_aio"
+errno = "5"
+sector = "1024"
+EOF
+        second_backend="blkdebug:$WORK/second-error.conf:$SECOND_DISK"
+    fi
+    EXTRA_DEVICES=(
+        -drive "if=none,id=second,format=raw,file=$second_backend"
+        -device nvme,drive=second,addr=0x5,serial=mochiOS-second,msix_qsize=2,max_ioqpairs=1
+    )
+fi
 cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
 
 MACHINE=q35
@@ -154,6 +184,7 @@ printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
     -device virtio-blk-pci,drive=boot,addr=0x2,bootindex=1 \
     -drive "if=none,id=test,format=raw,file=$backend" \
     -device "$DEVICE" \
+    "${EXTRA_DEVICES[@]}" \
     -device "$IOMMU" \
     -display none \
     -monitor none \
@@ -226,7 +257,41 @@ if [[ ${1:-} == nvme-mismatch ]]; then
     exit 0
 fi
 
-if ((ISOLATED)); then
+if ((PAIR)); then
+    [[ $(sha256sum "$SECOND_DISK") == "$second_before" ]] || verified=0
+    # Both controllers must be active together. Either VM can finish first.
+    awk -v expected="$expected" '
+        /Driver 6 reported panic/ { panic++ }
+        /isolated NVMe 0018 active for Driver 5 / { first++ }
+        /isolated NVMe 0028 active for Driver 6 / { second++ }
+        /retired until reboot; FLR Responsive/ {
+            if (first != 1 || second != 1) bad = 1
+            if (expected == "driver crashed" && panic != 1) bad = 1
+            if ($4 == "0018") a++
+            if ($4 == "0028") b++
+        }
+        /isolated NVMe driver ready; DMA revoked/ { ready++ }
+        /IPM confirmed device quarantine/ {
+            if (a != 1 || b != 1 || ready != (expected == "driver ready" ? 2 : 0)) bad = 1
+            confirmed++
+        }
+        END { exit (bad || confirmed != 1 || first != 1 || second != 1) }
+    ' "$SERIAL" || verified=0
+    if [[ $1 == nvme-pair-failure ]]; then
+        grep -Fq 'pci_nvme_err_aio ' "$TRACE" || verified=0
+    else
+        if grep -Fq 'pci_nvme_err_aio ' "$TRACE"; then verified=0; fi
+        awk '
+            /^pci_nvme_read .* nlb 8 count 4096 lba / { reads[$NF]++ }
+            END {
+                for (i = 0; i < 256; i++)
+                    if (reads[sprintf("0x%x", i * 8)] < 2) exit 1
+            }
+        ' "$TRACE" || verified=0
+    fi
+    grep -Eq 'amdvi_ir_remap_msi_req .*data 0x1 devid 0x28$' "$TRACE" || verified=0
+    grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?53\)' "$TRACE" || verified=0
+elif ((ISOLATED)); then
     # Require a single ordered handoff. A later timeout must not mask a
     # failed crash notification, and quarantine must follow host teardown.
     awk -v expected="$expected" -v retired="$retired" '

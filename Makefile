@@ -35,7 +35,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
 
-.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -93,7 +93,7 @@ protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
-isolated-nvme-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test:
+isolated-nvme-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
 		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \
@@ -140,6 +140,8 @@ help:
 	@echo '  make protected-device-io-test  Test an IPM-authorized sector read in a dedicated VM'
 	@echo '  make system-device-io-test Boot System with isolated mDriver and the block adapter'
 	@echo '  make isolated-nvme-test   Verify exclusive Linux NVMe access and revocation'
+	@echo '  make isolated-nvme-pair-test   Verify two independent Linux NVMe owners'
+	@echo '  make isolated-nvme-pair-failure-test   Revoke both devices after one driver fails'
 	@echo '  make isolated-nvme-reads-test   Check 256 uncached reads and report driver exits'
 	@echo '  make isolated-nvme-mismatch-test   Reject a controller in a different slot'
 	@echo '  make isolated-nvme-timeout-test   Revoke NVMe when Linux does not acknowledge'

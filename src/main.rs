@@ -15,6 +15,7 @@ mod serial;
 mod smp;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
@@ -121,6 +122,13 @@ struct BootMemoryMap {
     overflowed: bool,
 }
 
+// Only mBoot holds these verified source bytes. Each vCPU receives an
+// independent copy in its own nested translation and DMA domain.
+struct BootImages {
+    image: Vec<u8>,
+    initramfs: Option<Vec<u8>>,
+}
+
 struct PreparedDomain {
     opregion_storage: Vec<u8>,
     id: u32,
@@ -128,9 +136,8 @@ struct PreparedDomain {
     capabilities: u64,
     restart_policy: ManifestRestartPolicy,
     max_restarts: u8,
-    image: Vec<u8>,
+    images: Arc<BootImages>,
     image_format: ManifestImageFormat,
-    initramfs: Option<Vec<u8>>,
     command_line: String,
     nested_pages: NestedPageResources,
     vcpu_control_page: u64,
@@ -160,9 +167,8 @@ struct RuntimeDomain {
     max_restarts: u8,
     restart_count: u32,
     crash_info: Option<DomainCrashInfo>,
-    image: Vec<u8>,
+    images: Arc<BootImages>,
     image_format: ManifestImageFormat,
-    initramfs: Option<Vec<u8>>,
     command_line: String,
     entropy_root: [u8; 32],
     intel_graphics_opregion: Option<IntelGraphicsOpRegion>,
@@ -517,7 +523,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         0
     };
 
-    let mut prepared_domains = Vec::with_capacity(manifest.domain_count());
+    let mut prepared_domains: Vec<PreparedDomain> = Vec::with_capacity(manifest.domain_count());
+    let mut driver_source: Option<usize> = None;
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
     let mut runnable = Vec::with_capacity(manifest.domain_count());
     let Ok(ipm_index) = manifest.ipm_index(cfg!(feature = "ea-protected")) else {
@@ -527,21 +534,26 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         return Status::SECURITY_VIOLATION;
     };
     let mut system_domains = 0;
-    let mut direct = if manifest.device_count() == 1 {
-        manifest.device(0).ok()
-            .filter(|device| device.is_isolated_nvme())
-            .and_then(|device| Assignment::new(device.requester))
-    } else {
-        None
-    };
-    let isolated_nvme = direct.is_some();
+    let mut assignments = Vec::with_capacity(manifest.device_count());
+    for index in 0..manifest.device_count() {
+        let Ok(device) = manifest.device(index) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        if device.is_isolated_nvme() {
+            let Some(access) = Assignment::new(device.domain_id, device.requester) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            assignments.push(access);
+        }
+    }
+    let isolated_nvme = !assignments.is_empty();
     if isolated_nvme && ipm_index.is_none() {
         return Status::SECURITY_VIOLATION;
     }
     #[cfg(feature = "ea-protected")]
     let block_adapter = match manifest.device_count() {
         0 => false,
-        1 if isolated_nvme => false,
+        count if count == assignments.len() => false,
         1 if manifest.device(0).is_ok_and(|device| {
             device.domain_id == 2
                 && device.segment == 0
@@ -575,14 +587,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let guest_pages = (config.memory_size / 4096) as usize;
         #[cfg(feature = "ea-protected")]
         if (config.image_format == ManifestImageFormat::LinuxPvh) != (role == DomainRole::Driver)
-            || (role == DomainRole::Driver) != ((block_adapter || isolated_nvme) && config.id == 5)
+            || (role == DomainRole::Driver) != ((block_adapter && config.id == 5)
+                || assignments.iter().any(|access| access.owner() == config.id))
             || (role == DomainRole::Driver
                 && (!config.is_required()
                     || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
-                    || manifest.domain_count() != if block_adapter { 4 } else if isolated_nvme { 3 } else { 2 }
+                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() }
                     || manifest.event_channel_count() != if block_adapter { 3 } else { 0 }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
@@ -608,80 +621,28 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             display::failure(6);
             return Status::UNSUPPORTED;
         }
-        let image = match load_file(
-            boot_services,
-            image_handle,
-            network_bundle.as_deref(),
-            config.image_path,
-        ) {
-            Ok(image) => image,
-            Err(status) => {
-                log!(
-                    "failed to load Domain {} image {}: {:?}",
-                    config.id,
-                    config.image_path,
-                    status
-                );
-                display::failure(7);
-                return status;
+        let shared = driver_source.filter(|_| isolated_nvme && role == DomainRole::Driver);
+        let images = if let Some(source) = shared {
+            let Ok(first) = manifest.domain(source) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            if !config.same_driver_images(&first) {
+                return Status::SECURITY_VIOLATION;
             }
-        };
-        if let Err(error) = config.verify_image(&image) {
-            serial::print(format_args!(
-                "[mBoot] Domain {} image verification failed: {:?}\n",
-                config.id, error
-            ));
-            display::failure(8);
-            return Status::SECURITY_VIOLATION;
-        }
-        let initramfs = match config.initramfs_path {
-            Some(path) => {
-                let image =
-                    match load_file(boot_services, image_handle, network_bundle.as_deref(), path) {
-                        Ok(image) => image,
-                        Err(status) => {
-                            log!(
-                                "failed to load Domain {} initramfs {}: {:?}",
-                                config.id,
-                                path,
-                                status
-                            );
-                            display::failure(7);
-                            return status;
-                        }
-                    };
-                if role == DomainRole::Ipm {
-                    // One reusable signature buffer, released before VM allocation.
-                    let mut scratch = Vec::new();
-                    let len = image.len().min(16 * 1024 * 1024);
-                    if scratch.try_reserve_exact(len).is_err() {
-                        return Status::OUT_OF_RESOURCES;
-                    }
-                    scratch.resize(len, 0);
-                    match mboot::effect::ModuleCatalog::verify_boot_image(
-                        &image, config.initramfs_sha256, &mut scratch,
-                    ) {
-                        Ok(count) => log!("IPM boot modules verified: {}", count),
-                        Err(error) => {
-                            serial::print(format_args!(
-                                "[mBoot] IPM boot module verification failed: {:?}\n",
-                                error
-                            ));
-                            return Status::SECURITY_VIOLATION;
-                        }
-                    }
-                } else if let Err(error) = config.verify_initramfs(&image) {
-                    serial::print(format_args!(
-                        "[mBoot] Domain {} initramfs verification failed: {:?}\n",
-                        config.id, error
-                    ));
-                    display::failure(8);
-                    return Status::SECURITY_VIOLATION;
-                }
-                Some(image)
+            Arc::clone(&prepared_domains[source].images)
+        } else {
+            let images = match load_domain_images(
+                boot_services, image_handle, network_bundle.as_deref(), &config, role,
+            ) {
+                Ok(images) => images,
+                Err(status) => return status,
+            };
+            if isolated_nvme && role == DomainRole::Driver {
+                driver_source = Some(index);
             }
-            None => None,
+            Arc::new(images)
         };
+
         let vcpu_control_page = match allocate_page(boot_services) {
             Ok(page) => page,
             Err(status) => {
@@ -726,9 +687,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             capabilities: config.capabilities,
             restart_policy: config.restart_policy,
             max_restarts: config.max_restarts,
-            image,
+            images,
             image_format: config.image_format,
-            initramfs,
             command_line: String::from(config.command_line),
             nested_pages,
             vcpu_control_page,
@@ -743,19 +703,30 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         display::failure(9);
         return Status::UNSUPPORTED;
     }
-    let isolated_memory = prepared_domains
-        .iter()
-        .find(|domain| isolated_nvme && domain.role == DomainRole::Driver)
-        .map(|domain| &domain.nested_pages);
-    let isolated_table_pages = isolated_memory.map(|memory| {
-        // Include the root and the sparse allocator state.
-        2 + memory.level3_pages
-            + memory.level2_pages
-            + memory.level1_pages
-            + memory.device_level1_pages
-    });
+    // Prepared and runtime domain indices are identical. Allocate all storage
+    // for the lease set while Boot Services are still available.
+    let mut direct_indices = Vec::with_capacity(assignments.len());
+    let mut isolated_pages = 0;
+    let mut nested_pages = 0;
+    for access in &assignments {
+        let Some(index) = prepared_domains.iter().position(|domain| domain.id == access.owner()) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let memory = &prepared_domains[index].nested_pages;
+        if memory.guest_pages as u64 * 4096 != isolated::NVME.dma_bytes {
+            return Status::SECURITY_VIOLATION;
+        }
+
+        direct_indices.push(index);
+        isolated_pages += iommu::IommuResources::single_amd_domain_pages(
+            memory.guest_base, isolated::NVME.dma_bytes,
+        );
+        nested_pages += 2 + memory.level3_pages + memory.level2_pages
+            + memory.level1_pages + memory.device_level1_pages;
+    }
+    let isolated_table_pages = isolated_nvme.then_some(nested_pages);
     let iommu_resources = match iommu_topology {
-        Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_memory) {
+        Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_pages) {
             Ok(tables) => tables,
             Err(status) => {
                 log!("failed to allocate deny-all IOMMU tables: {:?}", status);
@@ -856,7 +827,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
-    if direct.is_some_and(|access| {
+    if assignments.iter().any(|access| {
         !iommu_topology.as_ref().is_some_and(|t| {
             t.kind() == IommuKind::AmdVi && t.unit_count() == 1
         }) || !unsafe { pci::isolated_nvme_layout(access.requester()) }
@@ -1152,10 +1123,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // SAFETY: The Domain is stopped and its RAM is exclusively owned by mBoot.
         let guest_image = match unsafe {
             match prepared.image_format {
-                ManifestImageFormat::NativeElf => image::load_elf(&prepared.image, &nested),
+                ManifestImageFormat::NativeElf => image::load_elf(&prepared.images.image, &nested),
                 ManifestImageFormat::LinuxPvh => image::load_linux_pvh(
-                    &prepared.image,
-                    prepared.initramfs.as_deref(),
+                    &prepared.images.image,
+                    prepared.images.initramfs.as_deref(),
                     &prepared.command_line,
                     0,
                     device_window_start(&nested),
@@ -1168,7 +1139,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         let (boot_module_start, boot_module_size) =
             if prepared.image_format == ManifestImageFormat::NativeElf {
-                match prepared.initramfs.as_deref() {
+                match prepared.images.initramfs.as_deref() {
                     Some(module) => match unsafe {
                         image::load_boot_module(
                             module,
@@ -1337,9 +1308,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             max_restarts: prepared.max_restarts,
             restart_count: 0,
             crash_info: None,
-            image: prepared.image,
+            images: prepared.images,
             image_format: prepared.image_format,
-            initramfs: prepared.initramfs,
             command_line: prepared.command_line,
             entropy_root: prepared.entropy_root,
             intel_graphics_opregion,
@@ -1352,17 +1322,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
     #[cfg(feature = "ea-protected")]
-    let mut driver_exits = DriverExits::default();
+    let mut driver_exits: [DriverExits; mboot::manifest::MAX_DOMAIN_COUNT] =
+        core::array::from_fn(|_| DriverExits::default());
     #[cfg(feature = "ea-protected")]
     let mut pending_stop: Option<isolated::StopReason> = None;
-    #[cfg(feature = "ea-protected")]
-    let direct_index = runtime_domains.iter().position(|item| {
-        isolated_nvme && item.domain.role() == DomainRole::Driver
-    });
-    #[cfg(feature = "ea-protected")]
-    let private_bytes = direct_index.map(|index| {
-        runtime_domains[index].domain.nested_pages().guest_memory_size()
-    });
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
@@ -1425,12 +1388,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[ipm].domain.state() == DomainState::Running
         });
         #[cfg(feature = "ea-protected")]
-        let stop = direct.zip(direct_index).and_then(|(access, driver)| {
-            let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
+        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
+        #[cfg(feature = "ea-protected")]
+        let stop = assignments.iter().zip(&direct_indices).find_map(|(access, &driver)| {
             access.stop_reason(runtime_domains[driver].domain.state(), expired)
         });
         #[cfg(feature = "ea-protected")]
-        let interrupted = stop.is_some() || (direct.is_some() && !monitor_running)
+        let interrupted = stop.is_some() || (isolated_nvme && !monitor_running)
             || block_access.is_some_and(|access| {
                 runtime_domains.iter().any(|runtime| {
                     access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
@@ -1449,9 +1413,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if interrupted {
             // Both vCPUs are stopped. Revoke any remaining device ownership
             // before stopping dispatch, even if the failing peer was not the owner.
-            if let Some(adapter) = adapter_index.or(direct_index).filter(|&index| {
-                runtime_domains[index].domain.state() == DomainState::Running
-            }) {
+            for adapter in adapter_index.into_iter().chain(direct_indices.iter().copied()) {
+                if runtime_domains[adapter].domain.state() != DomainState::Running {
+                    continue;
+                }
                 cleanup_domain_resources(
                     adapter,
                     &mut runtime_domains,
@@ -1471,7 +1436,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 pending_stop = Some(reason);
                 completed = None;
                 runnable.fill(false);
-                notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
+                for access in &mut assignments {
+                    if access.phase() != Phase::Retired && !access.advance(Phase::Retired) {
+                        halt_with_error("Unexpected device state", mboot::Error::InvalidState);
+                    }
+                }
+                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
                 continue;
             }
             halt_with_error("Protected device peer unavailable", mboot::Error::InvalidState)
@@ -1580,9 +1550,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             Err(error) => halt_with_error("vCPU entry", error),
         };
+        let slot = runtime.domain.id().get().wrapping_sub(isolated::DRIVER) as usize;
         #[cfg(feature = "ea-protected")]
-        if direct_index == Some(index) && direct.is_some_and(|access| access.phase() == Phase::Active) {
-            driver_exits.record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
+        if assignments.get(slot).is_some_and(|access| access.phase() == Phase::Active) {
+            driver_exits[index].record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
         }
 
         if matches!(
@@ -1812,13 +1783,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::DEVICE_QUARANTINED {
-            if ipm_index != Some(index) || !runtime.ready || !direct.as_mut().is_some_and(|access| {
-                access.acknowledge(vm_exit.arg0, vm_exit.arg1, vm_exit.arg2)
-            }) {
+            if ipm_index != Some(index) || !runtime.ready
+                || !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2)
+            {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
 
+            if assignments.iter().any(|access| access.phase() == Phase::Retired) {
+                runtime.pending_result = isolated::SEQUENCE;
+                continue;
+            }
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
             if let Some(reason) = pending_stop {
@@ -1833,25 +1808,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 || (vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) != (0, 0, 0)
             {
                 HYPERCALL_INVALID_ARGUMENT
-            } else if block_access.is_some() || direct.is_some() {
-                let Some(page) = ea_control_page(runtime, isolated::OFFER_BYTES as u64) else {
-                    runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
-                    continue;
-                };
+            } else if block_access.is_some() || isolated_nvme {
+                let mut frames = [0; isolated::MAX_OFFER_BYTES];
                 let mediated;
-                let isolated;
-                let offer = match (&mut block_access, &mut direct, private_bytes) {
-                    (Some(access), None, None) => {
-                        mediated = access.offer(quarantine.inventory());
-                        mediated.as_ref().map(|frame| frame.as_slice())
-                    }
-                    (None, Some(access), Some(bytes)) => {
-                        isolated = access.offer(quarantine.inventory(), bytes);
-                        isolated.as_ref().map(|frame| frame.as_slice())
-                    }
-                    _ => None,
+                let offer = if let Some(access) = block_access.as_mut() {
+                    mediated = access.offer(quarantine.inventory());
+                    mediated.as_ref().map(|frame| frame.as_slice())
+                } else {
+                    isolated::offer_all(&mut assignments, quarantine.inventory(), &mut frames)
                 };
                 if let Some(frame) = offer {
+                    let Some(page) = ea_control_page(runtime, frame.len() as u64) else {
+                        runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                        continue;
+                    };
                     // SAFETY: Only the stopped IPM vCPU owns this checked page.
                     unsafe { copy_nonoverlapping(frame.as_ptr(), page as *mut u8, frame.len()) };
                     frame.len() as u64
@@ -1881,8 +1851,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime.pending_result = handle_ea_status_exchange(&mut ea_publication, runtime, vm_exit);
             continue;
         }
+        let mut direct = assignments.get_mut(slot);
         let direct_owner = runtime.domain.role() == DomainRole::Driver
-            && direct.is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
+            && direct.as_ref().is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
         let pci_owner = runtime.domain.role() == DomainRole::Hardware || direct_owner;
         if ipm_index.is_some() {
             // Protected guests cannot use legacy grants, device operations or
@@ -2087,7 +2058,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             }
                             #[cfg(feature = "ea-protected")]
                             if direct_owner {
-                                driver_exits.start = timer::now();
+                                if manifest.device_count() > 1 {
+                                    serial::print(format_args!(
+                                        "[mBoot] isolated NVMe {:04x} active for Driver {} queue IRQ {:#x}\n",
+                                        requester, domain_id, activation.physical_vectors[1]
+                                    ));
+                                }
+                                driver_exits[index].start = timer::now();
                             }
                             match activation.mode {
                                 pci::PciInterruptMode::MsixSplit => log!(
@@ -2154,9 +2131,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             #[cfg(feature = "ea-protected")]
             {
-                deadline = None;
-                notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
-                driver_exits.report(ready_ticks);
+                if !access.advance(Phase::Retired) {
+                    halt_with_error("Unexpected device retirement", mboot::Error::InvalidState);
+                }
+                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                driver_exits[index].report(ready_ticks);
             }
             runtime_domains[index].ready = true;
             serial::print(format_args!("[mBoot] isolated NVMe driver ready; DMA revoked\n"));
@@ -2183,10 +2162,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 });
             runtime_domains[index].pending_result = if released {
                 #[cfg(feature = "ea-protected")]
-                if direct.is_some() {
-                    deadline = None;
+                if let Some(access) = direct {
+                    if !access.advance(Phase::Retired) {
+                        halt_with_error("Unexpected device release", mboot::Error::InvalidState);
+                    }
                     runnable[index] = false;
-                    notify_revocation(&mut direct, ipm_index, &mut runtime_domains, &mut runnable);
+                    notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
                 } else if !block_access.as_mut().is_some_and(|access| access.released()) {
                     halt_with_error("Unexpected device release", mboot::Error::InvalidState);
                 }
@@ -2737,18 +2718,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     #[cfg(feature = "ea-protected")]
                     if runtime.domain.role() == DomainRole::Ipm {
                         if block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
-                            || direct.is_some_and(|access| access.phase() != Phase::Offered)
+                            || assignments.iter().any(|access| access.phase() != Phase::Offered)
                             || !ea_publication.activate(has_clients)
                         {
                             runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                             continue;
                         }
-                        if let Some(access) = direct.as_mut() {
+                        if isolated_nvme {
                             deadline = isolated::Deadline::new(timer::now(), device_ticks_per_ms);
-                            if deadline.is_none() || !access.advance(Phase::Reserved) {
-                                halt_with_error("IPM assignment", mboot::Error::InvalidState);
+                            for access in &mut assignments {
+                                if deadline.is_none() || !access.advance(Phase::Reserved) {
+                                    halt_with_error("IPM assignment", mboot::Error::InvalidState);
+                                }
+                                serial::print(format_args!(
+                                    "[mBoot] IPM reserved isolated NVMe for Driver {}\n", access.owner()
+                                ));
                             }
-                            serial::print(format_args!("[mBoot] IPM reserved isolated NVMe for Driver 5\n"));
                         }
                         if let Some(access) = block_access.as_mut() {
                             if !access.accept() {
@@ -2974,7 +2959,7 @@ fn isolate_crashed_domain(
 
 #[cfg(feature = "ea-protected")]
 fn notify_revocation(
-    direct: &mut Option<Assignment>,
+    assignments: &[Assignment],
     ipm_index: Option<usize>,
     domains: &mut [RuntimeDomain],
     runnable: &mut [bool],
@@ -2982,9 +2967,12 @@ fn notify_revocation(
     let Some(ipm) = ipm_index else {
         halt_with_error("Missing IPM", mboot::Error::InvalidState);
     };
-    if !domains[ipm].ready || domains[ipm].domain.state() != DomainState::Running
-        || !direct.as_mut().is_some_and(|access| access.advance(Phase::Retired))
-    {
+    // Each endpoint has already lost DMA and MMIO. Wake the monitor once,
+    // when all owners are stopped, even if they completed out of order.
+    if assignments.iter().any(|access| access.phase() != Phase::Retired) {
+        return;
+    }
+    if !domains[ipm].ready || domains[ipm].domain.state() != DomainState::Running {
         halt_with_error("Unexpected device revocation", mboot::Error::InvalidState);
     }
 
@@ -3106,11 +3094,11 @@ fn restart_domain(index: usize, runtime_domains: &mut [RuntimeDomain], runnable:
     let guest_image = match unsafe {
         match runtime.image_format {
             ManifestImageFormat::NativeElf => {
-                image::load_elf(&runtime.image, runtime.domain.nested_pages())
+                image::load_elf(&runtime.images.image, runtime.domain.nested_pages())
             }
             ManifestImageFormat::LinuxPvh => image::load_linux_pvh(
-                &runtime.image,
-                runtime.initramfs.as_deref(),
+                &runtime.images.image,
+                runtime.images.initramfs.as_deref(),
                 &runtime.command_line,
                 0,
                 device_window_start(runtime.domain.nested_pages()),
@@ -3123,7 +3111,7 @@ fn restart_domain(index: usize, runtime_domains: &mut [RuntimeDomain], runnable:
     };
     let (boot_module_start, boot_module_size) =
         if runtime.image_format == ManifestImageFormat::NativeElf {
-            match runtime.initramfs.as_deref() {
+            match runtime.images.initramfs.as_deref() {
                 Some(module) => match unsafe {
                     image::load_boot_module(
                         module,
@@ -4474,16 +4462,14 @@ fn grant_window_contains_range(
 fn allocate_iommu_resources(
     boot_services: &BootServices,
     topology: iommu::IommuTopology,
-    isolated: Option<&NestedPageResources>,
+    isolated_pages: usize,
 ) -> Result<Vec<iommu::IommuResources>, Status> {
     let (remapping_pages, domain_pages, command_pages, completion_pages) =
         iommu::IommuResources::required_pages(topology.kind());
-    let domain_pages = match (topology.kind(), isolated) {
-        (IommuKind::AmdVi, Some(memory)) => iommu::IommuResources::single_amd_domain_pages(
-            memory.guest_base,
-            memory.guest_pages as u64 * 4096,
-        ),
-        _ => domain_pages,
+    let domain_pages = if isolated_pages != 0 && topology.kind() == IommuKind::AmdVi {
+        isolated_pages
+    } else {
+        domain_pages
     };
     let mut resources = Vec::with_capacity(topology.unit_count());
     for _ in topology.units() {
@@ -4732,6 +4718,90 @@ fn allocate_nested_pages(
         guest_base,
         guest_pages,
     })
+}
+
+fn load_domain_images(
+    boot_services: &BootServices,
+    image_handle: Handle,
+    network_bundle: Option<&[u8]>,
+    config: &mboot::manifest::ManifestDomain<'_>,
+    role: DomainRole,
+) -> Result<BootImages, Status> {
+    let image = match load_file(
+        boot_services,
+        image_handle,
+        network_bundle,
+        config.image_path,
+    ) {
+        Ok(image) => image,
+        Err(status) => {
+            log!(
+                "failed to load Domain {} image {}: {:?}",
+                config.id,
+                config.image_path,
+                status
+            );
+            display::failure(7);
+            return Err(status);
+        }
+    };
+    if let Err(error) = config.verify_image(&image) {
+        serial::print(format_args!(
+            "[mBoot] Domain {} image verification failed: {:?}\n",
+            config.id, error
+        ));
+        display::failure(8);
+        return Err(Status::SECURITY_VIOLATION);
+    }
+    let initramfs = match config.initramfs_path {
+        Some(path) => {
+            let image =
+                match load_file(boot_services, image_handle, network_bundle, path) {
+                    Ok(image) => image,
+                    Err(status) => {
+                        log!(
+                            "failed to load Domain {} initramfs {}: {:?}",
+                            config.id,
+                            path,
+                            status
+                        );
+                        display::failure(7);
+                        return Err(status);
+                    }
+                };
+            if role == DomainRole::Ipm {
+                // One reusable signature buffer, released before VM allocation.
+                let mut scratch = Vec::new();
+                let len = image.len().min(16 * 1024 * 1024);
+                if scratch.try_reserve_exact(len).is_err() {
+                    return Err(Status::OUT_OF_RESOURCES);
+                }
+                scratch.resize(len, 0);
+                match mboot::effect::ModuleCatalog::verify_boot_image(
+                    &image, config.initramfs_sha256, &mut scratch,
+                ) {
+                    Ok(count) => log!("IPM boot modules verified: {}", count),
+                    Err(error) => {
+                        serial::print(format_args!(
+                            "[mBoot] IPM boot module verification failed: {:?}\n",
+                            error
+                        ));
+                        return Err(Status::SECURITY_VIOLATION);
+                    }
+                }
+            } else if let Err(error) = config.verify_initramfs(&image) {
+                serial::print(format_args!(
+                    "[mBoot] Domain {} initramfs verification failed: {:?}\n",
+                    config.id, error
+                ));
+                display::failure(8);
+                return Err(Status::SECURITY_VIOLATION);
+            }
+            Some(image)
+        }
+        None => None,
+    };
+    Ok(BootImages { image, initramfs })
 }
 
 fn load_file(

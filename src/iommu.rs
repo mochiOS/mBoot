@@ -974,7 +974,8 @@ fn validate_resources(kind: IommuKind, resources: IommuResources) -> Result<(), 
         }
         IommuKind::AmdVi
             if aligned(resources.domain_tables)
-                && (1..=DOMAIN_TABLE_PAGES).contains(&resources.domain_table_pages)
+                && (1..=DOMAIN_TABLE_PAGES * (crate::manifest::MAX_DOMAIN_COUNT - 2))
+                    .contains(&resources.domain_table_pages)
                 && aligned(resources.command_buffer)
                 && aligned(resources.completion) =>
         {

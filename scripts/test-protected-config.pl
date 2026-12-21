@@ -120,4 +120,16 @@ for my $requester (qw(0x10 0x19 0xf8 0x118)) {
 rejects($isolated =~ s/mboot.isolated_pci=1/mboot.protected_block=1/r, qr/invalid protected/);
 rejects($isolated =~ s/capabilities = 0/capabilities = 3/r, qr/invalid isolated/);
 
+my $pair_path = "$FindBin::Bin/../config/qemu-isolated-pair.toml";
+my $pair_config = read_mboot_config($pair_path);
+is_deeply([map { $_->{domain} } @{$pair_config->{devices}}], [5, 6],
+    'one owner per isolated NVMe');
+open my $pair_input, '<', $pair_path or die "$!\n";
+my $pair = do { local $/; <$pair_input> };
+close $pair_input;
+rejects($pair =~ s/requester = 0x28/requester = 0x18/r, qr/invalid isolated/);
+rejects($pair =~ s/domain = 6/domain = 5/r, qr/invalid isolated/);
+rejects($pair =~ s/domain = 6/domain = 7/r, qr/invalid isolated/);
+rejects($pair =~ s/id = 6/id = 7/r, qr/invalid isolated/);
+
 done_testing();

@@ -8,7 +8,7 @@ pub const DRIVER: u32 = 5;
 pub const LEASE_MS: u16 = 10_000;
 pub const OFFER_BYTES: usize = 48;
 
-// The current profile binds one group once per boot. Neither owner can restart.
+// Every group is bound once per boot. No owner can restart.
 pub const SEQUENCE: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +62,7 @@ impl Deadline {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Assignment {
+    owner: u32,
     requester: u16,
     phase: Phase,
 }
@@ -101,11 +102,20 @@ pub const fn valid_requester(requester: u16) -> bool {
 }
 
 impl Assignment {
-    pub fn new(requester: u16) -> Option<Self> {
+    pub fn new(owner: u32, requester: u16) -> Option<Self> {
+        let limit = DRIVER + crate::manifest::MAX_DOMAIN_COUNT as u32 - 2;
+        if !(DRIVER..limit).contains(&owner) {
+            return None;
+        }
         valid_requester(requester).then_some(Self {
+            owner,
             requester,
             phase: Phase::Pending,
         })
+    }
+
+    pub fn owner(self) -> u32 {
+        self.owner
     }
 
     pub fn requester(self) -> u16 {
@@ -166,7 +176,7 @@ impl Assignment {
         frame[6..8].copy_from_slice(&function.vendor.to_le_bytes());
         frame[8..10].copy_from_slice(&function.device.to_le_bytes());
         frame[10..12].copy_from_slice(&LEASE_MS.to_le_bytes());
-        frame[12..16].copy_from_slice(&DRIVER.to_le_bytes());
+        frame[12..16].copy_from_slice(&self.owner.to_le_bytes());
         frame[16..24].copy_from_slice(&1_u64.to_le_bytes());
         NVME.encode(&mut frame);
         self.phase = Phase::Offered;
@@ -174,7 +184,7 @@ impl Assignment {
     }
 
     pub fn permits_owner(self, owner: u32) -> bool {
-        owner == DRIVER && matches!(self.phase, Phase::Reserved | Phase::Claimed | Phase::Active)
+        owner == self.owner && matches!(self.phase, Phase::Reserved | Phase::Claimed | Phase::Active)
     }
 
     pub fn permits(self, owner: u32, requester: u16) -> bool {
@@ -204,6 +214,42 @@ impl Assignment {
     }
 }
 
+pub const MAX_OFFER_BYTES: usize = (crate::manifest::MAX_DOMAIN_COUNT - 2) * OFFER_BYTES;
+
+pub fn offer_all<'a>(
+    assignments: &mut [Assignment],
+    inventory: &[PciFunction],
+    storage: &'a mut [u8; MAX_OFFER_BYTES],
+) -> Option<&'a [u8]> {
+    let bytes = storage.get_mut(..assignments.len().checked_mul(OFFER_BYTES)?)?;
+    for (index, chunk) in bytes.chunks_exact_mut(OFFER_BYTES).enumerate() {
+        let mut access = assignments[index];
+        if access.owner() != DRIVER + index as u32
+            || assignments[..index].iter().any(|other| other.requester == access.requester)
+        {
+            return None;
+        }
+        chunk.copy_from_slice(&access.offer(inventory, NVME.dma_bytes)?);
+    }
+    for access in assignments {
+        access.phase = Phase::Offered;
+    }
+    Some(bytes)
+}
+
+pub fn acknowledge_next(
+    assignments: &mut [Assignment],
+    group: u64,
+    generation: u64,
+    sequence: u64,
+) -> bool {
+    if assignments.iter().any(|a| !matches!(a.phase, Phase::Retired | Phase::Quarantined)) {
+        return false;
+    }
+    assignments.iter_mut().find(|a| a.phase == Phase::Retired)
+        .is_some_and(|a| a.acknowledge(group, generation, sequence))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,7 +261,7 @@ mod tests {
         use crate::domain::DomainState::{Crashed, Running, Stopped};
 
         for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
-            let mut state = Assignment { requester: REQUESTER, phase };
+            let mut state = Assignment { owner: DRIVER, requester: REQUESTER, phase };
             assert_eq!(state.stop_reason(Running, false), None);
             assert_eq!(state.stop_reason(Running, true), Some(StopReason::Expired));
             assert_eq!(state.stop_reason(Stopped, false), Some(StopReason::DriverStopped));
@@ -237,12 +283,54 @@ mod tests {
     }
 
     #[test]
+    fn reserve_and_confirm_a_complete_set_of_distinct_owners() {
+        let first = PciFunction {
+            requester: 0x18,
+            vendor: 0x1b36,
+            device: 0x10,
+            class: 1,
+            subclass: 8,
+            ..PciFunction::default()
+        };
+        let second = PciFunction { requester: 0x28, ..first };
+        let mut frames = [0; MAX_OFFER_BYTES];
+        let mut owners = [
+            Assignment::new(5, 0x18).unwrap(),
+            Assignment::new(6, 0x28).unwrap(),
+        ];
+        let mut duplicate = [owners[0], Assignment::new(6, 0x18).unwrap()];
+        assert!(offer_all(&mut duplicate, &[first, second], &mut frames).is_none());
+        assert!(offer_all(&mut owners, &[first], &mut frames).is_none());
+        assert!(owners.iter().all(|owner| owner.phase() == Phase::Pending));
+
+        let offer = offer_all(&mut owners, &[second, first], &mut frames).unwrap();
+        assert_eq!(offer.len(), 2 * OFFER_BYTES);
+        assert_eq!((offer[2], offer[12]), (1, 5));
+        assert_eq!((offer[OFFER_BYTES + 2], offer[OFFER_BYTES + 12]), (0, 6));
+        for owner in &mut owners {
+            assert!(owner.advance(Phase::Reserved));
+        }
+        assert!(!owners[0].permits(6, 0x18));
+        assert!(!owners[1].permits(6, 0x18));
+        assert!(owners[1].permits(6, 0x28));
+
+        assert!(owners[1].advance(Phase::Retired));
+        assert!(!acknowledge_next(&mut owners, 3, 1, 1));
+        assert!(owners[0].advance(Phase::Retired));
+        assert!(!acknowledge_next(&mut owners, 3, 1, 1));
+        assert!(acknowledge_next(&mut owners, 1, 1, 1));
+        assert!(!acknowledge_next(&mut owners, 1, 1, 1));
+        assert!(acknowledge_next(&mut owners, 3, 1, 1));
+        assert!(!acknowledge_next(&mut owners, 3, 1, 1));
+    }
+
+    #[test]
     fn relocated_controller_keeps_its_identity_until_quarantine() {
         for invalid in [0, 8, 0x10, 0x19, 0xf8, 0x118, u16::MAX] {
-            assert!(Assignment::new(invalid).is_none());
+            assert!(Assignment::new(DRIVER, invalid).is_none());
         }
 
-        let mut state = Assignment::new(0x28).unwrap();
+        let mut state = Assignment::new(DRIVER, 0x28).unwrap();
         let disk = PciFunction {
             requester: 0x28,
             vendor: 0x1b36,
@@ -266,7 +354,7 @@ mod tests {
 
     #[test]
     fn only_the_reserved_owner_can_use_the_endpoint_until_retirement() {
-        let mut state = Assignment::new(REQUESTER).unwrap();
+        let mut state = Assignment::new(DRIVER, REQUESTER).unwrap();
         assert!(!state.advance(Phase::Reserved));
         let mut disk = PciFunction {
             requester: REQUESTER,

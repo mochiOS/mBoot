@@ -90,7 +90,7 @@ sub read_mboot_config {
         $domain->{format} =~ /^(?:native-elf|linux-pvh)$/
             or die "$path: unsupported Domain image format\n";
         if ($domain->{role} eq 'driver') {
-            $root{protected} && @devices && $domain->{id} == 5
+            $root{protected} && @devices && ($isolated || $domain->{id} == 5)
                 && $domain->{required} && $domain->{restart} eq 'never'
                 && $domain->{capabilities} == 0 && $domain->{format} eq 'linux-pvh'
                 && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
@@ -158,16 +158,24 @@ sub read_mboot_config {
         or die "$path: protected boot requires exactly one IPM and legacy boot requires none\n";
 
     if ($isolated) {
-        my ($device) = @devices;
-        $root{protected} && @domains == 3 && !@channels && @devices == 1
-            && ($device->{profile} // '') eq 'isolated-passthrough'
-            && ($device->{kind} // '') eq 'nvme' && $device->{required} && $device->{ephemeral}
-            && ($device->{segment} // -1) == 0 && ($device->{requester} // 'auto') ne 'auto'
-            && $device->{requester} >= 0x18 && $device->{requester} <= 0xf0
-            && !($device->{requester} & 7) && ($device->{domain} // 0) == 5
-            && !(grep { $_->{capabilities} } @domains)
+        my %requesters;
+        $root{protected} && @devices && @domains == 2 + @devices && !@channels
+            && !(grep { $_->{capabilities} || !$_->{autostart} || !$_->{required} } @domains)
             && !(grep { $_->{role} eq 'driver' && $_->{memory_mib} != 512 } @domains)
             or die "$path: invalid isolated NVMe contract\n";
+
+        for my $index (0 .. $#devices) {
+            my $device = $devices[$index];
+            my $owner = 5 + $index;
+            my $requester = $device->{requester} // 'auto';
+            ($device->{profile} // '') eq 'isolated-passthrough'
+                && ($device->{kind} // '') eq 'nvme' && $device->{required} && $device->{ephemeral}
+                && ($device->{segment} // -1) == 0 && $requester ne 'auto'
+                && $requester >= 0x18 && $requester <= 0xf0 && !($requester & 7)
+                && !$requesters{$requester}++ && ($device->{domain} // 0) == $owner
+                && (grep { $_->{id} == $owner && $_->{role} eq 'driver' } @domains)
+                or die "$path: invalid isolated NVMe contract\n";
+        }
     }
 
     my %device_keys = map { $_ => 1 } qw(
@@ -236,7 +244,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (3, 0) : @devices ? (4, 3) : (2, 0);
+            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : @devices ? (4, 3) : (2, 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";

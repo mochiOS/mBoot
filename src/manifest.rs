@@ -114,7 +114,7 @@ impl ManifestDevice {
     pub const fn is_isolated_nvme(self) -> bool {
         self.segment == 0
             && crate::effect::isolated::valid_requester(self.requester)
-            && self.domain_id == 5
+            && self.domain_id >= crate::effect::isolated::DRIVER
             && matches!(self.kind, ManifestDeviceKind::Nvme)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_EPHEMERAL | DEVICE_FLAG_REQUIRED)
     }
@@ -141,6 +141,18 @@ impl ManifestDevice {
 }
 
 impl ManifestDomain<'_> {
+    pub fn same_driver_images(&self, other: &Self) -> bool {
+        self.role == ManifestDomainRole::Driver
+            && other.role == ManifestDomainRole::Driver
+            && self.image_format == ManifestImageFormat::LinuxPvh
+            && other.image_format == ManifestImageFormat::LinuxPvh
+            && self.image_path == other.image_path
+            && self.image_sha256 == other.image_sha256
+            && self.initramfs_path.is_some()
+            && self.initramfs_path == other.initramfs_path
+            && self.initramfs_sha256 == other.initramfs_sha256
+    }
+
     pub const fn auto_starts(self) -> bool {
         self.flags & DOMAIN_FLAG_AUTO_START != 0
     }
@@ -207,7 +219,7 @@ impl<'a> LaunchManifest<'a> {
         let event_channel_count = usize::from(read_u16(bytes, 20)?);
         let device_count = usize::from(read_u16(bytes, 24)?);
         let isolated = read_u16(bytes, 8)? == ISOLATED_VERSION;
-        if isolated && (domain_count != 3 || device_count != 1 || event_channel_count != 0) {
+        if isolated && (device_count == 0 || domain_count != 2 + device_count || event_channel_count != 0) {
             return Err(Error::InvalidManifest);
         }
         if domain_count == 0
@@ -262,8 +274,8 @@ impl<'a> LaunchManifest<'a> {
                         (domain.id, domain.role),
                         (1, ManifestDomainRole::System)
                             | (4, ManifestDomainRole::Ipm)
-                            | (5, ManifestDomainRole::Driver)
-                    ))
+                    ) && !(domain.role == ManifestDomainRole::Driver
+                        && (5..5 + device_count as u32).contains(&domain.id)))
             {
                 return Err(Error::InvalidManifest);
             }
@@ -304,6 +316,7 @@ impl<'a> LaunchManifest<'a> {
                 .ok_or(Error::InvalidManifest)?;
             if isolated {
                 if !device.is_isolated_nvme()
+                    || device.domain_id != crate::effect::isolated::DRIVER + index as u32
                     || owner.role != ManifestDomainRole::Driver
                     || owner.memory_size != ISOLATED_DMA_BYTES
                 {
