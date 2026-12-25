@@ -18,6 +18,10 @@ pub const READ_VIEW: u64 = 0x4541_0107;
 pub const MEASURE: u64 = 0x4541_0108;
 pub const DEVICE_INVENTORY: u64 = 0x4541_010b;
 pub const DEVICE_QUARANTINED: u64 = 0x4541_010c;
+pub const VERIFY_CODE_RULE: u64 = 0x4541_010f;
+pub const READ_CODE_IMAGE: u64 = 0x4541_0110;
+pub const RECOVERY_SEAL: u64 = 0x4541_0117;
+pub const RECOVERY_CHECK: u64 = 0x4541_0116;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
 const MAPPING_WINDOW: u64 = 3 * 4096;
@@ -32,9 +36,9 @@ fn reference(id: u64) -> Reference {
     }
 }
 
-fn mapping_key() -> PlanKey {
+fn mapping_key(epoch: NonZeroU64) -> PlanKey {
     PlanKey {
-        operation: reference(7),
+        operation: Reference { generation: epoch, ..reference(7) },
         step: 1,
     }
 }
@@ -46,27 +50,32 @@ struct Registration {
 
 pub struct Publication {
     endpoint: ControlEndpoint,
+    binding: ScopeBinding,
     scope: ControlScope<1, 96>,
+    retired: Option<ControlScope<1, 96>>,
+    recovery: bool,
     sealed: Option<Registration>,
     inspected_boot_state: bool,
 }
 
 impl Publication {
-    pub fn new(entropy: &[u8; 32]) -> Self {
+    pub fn new(entropy: &[u8; 32], recovery: bool) -> Self {
         let digest = Sha256::new()
             .chain_update(b"EA boot epoch")
             .chain_update(entropy)
             .finalize();
         let epoch = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        // CONTROL は呼出し番号。認証済み要求と読取り枠は起動ごとの通信路に束縛する。
+        let boot_epoch = NonZeroU64::new(epoch).expect("invalid EA boot epoch");
         let endpoint = EndpointIdentity {
             ipm: DomainGeneration {
                 domain: DomainId::new(IPM_DOMAIN),
                 generation: NonZeroU64::MIN,
             },
-            channel: NonZeroU64::new(CONTROL).unwrap(),
+            channel: boot_epoch,
         };
         let binding = ScopeBinding {
-            boot_epoch: NonZeroU64::new(epoch).expect("invalid EA boot epoch"),
+            boot_epoch,
             endpoint,
             target: reference(2),
             control: reference(9),
@@ -76,10 +85,25 @@ impl Publication {
         let scope = ControlScope::new(binding, NonZeroU64::MIN);
         Self {
             endpoint: ControlEndpoint::new(endpoint.ipm, endpoint.channel),
+            binding,
             scope,
+            retired: None,
+            recovery,
             sealed: None,
             inspected_boot_state: false,
         }
+    }
+
+    pub fn recovery_epoch(&self, owner: DomainGeneration, target: u64, generation: u64) -> Option<u64> {
+        if !self.recovery || owner != self.binding.endpoint.ipm
+            || target != self.binding.target.id.get()
+            || generation != self.binding.target.generation.get()
+        {
+            return None;
+        }
+
+        self.scope.next_mapping_binding(self.binding, self.scope.published().generation)
+            .ok().map(|next| next.issue_epoch.get())
     }
 
     pub fn activate(&mut self, has_clients: bool) -> bool {
@@ -95,11 +119,37 @@ impl Publication {
             return None;
         }
 
+        let sealed = Self::registration(self.binding, self.scope.published().generation, source)?;
+        Some(&self.sealed.insert(sealed).candidate)
+    }
+
+    pub fn seal_successor(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<&FrozenCandidate> {
+        if self.retired.is_some() || self.recovery_epoch(owner, 2, 1)? != 2 {
+            return None;
+        }
+
+        let revision = self.scope.published().generation;
+        let previous = self.scope.published().candidate?;
+        let binding = self.scope.next_mapping_binding(self.binding, revision).ok()?;
+        let sealed = Self::registration(binding, revision.checked_add(1)?, source)?;
+        if previous.digest != sealed.candidate.digest {
+            return None;
+        }
+
+        // この時点では候補だけを固定する。停止記録と閉鎖中の世代は公開まで維持する。
+        #[cfg(feature = "ea-resume-close-test")]
+        if !self.gate_open() && self.binding.issue_epoch != sealed.candidate.reference.generation {
+            crate::serial::print(format_args!("[mBoot] EA recovery: SEALED_WHILE_CLOSED\n"));
+        }
+        Some(&self.sealed.insert(sealed).candidate)
+    }
+
+    fn registration(binding: ScopeBinding, revision: NonZeroU64, source: &[u8]) -> Option<Registration> {
         // The launch profile reserves three pages, one permit and a shared cutoff
         // for every dependency, including both links in the delegation chain.
         let profile = MappingProfile {
-            key: mapping_key(),
-            issue_epoch: NonZeroU64::MIN,
+            key: mapping_key(binding.issue_epoch),
+            issue_epoch: binding.issue_epoch,
             principal: reference(u64::from(MAPPING_DOMAIN)),
             space: reference(3),
             region: reference(2),
@@ -111,7 +161,7 @@ impl Publication {
             offset: 0,
             length: MAPPING_WINDOW,
             gpa: MAPPING_PAGE,
-            reservation: reference(9),
+            reservation: binding.stop_reservation,
             gates: &[
                 (reference(11), 0),
                 (reference(12), 1),
@@ -130,14 +180,13 @@ impl Publication {
         let mapping = profile.seal_window(source).ok()?;
         let (digest, projection_digest) = mapping.digests();
         let candidate = FrozenCandidate {
-            expected_generation: self.scope.published().generation,
-            reference: reference(1),
+            expected_generation: revision,
+            reference: Reference { generation: binding.issue_epoch, ..reference(1) },
             digest,
-            projection: reference(2),
+            projection: Reference { generation: binding.issue_epoch, ..reference(2) },
             projection_digest,
         };
-        let sealed = self.sealed.insert(Registration { candidate, mapping });
-        Some(&sealed.candidate)
+        Some(Registration { candidate, mapping })
     }
 
     pub fn close(&mut self) {
@@ -145,12 +194,12 @@ impl Publication {
     }
 
     pub fn residual_mapping(&self) -> Option<EffectGuestRange> {
-        self.scope.residual_mapping(mapping_key())
+        self.scope.residual_mapping(mapping_key(self.binding.issue_epoch))
     }
 
-    pub fn mapping_revoked(&mut self) {
+    pub fn mapping_revoked(&mut self, range: EffectGuestRange) {
         self.scope
-            .record_stopped(reference(2), NonZeroU64::MIN)
+            .record_mapping_revoked(reference(2), self.binding.issue_epoch, mapping_key(self.binding.issue_epoch), range)
             .expect("mapping revoked before gate closure");
     }
 
@@ -165,7 +214,7 @@ impl Publication {
         size: usize,
         map: Option<impl FnMut(EffectGuestRange) -> Handoff>,
     ) -> Option<usize> {
-        let channel = NonZeroU64::new(CONTROL).unwrap();
+        let channel = self.binding.endpoint.channel;
         let request = self
             .endpoint
             .receive(owner, channel, frame.get(..size)?)
@@ -185,6 +234,11 @@ impl Publication {
             }
             self.inspected_boot_state = true;
         }
+        #[cfg(feature = "ea-register-failure-test")]
+        if self.retired.is_none() && matches!(request.request(), ControlRequest::Register(_)) {
+            return None;
+        }
+
         let mut backend = MappingBackend {
             sealed: self.sealed.as_ref(),
             map,
@@ -201,24 +255,59 @@ impl Publication {
 
         #[cfg(feature = "ea-publish-close-test")]
         let close_after_publish = matches!(request.request(), ControlRequest::Publish(_));
-        let reply = self.scope.dispatch(request, &mut backend);
+        let successor = self.sealed.as_ref().filter(|sealed| {
+            sealed.candidate.reference.generation != self.binding.issue_epoch
+                && matches!(request.request(), ControlRequest::Publish(_))
+        });
+        #[cfg(feature = "ea-resume-close-test")]
+        let closing_successor = successor.is_some();
+
+        let reply = if let Some(sealed) = successor {
+            let reply = self.scope.publish_mapping_successor(request, sealed.candidate, &mut self.retired);
+            self.binding = self.scope.current_binding();
+            reply
+        } else {
+            self.scope.dispatch(request, &mut backend)
+        };
 
         #[cfg(feature = "ea-publish-close-test")]
         if close_after_publish {
             self.scope.block();
         }
 
+        #[cfg(feature = "ea-resume-close-test")]
+        if closing_successor && self.retired.is_some() {
+            self.scope.block();
+            crate::serial::print(format_args!("[mBoot] EA recovery: SUCCESSOR_CLOSED\n"));
+        }
+
         // A cancelled reservation never reached the mapping adapter. With
         // one non-reusable slot there is no earlier mapping to flush.
         if self.scope.phase() == ScopePhase::Blocked
-            && matches!(self.scope.status(mapping_key()), None | Some(PermitState::Cancelled))
+            && matches!(self.scope.status(mapping_key(self.binding.issue_epoch)), None | Some(PermitState::Cancelled))
         {
-            self.mapping_revoked();
+            self.scope
+                .record_stopped(reference(2), self.binding.issue_epoch)
+                .expect("cancelled plan has a live mapping");
         }
         // Suppress delivery only after dispatch and all host-side effects.
         #[cfg(feature = "ea-reply-loss-test")]
         if let Some((kind, discard)) = probe {
             crate::serial::print(format_args!("[mBoot] EA recovery: {}\n", kind));
+            // 実行済みの照会応答だけを落とし、登録時の照会と停止経路は残す。
+            #[cfg(feature = "ea-execute-loss-test")]
+            if kind == "STATUS" && self.scope.status(mapping_key(self.binding.issue_epoch)) == Some(PermitState::HandedOff) {
+                // 初回の応答を失った後、停止済みの旧記録だけを再び照会可能にする。
+                #[cfg(feature = "ea-execute-recovery-test")]
+                if self.scope.stop_phase().is_some() || self.retired.is_some() {
+                    let bytes = reply.as_bytes();
+                    frame[..bytes.len()].copy_from_slice(bytes);
+                    crate::serial::print(format_args!("[mBoot] EA recovery: HANDOFF_STATUS_RESTORED\n"));
+                    return Some(bytes.len());
+                }
+                crate::serial::print(format_args!("[mBoot] EA recovery: LOST_HANDOFF_STATUS\n"));
+                return Some(0);
+            }
             if discard {
                 return Some(0);
             }
@@ -238,10 +327,7 @@ impl Publication {
         generation: u64,
         out: &mut [u8; FRAME_LIMIT],
     ) -> Option<usize> {
-        let endpoint = EndpointIdentity {
-            ipm: owner,
-            channel: NonZeroU64::new(CONTROL)?,
-        };
+        let endpoint = EndpointIdentity { ipm: owner, channel: self.binding.endpoint.channel };
         let slot = Reference {
             id: NonZeroU64::new(id)?,
             generation: NonZeroU64::new(generation)?,
@@ -249,7 +335,7 @@ impl Publication {
         let view = self.scope.view(endpoint, slot)?;
         let binding = view.binding();
         let state = view.published();
-        let plan = view.plan(mapping_key());
+        let plan = view.plan(mapping_key(self.binding.issue_epoch));
         let issue = plan.as_ref().and_then(|row| row.issue_sequence);
 
         // Fixed-width little-endian header. Zero denotes an absent reference

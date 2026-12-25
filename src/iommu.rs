@@ -1,3 +1,4 @@
+use crate::memory::CodeRanges;
 use core::slice;
 use core::{
     arch::asm,
@@ -446,6 +447,20 @@ impl IommuResources {
         4 + small_tables
     }
 
+    /// 大ページ境界にかかる実行区間だけ 4 KiB リーフに分割する。
+    pub fn isolated_amd_pages(host: u64, size: u64, code: &CodeRanges) -> usize {
+        let mut pages = Self::single_amd_domain_pages(host, size);
+        if !host.is_multiple_of(DMA_LARGE_PAGE) || size > 1 << 30 {
+            return pages;
+        }
+        for index in 0..size / DMA_LARGE_PAGE {
+            let start = index * DMA_LARGE_PAGE;
+            let end = start + DMA_LARGE_PAGE;
+            pages += usize::from(code.overlaps(start, end) && !code.covers(start, end));
+        }
+        pages
+    }
+
     pub const fn required_pages(kind: IommuKind) -> (usize, usize, usize, usize) {
         match kind {
             IommuKind::IntelVtd => (INTEL_TABLE_PAGES, 0, 0, 0),
@@ -461,6 +476,7 @@ impl IommuResources {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DomainMapping {
+    restricted: bool,
     domain_id: u16,
     root: u64,
     host_base: u64,
@@ -468,6 +484,7 @@ struct DomainMapping {
 }
 
 const EMPTY_DOMAIN_MAPPING: DomainMapping = DomainMapping {
+    restricted: false,
     domain_id: 0,
     root: 0,
     host_base: 0,
@@ -481,7 +498,19 @@ struct UnitRuntime {
     next_domain_page: usize,
     command_tail: usize,
     completion_value: u64,
+    revocation_error: Option<Error>,
     domains: [DomainMapping; MAX_DOMAIN_MAPPINGS],
+}
+
+impl UnitRuntime {
+    // 変換表を消しても、無効化が完了するまで機器のアクセスは否定できない。
+    // 完了を確認できなかった場合は再初期化まで失敗を保持する。
+    fn confirm_revocation(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        if let Err(error) = result {
+            self.revocation_error = Some(error);
+        }
+        result
+    }
 }
 
 const EMPTY_RESOURCES: IommuResources = IommuResources {
@@ -498,6 +527,7 @@ const EMPTY_UNIT_RUNTIME: UnitRuntime = UnitRuntime {
     next_domain_page: 0,
     command_tail: 0,
     completion_value: 0,
+    revocation_error: None,
     domains: [EMPTY_DOMAIN_MAPPING; MAX_DOMAIN_MAPPINGS],
 };
 
@@ -522,6 +552,13 @@ pub const fn deny_all_table_pages(kind: IommuKind) -> usize {
 }
 
 impl DmaRemapper {
+    pub fn check_revocation(&self) -> Result<(), Error> {
+        match self.units[..self.topology.unit_count].iter().find_map(|unit| unit.revocation_error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// Firmware identity ranges retained when assigning their requester.
     pub fn reserved_mappings(&self) -> &[ReservedMapping] {
         self.topology.reserved_mappings()
@@ -605,9 +642,7 @@ impl DmaRemapper {
                 resources: resource,
                 enabled: true,
                 next_domain_page,
-                command_tail: 0,
-                completion_value: 0,
-                domains: [EMPTY_DOMAIN_MAPPING; MAX_DOMAIN_MAPPINGS],
+                ..EMPTY_UNIT_RUNTIME
             };
         }
         Ok(remapper)
@@ -627,6 +662,24 @@ impl DmaRemapper {
         host_base: u64,
         size: u64,
     ) -> Result<(), Error> {
+        unsafe { self.assign_excluding(segment, requester, domain_id, host_base, size, &CodeRanges::default()) }
+    }
+
+    /// # Safety
+    /// assign と同じ所有条件で、ロード済みイメージから確定した除外区間を渡す。
+    pub unsafe fn assign_excluding(
+        &mut self,
+        segment: u16,
+        requester: u16,
+        domain_id: u32,
+        host_base: u64,
+        size: u64,
+        code: &CodeRanges,
+    ) -> Result<(), Error> {
+        if !code.fits(size) || (!code.is_empty() && self.topology.kind != IommuKind::AmdVi) {
+            return Err(Error::InvalidResources);
+        }
+        self.check_revocation()?;
         let domain_id = u16::try_from(domain_id)
             .ok()
             .filter(|domain_id| *domain_id != 0)
@@ -669,6 +722,7 @@ impl DmaRemapper {
                 domain_id,
                 host_base,
                 size,
+                code,
             ) {
                 Ok(root) => root,
                 Err(error) => {
@@ -772,6 +826,7 @@ impl DmaRemapper {
         requester: u16,
         mut progress: impl FnMut(IntelTransitionStage),
     ) -> Result<bool, Error> {
+        self.check_revocation()?;
         if self.topology.kind != IommuKind::IntelVtd || requester == 0 {
             return Ok(false);
         }
@@ -818,9 +873,7 @@ impl DmaRemapper {
                 resources,
                 enabled: true,
                 next_domain_page,
-                command_tail: 0,
-                completion_value: 0,
-                domains: [EMPTY_DOMAIN_MAPPING; MAX_DOMAIN_MAPPINGS],
+                ..EMPTY_UNIT_RUNTIME
             };
             changed = true;
         }
@@ -845,6 +898,7 @@ impl DmaRemapper {
         destination: u8,
         vectors: &[u8],
     ) -> Result<(), Error> {
+        self.check_revocation()?;
         if self.topology.kind != IommuKind::AmdVi || self.topology.unit_count != 1 {
             return Err(Error::UnsupportedHardware);
         }
@@ -894,6 +948,7 @@ impl DmaRemapper {
         requester: u16,
         domain_id: u32,
     ) -> Result<(), Error> {
+        self.check_revocation()?;
         let domain_id = u16::try_from(domain_id)
             .ok()
             .filter(|domain_id| *domain_id != 0)
@@ -1564,13 +1619,17 @@ fn ensure_domain_mapping(
     domain_id: u16,
     host_base: u64,
     size: u64,
+    code: &CodeRanges,
 ) -> Result<u64, Error> {
     if let Some(mapping) = runtime
         .domains
         .iter()
         .find(|mapping| mapping.domain_id == domain_id)
     {
-        return if mapping.host_base == host_base && mapping.size == size {
+        // 専用 VM では古い除外条件で作った変換表を再利用しない。
+        return if !mapping.restricted && code.is_empty()
+            && mapping.host_base == host_base && mapping.size == size
+        {
             Ok(mapping.root)
         } else {
             Err(Error::InvalidResources)
@@ -1594,9 +1653,15 @@ fn ensure_domain_mapping(
         page_count,
     };
     let root = unsafe { arena.allocate()? };
-    unsafe { map_domain_memory(kind, root, host_base, size, &mut arena)? };
+    unsafe { map_domain_memory(kind, root, host_base, size, &mut arena, code)? };
+    if !code.is_empty() {
+        let layout = AmdLayout { host_base, size, code };
+        unsafe { layout.verify(root, &arena)? };
+    }
+
     runtime.next_domain_page = arena.next_page;
     runtime.domains[slot] = DomainMapping {
+        restricted: !code.is_empty(),
         domain_id,
         root,
         host_base,
@@ -1605,14 +1670,85 @@ fn ensure_domain_mapping(
     Ok(root)
 }
 
+/// 割り当て前に全エントリを読み戻し、コードへの別名や範囲外の転送も拒否する。
+struct AmdLayout<'a> {
+    host_base: u64,
+    size: u64,
+    code: &'a CodeRanges,
+}
+
+impl AmdLayout<'_> {
+    // 変換表は上位から順に連続して確保される。読み出したポインタは辿らない。
+    unsafe fn verify(&self, root: u64, arena: &TableArena) -> Result<(), Error> {
+        let end = arena.base + arena.next_page as u64 * 4096;
+        let mut next = root + 4096;
+        unsafe { self.check_table(root, 4, 0, &mut next, end)? };
+        if next != end {
+            return Err(Error::InvalidResources);
+        }
+        Ok(())
+    }
+
+    unsafe fn check_table(
+        &self,
+        table: u64,
+        level: u32,
+        base: u64,
+        next: &mut u64,
+        end: u64,
+    ) -> Result<(), Error> {
+        let stride = 4096_u64 << (9 * (level - 1));
+        let flags = AMD_PTE_PRESENT | AMD_PTE_READ_WRITE;
+        for index in 0..512 {
+            let entry = unsafe { read_volatile((table + index * 8) as *const u64) };
+            let start = base + index * stride;
+            if let Some(expected) = self.leaf(start, stride) {
+                if entry != expected {
+                    return Err(Error::InvalidResources);
+                }
+                continue;
+            }
+
+            let child = *next;
+            let levels = u64::from(level - 1) << 9;
+            if child >= end || entry != child | levels | flags {
+                return Err(Error::InvalidResources);
+            }
+            *next += 4096;
+            unsafe { self.check_table(child, level - 1, start, next, end)? };
+        }
+        Ok(())
+    }
+
+    fn leaf(&self, start: u64, stride: u64) -> Option<u64> {
+        if start >= self.size {
+            return Some(0);
+        }
+        if stride > DMA_LARGE_PAGE {
+            return None;
+        }
+
+        let end = start + stride;
+        if self.code.covers(start, end.min(self.size)) {
+            return Some(0);
+        }
+        let host = self.host_base + start;
+        if end > self.size || !host.is_multiple_of(stride) || self.code.overlaps(start, end) {
+            return None;
+        }
+        Some(host | AMD_PTE_PRESENT | AMD_PTE_READ_WRITE)
+    }
+}
+
 unsafe fn map_domain_memory(
     kind: IommuKind,
     level4: u64,
     host_base: u64,
     size: u64,
     arena: &mut TableArena,
+    code: &CodeRanges,
 ) -> Result<(), Error> {
-    if size == 0
+    if !code.fits(size) || size == 0
         || (size | host_base) & 0xfff != 0
         || size > 1 << 48
         || host_base.checked_add(size).is_none_or(|end| end > 1 << 52)
@@ -1634,15 +1770,23 @@ unsafe fn map_domain_memory(
         let index = (iova >> 21) & 0x1ff;
         let span = (size - iova).min(DMA_LARGE_PAGE);
         let host = host_base + iova;
+        if code.covers(iova, iova + span) {
+            iova += span;
+            continue;
+        }
 
         // In AMD-Vi a zero next-level field terminates the walk at the
         // current level. Never round a partial final leaf up to 2 MiB.
-        if large && span == DMA_LARGE_PAGE {
+        if large && span == DMA_LARGE_PAGE && !code.overlaps(iova, iova + span) {
             let entry = (level2 + index * 8) as *mut u64;
             unsafe { write_volatile(entry, host | flags) };
         } else {
             let level1 = unsafe { ensure_dma_page_entry(kind, level2, index, 1, arena)? };
             for page in 0..span / 4096 {
+                let start = iova + page * 4096;
+                if code.overlaps(start, start + 4096) {
+                    continue;
+                }
                 let entry = (level1 + page * 8) as *mut u64;
                 unsafe { write_volatile(entry, (host + page * 4096) | flags) };
             }
@@ -1740,9 +1884,8 @@ unsafe fn detach_intel_requester(
             runtime.resources.remapping_table,
             runtime.next_domain_page,
         );
-        invalidate_intel_caches(unit)?;
+        runtime.confirm_revocation(invalidate_intel_caches(unit))
     }
-    Ok(())
 }
 
 unsafe fn attach_amd_requester(
@@ -1829,9 +1972,9 @@ unsafe fn detach_amd_requester(
         write_volatile(dte.add(2), AMD_INTERRUPT_BLOCKED);
         write_volatile(dte.add(3), 0);
         dma_table_fence();
-        invalidate_amd_requester(unit, runtime, requester, Some(domain_id))?;
+        let result = invalidate_amd_requester(unit, runtime, requester, Some(domain_id));
+        runtime.confirm_revocation(result)
     }
-    Ok(())
 }
 
 unsafe fn enable_amd_deny_all(unit: &IommuUnit, device_table: u64) -> Result<(), Error> {
@@ -2482,6 +2625,56 @@ mod tests {
     }
 
     #[test]
+    fn cleared_entry_is_not_proof_of_completed_dma_revocation() {
+        for kind in [IommuKind::IntelVtd, IommuKind::AmdVi] {
+            let mut tables = intel_test_tables();
+            let base = tables.0.as_mut_ptr() as u64;
+            let mut registers = intel_test_tables();
+            let mut commands = [0_u32; AMD_COMMAND_BUFFER_SIZE / 4];
+            let mut completion = 0_u64;
+
+            // レジスタは書き込みを保持し、無効化完了を通知しない。
+            let mut topology = IommuTopology::new(kind);
+            topology.push(IommuUnit {
+                register_base: registers.0.as_mut_ptr() as u64,
+                include_all: true,
+                ..EMPTY_UNIT
+            }).unwrap();
+            let mut remapper = DmaRemapper {
+                topology,
+                units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
+                interrupt_tables: [0; crate::pci::MAX_ASSIGNMENTS],
+            };
+            let runtime = &mut remapper.units[0];
+            runtime.enabled = true;
+            runtime.resources.remapping_table = base;
+            runtime.resources.command_buffer = commands.as_mut_ptr() as u64;
+            runtime.resources.completion = (&mut completion as *mut u64) as u64;
+
+            let (entry, owner) = match kind {
+                IommuKind::IntelVtd => {
+                    tables.0[..8].copy_from_slice(&(base + 4096 + 1).to_le_bytes());
+                    (4096 + 16, 7_u64 << 8)
+                }
+                IommuKind::AmdVi => (32, 7_u64),
+            };
+            tables.0[entry] = 1;
+            tables.0[entry + 8..entry + 16].copy_from_slice(&owner.to_le_bytes());
+
+            assert_eq!(unsafe { remapper.detach(0, 1, 8) }, Err(Error::InvalidResources));
+            assert_eq!(remapper.check_revocation(), Ok(()));
+            assert_eq!(tables.0[entry], 1);
+
+            let timeout = Err(Error::CommandTimeout);
+            assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
+            assert_eq!(tables.0[entry], 0);
+            assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
+            assert_eq!(unsafe { remapper.assign(0, 1, 8, 4096, 4096) }, timeout);
+            assert_eq!(unsafe { remapper.route_amd_interrupts(0, 1, 7, 0, &[64]) }, timeout);
+        }
+    }
+
+    #[test]
     fn parses_intel_dmar_units() {
         let mut table = [0_u8; 64];
         table[48..50].copy_from_slice(&0_u16.to_le_bytes());
@@ -2807,7 +3000,7 @@ mod tests {
         };
         let root = unsafe { arena.allocate().unwrap() };
         unsafe {
-            map_domain_memory(IommuKind::IntelVtd, root, 0x2000_0000, 8192, &mut arena).unwrap()
+            map_domain_memory(IommuKind::IntelVtd, root, 0x2000_0000, 8192, &mut arena, &CodeRanges::default()).unwrap()
         };
         let level3 = unsafe { read_volatile(root as *const u64) } & 0x000f_ffff_ffff_f000;
         let level2 = unsafe { read_volatile(level3 as *const u64) } & 0x000f_ffff_ffff_f000;
@@ -2955,6 +3148,7 @@ mod tests {
             2,
             0x4000_1000,
             512 * 1024 * 1024,
+            &CodeRanges::default(),
         )
         .unwrap();
         unsafe {
@@ -2971,6 +3165,94 @@ mod tests {
     }
 
     #[test]
+    fn isolated_dma_skips_code_without_moving_adjacent_pages() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let host = 0x4000_0000;
+        let bytes = DMA_LARGE_PAGE * 4;
+        let mut code = CodeRanges::default();
+        code.insert(DMA_LARGE_PAGE - 1, DMA_LARGE_PAGE + 2).unwrap();
+        let pages = IommuResources::isolated_amd_pages(host, bytes, &code);
+        assert_eq!(pages, 6);
+        let mut arena = TableArena { base, next_page: 0, page_count: pages };
+        let root = unsafe { arena.allocate().unwrap() };
+        unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena, &code).unwrap() };
+        assert_eq!(arena.next_page, 5);
+
+        // 第1・第3区間の端だけを分割し、第2区間は全体を空にする。
+        let directory = (base + 8192) as *const u64;
+        let flags = AMD_PTE_READ_WRITE | AMD_PTE_PRESENT;
+        let first = (base + 3 * 4096) as *const u64;
+        let third = (base + 4 * 4096) as *const u64;
+        unsafe {
+            assert_eq!(first.add(510).read(), (host + 510 * 4096) | flags);
+            assert_eq!(first.add(511).read(), 0);
+            assert_eq!(directory.add(1).read(), 0);
+            assert_eq!(third.read(), 0);
+            assert_eq!(third.add(1).read(), (host + DMA_LARGE_PAGE * 2 + 4096) | flags);
+            assert_eq!(directory.add(3).read(), (host + DMA_LARGE_PAGE * 3) | flags);
+        }
+    }
+
+    #[test]
+    fn isolated_dma_stops_at_the_last_page_of_linux_ram() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let host = 0x4000_0000;
+        let size = 512 * 1024 * 1024;
+        let windows = 32 * 1024 * 1024 + 64 * 4096;
+        let limit = size - windows - crate::memory::CodeStaging::SIZE;
+        let mut excluded = CodeRanges::default();
+        excluded.insert(limit, size - limit).unwrap();
+
+        let mut arena = TableArena { base, next_page: 0, page_count: 4 };
+        let root = unsafe { arena.allocate().unwrap() };
+        let layout = AmdLayout { host_base: host, size, code: &excluded };
+        unsafe {
+            map_domain_memory(IommuKind::AmdVi, root, host, size, &mut arena, &excluded).unwrap();
+            layout.verify(root, &arena).unwrap();
+            let leaves = (base + 3 * 4096) as *mut u64;
+            let first = ((limit % DMA_LARGE_PAGE) / 4096) as usize;
+            let flags = AMD_PTE_PRESENT | AMD_PTE_READ_WRITE;
+            assert_eq!(leaves.add(first - 1).read(), (host + limit - 4096) | flags);
+            assert_eq!(leaves.add(first).read(), 0);
+
+            // 共有窓の末端に大ページを復元した場合も、読み戻しで検出する。
+            let directory = (base + 2 * 4096) as *mut u64;
+            assert_eq!(directory.add(255).read(), 0);
+            directory.add(255).write((host + size - DMA_LARGE_PAGE) | flags);
+            assert_eq!(layout.verify(root, &arena), Err(Error::InvalidResources));
+        }
+    }
+
+    #[test]
+    fn isolated_dma_reads_back_holes_aliases_and_unused_slots() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let host_base = 0x4000_0000;
+        let size = DMA_LARGE_PAGE + 4096;
+        let mut code = CodeRanges::default();
+        code.insert(0, 4096).unwrap();
+        let layout = AmdLayout { host_base, size, code: &code };
+        let mut arena = TableArena { base, next_page: 1, page_count: 6 };
+        let root = unsafe { arena.allocate().unwrap() };
+        unsafe { map_domain_memory(IommuKind::AmdVi, root, host_base, size, &mut arena, &code).unwrap() };
+        let first = base + 4 * 4096;
+        let last = base + 5 * 4096;
+        let alias = host_base | AMD_PTE_PRESENT | AMD_PTE_READ_WRITE;
+
+        for address in [root, root + 8, first, first + 8, last + 8] {
+            let entry = address as *mut u64;
+            unsafe {
+                layout.verify(root, &arena).unwrap();
+                let saved = entry.replace(alias);
+                assert_eq!(layout.verify(root, &arena), Err(Error::InvalidResources));
+                entry.write(saved);
+            }
+        }
+    }
+
+    #[test]
     fn amd_full_driver_ram_needs_three_translation_tables_and_one_irq_page() {
         let mut tables = domain_test_tables();
         let base = tables.0.as_mut_ptr() as u64;
@@ -2980,7 +3262,7 @@ mod tests {
         assert_eq!(pages, 4);
         let mut arena = TableArena { base, next_page: 0, page_count: pages };
         let root = unsafe { arena.allocate().unwrap() };
-        unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena).unwrap() };
+        unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena, &CodeRanges::default()).unwrap() };
         assert_eq!(arena.next_page, 3);
 
         let directory = (base + 8192) as *const u64;
@@ -3003,7 +3285,7 @@ mod tests {
             let pages = IommuResources::single_amd_domain_pages(host, bytes);
             let mut arena = TableArena { base, next_page: 0, page_count: pages };
             let root = unsafe { arena.allocate().unwrap() };
-            unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena).unwrap() };
+            unsafe { map_domain_memory(IommuKind::AmdVi, root, host, bytes, &mut arena, &CodeRanges::default()).unwrap() };
             assert_eq!(arena.next_page + 1, pages);
 
             let directory = (base + 8192) as *const u64;
@@ -3043,7 +3325,7 @@ mod tests {
         };
         let root = unsafe { arena.allocate().unwrap() };
         unsafe {
-            map_domain_memory(IommuKind::AmdVi, root, 0x3000_0000, 8192, &mut arena).unwrap()
+            map_domain_memory(IommuKind::AmdVi, root, 0x3000_0000, 8192, &mut arena, &CodeRanges::default()).unwrap()
         };
         let root_entry = unsafe { read_volatile(root as *const u64) };
         assert_eq!(root_entry >> 9 & 7, 3);

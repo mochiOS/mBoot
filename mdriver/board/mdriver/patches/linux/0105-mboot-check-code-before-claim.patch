@@ -1,0 +1,122 @@
+Subject: [PATCH] mboot: require guest code readback before isolated PCI discovery
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -120,7 +120,8 @@
+ 	return window + (index ? index + 1 : 0) * PAGE_SIZE;
+ }
+ 
+-static int __init mboot_prepare_batch(u8 *window, unsigned long *targets)
++static int __init mboot_prepare_batch(u8 *window, unsigned long *targets,
++				      u8 *recheck)
+ {
+ 	const u8 *body = window + PAGE_SIZE + 8;
+ 	size_t size = get_unaligned_le64(window + PAGE_SIZE);
+@@ -154,13 +155,31 @@
+ 		if (!PAGE_ALIGNED(target) || !pfn_valid(PHYS_PFN(target)) ||
+ 		    (i && targets[i - 1] >= target))
+ 			return -EINVAL;
++		if (recheck && targets[i] != target)
++			return -EIO;
+ 		targets[i] = target;
+-		memcpy(candidate, __va(target), PAGE_SIZE);
+-		if (mboot_prepare_code(candidate, body + cursor, length))
+-			return -EINVAL;
++
++		/* 拒否時は読み戻した元ページから候補を再現し、凍結済みの全バイトと比較する。 */
++		memcpy(recheck ?: candidate, __va(target), PAGE_SIZE);
++		if (mboot_prepare_code(recheck ?: candidate, body + cursor, length))
++			return -EINVAL;
++		if (recheck && memcmp(recheck, candidate, PAGE_SIZE))
++			return -EIO;
+ 		cursor += length;
+ 	}
+ 	return cursor == size ? (int)count : -EINVAL;
++}
++
++static int __init mboot_check_originals(u8 *window, unsigned long *targets, int count)
++{
++	u8 *scratch = (u8 *)__get_free_page(GFP_KERNEL);
++	int result;
++
++	if (!scratch)
++		return -ENOMEM;
++	result = mboot_prepare_batch(window, targets, scratch);
++	free_page((unsigned long)scratch);
++	return result == count ? 0 : -EIO;
+ }
+ 
+ static int __init mboot_update_code(void)
+@@ -180,18 +199,22 @@
+ 	window = memremap(address, (MBOOT_CODE_PAGES + 1) * PAGE_SIZE, MEMREMAP_WB);
+ 	if (!window)
+ 		return -ENOMEM;
+-	count = mboot_prepare_batch(window, targets);
++	count = mboot_prepare_batch(window, targets, NULL);
+ 	if (count < 0) {
+ 		error = count;
+ 		goto out;
+ 	}
+ 
+ 	/* 二度目の VM 退出を経て、候補全体の変換失効を確認する。 */
+-	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0) ||
+-	    mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0)) {
++	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0)) {
+ 		error = -EACCES;
+ 		goto out;
+ 	}
++	if (mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0)) {
++		error = mboot_check_originals(window, targets, count);
++		goto out;
++	}
++
+ 	sync_core();
+ 	for (i = 0; i < count; i++) {
+ 		if (memcmp(__va(targets[i]), mboot_candidate(window, i), PAGE_SIZE))
+@@ -201,7 +224,20 @@
+ 	memunmap(window);
+ 	return error;
+ }
+-early_initcall(mboot_update_code);
++/* 初期化処理が未実行のときも機器取得を許可しない。 */
++static int mboot_code_status __initdata = -EAGAIN;
++
++static int __init mboot_checked_update(void)
++{
++	mboot_code_status = mboot_update_code();
++	return mboot_code_status;
++}
++early_initcall(mboot_checked_update);
++
++int __init mboot_arch_code_status(void)
++{
++	return mboot_code_status;
++}
+ 
+ static void mboot_irq_mask(struct irq_data *data)
+ {
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -12,6 +12,7 @@
+ bool mboot_pci_mmio_valid(u64 address, unsigned long size);
+ int mboot_arch_irq_vector(unsigned int irq);
+ bool mboot_arch_present(void);
++int __init mboot_arch_code_status(void);
+ bool mboot_arch_grant_window(u64 *start, u64 *size);
+ int __init mboot_arch_irq_alloc(u32 requester, unsigned int count, void *context);
+ void *__init mboot_arch_pci_data(unsigned int bus);
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -4191,6 +4191,12 @@
+ 	if (mboot_protected_block)
+ 		return mboot_sector_register();
+ 
++	if (mboot_isolated_pci) {
++		error = mboot_arch_code_status();
++		if (error)
++			return error;
++	}
++
+ 	mboot_boot_status("DISPLAY\nMDRIVER DEVICES");
+ 	if (mboot_query_and_claim_devices())
+ 		return -EIO;

@@ -1,0 +1,42 @@
+version = 6
+protected = true
+mnu_queries = "::ipm::Ops::get"
+mnu_effects = "::ipm::Ops::add@32,::ipm::Ops::set@32,::ipm::Ops::del@32"
+toolchain = "nightly-2026-05-14"
+disk_size_mib = 288
+esp_size_mib = 256
+disk_guid = "6d426f6f-7400-4b00-8a00-000000000710"
+esp_guid = "6d426f6f-7400-4b00-8a00-000000000711"
+
+[[domains]]
+id = 1
+role = "system"
+memory_mib = 512
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "mochios-system"
+path = '\EFI\MBOOT\MOCHIOS.ELF'
+initramfs = "mochios"
+initramfs_path = '\EFI\MBOOT\INITFS.IMG'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0
+
+# mnu の照会と変更を専用ポートで受け付ける。
+[[domains]]
+id = 4
+role = "ipm"
+memory_mib = 40
+vcpus = 1
+capabilities = 0
+format = "native-elf"
+image = "ipm"
+initramfs = "eam"
+initramfs_path = '\EFI\MBOOT\IPM.EAM'
+path = '\EFI\MBOOT\IPM.ELF'
+autostart = true
+required = true
+restart = "never"
+max_restarts = 0

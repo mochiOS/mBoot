@@ -1,0 +1,273 @@
+//! 専用 Linux VM の初回コード変更。各 VM に一つだけ、再利用しない予約を持つ。
+
+use alloc::vec::Vec;
+use mboot::memory::{CodeStaging, PublishedCode};
+
+use super::{
+    Assignment, BOOT_CODE_RULE, CODE_RULE_KEY, DomainRole, HYPERCALL_SUCCESS, NestedPageTable,
+    Phase, PreparedDomain, RuntimeDomain, STAGING_START, ea_control_page, halt_with_error, serial,
+};
+use mboot::{Error, VmExit, effect::verify_code_rule, image, memory::CodeTarget};
+
+const OFFER: u64 = 0x4541_0111;
+const FREEZE: u64 = 0x4541_0112;
+const SUBMIT: u64 = 0x4541_0113;
+const FETCH: u64 = 0x4541_0114;
+const DECIDE: u64 = 0x4541_0115;
+
+enum State {
+    Initial,
+    Offered,
+    Frozen,
+    Checking,
+    Denied,
+    Published(PublishedCode),
+}
+
+pub struct Change {
+    page: u64,
+    reservation: Reservation,
+    state: State,
+}
+
+pub fn handles(call: u64) -> bool {
+    (OFFER..=DECIDE).contains(&call)
+}
+
+pub struct Reservation {
+    pub pages: Vec<u64>,
+    pub tables: Vec<u64>,
+    targets: Vec<CodeTarget>,
+}
+
+// 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
+pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reservation>, Error> {
+    if BOOT_CODE_RULE.is_empty() {
+        return Ok(None);
+    }
+    let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
+    let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Error::InvalidImage)?;
+    let batch = body.starts_with(b"mBoot-CodeList-1");
+    let mut rest = body;
+    let count = if batch {
+        rest = &body[20..];
+        let count = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+        if !(2..=CodeStaging::CAPACITY).contains(&count) {
+            return Err(Error::InvalidImage);
+        }
+        count
+    } else {
+        1
+    };
+
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let rule = take_rule(&mut rest, batch)?;
+        if u32::from_le_bytes(rule[88..92].try_into().unwrap()) != id {
+            return Ok(None);
+        }
+        let page = u64::from_le_bytes(rule[80..88].try_into().unwrap());
+        if page >> 21 >= STAGING_START >> 21 || rule[16..48] != digest
+            || pages.last().is_some_and(|last| page <= *last)
+        {
+            return Err(Error::InvalidImage);
+        }
+        image::original_code_page(image, page)?;
+        pages.push(page);
+    }
+    if !rest.is_empty() {
+        return Err(Error::InvalidImage);
+    }
+    Ok(Some(Reservation { pages, tables: Vec::new(), targets: Vec::with_capacity(count) }))
+}
+
+fn take_rule<'a>(rest: &mut &'a [u8], batch: bool) -> Result<&'a [u8], Error> {
+    let size = if batch {
+        let (length, tail) = rest.split_at_checked(4).ok_or(Error::InvalidImage)?;
+        *rest = tail;
+        u32::from_le_bytes(length.try_into().unwrap()) as usize
+    } else {
+        rest.len()
+    };
+    let (rule, tail) = rest.split_at_checked(size).ok_or(Error::InvalidImage)?;
+    if rule.len() < 102 || !rule.starts_with(b"mBoot-CodeRule-1") {
+        return Err(Error::InvalidImage);
+    }
+    *rest = tail;
+    Ok(rule)
+}
+
+pub unsafe fn prepare(prepared: &mut PreparedDomain, memory: &NestedPageTable) -> Result<Option<Change>, Error> {
+    let Some(reservation) = prepared.code_reservation.as_mut() else {
+        return Ok(None);
+    };
+    let targets = &mut reservation.targets;
+    let mut tables = reservation.tables.iter();
+    for (index, &page) in reservation.pages.iter().enumerate() {
+        let target = if index > 0 && reservation.pages[index - 1] >> 21 == page >> 21 {
+            unsafe { targets[index - 1].next_in_table(memory, page)? }
+        } else {
+            unsafe { CodeTarget::install(memory, page, tables.next().copied().unwrap_or(0))? }
+        };
+        targets.push(target);
+    }
+    let page = reservation.pages[0];
+    let rule = &BOOT_CODE_RULE[..BOOT_CODE_RULE.len() - 64];
+    let address = memory.guest_host_address(STAGING_START + 4096, 4096).ok_or(Error::InvalidPage)?;
+    let output = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
+    output[..8].copy_from_slice(&(rule.len() as u64).to_le_bytes());
+    output[8..8 + rule.len()].copy_from_slice(rule);
+    Ok(Some(Change { page, reservation: prepared.code_reservation.take().ok_or(Error::InvalidState)?, state: State::Initial }))
+}
+
+fn flush(runtime: &mut RuntimeDomain) {
+    let root = runtime.domain.nested_pages().hardware_root();
+    // この vCPU は退出済み。次回の VMRUN より前に NPT 変更を反映する。
+    if let Err(error) = unsafe { runtime.virtualization.flush_nested(root) } {
+        halt_with_error("driver code flush", error);
+    }
+}
+
+fn fetch(driver: &RuntimeDomain, monitor: &RuntimeDomain, selector: u64, index: u64) -> Option<u64> {
+    let address = ea_control_page(monitor, 4096)?;
+    let change = driver.change.as_ref()?;
+    if !matches!(change.state, State::Checking) {
+        return None;
+    }
+    // IPM と申請元はともに停止中。書き込み停止後に一度 VMRUN が完了している。
+    let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
+    let index = usize::try_from(index).ok()?;
+    let target = change.reservation.targets.get(index)?;
+    match selector {
+        0 => {
+            out[..4].copy_from_slice(&driver.domain.id().get().to_le_bytes());
+            let page = target.guest_page(driver.domain.nested_pages());
+            out[4..12].copy_from_slice(&page.to_le_bytes());
+            out[12..16].copy_from_slice(&(change.reservation.targets.len() as u32).to_le_bytes());
+            Some(16)
+        }
+        1 => {
+            let address = unsafe { driver.staging.as_ref()?.verify_frozen().ok()? } + CodeStaging::offset(index);
+            let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, 4096) };
+            out.copy_from_slice(bytes);
+            Some(4096)
+        }
+        2 => {
+            out[..BOOT_CODE_RULE.len()].copy_from_slice(BOOT_CODE_RULE);
+            Some(BOOT_CODE_RULE.len() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn decide(driver: &mut RuntimeDomain, result: u64) -> Option<u64> {
+    if result > 1 || !matches!(driver.change.as_ref()?.state, State::Checking) {
+        return None;
+    }
+    let change = driver.change.as_mut()?;
+    let count = change.reservation.targets.len();
+    let page = change.page;
+    if result == 0 {
+        if let Err(error) = unsafe { CodeTarget::verify_originals(&change.reservation.targets) } {
+            halt_with_error("driver original pages", error);
+        }
+        change.state = State::Denied;
+        serial::print(format_args!("[mBoot] IPM denied code change; {} original pages intact\n", count));
+        return Some(super::HYPERCALL_INVALID_ARGUMENT);
+    }
+    let stage = driver.staging.take()?;
+    // 一度限りの許可を消費し、旧ページも候補の別名も書き込み禁止のまま保持する。
+    let published = unsafe { CodeTarget::publish_batch(&change.reservation.targets, stage) }
+        .unwrap_or_else(|error| halt_with_error("driver code publication", error));
+    change.state = State::Published(published);
+    flush(driver);
+    serial::print(format_args!(
+        "[mBoot] IPM approved code page {:#x} for Driver {} count={}\n",
+        page, driver.domain.id().get(), count
+    ));
+    Some(HYPERCALL_SUCCESS)
+}
+
+// 再開後の機器取得時に、実行側と候補側の両方の権限を再確認する。
+pub fn before_claim(driver: &RuntimeDomain) -> bool {
+    let Some(change) = &driver.change else {
+        return true;
+    };
+    let targets = &change.reservation.targets;
+    let checked = match &change.state {
+        State::Published(published) => unsafe { published.verify(targets) },
+        State::Denied => unsafe {
+            driver.staging.as_ref().ok_or(Error::InvalidState)
+                .and_then(|stage| stage.verify_frozen())
+                .and_then(|_| CodeTarget::verify_originals(targets))
+        },
+        _ => return false,
+    };
+    if let Err(error) = checked {
+        halt_with_error("driver code before claim", error);
+    }
+    serial::print(format_args!("[mBoot] code mappings verified before claim count={}\n", targets.len()));
+    true
+}
+
+pub fn dispatch(
+    domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
+    ipm: Option<usize>, assignments: &[Assignment], exit: VmExit,
+) -> Option<u64> {
+    let ipm = ipm?;
+    if exit.arg2 != 0 || !domains[ipm].ready {
+        return None;
+    }
+    let driver = domains.iter().position(|item| item.change.is_some())?;
+    let id = domains[driver].domain.id().get();
+    if domains[driver].domain.role() != DomainRole::Driver || domains[driver].restart_count != 0
+        || !assignments.iter().any(|item| item.owner() == id && item.phase() == Phase::Reserved)
+    {
+        return None;
+    }
+    if caller == ipm {
+        match exit.hypercall_number {
+            FETCH => return fetch(&domains[driver], &domains[ipm], exit.arg0, exit.arg1),
+            DECIDE if exit.arg1 == 0 => {
+                let result = decide(&mut domains[driver], exit.arg0)?;
+                domains[driver].pending_result = result;
+                runnable[driver] = true;
+                runnable[ipm] = false;
+                return Some(0);
+            }
+            _ => return None,
+        }
+    }
+    if caller != driver || runnable[ipm] {
+        return None;
+    }
+
+    let runtime = &mut domains[driver];
+    let change = runtime.change.as_mut()?;
+    if exit.hypercall_number == OFFER && matches!(change.state, State::Initial)
+        && exit.arg0 == 0 && exit.arg1 == 0
+    {
+        change.state = State::Offered;
+        return Some(STAGING_START);
+    }
+    if exit.arg0 != STAGING_START || exit.arg1 != change.page {
+        return None;
+    }
+    match exit.hypercall_number {
+        FREEZE if matches!(change.state, State::Offered) => {
+            // DMA は割り当て前から禁止。次の退出まで IPM に通知しない。
+            unsafe { runtime.staging.as_mut()?.freeze().ok()? };
+            change.state = State::Frozen;
+            flush(runtime);
+        }
+        SUBMIT if matches!(change.state, State::Frozen) => {
+            unsafe { runtime.staging.as_ref()?.verify_frozen().ok()? };
+            change.state = State::Checking;
+            runnable[driver] = false;
+            domains[ipm].pending_result = SUBMIT;
+            runnable[ipm] = true;
+        }
+        _ => return None,
+    }
+    Some(HYPERCALL_SUCCESS)
+}

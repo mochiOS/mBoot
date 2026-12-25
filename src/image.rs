@@ -198,6 +198,104 @@ struct ProgramHeader {
     alignment: u64,
 }
 
+/// PVH の実配置に従い、初期化用の書き込み可能な実行区間も DMA から外す。
+#[cfg(target_arch = "x86_64")]
+pub fn linux_code_ranges(kernel: &[u8]) -> Result<crate::memory::CodeRanges, Error> {
+    let header = elf_header(kernel)?;
+    let mut ranges = crate::memory::CodeRanges::default();
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(kernel, header, index)?;
+        if segment.segment_type == PT_LOAD && segment.flags & PF_EXECUTE != 0 {
+            ranges.insert(segment.physical_address, segment.memory_size)?;
+        }
+    }
+    if ranges.is_empty() {
+        return Err(Error::InvalidImage);
+    }
+    Ok(ranges)
+}
+
+/// 通信ページの直後から System イメージを配置する。全ロード区間を確認する。
+#[cfg(target_arch = "x86_64")]
+pub fn check_system_mailbox(image: &[u8], page: u64) -> Result<(), Error> {
+    let header = elf_header(image)?;
+    let end = page.checked_add(4096).ok_or(Error::InvalidPage)?;
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(image, header, index)?;
+        if segment.segment_type == PT_LOAD && segment.physical_address < end {
+            return Err(Error::InvalidImage);
+        }
+    }
+    Ok(())
+}
+
+/// 固定構成のコードは単一の RX 区間に限定する。ページ末尾の別名も検査する。
+#[cfg(target_arch = "x86_64")]
+pub fn native_code(image: &[u8]) -> Result<crate::memory::EffectGuestRange, Error> {
+    let header = elf_header(image)?;
+    let mut code = None;
+
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(image, header, index)?;
+        if segment.segment_type != PT_LOAD || segment.flags & PF_EXECUTE == 0 {
+            continue;
+        }
+        if code.is_some() || segment.flags != 5 || segment.physical_address < MINIMUM_LOAD_GPA {
+            return Err(Error::InvalidImage);
+        }
+        let size = segment.memory_size.checked_add(4095).ok_or(Error::InvalidImage)? & !4095;
+        code = Some(crate::memory::EffectGuestRange::new(segment.physical_address, size)?);
+    }
+
+    let code = code.ok_or(Error::InvalidImage)?;
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(image, header, index)?;
+        if segment.segment_type != PT_LOAD || segment.flags & PF_EXECUTE != 0 {
+            continue;
+        }
+        let end = segment.physical_address.checked_add(segment.memory_size).ok_or(Error::InvalidImage)?;
+        if segment.physical_address < code.start() + code.length() && code.start() < end {
+            return Err(Error::InvalidImage);
+        }
+    }
+    Ok(code)
+}
+
+/// ファイル内に全体が存在する単一の実行ページに限る。BSS と混在する境界は拒否する。
+#[cfg(target_arch = "x86_64")]
+pub fn original_code_page(image: &[u8], page: u64) -> Result<&[u8], Error> {
+    if !page.is_multiple_of(4096) {
+        return Err(Error::InvalidPage);
+    }
+    let end = page.checked_add(4096).ok_or(Error::InvalidPage)?;
+    let header = elf_header(image)?;
+    let mut found = None;
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(image, header, index)?;
+        if segment.segment_type != PT_LOAD {
+            continue;
+        }
+        let base = segment.physical_address;
+        let limit = base.checked_add(segment.memory_size).ok_or(Error::InvalidImage)?;
+        if end <= base || limit <= page {
+            continue;
+        }
+        if found.is_some() || segment.flags & PF_EXECUTE == 0 || page < base ||
+            segment.file_size > segment.memory_size || end - base > segment.file_size
+        {
+            return Err(Error::InvalidImage);
+        }
+
+        let offset = segment.offset.checked_add(page - base).ok_or(Error::InvalidImage)?;
+        let start = usize::try_from(offset).map_err(|_| Error::InvalidImage)?;
+        found = image.get(start..).and_then(|rest| rest.get(..4096));
+        if found.is_none() {
+            return Err(Error::InvalidImage);
+        }
+    }
+    found.ok_or(Error::InvalidPage)
+}
+
 /// Copies a native ELF into stopped guest RAM. Foreign CPUs are rejected.
 ///
 /// # Safety
@@ -704,6 +802,30 @@ mod tests {
         image
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn code_source_requires_one_complete_executable_file_page() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        let header = elf_header(&image).unwrap();
+        let offset = size_of::<ElfHeader>();
+        let mut first = program_header(&image, header, 0).unwrap();
+        image.resize(0x1200, 0xab);
+        first.memory_size = 4096;
+        first.file_size = 4096;
+        write_test_struct(&mut image, offset, &first);
+        assert_eq!(original_code_page(&image, 0x10000).unwrap(), &image[0x200..]);
+        assert!(original_code_page(&image[..0x11ff], 0x10000).is_err());
+        assert!(original_code_page(&image, 0x10001).is_err());
+        assert!(original_code_page(&image, 0x11000).is_err());
+        assert!(original_code_page(&image, u64::MAX - 4095).is_err());
+
+        let mut second = program_header(&image, header, 1).unwrap();
+        second.physical_address -= 1;
+        second.flags = 6;
+        write_test_struct(&mut image, offset + size_of::<ProgramHeader>(), &second);
+        assert!(original_code_page(&image, 0x10000).is_err());
+    }
+
     #[test]
     fn native_elf_loads_physical_bytes_without_confusing_upper_virtual_addresses() {
         for architecture in [ElfArchitecture::X86_64, ElfArchitecture::Aarch64] {
@@ -778,6 +900,61 @@ mod tests {
             );
             assert!(unsafe { &*memory.0.get() }.iter().all(|byte| *byte == 0xaa));
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn system_loads_above_the_reserved_mailbox() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        let header = elf_header(&image).unwrap();
+        assert!(check_system_mailbox(&image, 0x30000).is_err());
+        for index in 0..2 {
+            let mut segment = program_header(&image, header, index).unwrap();
+            segment.physical_address = 0x31000 + index as u64 * 4096;
+            write_test_struct(&mut image, size_of::<ElfHeader>() + index * size_of::<ProgramHeader>(), &segment);
+        }
+        assert!(check_system_mailbox(&image, 0x30000).is_ok());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fixed_code_has_no_writable_tail_or_second_entry() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        let header = elf_header(&image).unwrap();
+        let first = size_of::<ElfHeader>();
+        let second = first + size_of::<ProgramHeader>();
+        assert!(native_code(&image).is_err());
+
+        let mut data = program_header(&image, header, 1).unwrap();
+        data.flags = 6;
+        write_test_struct(&mut image, second, &data);
+        assert_eq!(native_code(&image).unwrap().length(), 4096);
+        data.physical_address -= 1;
+        write_test_struct(&mut image, second, &data);
+        assert!(native_code(&image).is_err());
+
+        data.physical_address += 1;
+        write_test_struct(&mut image, second, &data);
+        let mut code = program_header(&image, header, 0).unwrap();
+        code.flags = 7;
+        write_test_struct(&mut image, first, &code);
+        assert!(native_code(&image).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dma_excludes_linux_initialization_code_too() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        let header = elf_header(&image).unwrap();
+        let mut init = program_header(&image, header, 1).unwrap();
+        init.flags = 7;
+        init.physical_address = 0x20_0fff;
+        write_test_struct(&mut image, size_of::<ElfHeader>() + size_of::<ProgramHeader>(), &init);
+        let code = linux_code_ranges(&image).unwrap();
+        assert!(code.covers(0x10000, 0x11000));
+        assert!(code.covers(0x20_0000, 0x20_2000));
+        assert!(!code.overlaps(0x11000, 0x20_0000));
+        assert!(!code.fits(0x20_1000));
     }
 
     #[test]

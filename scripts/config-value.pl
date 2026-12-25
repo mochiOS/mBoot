@@ -9,6 +9,10 @@ use MbootConfig qw(read_mboot_config);
 @ARGV == 2 or die "usage: $0 CONFIG KEY\n";
 my ($file, $key) = @ARGV;
 my $config = read_mboot_config($file);
+if ($key eq 'mnu_queries' || $key eq 'mnu_effects') {
+    print(($config->{$key} // ''), "\n");
+    exit 0;
+}
 if ($key eq 'domain_count') {
     print scalar(@{$config->{domains}}), "\n";
     exit 0;

@@ -33,6 +33,27 @@ make image MNU_DIR=/path/to/mnu CONFIG=config/intel-hardware.toml
 
 mochiOSワークスペースからは、ルートで`make mboot`を実行します。通常の出力先は`out/mochiOS.img`です。
 
+### Linux のコード変更を開発用の一時鍵で試す
+
+Linux 上で Python 3、OpenSSL 3、GNU binutils、Perl（Digest::SHA）を使います。
+CI では `make development-key-test` で鍵の更新、別鍵での拒否、後片付けを検査できます。
+この試験は `make test` にも含まれ、KVM や署名用のシークレットは不要です。
+
+```sh
+make -C mdriver build
+make development-image MOCHIOS_INITFS=../out/images/system/initfs.img
+```
+
+専用 NVMe VM 用の `output/development/mochiOS.img` を作ります。
+毎回 Ed25519 の鍵を生成し、対象の Linux ELF の埋め草3ページ用に署名します。
+秘密鍵はファイルに残しません。イメージには公開鍵と署名済み規則が入ります。
+AMD-V での起動試験には `make isolated-nvme-code-batch-test` と
+`make isolated-nvme-code-batch-reject-test` にも同じ `MOCHIOS_INITFS` を指定してください。
+
+配布用の `make image` は一時鍵を生成しません。署名済みの変更を組み込む場合は
+`MBOOT_CODE_RULE_KEY` に Ed25519 公開鍵（SPKI DER）、`MBOOT_CODE_RULE` に
+署名済み規則を指定します。開発用ビルドはこれらの指定を拒否します。
+
 ## mDriver
 
 通常の実機用構成と`qemu-system.toml`では、IPMを起動し、機器の割り当てを停止しています。専用VM経由の読み取り試験は `make protected-device-io-test` で実行できます。
@@ -85,8 +106,40 @@ make device-io-test MNU_DIR=/path/to/mnu
 `make image` に `IPM_MODULES=/path/to/IPM.EAM` を渡します。`IPM.EAM` は `eac catalog` の
 出力に、署名済みEAMをカタログ順で連結したものです。起動設定がファイル全体のハッシュを固定します。
 
+`config/qemu-system-query.toml` は、起動設定の `mnu_queries` に列挙した照会をmnuに許可します。
+完全修飾名をカンマで区切ります。既定は許可なしです。設定例では `::ipm::Queries::count` のみを許可します。
+指定した照会が署名済みモジュールになければ起動を中止します。
+
+`config/qemu-system-effect.toml` の `mnu_effects` は、変更を許可する操作名と論理オブジェクトのIDを
+`::ipm::Ops::set@32` の形式で指定します。複数の対象は32～95のIDを昇順で列挙します（例 `::ipm::Ops::duo@32+95`）。
+生成には空きIDを小さい順に使います。1件でも拒否されると、同じ要求の変更はすべて破棄します。
+関係を変更する操作には両端のIDが必要です。省略時は変更を許可しません。照会と変更は別々に停止できます。
+`scripts/test-ea-status.sh modules-effect` で権限・対象・再送・停止を検証できます。
+
+固定メモリの保護試験では、起動設定に recovery = "mapping-result-unavailable@2" を指定すると、
+対象2の停止を確認した後に専用の非特権VMが再開を申請します。
+発行済みの場合は、旧操作の引き渡し記録と実メモリの解除証拠の両方が必要です。
+scripts/test-ea-status.sh recovery は1回分の権限を消費した後の拒否を検証します。
+recovery-next は試験用に通常権限を2回分に設定し、新規要求での割り当てと失効を検証します。
+modules-recovery と modules-recovery-budget は署名済みの規則による再開と拒否を検証します。
+modules-recovery-issued は停止後の照会で旧発行を確認し、次世代での新規要求だけを許可します。
+modules-recovery-unknown は照会応答を失い続けた場合に、旧要求の再発行と確認応答による破棄を拒否します。
+再開による権限の追加はありません。デスクトップと機器は対象外です。
+
+```sh
+make image-test CONFIG=config/qemu-system-query.toml IPM_MODULES=/path/to/IPM.EAM MOCHIOS_INITFS=/path/to/initfs.img
+```
+
 `scripts/test-ea-status.sh modules` と `modules-reject` は一時鍵で署名した起動条件を検査します。
-mBootが全署名を検証し、IPMが外部権限を持たない定数の不変条件を評価します。
+mBootが署名を検証し、IPMが通信開始前に不変条件を評価します。
+`modules-query` は署名済みの認可関数、操作制約、照会関数を実行し、型違い、再送、返却回数と累積バイト数の上限を検査します。
+`modules-query-restricted` は一覧外の照会とメモリ用権限を拒否し、`modules-query-missing` は存在しない照会を指定して起動の中止を確認します。
+`modules-state` は署名済み規則から実行主体と権限を照合します。
+`modules-state-range` は範囲外の参照で起動が止まることを確認します。
+`modules-budget-resource` は署名済みの資源制約で親権限の変更前と候補を比較し、最後の1回の消費を拒否します。
+`modules-budget` は起動後に権限を使い切るメモリ共有要求を拒否し、再送・状態照会・停止を検査します。
+`modules-budget-fault` は同じ申請で範囲外参照を起こし、規則が許可を返そうとしても評価エラーで発行を止めることを検査します。
+`modules-budget-limit` は同じ申請で命令数の上限に達したとき、再送と状態照会でも上限到達の結果が保たれることを検査します。
 未対応の命令や権限要求があれば、一般のDomainを起動しません。
 
 ### Effect ArchitectureのSTATUS・PUBLISH・ページマッピング試験
@@ -100,12 +153,19 @@ Domainと世代を付けます。返信は起動マニフェストで結び付�
 試験構成は各Domainに1 vCPUを使い、PCIデバイスの割当とDomainの再起動を禁止します。
 呼出し側は検査専用のELFです。IPMの記録は試験開始時に固定します。
 
+`scripts/test-ea-status.sh query` は試験用の保護データを認可直後に非公開版へ更新します。
+元の版を一度だけ返し、再送・状態照会・別ドメインからの要求で値を開示しないことを確認します。
+分割送出では3件のうち2件を返した後に停止し、再送と状態照会でも残りを返さないことを検査します。
+
 `scripts/test-ea-status.sh reply-loss` はIPM本体を起動し、mBootが公開、登録、実行の
 処理を終えた直後に各応答を破棄します。IPMが同じ要求を再発行せず、状態照会だけで
 共有を完了することを確認します。応答の破棄と記録は `ea-reply-loss-test` 専用です。
 
 `scripts/test-ea-status.sh publish-close` は公開直後にゲートを閉じ、応答を破棄します。
-IPMが状態照会後に登録・発行せず、再送しても私有ページが保たれることを確認します。
+IPM が実行前に停止を確認したときは、受理済みの操作を失敗として記録します。
+
+`scripts/test-ea-status.sh execute-loss` は実行後の応答と引き渡し済みの照会結果を破棄します。
+再送で二重発行せず、停止後も結果不明の記録を ACK で消せないことを確認します。
 
 VM試験も本体の制御処理を使います。`eap1-status` では返信先の世代と再送拒否を確認します。
 `mapping` と `ea01-submit` では候補と強制射影を一緒に公開し、応答を失った後に

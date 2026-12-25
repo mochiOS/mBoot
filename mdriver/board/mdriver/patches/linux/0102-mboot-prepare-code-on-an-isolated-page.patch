@@ -1,0 +1,110 @@
+Subject: [PATCH] x86/mboot: prepare a complete replacement page before requesting approval
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* x86 mBoot detection, transport and PCI interrupt/resource mechanisms. */
+ #include <linux/init.h>
++#include <linux/io.h>
++#include <linux/mm.h>
++#include <linux/unaligned.h>
+ #include <linux/err.h>
+ #include <linux/irq.h>
+ #include <linux/irqdomain.h>
+@@ -17,6 +20,7 @@
+ #include <asm/irqdomain.h>
+ #include <asm/mpspec.h>
+ #include <asm/pci_x86.h>
++#include <asm/sync_core.h>
+ #define MBOOT_SIGNATURE "MochiOSmBoot"
+ #define MBOOT_BACKEND_INTEL_VMX 1
+ #define MBOOT_BACKEND_AMD_SVM 2
+@@ -74,6 +78,87 @@
+ 	return result;
+ }
+ 
++/* 候補の作成中は元のコードページに触れない。規則の認証と許可はホスト側で行う。 */
++#define MBOOT_CODE_OFFER  0x45410111
++#define MBOOT_CODE_FREEZE 0x45410112
++#define MBOOT_CODE_SUBMIT 0x45410113
++
++static int __init mboot_prepare_code(u8 *candidate, const u8 *rule, size_t size)
++{
++	u32 count = get_unaligned_le32(rule + 92);
++	size_t cursor = 96, end = 0;
++	u32 i;
++
++	if (!count || count > 256 || memcmp(rule, "mBoot-CodeRule-1", 16))
++		return -EINVAL;
++
++	for (i = 0; i < count; i++) {
++		u16 offset, length;
++
++		if (size - cursor < 4)
++			return -EINVAL;
++		offset = get_unaligned_le16(rule + cursor);
++		length = get_unaligned_le16(rule + cursor + 2);
++		cursor += 4;
++		if (offset < end || !length || offset + length > PAGE_SIZE ||
++		    size - cursor < 2 * length ||
++		    memcmp(candidate + offset, rule + cursor, length))
++			return -EINVAL;
++
++		memcpy(candidate + offset, rule + cursor + length, length);
++		end = offset + length;
++		cursor += 2 * length;
++	}
++	return cursor == size ? 0 : -EINVAL;
++}
++
++static int __init mboot_update_code(void)
++{
++	unsigned long address, size, target;
++	u8 *window;
++	int error;
++
++	if (!mboot_arch_present())
++		return 0;
++	address = mboot_hypercall(MBOOT_CODE_OFFER, 0, 0, 0);
++	if (!address || address == ~0UL || address == ~0UL - 1)
++		return 0;
++	if (!PAGE_ALIGNED(address))
++		return -EINVAL;
++
++	window = memremap(address, 2 * PAGE_SIZE, MEMREMAP_WB);
++	if (!window)
++		return -ENOMEM;
++	size = get_unaligned_le64(window + PAGE_SIZE);
++	if (size < 102 || size > PAGE_SIZE - 8)
++		goto invalid;
++	target = get_unaligned_le64(window + PAGE_SIZE + 8 + 80);
++	if (!PAGE_ALIGNED(target) || !pfn_valid(PHYS_PFN(target)))
++		goto invalid;
++
++	memcpy(window, __va(target), PAGE_SIZE);
++	error = mboot_prepare_code(window, window + PAGE_SIZE + 8, size);
++	if (error)
++		goto out;
++
++	/* 二度目の VM 退出後にのみ、mBoot が変換キャッシュの失効を確認できる。 */
++	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, target, 0) ||
++	    mboot_hypercall(MBOOT_CODE_SUBMIT, address, target, 0)) {
++		error = -EACCES;
++		goto out;
++	}
++	sync_core();
++	if (memcmp(__va(target), window, PAGE_SIZE))
++		error = -EIO;
++out:
++	memunmap(window);
++	return error;
++invalid:
++	error = -EINVAL;
++	goto out;
++}
++early_initcall(mboot_update_code);
++
+ static void mboot_irq_mask(struct irq_data *data)
+ {
+ 	struct irq_cfg *cfg = irqd_cfg(data);

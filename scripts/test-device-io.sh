@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
+    protected|system|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -86,10 +86,15 @@ BOOT_IMAGE="$WORK/mochiOS.img"
 TEST_DISK="$WORK/virtio-test.img"
 SERIAL="$WORK/serial.log"
 TRACE="$WORK/qemu.trace"
+target=image
+if [[ ${1:-} == nvme-code* ]]; then
+    target=development-image
+    DRIVER_ARGS+=("DEVELOPMENT_CASE=$1")
+fi
 if [[ -n ${2:-} ]]; then
     cp --sparse=always "$2" "$BOOT_IMAGE"
 else
-    make -C "$ROOT" image CONFIG="$CONFIG" MNU_DIR="$MNU_DIR" \
+    make -C "$ROOT" "$target" CONFIG="$CONFIG" MNU_DIR="$MNU_DIR" \
         OUTPUT_DIR="$WORK/build" IMAGE="$BOOT_IMAGE" "${DRIVER_ARGS[@]}"
 fi
 
@@ -257,6 +262,21 @@ if [[ ${1:-} == nvme-mismatch ]]; then
     exit 0
 fi
 
+if ((ISOLATED || PAIR)); then
+    awk -v count="$((1 + PAIR))" '
+        /DMA code exclusions verified for/ {
+            if (!index($0, "including staging, device and grant windows")) bad = 1
+            sub(/\r$/, "", $9)
+            if (++seen[$7, $9] != 1) bad = 1
+            checks++
+        }
+        /isolated NVMe .* active for Driver/ {
+            if (!seen[$4, $8]) bad = 1
+        }
+        END { exit (bad || checks != count || !seen["0018", 5] || (count == 2 && !seen["0028", 6])) }
+    ' "$SERIAL" || verified=0
+fi
+
 if ((PAIR)); then
     [[ $(sha256sum "$SECOND_DISK") == "$second_before" ]] || verified=0
     # Both controllers must be active together. Either VM can finish first.
@@ -347,6 +367,22 @@ if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?51\)' "$TRACE" || verified=0
 fi
 
+if [[ ${1:-} == nvme-code* ]]; then
+    awk -v mode="$1" '
+        BEGIN { count = mode ~ /batch/ ? 3 : 1 }
+        /IPM approved code page/ { approved++; if (!index($0, "count=" count)) bad = 1 }
+        /IPM denied code change/ { denied++; if (!index($0, "; " count " original pages intact")) bad = 1 }
+        /code mappings verified before claim/ {
+            if (approved + denied != 1 || !index($0, "count=" count)) bad = 1
+            checked++
+        }
+        /DMA code exclusions verified/ {
+            if (checked != 1) bad = 1
+        }
+        END { exit (bad || checked != 1 || approved + denied != 1 || approved != (mode !~ /reject$/)) }
+    ' "$SERIAL" || verified=0
+fi
+
 if [[ $verified -ne 1 ]]; then
     sed -n '1,240p' "$SERIAL" >&2
     if [[ -s $TRACE ]]; then
@@ -356,7 +392,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

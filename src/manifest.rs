@@ -337,7 +337,47 @@ impl<'a> LaunchManifest<'a> {
                 }
             }
         }
+        if manifest.recovery_channel()? && ipm.is_none() {
+            return Err(Error::InvalidManifest);
+        }
         Ok(manifest)
+    }
+
+    /// 復旧専用の非特権ゲストは IPM とだけ通信する。
+    pub fn recovery_channel(self) -> Result<bool, Error> {
+        let mut connections = 0;
+        let mut enabled = false;
+        for index in 0..self.event_channel_count {
+            let channel = self.event_channel(index)?;
+            if channel.domain_a == 6 || channel.domain_b == 6 {
+                connections += 1;
+            }
+            if endpoint_matches(4, 18, channel) {
+                if !endpoint_matches(6, 18, channel) {
+                    return Err(Error::InvalidManifest);
+                }
+                enabled = true;
+            }
+        }
+        if !enabled {
+            return Ok(false);
+        }
+
+        let guest = self.domain_by_id(6).ok_or(Error::InvalidManifest)?;
+        let monitor = self.domain_by_id(4).ok_or(Error::InvalidManifest)?;
+        if connections != 1 || self.device_count != 0
+            || monitor.role != ManifestDomainRole::Ipm
+            || monitor.initramfs_path.is_some_and(|path| path != "\\EFI\\MBOOT\\IPM.EAM")
+            || self.domain_by_id(1).is_some_and(|system| system.initramfs_path.is_some())
+            || guest.role != ManifestDomainRole::Application || guest.capabilities != 0
+            || guest.image_path != "\\EFI\\MBOOT\\RECOVERY.ELF"
+            || guest.image_format != ManifestImageFormat::NativeElf || guest.initramfs_path.is_some()
+            || !guest.is_required() || !guest.auto_starts() || guest.vcpu_count != 1
+            || guest.restart_policy != ManifestRestartPolicy::Never
+        {
+            return Err(Error::InvalidManifest);
+        }
+        Ok(true)
     }
 
     pub const fn domain_count(self) -> usize {
@@ -479,6 +519,25 @@ impl<'a> LaunchManifest<'a> {
             initramfs_path,
             command_line,
         })
+    }
+
+    /// 通常の System と IPM の間に照会専用の経路だけがある構成を識別する。
+    pub fn system_query_only(self) -> bool {
+        if self.domain_count != 2 || self.event_channel_count != 1 || self.device_count != 0 {
+            return false;
+        }
+        let Ok(channel) = self.event_channel(0) else { return false };
+        if (channel.domain_a, channel.port_a, channel.domain_b, channel.port_b) != (1, 17, 4, 17) {
+            return false;
+        }
+
+        let Ok(Some(ipm)) = self.ipm_index(true) else { return false };
+        let (Ok(monitor), Ok(system)) = (self.domain(ipm), self.domain(1 - ipm)) else {
+            return false;
+        };
+        monitor.id == 4 && monitor.initramfs_path == Some("\\EFI\\MBOOT\\IPM.EAM")
+            && system.id == 1 && system.role == ManifestDomainRole::System
+            && system.initramfs_path.is_some()
     }
 
     pub fn event_channel(self, index: usize) -> Result<ManifestEventChannel, Error> {
@@ -728,6 +787,75 @@ mod tests {
         bytes[16..20].copy_from_slice(&total_size.to_le_bytes());
         bytes[24..26].copy_from_slice(&1_u16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn recovery_requires_a_dedicated_image_and_peer() {
+        let mut bytes = manifest().to_vec();
+        bytes.extend_from_within(MANIFEST_HEADER_SIZE..);
+        let port = bytes.len();
+        bytes.resize(port + EVENT_CHANNEL_ENTRY_SIZE, 0);
+        let size = bytes.len() as u32;
+        bytes[14..16].copy_from_slice(&2u16.to_le_bytes());
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        let guest = MANIFEST_HEADER_SIZE;
+        let ipm = guest + DOMAIN_ENTRY_SIZE;
+        bytes[ipm] = 4;
+        bytes[ipm + 4] = ManifestDomainRole::Ipm as u8;
+        bytes[guest] = 6;
+        bytes[guest + 4] = ManifestDomainRole::Application as u8;
+        let path = b"\\EFI\\MBOOT\\RECOVERY.ELF";
+        bytes[guest + 72] = path.len() as u8;
+        bytes[guest + 112..guest + 112 + path.len()].copy_from_slice(path);
+        for (index, value) in [6, 18, 4, 18].iter().enumerate() {
+            bytes[port + index * 4] = *value;
+        }
+
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).and_then(|m| m.recovery_channel())
+        };
+        assert_eq!(parse(&bytes), Ok(true));
+        for offset in [guest + 4, guest + 124, port + 4] {
+            bytes[offset] ^= 1;
+            assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+            bytes[offset] ^= 1;
+        }
+    }
+
+    #[test]
+    fn query_channel_requires_the_measured_pair_and_modules() {
+        let mut bytes = manifest().to_vec();
+        bytes.extend_from_within(MANIFEST_HEADER_SIZE..);
+        let port = bytes.len();
+        bytes.resize(port + EVENT_CHANNEL_ENTRY_SIZE, 0);
+        let size = bytes.len() as u32;
+        bytes[14..16].copy_from_slice(&2u16.to_le_bytes());
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+        let ipm = MANIFEST_HEADER_SIZE + DOMAIN_ENTRY_SIZE;
+        bytes[ipm] = 4;
+        bytes[ipm + 4] = ManifestDomainRole::Ipm as u8;
+        for (entry, path) in [(MANIFEST_HEADER_SIZE, "\\EFI\\MBOOT\\INITFS.IMG"), (ipm, "\\EFI\\MBOOT\\IPM.EAM")] {
+            bytes[entry + 74] = path.len() as u8;
+            bytes[entry + 192..entry + 192 + path.len()].copy_from_slice(path.as_bytes());
+        }
+        for (index, value) in [1, 17, 4, 17].iter().enumerate() {
+            bytes[port + index * 4] = *value;
+        }
+
+        let allowed = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).unwrap().system_query_only()
+        };
+        assert!(allowed(&bytes));
+        for offset in [port + 4, port + 12] {
+            bytes[offset] = 11;
+            assert!(!allowed(&bytes));
+            bytes[offset] = 17;
+        }
+        bytes[ipm + 74] = 0;
+        bytes[ipm + 192..ipm + 272].fill(0);
+        assert!(!allowed(&bytes));
     }
 
     #[test]

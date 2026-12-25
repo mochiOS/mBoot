@@ -1,0 +1,44 @@
+Subject: [PATCH] mboot: receive PCI resources outside executable segments
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -906,11 +906,16 @@
+ 
+ static int __init mboot_pci_load_resources(struct mboot_pci_frontend *device)
+ {
++	struct mboot_pci_resource *resource;
+ 	unsigned int index;
+ 
+ 	BUILD_BUG_ON(sizeof(struct mboot_pci_resource) != 32);
++	/* 静的な機器表は実行セグメント内にあるため、応答は専用の作業領域で受ける。 */
++	resource = kmalloc(sizeof(*resource), GFP_KERNEL);
++	if (!resource)
++		return -ENOMEM;
++
+ 	for (index = 0; index < MBOOT_PCI_MAX_BARS; index++) {
+-		struct mboot_pci_resource *resource = &device->resources[index];
+ 		unsigned long result;
+ 		u32 attributes;
+ 
+@@ -921,8 +926,12 @@
+ 		if (result == MBOOT_HYPERCALL_INVALID_ARGUMENT)
+ 			break;
+ 		if (result ||
+-		    !mboot_pci_resource_valid(resource, device->info.requester))
++		    !mboot_pci_resource_valid(resource, device->info.requester)) {
++			kfree(resource);
+ 			return -EIO;
++		}
++
++		device->resources[index] = *resource;
+ 		attributes = device->config[PCI_BASE_ADDRESS_0 / 4 +
+ 					    resource->bar_index] &
+ 			     ~PCI_BASE_ADDRESS_MEM_MASK;
+@@ -935,6 +944,7 @@
+ 				       resource->bar_index + 1] =
+ 				resource->guest_address >> 32;
+ 	}
++	kfree(resource);
+ 	device->resource_count = index;
+ 	return index ? 0 : -ENODEV;
+ }

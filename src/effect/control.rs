@@ -3,12 +3,15 @@ use core::num::NonZeroU64;
 use crate::memory::EffectGuestRange;
 
 use super::{
-    AuthenticatedRequest, ControlRequest, Deadline, EndpointIdentity, Plan, PlanKey, Reference,
+    AuthenticatedRequest, ControlRequest, Deadline, EndpointIdentity, Plan, PlanKey, Reference, TimedBoundary,
 };
 
 type Result<T> = core::result::Result<T, ControlError>;
 
-// Reserve the high bit for host faults and causes outside this profile.
+// 固定メモリ構成の停止原因。0 は失効、1 は結果不明、2 は期限到来。
+const RESULT_UNAVAILABLE: u64 = 1 << 1;
+const EXPIRED_CAUSE: u64 = 1 << 2;
+// 時計の信頼喪失と未登録の原因は故障として広く遮断する。
 const FAULT_CAUSE: u64 = 1 << 63;
 
 fn cause_bit(encoded: &[u8]) -> u64 {
@@ -75,7 +78,7 @@ impl ClockSample {
         let latest_issue = self
             .latest
             .checked_add(delay)
-            .ok_or(ControlError::OutsideWindow)?;
+            .ok_or(ControlError::ClockUnavailable)?;
         if self.earliest < deadline.not_before || latest_issue >= deadline.expires_at {
             return Err(ControlError::OutsideWindow);
         }
@@ -119,12 +122,16 @@ pub struct ValidatedPlan {
 struct Permit {
     state: PermitState,
     issue_sequence: Option<NonZeroU64>,
+    mapping_revoked: bool,
     completed_evidence: Option<[u8; 32]>,
 }
 
 impl Permit {
     fn state(self, phase: ScopePhase) -> PermitState {
-        if self.state == PermitState::Reserved && phase == ScopePhase::Blocked {
+        if phase == ScopePhase::Blocked
+            && self.issue_sequence.is_none()
+            && matches!(self.state, PermitState::Reserved | PermitState::Issuing)
+        {
             PermitState::Cancelled
         } else {
             self.state
@@ -148,7 +155,7 @@ impl<const BYTES: usize> StoredPlan<BYTES> {
     // Only trusted stop evidence clears the issued range.
     fn live_mapping(&self, permit: Permit, stop: Option<StopPhase>) -> Option<EffectGuestRange> {
         permit.issue_sequence?;
-        if stop == Some(StopPhase::Stopped) {
+        if permit.mapping_revoked || stop == Some(StopPhase::Stopped) {
             return None;
         }
         self.mapping
@@ -231,6 +238,56 @@ impl<const PLANS: usize, const BYTES: usize> ControlView<'_, PLANS, BYTES> {
     }
 }
 
+/// 準備した枠は同じ排他区間で一度だけ引き渡す。世代をまたいで持ち出せない。
+#[must_use]
+pub(super) struct PreparedIssue<'a, const PLANS: usize, const BYTES: usize> {
+    scope: &'a mut ControlScope<PLANS, BYTES>,
+    index: usize,
+}
+
+impl<const PLANS: usize, const BYTES: usize> Drop for PreparedIssue<'_, PLANS, BYTES> {
+    fn drop(&mut self) {
+        let permit = &mut self.scope.plans[self.index].as_mut().unwrap().permit;
+        if permit.state == PermitState::Issuing && permit.issue_sequence.is_none() {
+            permit.state = PermitState::Cancelled;
+        }
+    }
+}
+
+impl<const PLANS: usize, const BYTES: usize> PreparedIssue<'_, PLANS, BYTES> {
+    #[cfg(test)]
+    pub(super) fn during_preparation(&mut self) -> &mut ControlScope<PLANS, BYTES> {
+        self.scope
+    }
+
+    pub(super) fn handoff(self, transfer: impl FnOnce(&[u8]) -> Handoff) -> Result<PermitState> {
+        let scope = &mut *self.scope;
+        if scope.phase != ScopePhase::Ready {
+            return Err(ControlError::Denied);
+        }
+        let plan = scope.plans[self.index].as_mut().unwrap();
+        if plan.permit.state != PermitState::Issuing || plan.permit.issue_sequence.is_some() {
+            return Err(ControlError::Conflict);
+        }
+
+        // 通知が失われても消費と対象を保持する。未発行を確認した場合だけ取り消す。
+        let previous_issue = scope.last_issue;
+        scope.last_issue = Some(scope.published.generation);
+        plan.permit.issue_sequence = scope.last_issue;
+        plan.permit.state = PermitState::HandedOff;
+        plan.permit.state = match transfer(&plan.bytes[..plan.len]) {
+            Handoff::NotIssued => {
+                scope.last_issue = previous_issue;
+                plan.permit.issue_sequence = None;
+                PermitState::Cancelled
+            }
+            Handoff::HandedOff => PermitState::HandedOff,
+            Handoff::Unknown => PermitState::Unknown,
+        };
+        Ok(plan.permit.state)
+    }
+}
+
 /// Private state owned by the MBOOT dispatcher. The same exclusive borrow
 /// orders gate closure, physical issue and descriptor publication.
 pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
@@ -242,6 +299,7 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     stopped: bool,
     stop_causes: u64,
     last_issue: Option<NonZeroU64>,
+    last_clock: Option<ClockSample>,
     view_generation: u64,
     view: Option<Snapshot>,
 }
@@ -256,6 +314,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             stopped: false,
             stop_causes: 0,
             last_issue: None,
+            last_clock: None,
             view_generation: 0,
             view: None,
             published: PublishedState {
@@ -396,14 +455,14 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             permit: Permit {
                 state: PermitState::Reserved,
                 issue_sequence: None,
+                mapping_revoked: false,
                 completed_evidence: None,
             },
         });
         Ok(PermitState::Reserved)
     }
 
-    /// The adapter receives the frozen registration bytes after ISSUING has
-    /// been recorded. If unwinding aborts the call, ISSUING is still consumed.
+    /// 引き渡すまでは取消可能。結果が不明でも同じ許可では再発行しない。
     pub fn execute(
         &mut self,
         request: &AuthenticatedRequest<'_>,
@@ -411,6 +470,30 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         proven_issue_delay: Option<u64>,
         handoff: impl FnOnce(&[u8]) -> Handoff,
     ) -> Result<PermitState> {
+        self.execute_with(
+            request,
+            &mut (),
+            |_| boundary(sample_clock, proven_issue_delay),
+            |_, bytes| handoff(bytes),
+        )
+    }
+
+    pub(super) fn execute_with<B>(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        backend: &mut B,
+        timing: impl FnOnce(&mut B) -> Option<TimedBoundary>,
+        handoff: impl FnOnce(&mut B, &[u8]) -> Handoff,
+    ) -> Result<PermitState> {
+        let prepared = self.prepare_issue(request, || timing(backend))?;
+        prepared.handoff(|bytes| handoff(backend, bytes))
+    }
+
+    pub(super) fn prepare_issue(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        timing: impl FnOnce() -> Option<TimedBoundary>,
+    ) -> Result<PreparedIssue<'_, PLANS, BYTES>> {
         self.authenticate(request)?;
         let ControlRequest::Execute(execute) = request.request() else {
             return Err(ControlError::Invalid);
@@ -425,26 +508,15 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
         if let Some(deadline) = plan.deadline {
-            check_clock(deadline, sample_clock, proven_issue_delay)?;
+            // 探索時間を発行までの遅延に含めないように、照合後に採時する。
+            self.check_clock(deadline, timing())?;
         }
 
         self.advance()?;
         let plan = self.plans[index].as_mut().unwrap();
         plan.preserve(self.view.as_ref());
         plan.permit.state = PermitState::Issuing;
-        let previous_issue = self.last_issue;
-        self.last_issue = Some(self.published.generation);
-        plan.permit.issue_sequence = self.last_issue;
-        plan.permit.state = match handoff(&plan.bytes[..plan.len]) {
-            Handoff::NotIssued => {
-                self.last_issue = previous_issue;
-                plan.permit.issue_sequence = None;
-                PermitState::Cancelled
-            }
-            Handoff::HandedOff => PermitState::HandedOff,
-            Handoff::Unknown => PermitState::Unknown,
-        };
-        Ok(plan.permit.state)
+        Ok(PreparedIssue { scope: self, index })
     }
 
     pub fn close(&mut self, request: &AuthenticatedRequest<'_>) -> Result<()> {
@@ -487,7 +559,10 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         stored.preserve(self.view.as_ref());
         let plan = &mut stored.permit;
         if let Some(previous) = plan.completed_evidence {
-            if previous != evidence_digest || plan.state != PermitState::Done {
+            if plan.state != PermitState::Done {
+                return Err(ControlError::Conflict);
+            }
+            if previous != evidence_digest {
                 plan.state = PermitState::Unknown;
                 self.phase = ScopePhase::Blocked;
                 self.stop_causes |= FAULT_CAUSE;
@@ -496,10 +571,9 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             }
             return Ok(());
         }
-        if !matches!(
-            plan.state,
-            PermitState::Issuing | PermitState::HandedOff | PermitState::Unknown
-        ) {
+        if plan.issue_sequence.is_none()
+            || !matches!(plan.state, PermitState::HandedOff | PermitState::Unknown)
+        {
             return Err(ControlError::Conflict);
         }
         plan.completed_evidence = Some(evidence_digest);
@@ -516,6 +590,15 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         measured: FrozenCandidate,
         sample_clock: impl FnOnce() -> Option<ClockSample>,
         proven_publish_delay: Option<u64>,
+    ) -> Result<PublishedState> {
+        self.publish_with(request, measured, || boundary(sample_clock, proven_publish_delay))
+    }
+
+    pub(super) fn publish_with(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        measured: FrozenCandidate,
+        timing: impl FnOnce() -> Option<TimedBoundary>,
     ) -> Result<PublishedState> {
         self.authenticate(request)?;
         let ControlRequest::Publish(publish) = request.request() else {
@@ -534,7 +617,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
         if let Some(deadline) = publish.deadline {
-            check_clock(deadline, sample_clock, proven_publish_delay)?;
+            self.check_clock(deadline, timing())?;
         }
         self.advance()?;
         // Without a proof of continuity, cut off all old grants. Slots are
@@ -594,13 +677,51 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         }
     }
 
-    /// Called by the host after all access in this scope has been revoked.
-    /// A guest request or a completion notification is not stop evidence.
-    pub fn record_stopped(&mut self, target: Reference, epoch: NonZeroU64) -> Result<()> {
+    /// ホストが元のページを復元し、変換キャッシュを無効化した後にだけ呼ぶ。
+    pub fn record_mapping_revoked(
+        &mut self,
+        target: Reference,
+        epoch: NonZeroU64,
+        key: PlanKey,
+        range: EffectGuestRange,
+    ) -> Result<()> {
+        self.check_stop(target, epoch)?;
+        let index = self.find(key).ok_or(ControlError::Denied)?;
+        let stored = self.plans[index].as_mut().unwrap();
+        if stored.mapping != Some(range) || stored.permit.issue_sequence.is_none() {
+            return Err(ControlError::Denied);
+        }
+        if stored.permit.mapping_revoked {
+            return Ok(());
+        }
+
+        stored.preserve(self.view.as_ref());
+        stored.permit.mapping_revoked = true;
+
+        // マッピング以外の発行済み操作には別途ホストの停止確認が必要。
+        self.stopped = self.plans.iter().flatten().all(|plan| {
+            plan.permit.issue_sequence.is_none() || plan.permit.mapping_revoked
+        });
+        let _ = self.advance();
+        Ok(())
+    }
+
+    fn check_stop(&self, target: Reference, epoch: NonZeroU64) -> Result<()> {
         if target != self.binding.target || epoch != self.binding.issue_epoch {
             return Err(ControlError::Denied);
         }
         if self.phase != ScopePhase::Blocked {
+            return Err(ControlError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// 一括の停止確認で未解除のマッピングを消してはならない。
+    pub fn record_stopped(&mut self, target: Reference, epoch: NonZeroU64) -> Result<()> {
+        self.check_stop(target, epoch)?;
+        if self.plans.iter().flatten().any(|plan| {
+            plan.mapping.is_some() && plan.permit.issue_sequence.is_some() && !plan.permit.mapping_revoked
+        }) {
             return Err(ControlError::Conflict);
         }
         if !self.stopped {
@@ -608,6 +729,57 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             let _ = self.advance();
         }
         Ok(())
+    }
+
+    /// 固定メモリ構成で発行前、または引き渡しと解除の両方を確認した計画に限る。
+    /// 旧世代は遮断したまま、IPM が再検査するための次世代の識別子だけを返す。
+    pub fn next_mapping_binding(
+        &self,
+        expected: ScopeBinding,
+        revision: NonZeroU64,
+    ) -> Result<ScopeBinding> {
+        if self.binding != expected
+            || self.published.generation != revision
+            || self.stop_causes != RESULT_UNAVAILABLE
+            || self.stop_phase() != Some(StopPhase::Stopped)
+            || self.permanent_closed
+        {
+            return Err(ControlError::Denied);
+        }
+
+        if self.view.is_some() || revision == NonZeroU64::MAX {
+            return Err(ControlError::Conflict);
+        }
+
+        // 停止だけでは結果不明の操作を確定できない。旧計画と発行番号も残す。
+        if self.plans.iter().flatten().any(|plan| {
+            plan.permit.issue_sequence.is_some()
+                && (plan.mapping.is_none() || !plan.permit.mapping_revoked
+                    || plan.permit.state != PermitState::HandedOff)
+        }) {
+            return Err(ControlError::Conflict);
+        }
+
+        let mut next = self.binding;
+        next.issue_epoch = next.issue_epoch.checked_add(1).ok_or(ControlError::Limit)?;
+        for reference in [&mut next.control, &mut next.stop_reservation] {
+            reference.generation = reference.generation.checked_add(1).ok_or(ControlError::Limit)?;
+        }
+        Ok(next)
+    }
+
+    /// 旧世代の停止記録を残したまま、未公開の空の予約を用意する。
+    pub(super) fn prepare_mapping_successor(&self, expected: ScopeBinding) -> Result<Self> {
+        let revision = self.published.generation;
+        let binding = self.next_mapping_binding(expected, revision)?;
+        let mut next = Self::new(binding, revision.checked_add(1).ok_or(ControlError::Limit)?);
+        next.view_generation = self.view_generation;
+        next.last_clock = self.last_clock;
+        Ok(next)
+    }
+
+    pub const fn current_binding(&self) -> ScopeBinding {
+        self.binding
     }
 
     pub const fn stop_causes(&self) -> u64 {
@@ -628,6 +800,36 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         let _ = self.advance();
     }
 
+    // 同じ停止範囲の公開と発行で、最後の標本を共有する。
+    fn check_clock(&mut self, deadline: Deadline, timing: Option<TimedBoundary>) -> Result<()> {
+        let Some(timing) = timing else {
+            self.block();
+            return Err(ControlError::ClockUnavailable);
+        };
+
+        let now = timing.sample;
+        let discontinuity = self.last_clock.is_some_and(|old| {
+            old.epoch != now.epoch || now.earliest < old.earliest || now.latest < old.latest
+        });
+        if discontinuity {
+            self.block();
+            return Err(ControlError::ClockUnavailable);
+        }
+
+        let result = now.check(deadline, timing.max_delay);
+        if result == Err(ControlError::ClockUnavailable) {
+            self.block();
+            return result;
+        }
+
+        self.last_clock = Some(now);
+        // 遅延の余裕だけが不足する場合と、期限そのものに達した場合を区別する。
+        if now.latest >= deadline.expires_at {
+            self.block_for(EXPIRED_CAUSE);
+        }
+        result
+    }
+
     fn advance(&mut self) -> Result<()> {
         let Some(next) = self.published.generation.checked_add(1) else {
             self.permanent_closed = true;
@@ -640,12 +842,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
     }
 }
 
-fn check_clock(
-    deadline: Deadline,
+fn boundary(
     sample_clock: impl FnOnce() -> Option<ClockSample>,
     proven_delay: Option<u64>,
-) -> Result<()> {
-    let delay = proven_delay.ok_or(ControlError::ClockUnavailable)?;
-    let sample = sample_clock().ok_or(ControlError::ClockUnavailable)?;
-    sample.check(deadline, delay)
+) -> Option<TimedBoundary> {
+    Some(TimedBoundary {
+        max_delay: proven_delay?,
+        sample: sample_clock()?,
+    })
 }

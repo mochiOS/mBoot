@@ -201,11 +201,6 @@ impl<'a> ModulePin<'a> {
         if header[56..88] != sha256(&self.public_key) {
             return Err(BootAuthorizationError::ModuleSignature);
         }
-        let key = VerifyingKey::from_bytes(&self.public_key)
-            .map_err(|_| BootAuthorizationError::ModuleSignature)?;
-        if key.is_weak() || key.to_edwards().compress().to_bytes() != self.public_key {
-            return Err(BootAuthorizationError::ModuleSignature);
-        }
         let signed = &file[..file.len() - SIGNATURE_LEN];
         let message = scratch
             .get_mut(..DOMAIN.len() + signed.len())
@@ -213,9 +208,7 @@ impl<'a> ModulePin<'a> {
         let (prefix, body) = message.split_at_mut(DOMAIN.len());
         prefix.copy_from_slice(DOMAIN);
         body.copy_from_slice(signed);
-        let signature = Signature::from_bytes(signature.try_into().unwrap());
-        key.verify_strict(message, &signature)
-            .map_err(|_| BootAuthorizationError::ModuleSignature)?;
+        verify_signature(self.public_key, message, signature)?;
 
         let mut reader = Decoder::new(payload);
         reader.fixed_array(9)?;
@@ -258,6 +251,33 @@ fn valid_module_name(name: &str) -> bool {
     })
 }
 
+fn verify_signature(public_key: [u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
+    let invalid = BootAuthorizationError::ModuleSignature;
+    let key = VerifyingKey::from_bytes(&public_key).map_err(|_| invalid)?;
+    if key.is_weak() || key.to_edwards().compress().to_bytes() != public_key {
+        return Err(invalid);
+    }
+    let signature = Signature::from_slice(signature).map_err(|_| invalid)?;
+    key.verify_strict(message, &signature).map_err(|_| invalid)
+}
+
+/// 変更規則専用の鍵は信頼済み起動設定から受け取る。ゲストが渡した鍵は使用しない。
+/// 返した署名対象の内容と対象ページは IPM が照合する。
+pub fn verify_code_rule(file: &[u8], pinned_key: [u8; 32]) -> Result<&[u8]> {
+    const HEADER: usize = 96;
+    const MAX_EDITS: usize = 256;
+    const MAX_BODY: usize = HEADER + 4 * MAX_EDITS + 2 * 4096;
+    if !(HEADER + 6 + SIGNATURE_LEN..=MAX_BODY + SIGNATURE_LEN).contains(&file.len())
+        || !(file.starts_with(b"mBoot-CodeRule-1") || file.starts_with(b"mBoot-CodeList-1"))
+    {
+        return Err(BootAuthorizationError::Format);
+    }
+
+    let (body, signature) = file.split_at(file.len() - SIGNATURE_LEN);
+    verify_signature(pinned_key, body, signature)?;
+    Ok(body)
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -270,6 +290,31 @@ mod tests {
     use std::{vec, vec::Vec};
 
     use super::*;
+
+    #[test]
+    fn code_rule_binds_context_and_edits_to_pinned_key() {
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let pinned = key.verifying_key().to_bytes();
+        let mut file = b"mBoot-CodeRule-1".to_vec();
+        file.extend([1; 32]);
+        file.extend([2; 32]);
+        file.extend(0x1000000_u64.to_le_bytes());
+        file.extend(5_u32.to_le_bytes());
+        file.extend(1_u32.to_le_bytes());
+        file.extend([12, 0, 1, 0, 0x90, 0xcc]);
+        file.extend(key.sign(&file).to_bytes());
+        assert_eq!(verify_code_rule(&file, pinned).unwrap(), &file[..102]);
+
+        let other = SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        assert!(verify_code_rule(&file, other).is_err());
+        for index in [0, 16, 48, 80, 88, 92, 96, 100, 101, 102] {
+            file[index] ^= 1;
+            assert!(verify_code_rule(&file, pinned).is_err());
+            file[index] ^= 1;
+        }
+        file.pop();
+        assert!(verify_code_rule(&file, pinned).is_err());
+    }
 
     const PAYLOAD: &[u8] = b"\x89\x66::demo\x83\x01\x00\x00\x80\x80\x80\x80\x80\x80\x80";
 

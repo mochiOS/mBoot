@@ -17,11 +17,55 @@ fn main() {
         [0; 32]
     };
 
+    // 鍵は起動バイナリに固定する。未指定なら変更規則を一切受理しない。
+    println!("cargo:rerun-if-env-changed=MBOOT_CODE_RULE_KEY");
+    println!("cargo:rerun-if-env-changed=MBOOT_RULE_DIGEST");
+    let expected = env::var("MBOOT_RULE_DIGEST").ok();
+    let key = env::var_os("MBOOT_CODE_RULE_KEY").filter(|path| !path.is_empty()).map(|path| {
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE_KEY");
+        if let Some(digest) = &expected {
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), *digest, "code rule key changed");
+        }
+        // 秘密鍵のシードも32バイトなので、公開鍵の DER だけを受け付ける。
+        let prefix = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+        bytes.strip_prefix(&prefix)
+            .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+            .expect("expected an Ed25519 public key in DER SubjectPublicKeyInfo")
+    });
+
+    if key.is_none() && expected.as_deref().is_some_and(|digest| digest != "none") {
+        panic!("code rule key missing");
+    }
+
+    println!("cargo:rerun-if-env-changed=MBOOT_CODE_RULE");
+    println!("cargo:rerun-if-env-changed=MBOOT_BODY_DIGEST");
+    let rule = env::var_os("MBOOT_CODE_RULE").filter(|path| !path.is_empty()).map(|path| {
+        assert!(key.is_some(), "MBOOT_CODE_RULE requires a pinned key");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE");
+        assert!((166..=4096).contains(&bytes.len()), "invalid signed rule size");
+        bytes
+    }).unwrap_or_default();
+
+    if let Ok(expected) = env::var("MBOOT_BODY_DIGEST") {
+        let actual = if rule.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&rule))
+        };
+        assert_eq!(actual, expected, "code rule changed");
+    }
+
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     fs::write(
         output,
-        format!("pub const EMBEDDED_LAUNCH_MANIFEST_SHA256: [u8; 32] = {digest:?};\n"),
+        format!(
+            "pub const EMBEDDED_LAUNCH_MANIFEST_SHA256: [u8; 32] = {digest:?};\n\
+             pub const CODE_RULE_KEY: Option<[u8; 32]> = {key:?};\n\
+             pub const BOOT_CODE_RULE: &[u8] = &{rule:?};\n"
+        ),
     )
     .expect("failed to write the embedded Launch Manifest digest");
 }

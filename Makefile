@@ -26,7 +26,8 @@ MNU_INPUTS := $(shell find $(MNU_DIR)/src $(MNU_DIR)/crates/abi/src \
 	$(wildcard $(MNU_DIR)/Cargo.toml $(MNU_DIR)/crates/abi/Cargo.toml)
 MOCHIOS_SYSTEM_INPUTS := $(shell find $(MOCHIOS_SYSTEM_DIR)/src $(MOCHIOS_SYSTEM_DIR)/crates \
 	-type f -print 2>/dev/null) \
-	$(wildcard $(MOCHIOS_SYSTEM_DIR)/Cargo.toml $(MOCHIOS_SYSTEM_DIR)/Cargo.lock)
+	$(wildcard $(MOCHIOS_SYSTEM_DIR)/Cargo.toml $(MOCHIOS_SYSTEM_DIR)/Cargo.lock \
+		$(MOCHIOS_SYSTEM_DIR)/build.rs $(MOCHIOS_SYSTEM_DIR)/domain.ld)
 IPM_DIR ?= $(abspath $(CURDIR)/../ipm)
 ifeq ($(shell $(CURDIR)/scripts/config-value.pl "$(CONFIG)" protected),1)
 IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 2>/dev/null) \
@@ -35,7 +36,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
 
-.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -51,20 +52,57 @@ setup:
 
 build: image
 
-test:
+test: development-key-test
 	@perl scripts/test-protected-config.pl
 	@test -n "$(CARGO)" || { echo 'cargo was not found' >&2; exit 1; }
 	$(CARGO) test --package mboot --lib $(MNU_ABI_PATCH)
 
+# 開発用の署名はこのビルドの間だけ使う。配布用の出力先と分ける。
+.PHONY: development-image development-key-test
+DEVELOPMENT_CASE ?= nvme-code-batch
+development-image:
+	+@MDRIVER_KERNEL="$(MDRIVER_KERNEL)" bash scripts/development-image.sh "$(DEVELOPMENT_CASE)" \
+		$(MAKE) image CONFIG="$(CURDIR)/config/qemu-isolated-nvme.toml" \
+		OUTPUT_DIR="$(OUTPUT_DIR)/development" \
+		IMAGE="$(if $(filter command line,$(origin IMAGE)),$(IMAGE),$(OUTPUT_DIR)/development/mochiOS.img)" \
+		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
+		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
+
+development-key-test:
+	@bash scripts/test-development-key.sh
+
 image: $(IMAGE)
 
-$(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS)
+# 起動設定、モジュール、公開鍵の差し替えや指定解除もイメージの更新条件に含める。
+RULE_STAMP := $(IMAGE).code-rule-key
+.PHONY: check-rule-key
+$(RULE_STAMP): check-rule-key
+	@mkdir -p "$(@D)"
+	@set -eu; digest=none; \
+	if test -n "$${MBOOT_CODE_RULE_KEY:-}"; then \
+		digest=$$(sha256sum < "$$MBOOT_CODE_RULE_KEY"); digest=$${digest%% *}; \
+	fi; \
+	rule=none; \
+	if test -n "$${MBOOT_CODE_RULE:-}"; then \
+		rule=$$(sha256sum < "$$MBOOT_CODE_RULE"); rule=$${rule%% *}; \
+	fi; \
+	profile=$$(sha256sum < "$(CONFIG)"); modules=none; \
+	if test -n "$(IPM_MODULES)"; then \
+		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
+	fi; \
+	digest="$$digest $$rule $${profile%% *} $$modules"; \
+	if ! test -f "$@" || ! grep -Fqx "$$digest" "$@"; then \
+		printf '%s\n' "$$digest" > "$@.new"; mv -f "$@.new" "$@"; \
+	fi
+
+$(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) $(RULE_STAMP)
 	@test -f "$(MNU_DIR)/Cargo.toml" || { \
 		echo 'mnu repository was not found; set MNU_DIR=/path/to/mnu' >&2; exit 1; \
 	}
 	@test -f "$(MOCHIOS_SYSTEM_DIR)/Cargo.toml" || { \
 		echo 'mochiOS system repository was not found; set MOCHIOS_SYSTEM_DIR=/path/to/mochiOS' >&2; exit 1; \
 	}
+	MBOOT_RULE_DIGEST="$$(cut -d' ' -f1 "$(RULE_STAMP)")" MBOOT_BODY_DIGEST="$$(cut -d' ' -f2 "$(RULE_STAMP)")" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -93,7 +131,7 @@ protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
-isolated-nvme-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test:
+isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
 		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \

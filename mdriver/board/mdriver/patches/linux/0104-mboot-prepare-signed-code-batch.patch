@@ -1,0 +1,119 @@
+Subject: [PATCH] x86/mboot: prepare code pages in a single ordered request
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -112,11 +112,62 @@
+ 	return cursor == size ? 0 : -EINVAL;
+ }
+ 
++/* 2枚目は署名対象の規則に予約する。残り31枚を申請順に使う。 */
++#define MBOOT_CODE_PAGES 31
++
++static u8 *__init mboot_candidate(u8 *window, u32 index)
++{
++	return window + (index ? index + 1 : 0) * PAGE_SIZE;
++}
++
++static int __init mboot_prepare_batch(u8 *window, unsigned long *targets)
++{
++	const u8 *body = window + PAGE_SIZE + 8;
++	size_t size = get_unaligned_le64(window + PAGE_SIZE);
++	u32 count = 1, i;
++	size_t cursor = 0;
++
++	if (size < 102 || size > PAGE_SIZE - 8)
++		return -EINVAL;
++	if (!memcmp(body, "mBoot-CodeList-1", 16)) {
++		count = get_unaligned_le32(body + 16);
++		if (count < 2 || count > MBOOT_CODE_PAGES)
++			return -EINVAL;
++		cursor = 20;
++	}
++
++	for (i = 0; i < count; i++) {
++		u8 *candidate = mboot_candidate(window, i);
++		size_t length = size;
++		unsigned long target;
++
++		if (count > 1) {
++			if (size - cursor < 4)
++				return -EINVAL;
++			length = get_unaligned_le32(body + cursor);
++			cursor += 4;
++		}
++		if (length < 102 || length > size - cursor)
++			return -EINVAL;
++
++		target = get_unaligned_le64(body + cursor + 80);
++		if (!PAGE_ALIGNED(target) || !pfn_valid(PHYS_PFN(target)) ||
++		    (i && targets[i - 1] >= target))
++			return -EINVAL;
++		targets[i] = target;
++		memcpy(candidate, __va(target), PAGE_SIZE);
++		if (mboot_prepare_code(candidate, body + cursor, length))
++			return -EINVAL;
++		cursor += length;
++	}
++	return cursor == size ? (int)count : -EINVAL;
++}
++
+ static int __init mboot_update_code(void)
+ {
+-	unsigned long address, size, target;
++	unsigned long address, targets[MBOOT_CODE_PAGES];
+ 	u8 *window;
+-	int error;
++	int count, i, error = 0;
+ 
+ 	if (!mboot_arch_present())
+ 		return 0;
+@@ -126,36 +177,29 @@
+ 	if (!PAGE_ALIGNED(address))
+ 		return -EINVAL;
+ 
+-	window = memremap(address, 2 * PAGE_SIZE, MEMREMAP_WB);
++	window = memremap(address, (MBOOT_CODE_PAGES + 1) * PAGE_SIZE, MEMREMAP_WB);
+ 	if (!window)
+ 		return -ENOMEM;
+-	size = get_unaligned_le64(window + PAGE_SIZE);
+-	if (size < 102 || size > PAGE_SIZE - 8)
+-		goto invalid;
+-	target = get_unaligned_le64(window + PAGE_SIZE + 8 + 80);
+-	if (!PAGE_ALIGNED(target) || !pfn_valid(PHYS_PFN(target)))
+-		goto invalid;
+-
+-	memcpy(window, __va(target), PAGE_SIZE);
+-	error = mboot_prepare_code(window, window + PAGE_SIZE + 8, size);
+-	if (error)
++	count = mboot_prepare_batch(window, targets);
++	if (count < 0) {
++		error = count;
+ 		goto out;
+-
+-	/* 二度目の VM 退出後にのみ、mBoot が変換キャッシュの失効を確認できる。 */
+-	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, target, 0) ||
+-	    mboot_hypercall(MBOOT_CODE_SUBMIT, address, target, 0)) {
++	}
++
++	/* 二度目の VM 退出を経て、候補全体の変換失効を確認する。 */
++	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0) ||
++	    mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0)) {
+ 		error = -EACCES;
+ 		goto out;
+ 	}
+ 	sync_core();
+-	if (memcmp(__va(target), window, PAGE_SIZE))
+-		error = -EIO;
++	for (i = 0; i < count; i++) {
++		if (memcmp(__va(targets[i]), mboot_candidate(window, i), PAGE_SIZE))
++			error = -EIO;
++	}
+ out:
+ 	memunmap(window);
+ 	return error;
+-invalid:
+-	error = -EINVAL;
+-	goto out;
+ }
+ early_initcall(mboot_update_code);
+ 

@@ -213,6 +213,66 @@ sub read_mboot_config {
         }
     }
 
+    # 照会と変更の経路は設定に列挙された操作がある場合だけ作る。
+    my $queries = exists $root{mnu_queries} || exists $root{mnu_effects};
+    if ($queries) {
+        $root{protected} && !@devices
+            && (grep { $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)
+            or die "$path: mnu queries require protected IPM modules without device assignments\n";
+        my @names = split /,/, ($root{mnu_queries} // ''), -1;
+        (!exists $root{mnu_queries} || @names) && @names <= 64 or die "$path: invalid mnu query count\n";
+        my %seen;
+        for my $name (@names) {
+            length($name) <= 255 && $name =~ /\A::ipm(?:::[A-Za-z_][A-Za-z0-9_]*)+\z/
+                && !$seen{$name}++ or die "$path: invalid or duplicate mnu query\n";
+        }
+        $root{mnu_queries} = join ';', sort @names;
+        if (exists $root{mnu_effects}) {
+            my @effects = split /,/, $root{mnu_effects}, -1;
+            @effects && @effects + @names <= 64 or die "$path: invalid mnu effect count\n";
+            for my $entry (@effects) {
+                $entry =~ /\A(::ipm(?:::[A-Za-z_][A-Za-z0-9_]*)+)\@([1-9][0-9](?:\+[1-9][0-9])*)\z/
+                    && length($1) <= 255 && !$seen{$1}++
+                    or die "$path: invalid or duplicate mnu effect\n";
+
+                my $previous = 31;
+                for my $id (split /\+/, $2) {
+                    $id > $previous && $id <= 95 or die "$path: invalid or duplicate mnu effect target\n";
+                    $previous = $id;
+                }
+            }
+            $root{mnu_effects} = join ';', sort @effects;
+        }
+        push @channels, { domain_a => 1, port_a => 17, domain_b => 4, port_b => 17 };
+    }
+
+    # 復旧専用の非特権ドメイン。通常アプリにはこの経路を割り当てない。
+    my $recovery = exists $root{recovery};
+    for my $domain (@domains) {
+        ($domain->{image} eq 'recovery' || uc($domain->{path}) eq '\EFI\MBOOT\RECOVERY.ELF')
+            and die "$path: reserved recovery image\n";
+    }
+    for my $channel (@channels) {
+        for my $side (qw(a b)) {
+            (($channel->{"domain_$side"} // 0) == 4 && ($channel->{"port_$side"} // 0) == 18)
+                and die "$path: reserved IPM recovery port\n";
+        }
+    }
+    if ($recovery) {
+        $root{recovery} eq 'mapping-result-unavailable@2'
+            && $root{protected} && !$queries && !@devices && !$ids{6}
+            && !(grep { $_->{role} ne 'ipm' && exists $_->{initramfs} } @domains)
+            && !(grep { ($_->{domain_a} // 0) == 6 || ($_->{domain_b} // 0) == 6 } @channels)
+            && @domains < 8 or die "$path: unsupported recovery contract\n";
+        $ids{6} = 1;
+        push @domains, {
+            id => 6, role => 'application', image => 'recovery', path => '\EFI\MBOOT\RECOVERY.ELF',
+            format => 'native-elf', memory_mib => 40, vcpus => 1, capabilities => 0,
+            required => 1, autostart => 1, restart => 'never', max_restarts => 0,
+        };
+        push @channels, { domain_a => 6, port_a => 18, domain_b => 4, port_b => 18 };
+    }
+
     @channels <= 64 or die "$path: channels may contain at most 64 entries\n";
     my %endpoints;
     for my $channel (@channels) {
@@ -244,7 +304,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : @devices ? (4, 3) : (2, 0);
+            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : @devices ? (4, 3) : (2, $queries ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -253,6 +313,8 @@ sub read_mboot_config {
                 or die "$path: IPM requires System 1 and Application 3\n";
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
+        $receivers{17} = 1 if $queries;
+        $receivers{18} = 6 if $recovery;
         if (@devices && !$isolated) {
             ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5

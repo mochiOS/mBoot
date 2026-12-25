@@ -93,6 +93,7 @@ my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
 my %domain_images = (
+    recovery => { path => "$work/ipm/domain/RECOVERY.ELF" },
     ipm => { path => "$work/ipm/domain/IPM.ELF" },
     bootstrap => {
         bin => 'domain-bootstrap',
@@ -178,7 +179,11 @@ for my $name (keys %required_initramfs) {
 }
 if ($protected) {
     my $ipm = $ENV{IPM_DIR} // "$mboot_dir/../ipm";
-    run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release');
+    run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
+        '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
+        '-DIPM_MNU_EFFECTS=' . ($config->{mnu_effects} // ''),
+        '-DIPM_MNU_QUERIES=' . ($config->{mnu_queries} // ''));
     run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');
 }
 my @native_images = grep {
@@ -199,7 +204,8 @@ if ($required_images{'mochios-system'} && !(defined $prebuilt_system && length $
         { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', 'system-domain', '--bin', 'mochios-system',
+        '--no-default-features', '--features', (($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain'),
+        '--bin', 'mochios-system',
         '--config', qq{patch."https://github.com/mochiOS/mnu".mnu.path="$mnu_dir"},
         '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
     );

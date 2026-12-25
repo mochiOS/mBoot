@@ -26,4 +26,4 @@ pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 mod tests;
 
 pub use block::BlockAccess;
-pub use boot::{BootAuthorizationError, ModuleCatalog, VerifiedModules};
+pub use boot::{verify_code_rule, BootAuthorizationError, ModuleCatalog, VerifiedModules};

@@ -2,6 +2,9 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 
 use crate::{BackendKind, Error};
 
+mod staging;
+pub use staging::{CodeStaging, CodeTarget, PublishedCode};
+
 const PAGE_SIZE: u64 = 4096;
 const ENTRY_COUNT: usize = 512;
 const EPT_READ_WRITE_EXECUTE: u64 = 0b111;
@@ -42,6 +45,48 @@ impl EffectGuestRange {
 
     pub const fn length(self) -> u64 {
         self.end - self.start
+    }
+}
+
+/// 起動時に固定する実行可能な物理区間。登録上限を超えた範囲は切り捨てない。
+#[derive(Clone, Copy, Default)]
+pub struct CodeRanges {
+    ranges: [Option<EffectGuestRange>; 8],
+    count: usize,
+}
+
+impl CodeRanges {
+    pub fn insert(&mut self, start: u64, length: u64) -> Result<(), Error> {
+        let first = start & !(PAGE_SIZE - 1);
+        let end = start.checked_add(length)
+            .and_then(|end| end.checked_add(PAGE_SIZE - 1))
+            .ok_or(Error::InvalidPage)? & !(PAGE_SIZE - 1);
+        if length == 0 || self.count == self.ranges.len() {
+            return Err(Error::InvalidPage);
+        }
+        self.ranges[self.count] = Some(EffectGuestRange::new(first, end - first)?);
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn fits(&self, size: u64) -> bool {
+        self.ranges[..self.count].iter().flatten().all(|range| range.end <= size)
+    }
+
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        self.ranges[..self.count].iter().flatten().any(|range| {
+            range.start <= start && end <= range.end
+        })
+    }
+
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.ranges[..self.count].iter().flatten().any(|range| {
+            range.start < end && start < range.end
+        })
     }
 }
 
@@ -170,6 +215,7 @@ impl NestedPageResources {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NestedPageTable {
+    code: Option<EffectGuestRange>,
     backend: BackendKind,
     root: u64,
     level3: u64,
@@ -185,6 +231,18 @@ pub struct NestedPageTable {
     guest_pages: usize,
 }
 
+fn private_flags(backend: BackendKind, code: Option<EffectGuestRange>, page: u64) -> u64 {
+    let executable = code.map(|range| (range.start..range.end).contains(&page));
+    match (backend, executable) {
+        (BackendKind::IntelVmx, None) => EPT_LEAF_WRITE_BACK,
+        (BackendKind::AmdSvm, None) => NPT_PRESENT_WRITE_USER,
+        (BackendKind::IntelVmx, Some(true)) => EPT_LEAF_WRITE_BACK & !2,
+        (BackendKind::AmdSvm, Some(true)) => NPT_PRESENT_WRITE_USER & !2,
+        (BackendKind::IntelVmx, Some(false)) => EPT_LEAF_WRITE_BACK & !4,
+        (BackendKind::AmdSvm, Some(false)) => NPT_PRESENT_WRITE_USER | (1 << 63),
+    }
+}
+
 impl NestedPageTable {
     /// Builds a four-level translation for the contiguous RAM owned by a Domain.
     /// No guest physical address outside that RAM is mapped.
@@ -196,6 +254,21 @@ impl NestedPageTable {
         backend: BackendKind,
         resources: NestedPageResources,
     ) -> Result<Self, Error> {
+        unsafe { Self::initialize_with_code(backend, resources, None) }
+    }
+
+    /// # Safety
+    /// initialize と同じ所有条件で、実行を許す私有ページをロード前に固定する。
+    pub unsafe fn initialize_with_code(
+        backend: BackendKind,
+        resources: NestedPageResources,
+        code: Option<EffectGuestRange>,
+    ) -> Result<Self, Error> {
+        if let Some(range) = code {
+            if resources.level1_pages == 0 || range.end / PAGE_SIZE > resources.guest_pages as u64 {
+                return Err(Error::InvalidPage);
+            }
+        }
         resources.validate()?;
         if resources.level1_pages == 0 && backend != BackendKind::AmdSvm {
             return Err(Error::InvalidPage);
@@ -261,11 +334,9 @@ impl NestedPageTable {
                         (resources.level1 + index as u64 * PAGE_SIZE) | link_flags,
                     );
                 }
-                let leaf_flags = match backend {
-                    BackendKind::IntelVmx => EPT_LEAF_WRITE_BACK,
-                    BackendKind::AmdSvm => NPT_PRESENT_WRITE_USER,
-                };
+
                 for index in 0..resources.guest_pages {
+                    let leaf_flags = private_flags(backend, code, index as u64 * PAGE_SIZE);
                     let table = resources.level1 + (index / ENTRY_COUNT) as u64 * PAGE_SIZE;
                     write_entry(
                         table,
@@ -283,6 +354,7 @@ impl NestedPageTable {
         }
 
         Ok(Self {
+            code,
             backend,
             root: resources.root,
             level3: resources.level3,
@@ -319,6 +391,16 @@ impl NestedPageTable {
         self.guest_base.checked_add(guest_address)
     }
 
+    /// ゲストが指定する結果の書き戻し先。端の1バイトでも保護領域なら拒否する。
+    pub fn output_address(&self, start: u64, size: u64, excluded: &CodeRanges) -> Option<u64> {
+        let host = self.guest_host_address(start, size)?;
+        if size == 0 || excluded.overlaps(start, start + size) {
+            return None;
+        }
+        self.check_shared_range(start, host, size).ok()?;
+        Some(host)
+    }
+
     pub fn owned_page_host_address(&self, guest_page: u64) -> Option<u64> {
         if guest_page & (PAGE_SIZE - 1) != 0
             || guest_page.checked_add(PAGE_SIZE)? > self.guest_memory_size()
@@ -326,6 +408,20 @@ impl NestedPageTable {
             return None;
         }
         self.guest_base.checked_add(guest_page)
+    }
+
+    /// 固定コードの別名を共有窓から書き換えられないようにする。
+    fn check_shared_range(&self, guest: u64, host: u64, length: u64) -> Result<(), Error> {
+        let Some(code) = self.code else { return Ok(()) };
+        let first = self.guest_base.checked_add(code.start).ok_or(Error::InvalidPage)?;
+        let last = self.guest_base.checked_add(code.end).ok_or(Error::InvalidPage)?;
+        if guest < code.end && guest.checked_add(length).ok_or(Error::InvalidPage)? > code.start {
+            return Err(Error::InvalidPage);
+        }
+        if host < last && host.checked_add(length).ok_or(Error::InvalidPage)? > first {
+            return Err(Error::InvalidPage);
+        }
+        Ok(())
     }
 
     /// Replaces one stopped Domain mapping with a page owned by another Domain.
@@ -339,6 +435,7 @@ impl NestedPageTable {
         host_page: u64,
         writable: bool,
     ) -> Result<(), Error> {
+        self.check_shared_range(guest_page, host_page, PAGE_SIZE)?;
         let (table, index) = self.page_entry(guest_page)?;
         if host_page == 0 || host_page & (PAGE_SIZE - 1) != 0 {
             return Err(Error::InvalidPage);
@@ -369,6 +466,7 @@ impl NestedPageTable {
         // before changing any entry, including a range crossing a table.
         self.page_entry(guest_page)?;
         self.page_entry(guest_page.checked_add(last).ok_or(Error::InvalidPage)?)?;
+        self.check_shared_range(guest_page, host_page, last + PAGE_SIZE)?;
         if host_page == 0 || host_page % PAGE_SIZE != 0 || host_page.checked_add(last).is_none() {
             return Err(Error::InvalidPage);
         }
@@ -385,6 +483,59 @@ impl NestedPageTable {
         Ok(())
     }
 
+    /// 固定領域を共有する前に、元の私有ページと権限を全ページで確認する。
+    ///
+    /// # Safety
+    /// 呼出し元は確認から割当完了まで vCPU とページテーブルの変更を停止する。
+    pub unsafe fn verified_private_range(&self, range: EffectGuestRange) -> Result<u64, Error> {
+        let host = self.guest_host_address(range.start, range.length()).ok_or(Error::InvalidPage)?;
+        self.check_shared_range(range.start, host, range.length())?;
+
+        // 私有期間の読み書きでハードウェアが設定する参照・更新ビットだけを除く。
+        let history = match self.backend {
+            BackendKind::IntelVmx => (1 << 8) | (1 << 9),
+            BackendKind::AmdSvm => (1 << 5) | (1 << 6),
+        };
+        for page in (range.start..range.end).step_by(PAGE_SIZE as usize) {
+            let (table, index) = self.page_entry(page)?;
+            let actual = unsafe { read_volatile((table as *const u64).add(index)) };
+            let expected = (host + (page - range.start)) | private_flags(self.backend, self.code, page);
+            if actual & !history != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(host)
+    }
+
+    /// 指定した全ページが発行時と同一の読み取り専用・実行不可の割当か照合する。
+    ///
+    /// # Safety
+    /// 呼出し元は全 vCPU とページテーブルへの変更を止めておく。
+    pub unsafe fn verify_readonly_range(
+        &self,
+        range: EffectGuestRange,
+        host: u64,
+    ) -> Result<(), Error> {
+        if host == 0 || host & (PAGE_SIZE - 1) != 0 || host.checked_add(range.length()).is_none() {
+            return Err(Error::InvalidPage);
+        }
+
+        // ハードウェアによる参照ビットだけを許容する。書き込み履歴は無視しない。
+        let (flags, accessed) = match self.backend {
+            BackendKind::IntelVmx => ((6 << 3) | 1, 1 << 8),
+            BackendKind::AmdSvm => (NPT_PRESENT_USER_NO_EXECUTE, 1 << 5),
+        };
+        for page in (range.start..range.end).step_by(PAGE_SIZE as usize) {
+            let (table, index) = self.page_entry(page)?;
+            let actual = unsafe { read_volatile((table as *const u64).add(index)) };
+            let expected = (host + (page - range.start)) | flags;
+            if actual & !accessed != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     /// Restores a shared guest page to the Domain's own backing page.
     ///
     /// # Safety
@@ -395,10 +546,7 @@ impl NestedPageTable {
             .guest_base
             .checked_add(guest_page)
             .ok_or(Error::InvalidPage)?;
-        let flags = match self.backend {
-            BackendKind::IntelVmx => EPT_LEAF_WRITE_BACK,
-            BackendKind::AmdSvm => NPT_PRESENT_WRITE_USER,
-        };
+        let flags = private_flags(self.backend, self.code, guest_page);
         unsafe { write_entry(table, index, host_page | flags) };
         Ok(())
     }
@@ -466,6 +614,7 @@ impl NestedPageTable {
     /// covered by the current claim. The caller must finish invalidation on all
     /// relevant CPUs and recheck the issue gate before resuming any vCPU.
     pub unsafe fn install_effect_mapping(&self, mapping: EffectRamMapping) -> Result<(), Error> {
+        self.check_shared_range(mapping.range.start, mapping.host, mapping.range.length())?;
         let (entries, count) = self.effect_leaves(mapping.range)?;
         for index in 0..count {
             // SAFETY: The caller owns this previously reserved inactive EPT.
@@ -813,6 +962,7 @@ impl NestedPageTable {
         guest_pages: usize,
     ) -> Self {
         Self {
+            code: None,
             backend,
             root,
             level3: root,
@@ -845,6 +995,109 @@ mod tests {
 
     #[repr(align(4096))]
     struct TwoPages([u64; ENTRY_COUNT * 2]);
+
+    #[test]
+    fn mediated_output_rejects_code_staging_and_straddling_writes() {
+        let mut table = NestedPageTable::test_new(BackendKind::AmdSvm, 0x1000, 0x20_0000, 64);
+        table.code = Some(EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap());
+        let mut exclusions = CodeRanges::default();
+        exclusions.insert(8 * PAGE_SIZE, CodeStaging::SIZE).unwrap();
+        for first in [PAGE_SIZE, 8 * PAGE_SIZE] {
+            assert!(table.output_address(first - 16, 16, &exclusions).is_some());
+            assert!(table.output_address(first - 16, 17, &exclusions).is_none());
+            assert!(table.output_address(first, 1, &exclusions).is_none());
+        }
+        assert!(table.output_address(40 * PAGE_SIZE - 1, 2, &exclusions).is_none());
+        assert!(table.output_address(u64::MAX, 2, &exclusions).is_none());
+    }
+
+    #[test]
+    fn owned_pages_keep_code_and_data_separate_after_restoration() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let base = 0x20_0000;
+        for backend in [BackendKind::IntelVmx, BackendKind::AmdSvm] {
+            let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, base, 3);
+            table.code = Some(EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap());
+            // 専有するテスト用のリーフだけを書き換える。
+            unsafe { table.restore_owned_range(0, 3).unwrap() };
+            let (data, code) = match backend {
+                BackendKind::IntelVmx => ((6 << 3) | 3, (6 << 3) | 5),
+                BackendKind::AmdSvm => (7 | (1 << 63), 5),
+            };
+            assert_eq!(leaves.0[0], base | data);
+            assert_eq!(leaves.0[1], (base + PAGE_SIZE) | code);
+            assert_eq!(leaves.0[2], (base + PAGE_SIZE * 2) | data);
+        }
+    }
+
+    #[test]
+    fn shared_alias_cannot_replace_or_expose_fixed_code() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let base = 0x20_0000;
+        let mut table = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, base, 4,
+        );
+        table.code = Some(EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap());
+        // 途中のページがコードと重なる場合も、先頭を変更する前に拒否する。
+        unsafe {
+            assert_eq!(table.map_shared_page(0, base + PAGE_SIZE, true), Err(Error::InvalidPage));
+            assert_eq!(table.map_shared_range(0, base + 4 * PAGE_SIZE, 3, true), Err(Error::InvalidPage));
+            assert_eq!(table.map_shared_range(2 * PAGE_SIZE, base, 2, true), Err(Error::InvalidPage));
+        }
+        assert_eq!(leaves.0[..4], [0; 4]);
+    }
+
+    #[test]
+    fn sharing_requires_the_original_private_pages() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let base = 0x20_0000;
+        let range = EffectGuestRange::new(PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, base, 3);
+            let code = EffectGuestRange::new(0, PAGE_SIZE).unwrap();
+            table.code = Some(code);
+            // テスト用の専有ページテーブル。2枚目だけの差異も見逃さない。
+            unsafe { table.restore_owned_range(0, 3).unwrap() };
+            let (history, execute) = match backend {
+                BackendKind::IntelVmx => (3 << 8, 4),
+                BackendKind::AmdSvm => (3 << 5, 1 << 63),
+            };
+            leaves.0[2] |= history;
+            assert_eq!(unsafe { table.verified_private_range(range) }, Ok(base + PAGE_SIZE));
+            assert_eq!(unsafe { table.verified_private_range(code) }, Err(Error::InvalidPage));
+
+            let expected = leaves.0[2];
+            for change in [PAGE_SIZE, execute, 2, 1] {
+                leaves.0[2] = expected ^ change;
+                let before = leaves.0;
+                assert_eq!(unsafe { table.verified_private_range(range) }, Err(Error::InvalidState));
+                assert_eq!(leaves.0, before);
+            }
+        }
+    }
+
+    #[test]
+    fn revocation_checks_every_backing_and_permission_before_restoring() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let range = EffectGuestRange::new(0, 2 * PAGE_SIZE).unwrap();
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, 0x20_0000, 2);
+            let (accessed, dirty, execute) = match backend {
+                BackendKind::IntelVmx => (1 << 8, 1 << 9, 4),
+                BackendKind::AmdSvm => (1 << 5, 1 << 6, 1 << 63),
+            };
+            // テスト専用のリーフ。2ページ目だけが異なっても拒否する。
+            unsafe { table.map_shared_range(0, 0x40_0000, 2, false).unwrap() };
+            leaves.0[1] |= accessed;
+            unsafe { table.verify_readonly_range(range, 0x40_0000).unwrap() };
+            let expected = leaves.0[1];
+            for mismatch in [dirty, execute, 2, PAGE_SIZE] {
+                leaves.0[1] = expected ^ mismatch;
+                let result = unsafe { table.verify_readonly_range(range, 0x40_0000) };
+                assert_eq!(result, Err(Error::InvalidState));
+            }
+        }
+    }
 
     #[test]
     fn invalid_shared_range_leaves_the_first_page_untouched() {

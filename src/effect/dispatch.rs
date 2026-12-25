@@ -198,6 +198,50 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         ControlReply::new(request.sequence(), result)
     }
 
+    /// 固定メモリの再開は公開と同じ排他区間で確定する。旧記録は停止状態で保持する。
+    pub fn publish_mapping_successor(
+        &mut self,
+        request: AuthenticatedRequest<'_>,
+        measured: FrozenCandidate,
+        retired: &mut Option<Self>,
+    ) -> ControlReply {
+        let result = self.commit_successor(&request, measured, retired);
+        ControlReply::new(request.sequence(), result)
+    }
+
+    fn commit_successor(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        measured: FrozenCandidate,
+        retired: &mut Option<Self>,
+    ) -> Result<ReplyValue, ControlError> {
+        self.authenticate(request)?;
+        let ControlRequest::Publish(publish) = request.request() else {
+            return Err(ControlError::Invalid);
+        };
+        if retired.is_some() || publish.deadline.is_some() {
+            return Err(ControlError::Denied);
+        }
+
+        // 候補の準備後に追加された停止原因、未解放の読取り枠、世代の変更も検査する。
+        let previous = self.published().candidate.ok_or(ControlError::Denied)?;
+        let mut next = self.prepare_mapping_successor(self.binding)?;
+        if previous.digest != measured.digest
+            || previous.reference.id != measured.reference.id
+            || previous.projection.id != measured.projection.id
+            || measured.reference.generation != next.binding.issue_epoch
+            || measured.projection.generation != next.binding.issue_epoch
+        {
+            return Err(ControlError::Denied);
+        }
+
+        // 未公開の局所変数で通常の公開検査を行い、成功するまでは旧世代を変えない。
+        next.activate_initialized()?;
+        let state = next.publish(request, measured, || None, None)?;
+        *retired = Some(core::mem::replace(self, next));
+        Ok(ReplyValue::Published(state.generation, measured))
+    }
+
     fn dispatch_authenticated(
         &mut self,
         request: &AuthenticatedRequest<'_>,
@@ -210,17 +254,9 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
                     backend.validate_contract(candidate, plan)
                 })
                 .map(ReplyValue::Permit),
-            ControlRequest::Execute(execute) => {
-                self.check_gate(execute.issue_epoch)?;
-                let timing = execute.deadline.and_then(|_| backend.issue_timing());
-                self.execute(
-                    request,
-                    || timing.map(|value| value.sample),
-                    timing.map(|value| value.max_delay),
-                    |plan| backend.handoff(plan),
-                )
-                .map(ReplyValue::Permit)
-            }
+            ControlRequest::Execute(_) => self
+                .execute_with(request, backend, ControlBackend::issue_timing, ControlBackend::handoff)
+                .map(ReplyValue::Permit),
             ControlRequest::Close { .. } => self.close(request).map(|()| ReplyValue::None),
             ControlRequest::Status { reference, step } => {
                 let phase = self.stop_phase();
@@ -251,13 +287,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
                 let measured = backend
                     .frozen_candidate(publish.candidate)
                     .ok_or(ControlError::Denied)?;
-                let timing = publish.deadline.and_then(|_| backend.publication_timing());
-                let state = self.publish(
-                    request,
-                    measured,
-                    || timing.map(|value| value.sample),
-                    timing.map(|value| value.max_delay),
-                )?;
+                let state = self.publish_with(request, measured, || backend.publication_timing())?;
                 Ok(ReplyValue::Published(state.generation, measured))
             }
             ControlRequest::StateStatus => Ok(ReplyValue::State(

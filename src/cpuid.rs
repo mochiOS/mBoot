@@ -36,6 +36,22 @@ pub fn guest_tsc_khz(frequency_hz: Option<u64>, measured_ticks_per_ms: u64) -> u
         .unwrap_or(1_000_000)
 }
 
+/// 命令選択に使う仮想 CPU の識別情報と機能。実行中に変わる時刻や共有窓は含めない。
+pub fn code_profile(backend: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut profile = Sha256::new();
+    profile.update(b"mBoot-x86-code-v1");
+    profile.update(backend.to_le_bytes());
+    for leaf in [0, 1, 7, 0x8000_0001, 0x8000_0008] {
+        let value = query(leaf, 0, 0, 1, 0, backend, 0, 0);
+        for field in [value.eax, value.ebx, value.ecx, value.edx] {
+            profile.update(field.to_le_bytes());
+        }
+    }
+    profile.finalize().into()
+}
+
 /// Returns the stable CPU model exposed to a mochiOS domain.
 ///
 /// `apic_id` and `vcpu_count` describe the domain, not the physical host.

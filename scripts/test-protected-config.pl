@@ -27,6 +27,63 @@ sub rejects {
     like($@, $reason, "$reason");
 }
 
+my $recovery = qq{recovery = "mapping-result-unavailable\@2"\n};
+open my $signed_input, '<', "$FindBin::Bin/../config/qemu-ea-modules.toml" or die "$!\n";
+my $signed_source = do { local $/; <$signed_input> };
+close $signed_input;
+my $signed_profile = File::Temp->new();
+print {$signed_profile} $recovery, $signed_source;
+close $signed_profile;
+my $signed = read_mboot_config($signed_profile->filename);
+is($signed->{domains}[-1]{image}, 'recovery', 'recovery can use signed IPM rules');
+rejects($recovery . ($signed_source =~ s/IPM\.EAM/OTHER.EAM/r), qr/invalid IPM boot module/);
+
+my $recovery_profile = File::Temp->new();
+print {$recovery_profile} $recovery, $source;
+close $recovery_profile;
+my $fixed = read_mboot_config($recovery_profile->filename);
+is($fixed->{domains}[-1]{capabilities}, 0, 'recovery has no device rights');
+is_deeply($fixed->{channels}[-1], {domain_a => 6, port_a => 18, domain_b => 4, port_b => 18},
+    'only the recovery VM can request a restart');
+for my $invalid ('mapping-result-unavailable@1', 'revoked@2', '*@2') {
+    rejects(qq{recovery = "$invalid"\n} . $source, qr/unsupported recovery contract/);
+}
+my $foreign = "\n[[channels]]\ndomain_a = 1\nport_a = 18\ndomain_b = 4\nport_b = 18\n";
+rejects($source . $foreign, qr/reserved IPM recovery port/);
+$foreign =~ s/domain_b = 4/domain_b = 6/;
+rejects($recovery . $source . $foreign, qr/unsupported recovery contract/);
+
+open my $query_source, '<', "$FindBin::Bin/../config/qemu-system.toml" or die "$!\n";
+my $system = do { local $/; <$query_source> };
+close $query_source;
+
+my $queries = qq{mnu_queries = "::ipm::Queries::limit,::ipm::Queries::count"\n};
+rejects($queries . $system, qr/require protected IPM modules/);
+$system =~ s/image = "ipm"/image = "ipm"\ninitramfs = "eam"\ninitramfs_path = '\\EFI\\MBOOT\\IPM.EAM'/;
+my $profile = File::Temp->new();
+print {$profile} $queries, $system;
+close $profile;
+my $parsed = read_mboot_config($profile->filename);
+is($parsed->{mnu_queries}, '::ipm::Queries::count;::ipm::Queries::limit', 'exact sorted query names');
+is_deeply($parsed->{channels}, [{domain_a => 1, port_a => 17, domain_b => 4, port_b => 17}],
+    'queries do not enable memory channels');
+for my $invalid ('::ipm::*', '::other::count', '::ipm::a,::ipm::a', '::ipm::a,', '::ipm::a;::ipm::b') {
+    rejects(qq{mnu_queries = "$invalid"\n} . $system, qr/invalid or duplicate mnu query/);
+}
+
+my $effect = File::Temp->new();
+print {$effect} qq{mnu_effects = "::ipm::Ops::set\@32+95,::ipm::Ops::add\@32"\n}, $system;
+close $effect;
+my $bound = read_mboot_config($effect->filename);
+is($bound->{mnu_effects}, '::ipm::Ops::add@32;::ipm::Ops::set@32+95', 'exact logical targets');
+is($bound->{mnu_queries}, '', 'no implicit query grant');
+is_deeply($bound->{channels}, $parsed->{channels}, 'no additional memory or device channel');
+for my $bad ('::ipm::Ops::add@32+32', '::ipm::Ops::add@33+32', '::ipm::Ops::add@32+96',
+             '::ipm::Ops::add@32+', '::ipm::Ops::add@32+*', '::ipm::Ops::add', '::ipm::Ops::add@31', '::ipm::Ops::add@96', '::ipm::Ops::*@32',
+             '::ipm::Ops::add@32,::ipm::Ops::add@33', '::ipm::Queries::count@32', '::other::set@32') {
+    rejects(qq{mnu_effects = "$bad"\n} . $queries . $system, qr/invalid or duplicate mnu effect/);
+}
+
 rejects($source =~ s/protected = true/protected = false/r, qr/protected boot requires/);
 rejects($source =~ s/\[\[domains\]\]\nid = 4.*//sr, qr/protected boot requires/);
 rejects($source =~ s/image = "ipm"/image = "bootstrap"/r, qr/invalid IPM identity/);
