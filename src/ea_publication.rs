@@ -447,6 +447,11 @@ impl Publication {
             sealed: self.sealed.as_ref(),
             map,
         };
+        #[cfg(feature = "ea-prepare-close-test")]
+        let prepared_key = match request.request() {
+            ControlRequest::Execute(execute) => Some(execute.key),
+            _ => None,
+        };
         #[cfg(feature = "ea-reply-loss-test")]
         let probe = match request.request() {
             ControlRequest::Publish(_) => Some(("PUBLISH", true)),
@@ -501,11 +506,13 @@ impl Publication {
         if let Some((kind, discard)) = probe {
             crate::serial::print(format_args!("[mBoot] EA recovery: {}\n", kind));
             #[cfg(feature = "ea-prepare-close-test")]
-            if kind == "EXECUTE" {
-                let key = mapping_key(self.binding.issue_epoch);
+            if let Some(key) = prepared_key.filter(|_| self.scope.phase() == ScopePhase::Blocked) {
+                let first = mapping_key(self.binding.issue_epoch);
+                let prior = cfg!(feature = "ea-prepare-second-test");
                 assert_eq!(self.scope.status(key), Some(PermitState::Cancelled));
-                assert!(self.scope.cutoff_sequence().is_none());
                 assert!(self.scope.residual_mapping(key).is_none());
+                assert_eq!(self.scope.cutoff_sequence().is_some(), prior);
+                assert_eq!(self.scope.residual_mapping(first).is_some(), prior);
                 crate::serial::print(format_args!("[mBoot] EA recovery: CANCELLED_BEFORE_HANDOFF\n"));
             }
             // 実行済みの照会応答だけを落とし、登録時の照会と停止経路は残す。

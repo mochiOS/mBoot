@@ -39,6 +39,7 @@ ea-register-failure-test = ["ea-protected"]
 ea-publish-close-test = ["ea-reply-loss-test"]
 ea-last-revision-test = ["ea-reply-loss-test"]
 ea-prepare-close-test = ["ea-reply-loss-test"]
+ea-prepare-second-test = ["ea-prepare-close-test", "ea-boot-replay-test"]
 ea-resume-close-test = ["ea-register-failure-test", "ea-reply-loss-test"]
 arm-diagnostics = []
 

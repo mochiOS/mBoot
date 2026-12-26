@@ -533,7 +533,9 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         let prepared = self.prepare_issue(request, || timing(backend))?;
         // VM 試験では準備済み・引き渡し前の境界で停止を先行させる。
         #[cfg(all(feature = "ea-prepare-close-test", target_os = "uefi"))]
-        prepared.scope.block();
+        if prepared.index == usize::from(cfg!(feature = "ea-prepare-second-test")) {
+            prepared.scope.block();
+        }
         prepared.handoff(|bytes, mapping| handoff(backend, bytes, mapping))
     }
 
