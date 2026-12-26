@@ -845,6 +845,7 @@ passed() {
 
     if [[ $fixture == range ]]; then
         grep -Fq '[Domain 4] EA MAP: pending DMA reservation blocked publication' "$log" || return 1
+        grep -Fq '[Domain 4] EA MAP: mediated alias blocked publication after DMA stop' "$log" || return 1
         grep -Fq '[Domain 4] EA MAP: residual byte blocked before publication' "$log" || return 1
         grep -Fq '[Domain 1] EA MAP: two pages restored; adjacent page stayed private' "$log" || return 1
     fi
