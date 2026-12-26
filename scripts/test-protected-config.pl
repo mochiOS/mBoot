@@ -183,6 +183,11 @@ is($input_profile->{domains}[4]{capabilities}, 0, 'input VM has no legacy capabi
 open my $input_file, '<', $input_path or die "$input_path: $!\n";
 my $input_config = do { local $/; <$input_file> };
 close $input_file;
+
+# 直接割り当ては隔離契約のある方式に限る。表示が正しくても入力だけの無制限な割り当ては拒否する。
+rejects($display_config =~ s/"isolated-passthrough"/"raw"/r, qr/invalid protected display/);
+rejects($input_config =~ s/"isolated-passthrough"(?=[^\[]*kind = "usb")/"raw"/r, qr/invalid protected usb/);
+
 rejects($input_config =~ s/requester = 0x38/requester = 0x28/r, qr/invalid protected usb/);
 rejects($input_config =~ s/requester = 0x38/requester = 0x18/r, qr/invalid protected usb/);
 rejects($input_config =~ s/group = 5/group = 3/r, qr/invalid PCI window/);
@@ -271,6 +276,7 @@ my $isolated = do { local $/; <$nvme> };
 close $nvme;
 rejects($isolated =~ s/(role = "driver"\s+memory_mib = )512/${1}256/r, qr/invalid isolated/);
 rejects($isolated =~ s/profile = "isolated-passthrough"/profile = "mediated"/r, qr/invalid isolated/);
+rejects($isolated =~ s/profile = "isolated-passthrough"/profile = "raw"/r, qr/invalid isolated/);
 rejects($isolated =~ s/domain = 5/domain = 1/r, qr/invalid isolated/);
 rejects($isolated =~ s/ephemeral = true/writable = true/r, qr/invalid isolated/);
 rejects($isolated =~ s/requester = 0x18/requester = "auto"/r, qr/invalid isolated/);

@@ -301,7 +301,10 @@ if [[ ${1:-} == --display-failure ]]; then
 fi
 
 if [[ ${1:-} == --reject-profile ]]; then
-    [[ $VERSION == 8 ]] || exit 2
+    case ${2:-display}:$VERSION in
+        display:8|input:9) ;;
+        *) exit 2 ;;
+    esac
     marker='[mBoot] PCI contract rejected: UnsupportedDomainConfig'
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq "$marker" "$SERIAL_LOG" && break

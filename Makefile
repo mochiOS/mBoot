@@ -64,7 +64,7 @@ DEVELOPMENT_CASE ?= nvme-code-batch
 DEVELOPMENT_CONFIG := $(if $(filter system-%,$(DEVELOPMENT_CASE)),qemu-system,qemu-isolated-nvme)
 ifeq ($(DEVELOPMENT_CASE),system-disk-data)
 DEVELOPMENT_CONFIG := qemu-system-data
-else ifeq ($(DEVELOPMENT_CASE),system-disk-input)
+else ifneq ($(filter system-disk-input system-disk-input-profile-reject,$(DEVELOPMENT_CASE)),)
 DEVELOPMENT_CONFIG := qemu-system-input
 else ifneq ($(filter system-disk-display system-disk-profile-reject,$(DEVELOPMENT_CASE)),)
 DEVELOPMENT_CONFIG := qemu-system-display
@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test
-system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test:
+.PHONY: system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -236,7 +236,8 @@ help:
 	@echo '  make device-io-test    Test PCI, DMA, IOMMU, and interrupt routing'
 	@echo '  make protected-device-io-test  Test an IPM-authorized sector read in a dedicated VM'
 	@echo '  make system-device-io-test Boot System with isolated mDriver and the block adapter'
-	@echo '  make system-profile-reject-test  Reject signed, unregistered PCI profiles before entry'
+	@echo '  make system-profile-reject-test  Reject an unregistered display profile before entry'
+	@echo '  make system-input-profile-reject-test  Reject an unregistered input profile after a valid display contract'
 	@echo '  make system-login-test    Verify the secure login screen on a temporary Data copy'
 	@echo '  make system-desktop-test  Check signed startup through Binder.app'
 	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'

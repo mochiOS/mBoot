@@ -35,9 +35,10 @@ def window_bodies(config, unregistered):
         raise ValueError("expected protected device configuration")
 
     # 署名の用途は機器の列挙順に依存させない。
-    expected = {"display": ("window", 255 if unregistered else 4)}
+    # 拒否試験では最後の契約だけを未登録にし、先行する表示の署名と用途を保つ。
+    expected = {"display": ("window", 255 if unregistered and version == 8 else 4)}
     if version == 9:
-        expected["usb"] = ("input", 5)
+        expected["usb"] = ("input", 255 if unregistered else 5)
 
     devices = [d for d in manifest["devices"] if d["profile"] == "isolated-passthrough"]
     if len(devices) != len(expected) or {d["kind"] for d in devices} != expected.keys():

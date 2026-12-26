@@ -60,6 +60,13 @@ for field, before, after in [("domain", 6, 5), ("group", 5, 3), ("requester", "0
     raise AssertionError(field)
 config.write_text(original)
 
+# 版 9 の拒否試験では入力の用途番号以外を変えない。
+valid = bodies(config, False)
+invalid = bodies(config, True)
+assert valid["window"] == invalid["window"]
+assert valid["input"][19] == 5
+assert invalid["input"] == valid["input"][:19] + b"\xff" + valid["input"][20:]
+
 for value in ("", "0", "-1", "1.5", "3600001", "86400001"):
     os.environ["MBOOT_DEVELOPMENT_WINDOW_MS"] = value
     try:

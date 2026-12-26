@@ -33,7 +33,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|peer-failure|window-timeout|window-stall) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-stall) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -85,10 +85,10 @@ fi
 if ((expected_slots == 17)); then
     export MBOOT_EXEC_IMAGES+=":$MBOOT_SERVICE_DIR/workspace.service:$MBOOT_SERVICE_DIR/../applications/Binder.app/entry.elf"
 fi
-if [[ ${2:-} == profile-reject ]]; then
-    bash scripts/development-image.sh system-disk-profile-reject "${build[@]}"
+if [[ ${2:-} == profile-reject || ${2:-} == input-profile-reject ]]; then
+    bash scripts/development-image.sh "system-disk-$2" "${build[@]}"
     before=$(sha256sum "$HV_DATA_VOLUME")
-    bash scripts/test-image.sh --reject-profile
+    bash scripts/test-image.sh --reject-profile "$profile"
     [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
     echo 'signed unregistered profile: PASS (Data unchanged)'
     exit 0
