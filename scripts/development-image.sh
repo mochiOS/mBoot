@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE ]]; then
+if [[ -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE ]]; then
     echo 'development-image: external keys and rules are not accepted' >&2
     exit 1
 fi
@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -21,6 +21,25 @@ trap 'exit 1' HUP INT TERM
 prepare_rule() {
     # 実行命令には触れず、.text の整列用トラップで埋まったページだけを使う。
     kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
+    if [[ $mode == system-* || $mode == nvme-*-pages || $mode == nvme-pages-reject ]]; then
+        local system=${MOCHIOS_SYSTEM_ELF:?built System ELF required}
+        if [[ $mode == system-* ]]; then kernel=$system; fi
+        python3 "$ROOT/scripts/exec-pages.py" "$system" "$MOCHIOS_INITFS" "$WORK/pages.body" "$mode"
+        export MBOOT_EXEC_PAGES="$WORK/pages"
+        if [[ $mode == system-disk* || $mode == system-pages || $mode == nvme-pages-reject ]]; then
+            local options=(--pages-only)
+            if [[ $mode == system-disk-input ]]; then
+                options+=(--window "${HV_CONFIG:-$ROOT/config/qemu-system-input.toml}")
+                export MBOOT_PCI_WINDOW="$WORK/windows"
+            elif [[ $mode == system-disk-display || $mode == system-disk-profile-reject ]]; then
+                if [[ $mode == system-disk-profile-reject ]]; then options+=(--unregistered-profile); fi
+                options+=(--window "${HV_CONFIG:-$ROOT/config/qemu-system-display.toml}")
+                export MBOOT_PCI_WINDOW="$WORK/window"
+            fi
+            python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" "${options[@]}"
+            return
+        fi
+    fi
     read -r length base offset < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6}')
     perl -MDigest::SHA=sha256 -e '
         open my $f, "<:raw", shift or die $!;
@@ -28,8 +47,7 @@ prepare_rule() {
         my $elf = <$f>;
         my ($size, $base, $offset) = map { hex($_) } @ARGV[0..2];
         my $i = 0;
-        $i += 4096 while $i + 4096 <= $size && substr($elf,$offset+$i,4096) ne chr(0xcc)x4096;
-        die "no complete padding page" if $i + 4096 > $size;
+        my $system = $ARGV[3] =~ /^system-code/;
         my $edx = 0;
         $edx |= 1 << $_ for (0,4,5,6,8,9,15,23,24,25,26);
         my $profile = sha256("mBoot-x86-code-v1" . pack("VVa12", 2, 11, "AuthcAMDenti") .
@@ -39,11 +57,21 @@ prepare_rule() {
         my $digest = sha256($elf);
         print pack("a16 V", "mBoot-CodeList-1", $count) if $count > 1;
         for my $n (1..$count) {
-            $i += 4096 while $i + 4096 <= $size && substr($elf,$offset+$i,4096) ne chr(0xcc)x4096;
+            my $at = 12*$n;
+            if ($system) {
+                # System の関数間にある連続した整列用トラップの中央だけを使う。
+                my $pos = index(substr($elf,$offset,$size), chr(0xcc)x12);
+                die "no System padding" if $pos < 0;
+                $i = ($pos + 5) & ~4095;
+                $at = $pos + 5 - $i;
+                die "padding crosses page" if $at > 4094;
+            } else {
+                $i += 4096 while $i + 4096 <= $size && substr($elf,$offset+$i,4096) ne chr(0xcc)x4096;
+            }
             die "not enough complete padding pages" if $i + 4096 > $size;
-            $profile ^= chr(1) if $n == $count && $ARGV[3] =~ /reject$/;
+            $profile ^= chr(1) if $n == $count && $ARGV[3] =~ /reject$/ && $ARGV[3] !~ /page-reject$/;
             my $rule = pack("a16 a32 a32 Q< V V v v C4", "mBoot-CodeRule-1",
-                $digest, $profile, $base+$i, 5, 1, 12*$n, 2, 0xcc,0xcc,0x0f,0x0b);
+                $digest, $profile, $base+$i, ($system ? 1 : 5), 1, $at, 2, 0xcc,0xcc,0x0f,0x0b);
             print pack("V", length $rule) if $count > 1;
             print $rule;
             $i += 4096;
@@ -53,5 +81,8 @@ prepare_rule() {
 }
 
 prepare_rule
-export MBOOT_CODE_RULE_KEY="$WORK/rule.der" MBOOT_CODE_RULE="$WORK/rule"
+export MBOOT_CODE_RULE_KEY="$WORK/rule.der"
+if [[ $mode != system-disk* && $mode != system-pages && $mode != nvme-pages-reject ]]; then
+    export MBOOT_CODE_RULE="$WORK/rule"
+fi
 "$@"

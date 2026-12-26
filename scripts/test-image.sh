@@ -14,10 +14,14 @@ OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
 DOMAIN_COUNT=$($ROOT/scripts/config-value.pl "$CONFIG" domain_count)
 PROTECTED=$($ROOT/scripts/config-value.pl "$CONFIG" protected)
 SYSTEM_IMAGE=$($ROOT/scripts/config-value.pl "$CONFIG" system_image)
-if [[ $($ROOT/scripts/config-value.pl "$CONFIG" version) == 7 ]]; then
+VERSION=$($ROOT/scripts/config-value.pl "$CONFIG" version)
+if [[ $VERSION == 7 ]]; then
     exec "$ROOT/scripts/test-device-io.sh" nvme "$IMAGE"
 fi
-if [[ $($ROOT/scripts/config-value.pl "$CONFIG" protected_block) == 1 ]]; then
+DATA_PROFILE=$($ROOT/scripts/config-value.pl "$CONFIG" protected_data)
+if [[ $DATA_PROFILE == 1 ]]; then
+    : "${HV_DATA_VOLUME:?dedicated Data image required}"
+elif [[ $($ROOT/scripts/config-value.pl "$CONFIG" protected_block) == 1 ]]; then
     mode=protected
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         mode=system
@@ -36,9 +40,68 @@ if [[ $IOMMU_TEST == auto ]]; then
     fi
 fi
 
+SYSTEM_ARGS=()
+if [[ -n ${MBOOT_SYSTEM_DISK:-} ]]; then
+    [[ $MBOOT_SYSTEM_DISK != *,* && -f $MBOOT_SYSTEM_DISK ]] || exit 2
+    SYSTEM_ARGS+=(-drive "if=none,id=system,format=raw,readonly=on,file=$MBOOT_SYSTEM_DISK"
+        -device virtio-blk-pci,drive=system)
+fi
+
+if [[ -n ${HV_DATA_VOLUME:-} ]]; then
+    [[ $DATA_PROFILE == 1 && $GPU_TEST == 0 && $IOMMU_TEST == amd && -n ${MBOOT_SYSTEM_DISK:-} ]] || exit 2
+    [[ $HV_DATA_VOLUME != *,* && -f $HV_DATA_VOLUME && ! -L $HV_DATA_VOLUME ]] || exit 2
+    [[ ! $HV_DATA_VOLUME -ef $MBOOT_SYSTEM_DISK && $(stat -c %s "$HV_DATA_VOLUME") == 134217728 ]] || exit 2
+    [[ ! $HV_DATA_VOLUME -ef $IMAGE && $(stat -c %h "$HV_DATA_VOLUME") == 1 ]] || exit 2
+    iommu=amd-iommu
+    if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
+        iommu+=,dma-remap=on
+    fi
+    if [[ $VERSION == 8 || $VERSION == 9 ]]; then
+        iommu+=,intremap=on
+    fi
+    # 書き込み不能な媒体では Data VM が通常の初期化で停止する。
+    data_backend=$HV_DATA_VOLUME
+    data_mode=cache=writethrough
+    if [[ ${1:-} == --peer-failure ]]; then
+        [[ $VERSION == 9 ]] || exit 2
+        data_mode=readonly=on
+    elif [[ ${1:-} == --write-failure ]]; then
+        [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
+        data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
+    fi
+    SYSTEM_ARGS=(
+        -drive "if=none,id=system,format=raw,readonly=on,file=$MBOOT_SYSTEM_DISK"
+        -rtc base=utc
+        -device virtio-blk-pci,drive=system,addr=0x4
+        -drive "if=none,id=data,format=raw,$data_mode,file=$data_backend"
+        -device virtio-blk-pci,drive=data,addr=0x3,disable-legacy=on,iommu_platform=on,ioeventfd=off
+        -device "$iommu"
+    )
+fi
+
 QEMU_GPU_ARGS=()
 QEMU_MACHINE=q35
-if [[ $GPU_TEST == 1 ]]; then
+if [[ $VERSION == 8 || $VERSION == 9 ]]; then
+    if [[ $ACCEL == kvm ]]; then
+        QEMU_MACHINE+=,kernel-irqchip=split
+    fi
+    slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" display_slot)
+    gpu="virtio-gpu-pci,id=scanout,addr=$slot,disable-legacy=on,iommu_platform=on"
+    if [[ ${1:-} == --display-failure ]]; then
+        # 共有画面より小さい出力モードを渡し、通常の初期化失敗経路を通す。
+        gpu+=,xres=640,yres=480
+    fi
+    SYSTEM_ARGS=(-device "$gpu" "${SYSTEM_ARGS[@]}")
+    if [[ $VERSION == 9 ]]; then
+        QEMU_MACHINE+=,i8042=off
+        input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
+        SYSTEM_ARGS+=(
+            -device "qemu-xhci,id=hid,addr=$input_slot"
+            -device usb-kbd,bus=hid.0
+            -device usb-mouse,bus=hid.0
+        )
+    fi
+elif [[ $GPU_TEST == 1 ]]; then
     if [[ $IOMMU_TEST == amd ]]; then
         iommu=amd-iommu
         if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
@@ -68,6 +131,9 @@ done
 
 WORK=$(mktemp -d)
 QEMU_PID=
+if [[ $VERSION == 8 || $VERSION == 9 ]]; then
+    QEMU_GPU_ARGS+=(-qmp "unix:$WORK/display.qmp,server=on,wait=off")
+fi
 cleanup() {
     if [[ -n $QEMU_PID ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
@@ -97,10 +163,126 @@ mkdir -p "$(dirname "$SERIAL_LOG")"
     -monitor none \
     -serial "file:$SERIAL_LOG" \
     -net none \
+    "${SYSTEM_ARGS[@]}" \
     "${QEMU_GPU_ARGS[@]}" \
     -no-reboot \
     -no-shutdown &
 QEMU_PID=$!
+
+wait_for_quarantine() {
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] IPM confirmed device quarantine' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+}
+
+if [[ ${1:-} == --window-stall ]]; then
+    [[ $VERSION == 9 ]] || exit 2
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM renewed device lease/ { step(1) }
+        /display device active for Driver 5/ { display++ }
+        /input device active for Driver 6/ { input++ }
+        /input mappings revoked: System and Driver/ { step(2) }
+        /display mappings revoked: System and Driver/ { step(3) }
+        /display lease expired; DMA revoked/ { step(4) }
+        /device review timed out:/ { if ($NF != 2) bad=1; step(5) }
+        /stopped at IPM quarantine unconfirmed/ { step(6) }
+        /IPM quarantined|IPM confirmed device quarantine|signed device limit reached/ { bad=1 }
+        /device inspection failed|device review denied|reported panic|protected peer/ { bad=1 }
+        END { if (bad || order != 6 || display != 1 || input != 1) exit 1 }
+    ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    echo 'IPM review stall: PASS (DMA revoked, quarantine unconfirmed)'
+    exit 0
+fi
+
+if [[ ${1:-} == --window-timeout ]]; then
+    [[ $VERSION == 9 ]] || exit 2
+    wait_for_quarantine
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM reserved display device/ { step(1) }
+        /IPM renewed device lease/ { step(2) }
+        /device inspection failed|device review denied|reported panic/ { bad=1 }
+        /display device active for Driver 5/ { display++ }
+        /input device active for Driver 6/ { input++ }
+        /input mappings revoked: System and Driver/ { step(3) }
+        /display mappings revoked: System and Driver/ { step(4) }
+        /display lease expired; DMA revoked/ { step(5) }
+        /device review timed out:/ { bad=1 }
+        /signed device limit reached/ { if (order != 5) bad=1; limit++ }
+        /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
+        /IPM confirmed device quarantine/ { step(7) }
+        END { if (bad || order != 7 || display != 1 || input != 1 || limit != 1) exit 1 }
+    ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    echo 'signed device renewal and expiry: PASS'
+    exit 0
+fi
+
+if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
+    wait_for_quarantine
+    awk -v mode="$1" '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /protected peer 2 Stopped/ { if (mode != "--peer-failure") bad=1; step(2) }
+        /IPM rejected Data completion/ { if (mode != "--write-failure" || !read_ok) bad=1; step(2) }
+        /input mappings revoked: System and Driver/ { step(3) }
+        /display mappings revoked: System and Driver/ { step(4) }
+        /protected peer stopped; DMA revoked/ { step(5) }
+        /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
+        /IPM confirmed device quarantine/ { step(7) }
+        /IPM confirmed Data operation/ { if (mode != "--write-failure" || $NF + 0 != 1) bad=1; read_ok=1 }
+        END { if (bad || order != 7 || groups != "35") exit 1 }
+    ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
+if [[ ${1:-} == --display-failure ]]; then
+    [[ $VERSION == 8 || $VERSION == 9 ]] || exit 2
+    wait_for_quarantine
+    awk -v version="$VERSION" -v requester="$(printf '%04x' "$((slot << 3))")" '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM approved display surface/ { step(1) }
+        /display device active for Driver 5/ { step(2) }
+        /Driver 5 reported panic/ { step(3) }
+        index($0, "PCI requester " requester " retired until reboot") { step(4) }
+        /IPM approved input: System RO, Driver RW, DMA excluded/ { input++ }
+        /input mappings revoked: System and Driver/ { if (order != 4) bad=1; revoked++ }
+        /IPM quarantined group/ { if (order != 6) bad=1; groups = groups ($NF + 0) }
+        /display mappings revoked: System and Driver/ { step(5) }
+        /display driver crashed; DMA revoked/ { step(6) }
+        /IPM quarantined Data volume/ { step(7) }
+        /IPM confirmed device quarantine/ { step(8) }
+        /Driver reported first display update/ { bad=1 }
+        END {
+            if (bad || order != 8) exit 1
+            if (version == 9 && (input != 1 || revoked != 1 || groups != "35")) exit 1
+        }
+    ' "$SERIAL_LOG" || { tail -100 "$SERIAL_LOG"; exit 1; }
+    echo 'display quarantine: PASS'
+    exit 0
+fi
+
+if [[ ${1:-} == --reject-profile ]]; then
+    [[ $VERSION == 8 ]] || exit 2
+    marker='[mBoot] PCI contract rejected: UnsupportedDomainConfig'
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq "$marker" "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    grep -F "$marker" "$SERIAL_LOG"
+    ! grep -Eq 'boot services exited|\[Domain |IPM reserved|device active' "$SERIAL_LOG" || exit 1
+    exit 0
+fi
 
 debug_expected=
 if [[ $SYSTEM_IMAGE == mochios-system ]]; then
@@ -116,9 +298,21 @@ reached_expected_state() {
 }
 
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+    if grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" 2>/dev/null; then
+        break
+    fi
     marker_ready=1
     if [[ -n $DESKTOP_MARKER ]] \
         && ! grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" 2>/dev/null; then
+        marker_ready=0
+    fi
+    if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"; then
+        marker_ready=0
+    fi
+    if [[ $VERSION == 8 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
+        marker_ready=0
+    fi
+    if [[ $VERSION == 9 ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
         marker_ready=0
     fi
     if reached_expected_state 2>/dev/null \
@@ -147,12 +341,46 @@ if [[ $PROTECTED == 1 ]]; then
               -n $("$ROOT/scripts/config-value.pl" "$CONFIG" mnu_effects) ]]; then
             grep -Fq '[mBoot] IPM query port 17 ready; memory dispatch disabled' "$SERIAL_LOG"
             grep -Fq '[Domain 1] IPM query channel verified' "$SERIAL_LOG"
+            if [[ ${HV_TEST_SYSTEM_EFFECT:-0} == 1 ]]; then
+                grep -Fq '[Domain 1] IPM signed effect verified' "$SERIAL_LOG"
+            elif grep -Fq '[Domain 1] IPM signed effect verified' "$SERIAL_LOG"; then
+                echo 'unexpected effect execution during normal startup' >&2
+                exit 1
+            fi
+            if [[ ${HV_TEST_SYSTEM_QUERY:-0} == 1 ]]; then
+                grep -Fq '[Domain 1] IPM signed query verified' "$SERIAL_LOG"
+            elif grep -Fq '[Domain 1] IPM signed query verified' "$SERIAL_LOG"; then
+                echo 'unexpected query execution during normal startup' >&2
+                exit 1
+            fi
+        fi
+        if [[ $DATA_PROFILE == 1 ]]; then
+            readiness='[mBoot] IPM ready; protected dispatch enabled'
+            grep -Fq '[mBoot] DMA remapping: AmdVi' "$SERIAL_LOG"
+            grep -Fq '[mBoot] IPM accepted dedicated Data volume' "$SERIAL_LOG"
+            grep -Fq '[mBoot] IPM confirmed Data operation 1' "$SERIAL_LOG"
         fi
         if grep -Fq '[mBoot] IPM accepted mediated PCI inventory' "$SERIAL_LOG"; then
             echo 'unexpected device inventory in the isolated System profile' >&2
             exit 1
         fi
-        if grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"; then
+        if [[ $VERSION == 8 || $VERSION == 9 ]]; then
+            grep -Fq '[mBoot] IPM approved display surface: System RW, Driver RO, DMA excluded' "$SERIAL_LOG"
+            if [[ $VERSION == 9 ]]; then
+                grep -Fq '[mBoot] IPM approved input: System RO, Driver RW, DMA excluded' "$SERIAL_LOG"
+                for event in 'input device active for Driver 6' 'Driver 6 reported input ready' \
+                    'input page queried by Domain 1' 'input page queried by Domain 6'; do
+                    grep -Fq "[mBoot] $event" "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+                done
+            fi
+            if [[ $VERSION == 8 ]]; then
+                grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
+            fi
+            grep -Fq '[mBoot] IPM reserved display device' "$SERIAL_LOG"
+            grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
+            grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"
+            grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"
+        elif grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"; then
             echo 'unexpected mDriver launch in the isolated System profile' >&2
             exit 1
         fi
@@ -184,4 +412,34 @@ if [[ $GPU_TEST == 1 && $PROTECTED != 1 ]]; then
     }
 fi
 grep -E '\[mBoot\]|\[Domain' "$SERIAL_LOG"
+if [[ $VERSION == 8 || $VERSION == 9 ]]; then
+    python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" || {
+        tail -12 "$SERIAL_LOG" >&2
+        exit 1
+    }
+    if [[ -n ${HV_ACCOUNT_SLOT:-} ]]; then
+        case $HV_ACCOUNT_SLOT in
+            15) screen=--login ;;
+            17)
+                screen=--desktop
+                if [[ $VERSION == 9 ]]; then screen=--input; fi
+                ;;
+            *) exit 2 ;;
+        esac
+        ready="[mBoot] IPM approved executable slot $HV_ACCOUNT_SLOT count="
+        for ((probe=0; probe < TIMEOUT_SECONDS * 10; probe++)); do
+            grep -Fq "$ready" "$SERIAL_LOG" && break
+            grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        tail -10 "$SERIAL_LOG"
+        grep -Fq "$ready" "$SERIAL_LOG"
+        python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" "$screen" || {
+            tail -15 "$SERIAL_LOG" >&2
+            exit 1
+        }
+    fi
+    ! grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" || exit 1
+fi
 echo 'test-disk-image: PASS'

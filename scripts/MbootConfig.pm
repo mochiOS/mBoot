@@ -6,6 +6,20 @@ use Exporter 'import';
 
 our @EXPORT_OK = qw(read_mboot_config role_id);
 
+sub validate_window {
+    my ($path, $adapter, $window) = @_;
+    for my $key (qw(group bar mmio_offset mmio_bytes interrupts)) {
+        !exists $adapter->{$key} && defined $window->{$key} && $window->{$key} =~ /^\d+$/
+            or die "$path: invalid PCI window $key\n";
+    }
+    $window->{group} >= 2 && $window->{group} == ($window->{requester} >> 3) - 2 && $window->{bar} < 6
+        && $window->{mmio_offset} <= 0xffffffff && !($window->{mmio_offset} & 4095)
+        && $window->{mmio_bytes} > 0 && $window->{mmio_bytes} <= 262144
+        && !($window->{mmio_bytes} & 4095) && $window->{interrupts} >= 1
+        && $window->{interrupts} <= 2
+        or die "$path: invalid PCI window bounds\n";
+}
+
 sub read_mboot_config {
     my ($path) = @_;
     open my $fh, '<', $path or die "cannot read $path: $!\n";
@@ -39,6 +53,13 @@ sub read_mboot_config {
         $line =~ /^([a-z][a-z0-9_]*)\s*=\s*(.+)$/
             or die "$path:$line_number: invalid config line\n";
         my ($key, $raw) = ($1, $2);
+        if (($key eq 'repair_effect' || $key eq 'repair_arguments') && $current != \%root) {
+            die "$path:$line_number: $key must be a root setting\n";
+        }
+        if ($key eq 'mapping_limit') {
+            $current == \%root && $raw =~ /^[123]$/
+                or die "$path:$line_number: mapping_limit must be a root integer from 1 to 3\n";
+        }
         exists $current->{$key}
             and die "$path:$line_number: duplicate key $key\n";
         $current->{$key} = parse_value($raw, $path, $line_number);
@@ -49,7 +70,10 @@ sub read_mboot_config {
         exists $root{$key} or die "$path: missing $key\n";
     }
     my $isolated = $root{version} == 7;
-    $root{version} == 6 || $isolated or die "$path: unsupported version $root{version}\n";
+    my $input = $root{version} == 9;
+    my $display = $root{version} == 8 || $input;
+    my $windows = $display + $input;
+    $root{version} == 6 || $isolated || $display or die "$path: unsupported version $root{version}\n";
     $root{disk_size_mib} > $root{esp_size_mib} + 2
         or die "$path: disk_size_mib must exceed esp_size_mib by at least 2 MiB\n";
     if (exists $root{payload_guid}) {
@@ -90,13 +114,13 @@ sub read_mboot_config {
         $domain->{format} =~ /^(?:native-elf|linux-pvh)$/
             or die "$path: unsupported Domain image format\n";
         if ($domain->{role} eq 'driver') {
-            $root{protected} && @devices && ($isolated || $domain->{id} == 5)
+            $root{protected} && @devices && ($isolated || $domain->{id} == 5 || ($input && $domain->{id} == 6))
                 && $domain->{required} && $domain->{restart} eq 'never'
                 && $domain->{capabilities} == 0 && $domain->{format} eq 'linux-pvh'
                 && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
                 && ($domain->{initramfs} // '') eq 'mdriver'
                 && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\MDRIVER.CPIO'
-                && ($isolated
+                && ($isolated || $display
                     ? ($domain->{command_line} // '') eq 'rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1'
                     : valid_driver_command_line($domain->{command_line} // ''))
                 or die "$path: invalid protected mDriver configuration\n";
@@ -183,11 +207,36 @@ sub read_mboot_config {
         ephemeral read_only partitioned writable
         storage_disk_guid storage_partition_type_guid storage_partition_guid
     );
+    if ($display) {
+        my ($adapter, @direct) = @devices;
+        $root{protected} && @direct == $windows && @domains == 3 + $windows && !@channels
+            && ($adapter->{profile} // '') eq 'mediated' && $adapter->{writable}
+            && !(grep { !$_->{required} || !$_->{autostart} || $_->{restart} ne 'never' } @domains)
+            or die "$path: invalid protected display topology\n";
+
+        my %assigned = ($adapter->{requester} => 1);
+        for my $index (0 .. $#direct) {
+            my $window = $direct[$index];
+            my $owner = 5 + $index;
+            my $kind = $index ? 'usb' : 'display';
+            ($window->{profile} // '') eq 'isolated-passthrough'
+                && ($window->{kind} // '') eq $kind && $window->{required}
+                && $window->{domain} == $owner && $window->{segment} == 0
+                && $window->{requester} ne 'auto' && !$assigned{$window->{requester}}++
+                && $window->{requester} >= 0x18 && $window->{requester} <= 0xf0
+                && !($window->{requester} & 7)
+                && (grep { $_->{id} == $owner && $_->{role} eq 'driver' && $_->{memory_mib} == 512 } @domains)
+                or die "$path: invalid protected $kind topology\n";
+
+            validate_window($path, $adapter, $window);
+        }
+        $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts);
+    }
     for my $device (@devices) {
         for my $key (sort keys %$device) {
             $device_keys{$key} or die "$path: unknown device key $key\n";
         }
-        next if $isolated || !exists $device->{profile};
+        next if $isolated || $display || !exists $device->{profile};
 
         # Version 6 can express only the fixed protected adapter contract.
         $device->{profile} eq 'isolated-passthrough'
@@ -197,28 +246,48 @@ sub read_mboot_config {
         $root{protected} or die "$path: mediated devices require protected boot\n";
     }
 
+    my $data_volume = $root{protected} && !$isolated && @devices == 1 + $windows
+        && $devices[0]{writable} && ($devices[0]{profile} // '') eq 'mediated'
+        && @domains == 3 + $windows && !@channels;
     if ($root{protected} && !$isolated) {
         my @owners = grep { $_->{role} eq 'hardware' || $_->{capabilities} } @domains;
         if (@devices || @owners) {
             my ($owner) = @owners;
             my ($device) = @devices;
-            @owners == 1 && @devices == 1 && $owner->{role} eq 'hardware'
+            @owners == 1 && @devices == 1 + $windows && $owner->{role} eq 'hardware'
                 && $owner->{id} == 2 && $owner->{capabilities} == 3
                 && $owner->{image} eq 'block-adapter' && $owner->{path} eq '\EFI\MBOOT\BLOCK.ELF'
                 && $owner->{format} eq 'native-elf' && $owner->{required}
                 && $owner->{restart} eq 'never' && $device->{kind} eq 'block'
                 && $device->{segment} == 0 && $device->{requester} ne 'auto' && $device->{requester} == 0x18
-                && $device->{domain} == 2 && $device->{required} && $device->{ephemeral}
+                && $device->{domain} == 2 && $device->{required} && ($device->{ephemeral} || $data_volume)
                 or die "$path: protected boot forbids direct device assignment outside the block adapter\n";
         }
     }
 
+    $root{mapping_limit} //= 1;
+    if ($root{mapping_limit} > 1) {
+        my $connected = grep {
+            $_->{port_a} == 11 && $_->{port_b} == 11 &&
+                (($_->{domain_a} == 1 && $_->{domain_b} == 4) ||
+                 ($_->{domain_a} == 4 && $_->{domain_b} == 1))
+        } @channels;
+        $root{protected} && !$isolated && $connected
+            or die "$path: multiple mappings require protected port 11\n";
+    }
+
     # 照会と変更の経路は設定に列挙された操作がある場合だけ作る。
     my $queries = exists $root{mnu_queries} || exists $root{mnu_effects};
-    if ($queries) {
+    my $repair = exists $root{repair_effect};
+    if (exists $root{repair_arguments}) {
+        $repair && $root{mnu_queries} && $root{mnu_effects}
+            && $root{repair_arguments} =~ /\A(?:[0-9a-f]{2}){1,1024}\z/
+            or die "$path: invalid repair arguments or missing operation bindings\n";
+    }
+    if ($queries || $repair) {
         $root{protected} && !@devices
             && (grep { $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)
-            or die "$path: mnu queries require protected IPM modules without device assignments\n";
+            or die "$path: operation bindings require protected IPM modules without device assignments\n";
         my @names = split /,/, ($root{mnu_queries} // ''), -1;
         (!exists $root{mnu_queries} || @names) && @names <= 64 or die "$path: invalid mnu query count\n";
         my %seen;
@@ -226,41 +295,49 @@ sub read_mboot_config {
             length($name) <= 255 && $name =~ /\A::ipm(?:::[A-Za-z_][A-Za-z0-9_]*)+\z/
                 && !$seen{$name}++ or die "$path: invalid or duplicate mnu query\n";
         }
-        $root{mnu_queries} = join ';', sort @names;
-        if (exists $root{mnu_effects}) {
-            my @effects = split /,/, $root{mnu_effects}, -1;
-            @effects && @effects + @names <= 64 or die "$path: invalid mnu effect count\n";
+        $root{mnu_queries} = join ';', sort @names if $queries;
+        for my $field (qw(mnu_effects repair_effect)) {
+            next unless exists $root{$field};
+            my $label = $field eq 'repair_effect' ? 'repair effect' : 'mnu effect';
+            my @effects = split /,/, $root{$field}, -1;
+            @effects && ($field ne 'repair_effect' || @effects == 1)
+                && @effects + keys(%seen) <= 64 or die "$path: invalid effect count for $field\n";
             for my $entry (@effects) {
                 $entry =~ /\A(::ipm(?:::[A-Za-z_][A-Za-z0-9_]*)+)\@([1-9][0-9](?:\+[1-9][0-9])*)\z/
                     && length($1) <= 255 && !$seen{$1}++
-                    or die "$path: invalid or duplicate mnu effect\n";
+                    or die "$path: invalid or duplicate $label\n";
 
                 my $previous = 31;
                 for my $id (split /\+/, $2) {
-                    $id > $previous && $id <= 95 or die "$path: invalid or duplicate mnu effect target\n";
+                    $id > $previous && $id <= 95 or die "$path: invalid or duplicate $label target\n";
                     $previous = $id;
                 }
             }
-            $root{mnu_effects} = join ';', sort @effects;
+            $root{$field} = join ';', sort @effects;
         }
-        push @channels, { domain_a => 1, port_a => 17, domain_b => 4, port_b => 17 };
+        push @channels, { domain_a => 1, port_a => 17, domain_b => 4, port_b => 17 } if $queries;
     }
 
     # 復旧専用の非特権ドメイン。通常アプリにはこの経路を割り当てない。
-    my $recovery = exists $root{recovery};
+    my $recovery_port;
     for my $domain (@domains) {
         ($domain->{image} eq 'recovery' || uc($domain->{path}) eq '\EFI\MBOOT\RECOVERY.ELF')
             and die "$path: reserved recovery image\n";
     }
     for my $channel (@channels) {
         for my $side (qw(a b)) {
-            (($channel->{"domain_$side"} // 0) == 4 && ($channel->{"port_$side"} // 0) == 18)
+            my $port = $channel->{"port_$side"} // 0;
+            (($channel->{"domain_$side"} // 0) == 4 && ($port == 18 || $port == 19))
                 and die "$path: reserved IPM recovery port\n";
         }
     }
-    if ($recovery) {
-        $root{recovery} eq 'mapping-result-unavailable@2'
-            && $root{protected} && !$queries && !@devices && !$ids{6}
+    if (exists $root{recovery}) {
+        # 論理停止の通知だけでは、メモリ再発行の経路を有効にしない。
+        $recovery_port = 18 if $root{recovery} eq 'mapping-result-unavailable@2' && !$queries;
+        $recovery_port = 19 if $root{recovery} eq 'logical-stop-notice'
+            && $repair && $root{mnu_queries} && $root{mnu_effects};
+
+        $recovery_port && $root{protected} && !@devices && !$ids{6}
             && !(grep { $_->{role} ne 'ipm' && exists $_->{initramfs} } @domains)
             && !(grep { ($_->{domain_a} // 0) == 6 || ($_->{domain_b} // 0) == 6 } @channels)
             && @domains < 8 or die "$path: unsupported recovery contract\n";
@@ -270,7 +347,7 @@ sub read_mboot_config {
             format => 'native-elf', memory_mib => 40, vcpus => 1, capabilities => 0,
             required => 1, autostart => 1, restart => 'never', max_restarts => 0,
         };
-        push @channels, { domain_a => 6, port_a => 18, domain_b => 4, port_b => 18 };
+        push @channels, { domain_a => 6, port_a => $recovery_port, domain_b => 4, port_b => $recovery_port };
     }
 
     @channels <= 64 or die "$path: channels may contain at most 64 entries\n";
@@ -304,7 +381,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : @devices ? (4, 3) : (2, $queries ? 1 : 0);
+            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, $queries ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -314,8 +391,8 @@ sub read_mboot_config {
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
         $receivers{17} = 1 if $queries;
-        $receivers{18} = 6 if $recovery;
-        if (@devices && !$isolated) {
+        $receivers{$recovery_port} = 6 if $recovery_port;
+        if (@devices && !$isolated && !$data_volume) {
             ($roles{5} // '') eq 'driver' or die "$path: missing block client\n";
             (grep { $_->{domain_a} == 2 && $_->{domain_b} == 5
                     && $_->{port_a} == 16 && $_->{port_b} == 16 } @channels)
@@ -334,7 +411,7 @@ sub read_mboot_config {
             delete $receivers{$port};
         }
         !%receivers or die "$path: missing IPM receive channel\n";
-        if (@devices && !$isolated) {
+        if (@devices && !$isolated && !$data_volume) {
             for my $domain (2, 5) {
                 my $count = grep { $_->{domain_a} == $domain || $_->{domain_b} == $domain } @channels;
                 $count == 2 or die "$path: unexpected protected device channel\n";
@@ -386,7 +463,7 @@ sub read_mboot_config {
         $ids{$device->{domain}}
             or die "$path: device refers to an unknown Domain\n";
         my ($owner) = grep { $_->{id} == $device->{domain} } @domains;
-        next if $isolated && $owner->{role} eq 'driver';
+        next if ($isolated || $display) && $owner->{role} eq 'driver';
         $owner->{role} eq 'hardware'
             or die "$path: physical devices belong only to Hardware Domains\n";
         $owner->{capabilities} & 0x2

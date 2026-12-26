@@ -7,7 +7,21 @@ mod display;
 #[cfg(feature = "ea-protected")]
 mod ea_clock;
 #[cfg(feature = "ea-protected")]
+mod ea_lease;
+#[cfg(feature = "ea-protected")]
 mod ea_code;
+#[cfg(feature = "ea-protected")]
+mod ea_disk;
+#[cfg(feature = "ea-protected")]
+mod ea_data;
+#[cfg(feature = "ea-protected")]
+mod ea_display;
+#[cfg(feature = "ea-protected")]
+mod ea_input;
+#[cfg(feature = "ea-protected")]
+mod ea_shared;
+#[cfg(feature = "ea-protected")]
+mod ea_exec;
 #[cfg(feature = "ea-protected")]
 mod ea_mailbox;
 #[cfg(feature = "ea-protected")]
@@ -103,6 +117,8 @@ macro_rules! log {
     }};
 }
 
+mod firmware_display;
+
 #[derive(Clone, Copy)]
 struct MemoryRegion {
     start: u64,
@@ -139,7 +155,7 @@ struct PreparedDomain {
     stage_table: u64,
     #[cfg(feature = "ea-protected")]
     code_reservation: Option<ea_code::Reservation>,
-    opregion_storage: Vec<u8>,
+    firmware: Option<alloc::boxed::Box<firmware_display::Handoff>>,
     id: u32,
     role: DomainRole,
     capabilities: u64,
@@ -157,6 +173,8 @@ struct PreparedDomain {
 
 
 struct RuntimeDomain {
+    #[cfg(feature = "ea-protected")]
+    boot_ram: core::ops::Range<u64>,
     excluded: mboot::memory::CodeRanges,
     staging: Option<CodeStaging>,
     #[cfg(feature = "ea-protected")]
@@ -165,7 +183,7 @@ struct RuntimeDomain {
     clock: Option<ea_clock::Clock>,
     #[cfg(feature = "ea-protected")]
     stream: ea_stream::Binding,
-    opregion_storage: Vec<u8>,
+    firmware: Option<alloc::boxed::Box<firmware_display::Handoff>>,
     domain: Domain<NestedPageTable>,
     virtualization: Virtualization,
     guest: GuestConfig,
@@ -186,8 +204,6 @@ struct RuntimeDomain {
     image_format: ManifestImageFormat,
     command_line: String,
     entropy_root: [u8; 32],
-    intel_graphics_opregion: Option<IntelGraphicsOpRegion>,
-    opregion_report: mboot::boot_log::ProbeReport,
     boot_log: mboot::boot_log::BootLog,
 }
 
@@ -239,7 +255,10 @@ impl DriverExits {
     }
 }
 
-fn prepare_entry(runtime: &mut RuntimeDomain) -> smp::Entry {
+fn prepare_entry(
+    runtime: &mut RuntimeDomain,
+    #[cfg(feature = "ea-protected")] publication: &ea_publication::Publication,
+) -> smp::Entry {
     let now = timer::now();
     #[cfg(feature = "ea-protected")]
     if let Some(clock) = runtime.clock.as_mut() {
@@ -282,13 +301,13 @@ fn prepare_entry(runtime: &mut RuntimeDomain) -> smp::Entry {
         }
         Some(runtime.guest)
     };
-    smp::Entry { start, resume: runtime.resume_kind, result: runtime.pending_result }
-}
-
-struct IntelGraphicsOpRegion {
-    requester: u16,
-    guest_address: u64,
-    image_size: usize,
+    smp::Entry {
+        start,
+        resume: runtime.resume_kind,
+        result: runtime.pending_result,
+        #[cfg(feature = "ea-protected")]
+        flush_epoch: publication.flush_epoch(runtime.virtualization.owner()),
+    }
 }
 
 impl BootMemoryMap {
@@ -543,6 +562,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         0
     };
 
+    // Boot Services の終了後は実行申請でメモリを確保しない。
+    #[cfg(feature = "ea-protected")]
+    let exec_pages = if BOOT_EXEC_PAGES.is_empty() {
+        Vec::new()
+    } else {
+        alloc::vec![0; mboot::effect::MAX_EXEC_PAGES]
+    };
     let mut prepared_domains: Vec<PreparedDomain> = Vec::with_capacity(manifest.domain_count());
     let mut driver_source: Option<usize> = None;
     let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
@@ -553,26 +579,64 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         ));
         return Status::SECURITY_VIOLATION;
     };
+    #[cfg(not(feature = "ea-protected"))]
+    let data_disk = false;
     let query_only = ipm_index.is_some() && manifest.system_query_only();
+    let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
+    let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
+    let mut windows = Vec::with_capacity(2);
+    if let Some(device) = display_device {
+        use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
+        let Some(key) = CODE_RULE_KEY else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let verified = if input_device.is_some() {
+            Window::authenticate_pair(BOOT_PCI_WINDOW, key).map(|(output, input)| windows.extend([output, input]))
+        } else {
+            Window::authenticate(BOOT_PCI_WINDOW, key).map(|output| windows.push(output))
+        };
+        if let Err(reason) = verified {
+            serial::print(format_args!("[mBoot] PCI contract rejected: {:?}\n", reason));
+            return Status::SECURITY_VIOLATION;
+        }
+
+        let roles = [(DISPLAY_PROFILE, Some(device)), (INPUT_PROFILE, input_device)];
+        for (policy, (profile, owner)) in windows.iter().zip(roles) {
+            if !owner.is_some_and(|d| policy.matches_owner(profile, d.domain_id, d.requester))
+                || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
+            {
+                return Status::SECURITY_VIOLATION;
+            }
+        }
+    } else if !BOOT_PCI_WINDOW.is_empty() || input_device.is_some() {
+        return Status::SECURITY_VIOLATION;
+    }
+    let window = windows.first();
     let mut system_domains = 0;
     let mut assignments = Vec::with_capacity(manifest.device_count());
     for index in 0..manifest.device_count() {
         let Ok(device) = manifest.device(index) else {
             return Status::SECURITY_VIOLATION;
         };
-        if device.is_isolated_nvme() {
+        if device.is_isolated_nvme() || device.is_isolated_display() || device.is_isolated_input() {
             let Some(access) = Assignment::new(device.domain_id, device.requester) else {
                 return Status::SECURITY_VIOLATION;
             };
             assignments.push(access);
         }
     }
-    let isolated_nvme = !assignments.is_empty();
-    if isolated_nvme && ipm_index.is_none() {
+    let direct_pci = !assignments.is_empty();
+    if direct_pci && ipm_index.is_none() {
         return Status::SECURITY_VIOLATION;
     }
     #[cfg(feature = "ea-protected")]
+    let data_disk = manifest.device_count() == 1 + windows.len() && manifest.device(0).is_ok_and(|d| {
+        d.is_writable() && d.domain_id == 2 && d.segment == 0 && d.requester == 0x18
+            && d.kind == ManifestDeviceKind::Block && d.is_required()
+    });
+    #[cfg(feature = "ea-protected")]
     let block_adapter = match manifest.device_count() {
+        _ if data_disk => false,
         0 => false,
         count if count == assignments.len() => false,
         1 if manifest.device(0).is_ok_and(|device| {
@@ -616,10 +680,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
-                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() }
+                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) }
                     || manifest.event_channel_count() != if block_adapter { 3 } else { usize::from(query_only) }))
             || config.restart_policy != ManifestRestartPolicy::Never
-            || (role == DomainRole::Hardware) != (block_adapter && config.id == 2)
+            || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
             || (role == DomainRole::Hardware
                 && (config.image_path != "\\EFI\\MBOOT\\BLOCK.ELF"
                     || !config.is_required()
@@ -642,7 +706,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             display::failure(6);
             return Status::UNSUPPORTED;
         }
-        let shared = driver_source.filter(|_| isolated_nvme && role == DomainRole::Driver);
+        let shared = driver_source.filter(|_| direct_pci && role == DomainRole::Driver);
         let images = if let Some(source) = shared {
             let Ok(first) = manifest.domain(source) else {
                 return Status::SECURITY_VIOLATION;
@@ -658,7 +722,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Ok(images) => images,
                 Err(status) => return status,
             };
-            if isolated_nvme && role == DomainRole::Driver {
+            if direct_pci && role == DomainRole::Driver {
                 driver_source = Some(index);
             }
             Arc::new(images)
@@ -687,8 +751,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         };
         let private_driver =
-            isolated_nvme && role == DomainRole::Driver && backend == BackendKind::AmdSvm;
-        let nested_pages = match allocate_nested_pages(boot_services, guest_pages, private_driver) {
+            direct_pci && role == DomainRole::Driver && backend == BackendKind::AmdSvm;
+        let aperture = DEVICE_WINDOW_BYTES;
+        #[cfg(feature = "ea-protected")]
+        let aperture = if window.is_some() && private_driver { ea_display::APERTURE } else { aperture };
+        let nested_pages = match allocate_nested_pages(boot_services, guest_pages, private_driver, aperture) {
             Ok(pages) => pages,
             Err(status) => {
                 display::failure(13);
@@ -704,7 +771,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             0
         };
         #[cfg(feature = "ea-protected")]
-        let mut code_reservation = if private_driver {
+        let system_code = role == DomainRole::System && config.initramfs_path.is_some()
+            && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
+        #[cfg(feature = "ea-protected")]
+        let mut code_reservation = if private_driver || system_code {
             match ea_code::reserve(config.id, &images.image, images.image_digest) {
                 Ok(value) => value,
                 Err(_) => return Status::SECURITY_VIOLATION,
@@ -730,13 +800,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             #[cfg(feature = "ea-protected")]
             code_reservation,
             stage_table,
-            // Boot Services still own the allocator here. Keep this capacity
-            // through all post-exit success and failure paths.
-            opregion_storage: if role == DomainRole::Hardware {
-                Vec::with_capacity(DEVICE_WINDOW_BYTES as usize)
-            } else {
-                Vec::new()
-            },
+            firmware: (ipm_index.is_none() && role == DomainRole::Hardware)
+                .then(firmware_display::Handoff::allocate),
             id: config.id,
             role,
             capabilities: config.capabilities,
@@ -758,17 +823,53 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         display::failure(9);
         return Status::UNSUPPORTED;
     }
+    #[cfg(feature = "ea-protected")]
+    let flush_pages = if ipm_index.is_some() && backend == BackendKind::AmdSvm {
+        match allocate_zeroed_pages(boot_services, 2) {
+            Ok(base) => base,
+            Err(status) => return status,
+        }
+    } else {
+        0
+    };
+    #[cfg(feature = "ea-protected")]
+    if let Some(topology) = iommu_topology.as_mut() {
+        if flush_pages != 0 && topology.exclude_private_ram(flush_pages, 8192).is_err() {
+            return Status::SECURITY_VIOLATION;
+        }
+    }
+
+    // 共有解除後に戻す私有ページも含めて DMA の対象外に固定する。
+    if let (Some(_), Some(topology)) = (ipm_index, iommu_topology.as_mut()) {
+        let private = prepared_domains.iter().filter(|domain| {
+            matches!(domain.role, DomainRole::Ipm | DomainRole::System)
+        });
+        for domain in private {
+            let memory = &domain.nested_pages;
+            let size = memory.guest_pages as u64 * 4096;
+            if topology.exclude_private_ram(memory.guest_base, size).is_err() {
+                log!("DMA reservation conflicts with Domain {} RAM", domain.id);
+                return Status::SECURITY_VIOLATION;
+            }
+        }
+    }
+
     // Prepared and runtime domain indices are identical. Allocate all storage
     // for the lease set while Boot Services are still available.
     let mut direct_indices = Vec::with_capacity(assignments.len());
-    let mut isolated_pages = 0;
+    // 直接割り当てと併用する場合も、Data の変換表と割り込み表を別に確保する。
+    let mut isolated_pages = if direct_pci && data_disk {
+        iommu::IommuResources::single_amd_domain_pages(DATA_DMA_OFFSET, DATA_DMA_BYTES)
+    } else {
+        0
+    };
     let mut nested_pages = 0;
     for access in &assignments {
         let Some(index) = prepared_domains.iter().position(|domain| domain.id == access.owner()) else {
             return Status::SECURITY_VIOLATION;
         };
         let memory = &prepared_domains[index].nested_pages;
-        if memory.guest_pages as u64 * 4096 != isolated::NVME.dma_bytes {
+        if memory.guest_pages as u64 * 4096 != mboot::manifest::ISOLATED_DMA_BYTES {
             return Status::SECURITY_VIOLATION;
         }
 
@@ -776,7 +877,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let Ok(code) = isolated_dma_exclusions(&prepared_domains[index].images.image) else {
             return Status::SECURITY_VIOLATION;
         };
-        if !code.fits(isolated::NVME.dma_bytes) {
+        if !code.fits(mboot::manifest::ISOLATED_DMA_BYTES) {
             return Status::SECURITY_VIOLATION;
         }
         #[cfg(feature = "ea-protected")]
@@ -784,13 +885,43 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             nested_pages += reservation.tables.len();
         }
         isolated_pages += iommu::IommuResources::isolated_amd_pages(
-            memory.guest_base, isolated::NVME.dma_bytes, &code,
+            memory.guest_base, mboot::manifest::ISOLATED_DMA_BYTES, &code,
         );
         nested_pages += 2 + usize::from(prepared_domains[index].stage_table != 0)
             + memory.level3_pages + memory.level2_pages
             + memory.level1_pages + memory.device_level1_pages;
     }
-    let isolated_table_pages = isolated_nvme.then_some(nested_pages);
+    #[cfg(feature = "ea-protected")]
+    let mut surface = if window.is_some() {
+        let Some(topology) = iommu_topology.as_mut() else { return Status::SECURITY_VIOLATION };
+        let host = match allocate_zeroed_pages(boot_services, ea_display::PAGES as usize) {
+            Ok(base) => base,
+            Err(status) => return status,
+        };
+        if topology.exclude_private_ram(host, ea_display::BYTES).is_err() {
+            return Status::SECURITY_VIOLATION;
+        }
+        let writer = prepared_domains.iter().position(|vm| vm.role == DomainRole::System).unwrap();
+        Some(ea_display::Surface::new(host, direct_indices[0], ipm_index.unwrap(), writer))
+    } else {
+        None
+    };
+    #[cfg(feature = "ea-protected")]
+    let mut input = if input_device.is_some() {
+        let Some(topology) = iommu_topology.as_mut() else { return Status::SECURITY_VIOLATION };
+        let host = match allocate_zeroed_pages(boot_services, 1) {
+            Ok(base) => base,
+            Err(status) => return status,
+        };
+        if topology.exclude_private_ram(host, ea_input::BYTES).is_err() {
+            return Status::SECURITY_VIOLATION;
+        }
+        let reader = prepared_domains.iter().position(|vm| vm.role == DomainRole::System).unwrap();
+        Some(ea_input::Channel::new(host, ipm_index.unwrap(), direct_indices[1], reader))
+    } else {
+        None
+    };
+    let isolated_table_pages = direct_pci.then_some(nested_pages);
     let iommu_resources = match iommu_topology {
         Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_pages) {
             Ok(tables) => tables,
@@ -853,11 +984,53 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Ok(page) => page,
         Err(status) => return status,
     };
+    #[cfg(feature = "ea-protected")]
+    let mut system_disk = match ea_disk::load(boot_services) {
+        Ok(Some(_)) if ipm_index.is_none() => return Status::SECURITY_VIOLATION,
+        Ok(image) => image,
+        Err(status) => {
+            serial::print(format_args!("[mBoot] System snapshot read failed {:?}\n", status));
+            return status;
+        }
+    };
+    #[cfg(feature = "ea-protected")]
+    {
+        let expected = system_disk.as_ref().and_then(|disk| disk.layout.adapter);
+        let adapter = prepared_domains.iter().find(|domain| domain.id == 2);
+        if data_disk != expected.is_some() || (data_disk && (
+            adapter.map(|vm| vm.images.image_digest) != expected || query_only
+            || !BOOT_CODE_RULE.is_empty() || manifest.event_channel_count() != 0
+            || manifest.domain_count() != 3 + assignments.len() || ipm_index.is_none()
+            || !prepared_domains.iter().any(|vm| vm.id == 1 && vm.role == DomainRole::System
+                && vm.images.initramfs.is_some())
+        )) {
+            return Status::SECURITY_VIOLATION;
+        }
+    }
     let device_ticks_per_ms = if device_policies.is_empty() {
         0
     } else {
         pci::prepare_device_clock(|us| boot_services.stall(us))
     };
+
+    // Data の日時用。QEMU は RTC を UTC で起動する。権限の期限には使わない。
+    let realtime = (data_disk && device_ticks_per_ms != 0).then(|| {
+        let time = system_table.runtime_services().get_time().ok()?;
+        time.is_valid().ok()?;
+        if time.time_zone().unwrap_or(0) != 0 {
+            return None;
+        }
+
+        let seconds = mnu_time_core::unix_seconds(mnu_time_core::UtcDateTime {
+            year: time.year(),
+            month: time.month(),
+            day: time.day(),
+            hour: time.hour(),
+            minute: time.minute(),
+            second: time.second(),
+        }).ok()?;
+        Some((seconds, timer::now(), device_ticks_per_ms.checked_mul(1000)?))
+    }).flatten();
 
     // SAFETY: All required firmware allocations are complete and no boot service
     // is used after this call.
@@ -901,7 +1074,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     if assignments.iter().any(|access| {
         !iommu_topology.as_ref().is_some_and(|t| {
             t.kind() == IommuKind::AmdVi && t.unit_count() == 1
-        }) || !unsafe { pci::isolated_nvme_layout(access.requester()) }
+        }) || (window.is_none() && !unsafe { pci::isolated_nvme_layout(access.requester()) })
     }) {
         halt_with_error("Unsupported isolated PCI endpoint", mboot::Error::DeviceQuarantineFailed)
     }
@@ -963,6 +1136,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     if ipm_index.is_some() {
+        #[cfg(feature = "ea-protected")]
+        if let Some(image) = &system_disk {
+            if !image.verify() {
+                halt_with_error("System snapshot digest", mboot::Error::InvalidImage);
+            }
+            serial::print(format_args!("[mBoot] System snapshot verified\n"));
+        }
         serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
     }
     // VT-d can retain only the firmware-declared GOP and stolen-memory ranges
@@ -1008,23 +1188,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 limit
             );
         }
-        if let Some((base, limit)) = unsafe { pci::intel_graphics_stolen_range(requester) } {
-            let Some(topology) = iommu_topology.as_mut() else {
-                halt_with_error("Intel graphics DMA range", mboot::Error::InvalidState)
-            };
-            if topology
-                .reserve_identity_range(0, requester, base, limit)
-                .is_err()
-            {
-                halt_with_error("Intel graphics DMA range", mboot::Error::InvalidPage)
-            }
-            log!(
-                "PCI display {:04x} retains Intel stolen-memory DMA range {:#x}..={:#x}",
-                requester,
-                base,
-                limit
-            );
-        }
+        firmware_display::reserve_scanout(iommu_topology.as_mut(), requester);
+    }
+    #[cfg(feature = "ea-protected")]
+    let mut measured = [[0u8; isolated::OFFER_BYTES]; 2];
+    #[cfg(feature = "ea-protected")]
+    for (slot, policy) in windows.iter().enumerate() {
+        let groups = iommu_topology.as_ref().and_then(|topology| topology.dma_aliases())
+            .and_then(|aliases| quarantine.requester_groups(aliases))
+            .unwrap_or_else(|| halt_with_error("PCI isolation group", mboot::Error::DeviceQuarantineFailed));
+        // DMA 停止後に実機の BAR と割り込み配置を測定する。申請時にも再検査する。
+        let mut descriptor = unsafe { pci::probe_descriptor(policy.requester()) }
+            .unwrap_or_else(|_| halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed));
+        let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
+        let observed = unsafe { descriptor.restrict_window(policy, bytes) }
+            .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
+        measured[slot] = assignments[slot].offer_window(policy, &groups, observed)
+            .unwrap_or_else(|| halt_with_error("PCI contract", mboot::Error::DeviceQuarantineFailed));
     }
     let mut devices =
         match DeviceTable::from_pci(quarantine.inventory(), deferred_display, &device_policies) {
@@ -1115,7 +1295,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Err(_) => halt_with_error("host AP startup", mboot::Error::InvalidState),
     }
     let preemption_timer = unsafe { timer::initialize() };
-    if isolated_nvme && !preemption_timer {
+    if direct_pci && !preemption_timer {
         halt_with_error("Isolated device timer", mboot::Error::InvalidState);
     }
     log!(
@@ -1148,10 +1328,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // 固定イメージだけを対象にする。動的にコードを配置する OS は別の契約を要する。
         let code = if ipm_index.is_some() && prepared.image_format == ManifestImageFormat::NativeElf
             && (prepared.role == DomainRole::Ipm || prepared.role == DomainRole::Application
-                || (prepared.role == DomainRole::System && prepared.images.initramfs.is_none()))
+                || (prepared.role == DomainRole::System
+                    && (prepared.images.initramfs.is_none() || !BOOT_EXEC_PAGES.is_empty())))
         {
             match image::native_code(&prepared.images.image) {
-                Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE => Some(code),
+                Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
+                    || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
+                        && (!query_only || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
                 Ok(_) => halt_with_error("EA code overlaps mailbox", mboot::Error::InvalidPage),
                 Err(error) => halt_with_error("EA executable range", error),
             }
@@ -1160,7 +1343,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         // SAFETY: Every page was allocated from UEFI for exclusive mBoot use and
         // remains identity-mapped.
-        let nested = match unsafe { NestedPageTable::initialize_with_code(backend, prepared.nested_pages, code) } {
+        let mut nested = match unsafe { NestedPageTable::initialize_with_code(backend, prepared.nested_pages, code) } {
             Ok(table) => table,
             Err(error) => halt_with_error("nested page table", error),
         };
@@ -1169,18 +1352,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if device_window_start(&nested) != STAGING_START + CodeStaging::SIZE {
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
-            match unsafe { CodeStaging::install(&nested, STAGING_START, prepared.stage_table) } {
+            match unsafe { CodeStaging::install(&mut nested, STAGING_START, prepared.stage_table) } {
                 Ok(stage) => Some(stage),
                 Err(error) => halt_with_error("driver staging NPT", error),
             }
-        } else {
-            None
-        };
-        #[cfg(feature = "ea-protected")]
-        let change = if staging.is_some() {
-            // 対象がまだ実行されていない間に元のページを書き込み禁止にする。
-            unsafe { ea_code::prepare(&mut prepared, &nested) }
-                .unwrap_or_else(|error| halt_with_error("driver code rule", error))
         } else {
             None
         };
@@ -1271,6 +1446,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 (0, 0)
             };
         #[cfg(feature = "ea-protected")]
+        let (staging, change) = if prepared.code_reservation.is_some() {
+            // 全イメージの配置後、最初の入場前に候補と対象を固定する。
+            unsafe { ea_code::bind(&mut prepared, &mut nested, staging, guest_image.loaded_end(), boot_module_start) }
+                .unwrap_or_else(|error| halt_with_error("code reservation", error))
+        } else {
+            (staging, None)
+        };
+        #[cfg(feature = "ea-protected")]
         let clock = if ipm_index == Some(index) {
             // IPM のイメージと起動モジュールの配置後、最初の実行前に固定する。
             match unsafe {
@@ -1282,16 +1465,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         } else {
             None
         };
-        let mut opregion_storage = prepared.opregion_storage;
-        let mut opregion_report = mboot::boot_log::ProbeReport::new();
-        let intel_graphics_opregion = if prepared.role == DomainRole::Hardware {
-            deferred_display.and_then(|requester| {
-                prepare_intel_graphics_opregion(&nested, &memory_map, requester,
-                    &mut opregion_report, &mut opregion_storage)
-            })
-        } else {
-            None
-        };
+        let mut firmware = prepared.firmware;
+        if let (Some(handoff), Some(requester)) = (&mut firmware, deferred_display) {
+            handoff.prepare(&nested, &memory_map, requester);
+        }
+
         // SAFETY: Control pages are exclusive; each backend runs on its owner CPU,
         // interrupts are disabled, and this code runs at CPL0.
         let virtualization = if let Some(result) = unsafe { host_cpus.create_vcpu(index, prepared.vcpu_control_page) } {
@@ -1357,6 +1535,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             prepared.id,
             0,
         ));
+        if realtime.is_some() && domain.id().get() == 1 && domain.role() == DomainRole::System {
+            boot_info.feature_flags |= mnu_abi::hypervisor::DOMAIN_FEATURE_REALTIME;
+        }
+        #[cfg(feature = "ea-protected")]
+        let domain_framebuffer = match surface.as_ref() {
+            Some(pixels) if domain.role() == DomainRole::System =>
+                Some((external_device_window_start, pixels.info(external_device_window_start))),
+            _ => domain_framebuffer,
+        };
         if let Some((guest_address, framebuffer)) = domain_framebuffer {
             boot_info = boot_info.with_framebuffer(
                 guest_address,
@@ -1394,13 +1581,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             domain.nested_pages().guest_base(),
             domain.nested_pages().guest_memory_size() / 1024
         );
-        let excluded = if staging.is_some() {
+        let excluded = if direct_indices.contains(&index) {
             isolated_dma_exclusions(&prepared.images.image)
                 .unwrap_or_else(|error| halt_with_error("driver exclusions", error))
         } else {
             mboot::memory::CodeRanges::default()
         };
         runtime_domains.push(RuntimeDomain {
+            #[cfg(feature = "ea-protected")]
+            boot_ram: align_up_4k(guest_image.loaded_end())..change.as_ref().map_or(boot_module_start, |c| c.stage()),
             excluded,
             #[cfg(feature = "ea-protected")]
             clock,
@@ -1450,20 +1639,44 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             image_format: prepared.image_format,
             command_line: prepared.command_line,
             entropy_root: prepared.entropy_root,
-            intel_graphics_opregion,
-            opregion_report,
-            opregion_storage,
+            firmware,
             boot_log: mboot::boot_log::BootLog::new(),
         });
     }
 
     #[cfg(feature = "ea-protected")]
+    if let Some(pixels) = &surface {
+        if let Err(error) = pixels.region.prepare(&mut runtime_domains) {
+            halt_with_error("Display inspection window", error);
+        }
+    }
+    #[cfg(feature = "ea-protected")]
+    if let Some(channel) = &input {
+        if let Err(error) = channel.region.prepare(&mut runtime_domains) {
+            halt_with_error("Input inspection window", error);
+        }
+    }
+    #[cfg(feature = "ea-protected")]
+    let plans: &[[u8; 24]] = match (&surface, &input) {
+        (Some(pixels), Some(events)) => &[
+            pixels.region.plan(&runtime_domains),
+            events.region.plan(&runtime_domains),
+        ],
+        (Some(pixels), None) => &[pixels.region.plan(&runtime_domains)],
+        (None, None) => &[],
+        (None, Some(_)) => halt_with_error("Input without display", mboot::Error::InvalidManifest),
+    };
+    #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
+    #[cfg(feature = "ea-protected")]
+    let mut lease: Option<mboot::effect::lease::Lease> = None;
     #[cfg(feature = "ea-protected")]
     let mut driver_exits: [DriverExits; mboot::manifest::MAX_DOMAIN_COUNT] =
         core::array::from_fn(|_| DriverExits::default());
     #[cfg(feature = "ea-protected")]
-    let mut pending_stop: Option<isolated::StopReason> = None;
+    let mut pending_stop: Option<isolated::PendingStop> = None;
+    #[cfg(feature = "ea-protected")]
+    let mut data_failed = false;
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
@@ -1472,11 +1685,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let adapter_index = runtime_domains.iter().position(|item| item.domain.role() == DomainRole::Hardware);
     #[cfg(feature = "ea-protected")]
+    let mut data = data_disk.then(|| {
+        let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
+        ea_data::Volume::new(system, adapter_index.unwrap(), ipm_index.unwrap())
+    });
+    #[cfg(feature = "ea-protected")]
     let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_publication = ea_publication::Publication::new(
         &runtime_domains[0].entropy_root,
         manifest.recovery_channel().unwrap_or(false),
+        manifest.mapping_limit(),
     );
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
@@ -1511,9 +1730,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     #[cfg(feature = "ea-protected")]
     if !BOOT_CODE_RULE.is_empty() && !runtime_domains.iter().any(|item| item.change.is_some()) {
-        halt_with_error("unbound driver code rule", mboot::Error::InvalidState);
+        halt_with_error("unbound code rule", mboot::Error::InvalidState);
     }
 
+    #[cfg(feature = "ea-protected")]
+    let invalidation = mapping_invalidation(&runtime_domains);
+    #[cfg(feature = "ea-protected")]
+    let system_change = runtime_domains.iter().any(|item| {
+        item.domain.role() == DomainRole::System && item.change.is_some()
+    });
+    #[cfg(not(feature = "ea-protected"))]
+    let system_change = false;
+    #[cfg(feature = "ea-protected")]
+    let mut exec = ea_exec::Admission::new(&runtime_domains, system_change, query_only, &direct_indices, data_disk, exec_pages)
+        .unwrap_or_else(|error| halt_with_error("System executable list", error));
     let mut scheduler = CooperativeScheduler::new();
     let mut owners = [None; mboot::manifest::MAX_DOMAIN_COUNT];
     for (slot, runtime) in owners.iter_mut().zip(&runtime_domains) {
@@ -1521,9 +1751,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     let mut completed = None;
     let frequency = timer::tsc_frequency_hz();
-    let slice_ticks = frequency.unwrap_or(0) / 1_000;
+    // CPUID に周波数がない場合も、機器用に較正した1 ms の残り時間だけを使う。
+    let slice_ticks = frequency.map_or(device_ticks_per_ms, |hz| hz / 1_000);
     let guest_tsc_khz = cpuid::guest_tsc_khz(frequency, device_ticks_per_ms);
-    if isolated_nvme {
+    if direct_pci && window.is_none() {
         serial::print(format_args!("[mBoot] isolated NVMe TSC kHz={}\n", guest_tsc_khz));
     }
 
@@ -1534,13 +1765,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[ipm].domain.state() == DomainState::Running
         });
         #[cfg(feature = "ea-protected")]
-        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()));
+        let window_time = lease.as_ref().map(|_| timer::now()).unwrap_or(0);
+        #[cfg(feature = "ea-protected")]
+        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()))
+            || lease.as_mut().is_some_and(|limit| !limit.observe(window_time));
         #[cfg(feature = "ea-protected")]
         let stop = assignments.iter().zip(&direct_indices).find_map(|(access, &driver)| {
             access.stop_reason(runtime_domains[driver].domain.state(), expired)
+                .map(|reason| (reason, access.owner()))
         });
         #[cfg(feature = "ea-protected")]
-        let interrupted = stop.is_some() || (isolated_nvme && !monitor_running)
+        // 撤回後に動作できるのは隔離を記録する IPM だけ。
+        let interrupted = (data_disk && (pending_stop.is_none() || !monitor_running)
+            && (data_failed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
+            || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
                 runtime_domains.iter().any(|runtime| {
                     access.interrupted_by(runtime.domain.id().get(), runtime.domain.state())
@@ -1551,18 +1789,25 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ea_publication.close();
         }
         #[cfg(feature = "ea-protected")]
-        if let Some(range) = ea_publication.residual_mapping() {
-            revoke_ea_mapping(&mut runtime_domains, range);
-            ea_publication.mapping_revoked(range);
+        if ea_publication.revoke_mappings(&invalidation, |range| revoke_ea_mapping(&mut runtime_domains, range)) {
+            if let ea_publication::Invalidation::OnEntry(cpu) = invalidation {
+                // IPM と所有 CPU が異なると、応答待ちの対象を次に実行できない。
+                if !monitor_running || ipm_index.is_some_and(|ipm| owners[ipm] != cpu) {
+                    drain_mapping_flush(&mut ea_publication, &mut runtime_domains, flush_pages);
+                }
+            }
             if !monitor_running {
-                if ea_publication.gate_open() || ea_publication.residual_mapping().is_some() {
-                    halt_with_error("IPM failure left an active mapping", mboot::Error::InvalidState);
+                if !ea_publication.stopped() {
+                    halt_with_error("EA mapping stop incomplete", mboot::Error::InvalidState);
                 }
                 serial::print(format_args!("[mBoot] IPM unavailable; gate closed and mapping revoked\n"));
             }
         }
         #[cfg(feature = "ea-protected")]
         if interrupted {
+            for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
+                serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
+            }
             // Both vCPUs are stopped. Revoke any remaining device ownership
             // before stopping dispatch, even if the failing peer was not the owner.
             for adapter in adapter_index.into_iter().chain(direct_indices.iter().copied()) {
@@ -1580,20 +1825,57 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut dma_remapper,
                 );
             }
-            if let Some(reason) = stop.filter(|_| monitor_running) {
-                serial::print(format_args!("[mBoot] isolated NVMe {}; DMA revoked\n", reason.label()));
+            runnable.fill(false);
+            let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
+            if let Err(error) = ea_shared::revoke(regions, &mut runtime_domains, flush_pages) {
+                halt_with_error("shared mapping revocation", error);
+            }
+            // System や Data の停止でも、予約済みの全機器を IPM に記録させる。
+            let quarantine = match stop {
+                Some((reason, _)) if window.is_none() => Some(("isolated NVMe", reason)),
+                Some((reason, isolated::DRIVER)) => Some(("display", reason)),
+                Some((reason, _)) => Some(("input", reason)),
+                None if data.as_ref().is_some_and(|volume| volume.accepted) => {
+                    Some(("protected", isolated::StopReason::PeerStopped))
+                }
+                None => None,
+            };
+            if let Some((device, reason)) = quarantine.filter(|_| monitor_running) {
+                serial::print(format_args!("[mBoot] {} {}; DMA revoked\n", device, reason.label()));
                 // Do not dispatch a queued exit after revocation. Only IPM
                 // may run, to record quarantine before the protected stop.
+                // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
+                if let Some(limit) = lease.take().filter(|_| reason == isolated::StopReason::Expired) {
+                    if limit.signed_limit_reached(window_time) {
+                        serial::print(format_args!("[mBoot] signed device limit reached\n"));
+                    } else if let Some(ticket) = limit.pending_serial() {
+                        serial::print(format_args!("[mBoot] device review timed out: {}\n", ticket));
+                    }
+                }
                 deadline = None;
-                pending_stop = Some(reason);
+                let stopped_at = timer::now();
+                for &driver in &direct_indices {
+                    if driver_exits[driver].start != 0 && !runtime_domains[driver].ready {
+                        driver_exits[driver].report(stopped_at);
+                    }
+                }
+                if let Some(volume) = data.as_mut() {
+                    volume.stop();
+                }
+                pending_stop = Some(isolated::PendingStop::new(reason, stopped_at, device_ticks_per_ms)
+                    .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState)));
                 completed = None;
-                runnable.fill(false);
                 for access in &mut assignments {
                     if access.phase() != Phase::Retired && !access.advance(Phase::Retired) {
                         halt_with_error("Unexpected device state", mboot::Error::InvalidState);
                     }
                 }
-                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                // 実行照合の応答を機器の通番で上書きしない。DMA は既に停止済み。
+                if let Some(ipm) = ipm_index.filter(|_| exec.revoke()) {
+                    runnable[ipm] = true;
+                } else {
+                    notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                }
                 continue;
             }
             halt_with_error("Protected device peer unavailable", mboot::Error::InvalidState)
@@ -1624,8 +1906,31 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runnable[target] = true;
             }
         }
+        // 照合中は IPM だけを実行し、ほかの処理による制御ページの上書きを防ぐ。
+        #[cfg(feature = "ea-protected")]
+        let review = if let (Some(limit), Some(ipm)) = (lease.as_mut(), ipm_index) {
+            let available = completed.is_none() && !runnable[ipm];
+            if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
+                let sent = surface.as_ref().and_then(|display| ea_lease::request(
+                    &runtime_domains, ipm, display, input.as_ref(), &pci_assignments,
+                    &assignments, &windows, &measured, ticket,
+                ));
+                if sent.is_none() {
+                    serial::print(format_args!("[mBoot] device inspection failed\n"));
+                    limit.decide(timer::now(), ticket.0, false);
+                    continue;
+                }
+                runtime_domains[ipm].pending_result = ea_lease::REVIEW;
+                runnable[ipm] = true;
+            }
+            limit.checking().then_some(ipm)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "ea-protected"))]
+        let review: Option<usize> = None;
         let queued = completed.take();
-        let Some(index) = queued.as_ref().map(|(index, _)| *index)
+        let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
             .or_else(|| scheduler.next_in_slice(&runnable, timer::now(), slice_ticks)) else {
             if pci_assignments.has_active() {
                 // SAFETY: The mBoot IDT owns every enabled device vector. STI is
@@ -1641,8 +1946,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let vm_exit = if let Some((_, exit)) = queued {
             exit
         } else {
-            let entry = prepare_entry(&mut runtime_domains[index]);
-            if let Some(peer) = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index) {
+            let entry = prepare_entry(
+                &mut runtime_domains[index],
+                #[cfg(feature = "ea-protected")]
+                &ea_publication,
+            );
+            let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index);
+            if let Some(peer) = peer.filter(|_| review.is_none()) {
                 let (runtime, other) = if index < peer {
                     let (left, right) = runtime_domains.split_at_mut(peer);
                     (&mut left[index], &mut right[0])
@@ -1650,7 +1960,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     let (left, right) = runtime_domains.split_at_mut(index);
                     (&mut right[0], &mut left[peer])
                 };
-                let other_entry = prepare_entry(other);
+                let other_entry = prepare_entry(
+                    other,
+                    #[cfg(feature = "ea-protected")]
+                    &ea_publication,
+                );
                 // SAFETY: Both vCPUs are stopped and exclusively borrowed. Their
                 // mappings, device assignments and shared tables stay unchanged
                 // until enter_pair has joined both physical CPUs.
@@ -1667,8 +1981,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 unsafe { runtime_domains[index].virtualization.enter(entry) }
             }
         };
+        #[cfg(feature = "ea-protected")]
+        if let Ok(smp::GuestExit { flush_epoch: Some(epoch), .. }) = &vm_exit {
+            confirm_mapping_flush(&mut ea_publication, &runtime_domains, index, *epoch);
+        }
+        // 解除後に IPM が応答しなくても再割り当てしない。期限後の応答は完了と扱わない。
+        #[cfg(feature = "ea-protected")]
+        if pending_stop.as_mut().is_some_and(|stop| stop.expired(timer::now())) {
+            halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
+        }
         let runtime = &mut runtime_domains[index];
-        let smp::GuestExit { exit: vm_exit, kernel_hypercall } = match vm_exit {
+        let smp::GuestExit { exit: vm_exit, kernel_hypercall, .. } = match vm_exit {
             Ok(exit) => exit,
             Err(mboot::Error::UnexpectedVmExit(raw_reason)) => {
                 let instruction_pointer = unsafe {
@@ -1702,9 +2025,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             Err(error) => halt_with_error("vCPU entry", error),
         };
+        #[cfg(feature = "ea-protected")]
+        exec.observe(index, runtime, vm_exit.reason);
         let slot = runtime.domain.id().get().wrapping_sub(isolated::DRIVER) as usize;
         #[cfg(feature = "ea-protected")]
-        if assignments.get(slot).is_some_and(|access| access.phase() == Phase::Active) {
+        if window.is_none() && assignments.get(slot).is_some_and(|access| access.phase() == Phase::Active) {
             driver_exits[index].record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
         }
 
@@ -1855,10 +2180,168 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
             continue;
         }
+        // 実行中に期限を越えた要求は、機器の有効化や書き込みの前に破棄する。
+        // IPM 自身の応答は専用の判定処理で確認し、隔離通知との順序を保つ。
+        #[cfg(feature = "ea-protected")]
+        if ipm_index != Some(index) && lease.as_mut().is_some_and(|limit| !limit.observe(timer::now())) {
+            continue;
+        }
+        if vm_exit.hypercall_number == HypercallNumber::FirmwareRealtimeSeconds as u64 {
+            runtime.pending_result = match realtime {
+                Some((seconds, start, hz))
+                    if runtime.domain.id().get() == 1 && runtime.domain.role() == DomainRole::System
+                        && (vm_exit.arg0 | vm_exit.arg1 | vm_exit.arg2) == 0 =>
+                {
+                    timer::now().checked_sub(start)
+                        .and_then(|elapsed| seconds.checked_add(elapsed / hz))
+                        .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+                }
+                _ => HYPERCALL_UNSUPPORTED,
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if matches!(vm_exit.hypercall_number, ea_disk::INFO | ea_disk::READ) {
+            runtime.pending_result = match &mut system_disk {
+                Some(image) if exec.published_for(index) => {
+                    image.dispatch(runtime, vm_exit).unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+                }
+                Some(_) => HYPERCALL_INVALID_ARGUMENT,
+                None => HYPERCALL_UNSUPPORTED,
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_lease::DECIDE {
+            if ipm_index != Some(index) {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
+            if pending_stop.is_some() {
+                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                continue;
+            }
+            let Some(limit) = lease.as_mut().filter(|limit| limit.checking()) else {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+            runnable[index] = false;
+            let approved = vm_exit.arg1 == 1
+                && vm_exit.arg2 == 0
+                && ea_lease::devices_match(&pci_assignments, &assignments, &windows);
+            if !limit.decide(timer::now(), vm_exit.arg0, approved) {
+                serial::print(format_args!("[mBoot] device review denied or late\n"));
+            } else if vm_exit.arg0 == 1 {
+                serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
+            }
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_input::APPROVE {
+            let published = surface.as_ref().is_some_and(|pixels| pixels.region.published());
+            let Some(channel) = input.as_mut().filter(|_| published && ipm_index == Some(index)) else {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+            if let Err(error) = channel.approve(&mut runtime_domains, &runnable, index, vm_exit) {
+                halt_with_error("Input approval", error);
+            }
+            serial::print(format_args!("[mBoot] IPM approved input: System RO, Driver RW, DMA excluded\n"));
+            runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_input::DESCRIBE {
+            runtime.pending_result = match input.as_mut() {
+                Some(channel) => channel.describe(index, runtime, vm_exit).unwrap_or(HYPERCALL_INVALID_ARGUMENT),
+                None => HYPERCALL_UNSUPPORTED,
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_display::APPROVE {
+            let offered = data.as_ref().is_some_and(|volume| volume.offered);
+            let Some(pixels) = surface.as_mut().filter(|_| offered && ipm_index == Some(index)) else {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+            if let Err(error) = pixels.approve(&mut runtime_domains, &runnable, index, vm_exit) {
+                halt_with_error("Display approval", error);
+            }
+            serial::print(format_args!("[mBoot] IPM approved display surface: System RW, Driver RO, DMA excluded\n"));
+            runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == HypercallNumber::FirmwareFramebufferPresent as u64 && surface.is_some() {
+            // 画面の分割転送は残りの持ち時間で続ける。持ち時間の延長はしない。
+            runtime.pending_result = match surface.as_mut().and_then(|pixels| pixels.present(index, runtime, vm_exit)) {
+                Some(result) => {
+                    scheduler.resume_after_emulation(index);
+                    result
+                }
+                None => HYPERCALL_INVALID_ARGUMENT,
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_display::DESCRIBE {
+            runtime.pending_result = match surface.as_mut().and_then(|pixels| pixels.describe(index, runtime, vm_exit)) {
+                Some(result) => {
+                    scheduler.resume_after_emulation(index);
+                    result
+                }
+                None => HYPERCALL_INVALID_ARGUMENT,
+            };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if (ea_data::SUBMIT..=ea_data::REPORT).contains(&vm_exit.hypercall_number) {
+            // 撤回中は進行中の承認を破棄し、停止済みの Data VM を再開しない。
+            if pending_stop.is_some() {
+                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                continue;
+            }
+            let Some(volume) = data.as_mut() else {
+                runtime.pending_result = HYPERCALL_UNSUPPORTED;
+                continue;
+            };
+            let allowed = exec.published_for(volume.system);
+            let outcome = allowed.then(|| volume.dispatch(
+                &mut runtime_domains, &mut runnable, index, vm_exit,
+            )).flatten();
+            if matches!(outcome, Some(ea_data::Outcome::CompletionDenied)) {
+                serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
+                data_failed = true;
+                continue;
+            }
+            let dispatched = outcome.is_some();
+            if !dispatched && index != volume.system {
+                isolate_crashed_domain(
+                    index, &mut runtime_domains, &mut runnable, &mut grants, &mut event_channels,
+                    &mut devices, &mut pci_assignments, &mut dma_remapper, manifest,
+                    vm_exit.raw_reason, 0, 0,
+                );
+            }
+            runtime_domains[index].pending_result = if dispatched { 0 } else { HYPERCALL_INVALID_ARGUMENT };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if ea_exec::handles(vm_exit.hypercall_number) {
+            if pending_stop.is_some() && ipm_index == Some(index) && exec.cancel_at_decision(vm_exit) {
+                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                continue;
+            }
+            let result = exec.dispatch(
+                &mut runtime_domains, &mut runnable, index, ipm_index, flush_pages, &direct_indices, vm_exit,
+            );
+            runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            continue;
+        }
         #[cfg(feature = "ea-protected")]
         if ea_code::handles(vm_exit.hypercall_number) {
             let result = ea_code::dispatch(
-                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, vm_exit,
+                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, query_only, vm_exit,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -1986,21 +2469,34 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::DEVICE_QUARANTINED {
-            if ipm_index != Some(index) || !runtime.ready
-                || !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2)
-            {
+            if ipm_index != Some(index) || !runtime.ready {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
 
-            if assignments.iter().any(|access| access.phase() == Phase::Retired) {
-                runtime.pending_result = isolated::SEQUENCE;
+            let direct_pending = assignments.iter().any(|access| access.phase() == Phase::Retired);
+            if direct_pending {
+                if !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) {
+                    runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                    continue;
+                }
+                if input_device.is_some() {
+                    serial::print(format_args!("[mBoot] IPM quarantined group {}\n", vm_exit.arg0));
+                }
+                if data.is_some() || assignments.iter().any(|access| access.phase() == Phase::Retired) {
+                    runtime.pending_result = isolated::SEQUENCE;
+                    continue;
+                }
+            } else if pending_stop.is_some() && data.as_ref().is_some_and(|v| v.confirms_quarantine(vm_exit)) {
+                serial::print(format_args!("[mBoot] IPM quarantined Data volume\n"));
+            } else {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
-            if let Some(reason) = pending_stop {
-                halt_with_error(reason.label(), mboot::Error::InvalidState);
+            if let Some(stop) = &pending_stop {
+                halt_with_error(stop.reason.label(), mboot::Error::InvalidState);
             }
             continue;
         }
@@ -2011,7 +2507,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 || (vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) != (0, 0, 0)
             {
                 HYPERCALL_INVALID_ARGUMENT
-            } else if block_access.is_some() || isolated_nvme {
+            } else if let Some(volume) = data.as_mut() {
+                volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
+                    .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+            } else if block_access.is_some() || direct_pci {
                 let mut frames = [0; isolated::MAX_OFFER_BYTES];
                 let mediated;
                 let offer = if let Some(access) = block_access.as_mut() {
@@ -2039,7 +2538,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if matches!(
             vm_exit.hypercall_number,
-            ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW | ea_publication::MEASURE
+            ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW
+                | ea_publication::READ_VIEW_PLAN | ea_publication::MEASURE | ea_publication::LOGICAL_STOP
+                | ea_publication::CHECK_LOGICAL_RESUME | ea_publication::SEAL_LOGICAL_RESUME
+                | ea_publication::LOGICAL_STATUS | ea_publication::VERIFY_LOGICAL_RESUME
+                | ea_publication::LOGICAL_PUBLISH
                 | ea_publication::RECOVERY_CHECK | ea_publication::RECOVERY_SEAL
         ) {
             runtime_domains[index].pending_result = handle_ea_publication(
@@ -2151,6 +2654,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         if !access.permits(domain_id, requester) || !access.advance(Phase::Claimed) {
                             return false;
                         }
+                    } else if let Some(volume) = data.as_mut() {
+                        if !volume.claim(index, requester) {
+                            return false;
+                        }
                     } else if !block_access.as_mut().is_some_and(|access| access.claim(domain_id, requester)) {
                         return false;
                     }
@@ -2162,6 +2669,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         &mut dma_remapper,
                         &memory_map,
                         requester,
+                        windows.iter().find(|policy| policy.requester() == requester),
                     )
                 });
             runtime_domains[index].pending_result = if claimed {
@@ -2183,27 +2691,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[index].pending_result = match (requester, offset) {
                 (Some(requester), Some(offset))
                     if pci_owner
+                        && direct.as_ref().is_none_or(|access| access.permits(domain_id, requester))
                         && devices.can_read_config(domain_id, requester) =>
                 {
-                    runtime_domains[index]
-                        .intel_graphics_opregion
-                        .as_ref()
-                        .filter(|opregion| {
-                            opregion.requester == requester && offset == 0xfc
-                        })
-                        .map(|opregion| opregion.guest_address)
-                        .unwrap_or_else(|| {
-                            // Do not expose an uncopied host SystemMemory pointer
-                            // as a guest address. Other devices/config offsets are unchanged.
-                            if requester == 0x10 && offset == 0xfc
-                                && unsafe { pci::config_read(requester, 0) }
-                                    .is_ok_and(|id| id & 0xffff == 0x8086)
-                            {
-                                return 0;
-                            }
-                            unsafe { pci::config_read(requester, offset) }
-                                .map_or(HYPERCALL_INVALID_ARGUMENT, u64::from)
-                        })
+                    if ipm_index.is_some() {
+                        unsafe { pci_assignments.config_read(domain_id, requester, offset) }
+                            .map_or(HYPERCALL_INVALID_ARGUMENT, u64::from)
+                    } else if let Some(firmware) = &runtime_domains[index].firmware {
+                        unsafe { firmware.read_config(requester, offset) }
+                    } else {
+                        HYPERCALL_INVALID_ARGUMENT
+                    }
                 }
                 _ => HYPERCALL_INVALID_ARGUMENT,
             };
@@ -2267,13 +2765,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             }
                             #[cfg(feature = "ea-protected")]
                             if direct_owner {
-                                if manifest.device_count() > 1 {
+                                if window.is_some() {
+                                    let kind = if domain_id == isolated::DRIVER { "display" } else { "input" };
+                                    serial::print(format_args!("[mBoot] {} device active for Driver {}\n", kind, domain_id));
+                                } else if manifest.device_count() > 1 {
                                     serial::print(format_args!(
                                         "[mBoot] isolated NVMe {:04x} active for Driver {} queue IRQ {:#x}\n",
                                         requester, domain_id, activation.physical_vectors[1]
                                     ));
                                 }
-                                driver_exits[index].start = timer::now();
+                                if window.is_none() {
+                                    driver_exits[index].start = timer::now();
+                                }
                             }
                             match activation.mode {
                                 pci::PciInterruptMode::MsixSplit => log!(
@@ -2312,7 +2815,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             };
             continue;
         }
-        // Stop the driver at its acknowledgement and revoke DMA before reporting completion.
+        // 継続利用する表示と、確認後に必ず解放する単発試験を分ける。
         if direct_owner && vm_exit.hypercall_number == HypercallNumber::Ready as u64 {
             let Some(access) = direct.filter(|access| access.phase() == Phase::Active) else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
@@ -2322,6 +2825,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 || vm_exit.arg0 != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
             {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
+
+            if window.is_some() {
+                // ゲストの自己申告。共有の認可や DMA 範囲には使用しない。
+                runtime.ready = true;
+                runtime.pending_result = HYPERCALL_SUCCESS;
+                let kind = if runtime.domain.id().get() == isolated::DRIVER { "framebuffer" } else { "input" };
+                serial::print(format_args!("[mBoot] Driver {} reported {} ready\n", runtime.domain.id().get(), kind));
                 continue;
             }
 
@@ -2370,6 +2882,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     )
                 });
             runtime_domains[index].pending_result = if released {
+                #[cfg(feature = "ea-protected")]
+                if window.is_some() && direct.is_some() {
+                    runtime_domains[index].domain.stop()
+                        .unwrap_or_else(|error| halt_with_error("Display domain stop", error));
+                    runnable[index] = false;
+                    continue;
+                }
                 #[cfg(feature = "ea-protected")]
                 if let Some(access) = direct {
                     if !access.advance(Phase::Retired) {
@@ -2898,10 +3417,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 vm_exit.arg1,
                 vm_exit.arg2,
                 &devices,
-                &pci_assignments,
                 dma_remapper.as_ref(),
-                runtime.intel_graphics_opregion.as_ref(),
-                &runtime.opregion_report,
+                runtime.firmware.as_deref(),
                 &mut runtime.boot_log,
             ),
             number if number == HypercallNumber::Yield as u64 => {
@@ -2909,6 +3426,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 HYPERCALL_SUCCESS
             }
             number if number == HypercallNumber::Ready as u64 => {
+                #[cfg(feature = "ea-protected")]
+                if runtime.domain.role() == DomainRole::System && !ea_code::before_claim(runtime) {
+                    runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                    continue;
+                }
                 if !matches!(
                     runtime.domain.role(),
                     DomainRole::System | DomainRole::Hardware | DomainRole::Ipm | DomainRole::Driver
@@ -2922,14 +3444,28 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     let has_clients = manifest.event_channel_count() != 0;
                     #[cfg(feature = "ea-protected")]
                     if runtime.domain.role() == DomainRole::Ipm {
-                        if block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
+                        if surface.as_ref().is_some_and(|pixels| !pixels.region.published())
+                            || input.as_ref().is_some_and(|channel| !channel.region.published())
+                            || data.as_ref().is_some_and(|volume| !volume.offered)
+                            || block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
                             || assignments.iter().any(|access| access.phase() != Phase::Offered)
                             || !ea_publication.activate(has_clients && !query_only)
                         {
                             runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                             continue;
                         }
-                        if isolated_nvme {
+                        if let Some(policy) = window {
+                            lease = mboot::effect::lease::Lease::new(
+                                timer::now(), device_ticks_per_ms, policy.lifetime_ms(),
+                            );
+                            if lease.is_none() {
+                                halt_with_error("PCI window clock", mboot::Error::InvalidState);
+                            }
+                            if assignments.iter_mut().any(|access| !access.advance(Phase::Reserved)) {
+                                halt_with_error("IPM display reservation", mboot::Error::InvalidState);
+                            }
+                            serial::print(format_args!("[mBoot] IPM reserved display device\n"));
+                        } else if direct_pci {
                             deadline = isolated::Deadline::new(timer::now(), device_ticks_per_ms);
                             for access in &mut assignments {
                                 if deadline.is_none() || !access.advance(Phase::Reserved) {
@@ -2939,6 +3475,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                     "[mBoot] IPM reserved isolated NVMe for Driver {}\n", access.owner()
                                 ));
                             }
+                        }
+                        if let Some(volume) = data.as_mut() {
+                            volume.accepted = true;
+                            serial::print(format_args!("[mBoot] IPM accepted dedicated Data volume\n"));
                         }
                         if let Some(access) = block_access.as_mut() {
                             if !access.accept() {
@@ -2958,9 +3498,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     if runtime.domain.role() == DomainRole::Ipm {
                         // Only the measured IPM could run before this point.
                         runnable.fill(true);
+                        #[cfg(feature = "ea-protected")]
+                        exec.hold_drivers(&mut runnable, &direct_indices);
                         // Without any clients there is no mailbox work. Keep IPM
                         // alive and the initial gate closed without polling.
-                        if !has_clients {
+                        if !has_clients || system_change {
                             runnable[index] = false;
                         }
                         // Linux may take many slices to boot. Do not poll a device
@@ -2969,7 +3511,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         if let Some(adapter) = adapter_index {
                             runnable[adapter] = false;
                         }
-                        if (has_clients && !query_only) || isolated_nvme {
+                        if (has_clients && !query_only) || direct_pci || data_disk {
                             serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));
                         } else {
                             if query_only {
@@ -3051,11 +3593,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         ));
         display::bootstrap_success();
     } else if waiting_domains == 0 && crashed_domains == 0 {
-        log!(
-            "bootstrap complete; {} Domain(s) stopped cleanly; {} crash(es) recovered",
+        serial::print(format_args!(
+            "[mBoot] bootstrap complete; {} Domain(s) stopped cleanly; {} crash(es) recovered\n",
             stopped_domains,
             recovered_crashes
-        );
+        ));
         display::isolation_success();
     } else if waiting_domains == 0 {
         log!(
@@ -3338,8 +3880,8 @@ fn restart_domain(index: usize, runtime_domains: &mut [RuntimeDomain], runnable:
         } else {
             (0, 0)
         };
-    if let Some(opregion) = runtime.intel_graphics_opregion.as_ref() {
-        install_intel_graphics_opregion(runtime.domain.nested_pages(), opregion, &runtime.opregion_storage);
+    if let Some(firmware) = &runtime.firmware {
+        firmware.restore(runtime.domain.nested_pages());
     }
     runtime.restart_count = runtime.restart_count.saturating_add(1);
     let backend = match runtime.domain.backend() {
@@ -3487,10 +4029,8 @@ fn handle_console_write(
     len: u64,
     detail: u64,
     devices: &DeviceTable,
-    assignments: &pci::AssignmentTable,
     remapper: Option<&iommu::DmaRemapper>,
-    opregion: Option<&IntelGraphicsOpRegion>,
-    opregion_report: &mboot::boot_log::ProbeReport,
+    firmware: Option<&firmware_display::Handoff>,
     boot_log: &mut mboot::boot_log::BootLog,
 ) -> u64 {
     if len > MAX_CONSOLE_WRITE {
@@ -3507,6 +4047,24 @@ fn handle_console_write(
             && bytes == b"IPM query channel verified\n"
         {
             serial::print(format_args!("[Domain {}] IPM query channel verified\n", domain_id.get()));
+        }
+        #[cfg(feature = "ea-system-effect-test")]
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM signed effect verified\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM signed effect verified\n", domain_id.get()));
+        }
+        #[cfg(feature = "ea-system-query-test")]
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM signed query verified\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM signed query verified\n", domain_id.get()));
+        }
+        // ゲストの申告は固定文だけを表示する。実行認可には使用しない。
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"[BOOT] init registered\n"
+        {
+            serial::print(format_args!("[Domain {}] [BOOT] init registered\n", domain_id.get()));
         }
         // Preserve the System kernel's completion marker without enabling
         // arbitrary guest console output in release images.
@@ -3563,79 +4121,9 @@ fn handle_console_write(
                     crate::display::mdriver_claim_failure((error - 1) as u16, b"PCI probe failed");
                 } else if bytes.starts_with(b"GPU PROBE REPORT ") || bytes.starts_with(b"GPU MMIO CHECK\n") {
                     boot_log.mark_failure_shown();
-                    use core::fmt::Write;
-                    // Boot Services have ended: diagnostics must not allocate.
-                    let mut report = mboot::boot_log::ProbeReport::new();
-                    let _ = report.write_str(message);
-                    // Only inspect display functions already assigned to this
-                    // caller; no guest-provided address selects a host read.
-                    let mut device_index = 0;
-                    while let Some(info) = devices.query(domain_id.get(), device_index) {
-                        device_index += 1;
-                        if info.class != 3 || info.owner_domain != domain_id.get() {
-                            continue;
-                        }
-                        if bytes.starts_with(b"GPU MMIO CHECK\n") && info.requester == 0x10 {
-                            // Only the stopped caller's assigned Intel GPU and a fixed,
-                            // read-only sanity register; never use a guest-supplied address.
-                            let id = unsafe { assignments.config_read(domain_id.get(), info.requester, 0) };
-                            if id.is_ok_and(|value| value & 0xffff == 0x8086) {
-                                if let Some(bar) = assignments.assigned_bar(domain_id.get(), info.requester, 0) {
-                                    let command = unsafe { assignments.config_read(domain_id.get(), info.requester, 4) };
-                                    let _ = writeln!(report, "HOST BAR0 HPA {:x} GPA {:x} SIZE {:x}",
-                                        bar.physical_address, bar.guest_address, bar.length);
-                                    let _ = writeln!(report, "HOST PCI COMMAND {:?}", command.map(|value| value & 0xffff));
-                                    if bar.length >= 0xa18c && command.is_ok_and(|value| value & 2 != 0) {
-                                        // SAFETY: this assigned BAR has already been mapped for host
-                                        // MMIO during claim; offset is aligned and within its extent.
-                                        let reg = (bar.physical_address + 0xa188) as *const u32;
-                                        let first = unsafe { core::ptr::read_volatile(reg) };
-                                        let second = unsafe { core::ptr::read_volatile(reg) };
-                                        let _ = writeln!(report, "HOST FORCEWAKE_MT {:08x} {:08x}", first, second);
-                                    } else {
-                                        let _ = writeln!(report, "HOST READ SKIPPED: BAR RANGE / MEMORY DECODE");
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(remapper) = remapper {
-                            use core::fmt::Write;
-                            let _ = writeln!(
-                                report,
-                                "mBoot {:04x} DMA IOVA=0..{:x} HPA={:x}..{:x} (end exclusive)",
-                                info.requester,
-                                memory.guest_memory_size(),
-                                memory.guest_base(),
-                                memory.guest_base() + memory.guest_memory_size()
-                            );
-                            for mapping in remapper.reserved_mappings().iter().filter(|mapping| {
-                                mapping.segment == 0 && mapping.requester == info.requester
-                            })
-                            {
-                                let _ = writeln!(
-                                    report, "DMA identity={:x}..={:x}", mapping.base, mapping.limit
-                                );
-                            }
-                            // SAFETY: mBoot owns configuration access and the
-                            // stopped caller owns this display function.
-                            if let Some((base, limit)) = unsafe {
-                                pci::intel_graphics_stolen_range(info.requester)
-                            } {
-                                let _ = writeln!(report, "Intel stolen={:x}..={:x}", base, limit);
-                            } else {
-                                let _ = writeln!(report, "Intel stolen=none");
-                            }
-                            let copied = opregion.filter(|region| region.requester == info.requester);
-                            let _ = writeln!(report, "mBoot OpRegion copied={} guest={:x}",
-                                copied.is_some(), copied.map_or(0, |region| region.guest_address));
-                        }
+                    if let Some(handoff) = firmware {
+                        handoff.diagnose(domain_id.get(), memory, devices, remapper);
                     }
-                    if opregion_report.text().is_empty() {
-                        let _ = writeln!(report, "OPREGION PREPARE NOT ATTEMPTED");
-                    } else {
-                        let _ = report.write_str(opregion_report.text());
-                    }
-                    crate::serial::print(format_args!("{}", &report.text()[message.len()..]));
                     crate::display::mdriver_claim_failure((error - 1) as u16, b"GPU probe failed");
                 } else if !boot_log.failure_shown() {
                     crate::display::mdriver_claim_failure((error - 1) as u16, bytes);
@@ -3654,6 +4142,7 @@ fn claim_pci_device(
     dma_remapper: &mut Option<iommu::DmaRemapper>,
     memory_map: &BootMemoryMap,
     requester: u16,
+    window: Option<&mboot::effect::device_window::Window>,
 ) -> bool {
     let domain_id = runtime_domains[index].domain.id().get();
     if devices.can_claim(domain_id, requester).is_err() {
@@ -3704,16 +4193,27 @@ fn claim_pci_device(
     let window_start = external_device_window_start(runtime_domains[index].domain.nested_pages());
     let native = runtime_domains[index].image_format == ManifestImageFormat::NativeElf;
     let isolated_driver = runtime_domains[index].domain.role() == DomainRole::Driver;
-    if isolated_driver && (descriptor.restrict_nvme().is_none()
-        || runtime_domains[index].domain.nested_pages().guest_memory_size() != isolated::NVME.dma_bytes
-        || !unsafe { pci::isolated_nvme_layout(requester) })
-    {
-        return false;
+    if isolated_driver {
+        let valid = match window {
+            Some(policy) => policy.matches_owner(
+                    if domain_id == isolated::DRIVER { mboot::effect::device_window::DISPLAY_PROFILE }
+                    else { mboot::effect::device_window::INPUT_PROFILE },
+                    domain_id, requester,
+                )
+                && unsafe { descriptor.restrict_window(policy, runtime_domains[index].domain.nested_pages().guest_memory_size()) }
+                    == Some(policy.access()),
+            None => descriptor.restrict_nvme().is_some() && unsafe { pci::isolated_nvme_layout(requester) },
+        };
+        if !valid || runtime_domains[index].domain.nested_pages().guest_memory_size()
+            != mboot::manifest::ISOLATED_DMA_BYTES
+        {
+            return false;
+        }
     }
     // Linux rebuilds its virtual BARs from the resource table. Keep the
     // isolated controller inside the guest address width even with high MMIO.
     let code = runtime_domains[index].excluded;
-    if isolated_driver && !code.covers(STAGING_START, isolated::NVME.dma_bytes) {
+    if isolated_driver && !code.covers(STAGING_START, mboot::manifest::ISOLATED_DMA_BYTES) {
         return false;
     }
     let resources = if native || isolated_driver {
@@ -3885,13 +4385,13 @@ fn claim_pci_device(
         // IOVA と GPA は一致するが、実行区間のリーフは作成しない。
         (guest_base, guest_size)
     } else {
-        let Some(start) = guest_base.checked_add(0x14_0000) else {
+        let Some(start) = guest_base.checked_add(DATA_DMA_OFFSET) else {
             return false;
         };
-        if guest_size < 0x14_6000 {
+        if guest_size < DATA_DMA_OFFSET + DATA_DMA_BYTES {
             return false;
         }
-        (start, 6 * 4096)
+        (start, DATA_DMA_BYTES)
     };
     if let Err(error) = unsafe { remapper.assign_excluding(0, requester, domain_id, guest_base, guest_size, &code) } {
         if remapper.check_revocation().is_err() {
@@ -4131,59 +4631,103 @@ fn handle_ea_publication(
     index: usize,
     exit: mboot::VmExit,
 ) -> u64 {
-    use ea_publication::{FRAME_LIMIT, READ_VIEW, SEAL};
+    use ea_publication::{FRAME_LIMIT, READ_VIEW, READ_VIEW_PLAN, SEAL, SEAL_LIMIT};
 
     let caller = &domains[index];
-    if exit.arg2 != 0 {
+    if exit.arg2 != 0 && exit.hypercall_number != READ_VIEW_PLAN {
         return HYPERCALL_INVALID_ARGUMENT;
     }
-    let Some(guest) = ea_control_page(caller, FRAME_LIMIT as u64) else {
+    if matches!(exit.hypercall_number, ea_publication::SEAL_LOGICAL_RESUME | ea_publication::VERIFY_LOGICAL_RESUME) {
+        if exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 || exit.arg1 == 0 || exit.arg1 > 2048 {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+        let Some(guest) = ea_control_page(caller, (exit.arg0 + exit.arg1).max(64)) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        // 停止中の IPM が占有するページ。固定または照合の成功後にだけ応答で上書きする。
+        let bytes = unsafe { core::slice::from_raw_parts(guest as *const u8, (exit.arg0 + exit.arg1) as usize) };
+        let (projection, state) = bytes.split_at(exit.arg0 as usize);
+        let Some(candidate) = publication.logical_descriptor(
+            ea_owner(caller), exit.hypercall_number, projection, state,
+        ) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        unsafe {
+            copy_nonoverlapping(candidate.digest.as_ptr(), guest as *mut u8, 32);
+            copy_nonoverlapping(candidate.projection_digest.as_ptr(), (guest + 32) as *mut u8, 32);
+        }
+        return 64;
+    }
+    let resume = exit.hypercall_number == ea_publication::RECOVERY_SEAL;
+    let capacity = if exit.hypercall_number == SEAL || resume { SEAL_LIMIT } else { FRAME_LIMIT };
+    let Some(guest) = ea_control_page(caller, capacity as u64) else {
         return HYPERCALL_INVALID_ARGUMENT;
     };
     let owner = ea_owner(caller);
-    let mut message = [0; FRAME_LIMIT];
-    if exit.hypercall_number == ea_publication::RECOVERY_CHECK {
-        return publication.recovery_epoch(owner, exit.arg0, exit.arg1)
-            .unwrap_or(HYPERCALL_INVALID_ARGUMENT);
-    }
-    let reply = if exit.hypercall_number == READ_VIEW {
-        publication.read_view(owner, exit.arg0, exit.arg1, &mut message)
-    } else {
-        // SEAL with no output retains the original ID-only calling convention.
-        let resume = exit.hypercall_number == ea_publication::RECOVERY_SEAL;
-        let return_digest = exit.hypercall_number == SEAL && exit.arg1 == 32;
-        if resume && exit.arg1 != 0 {
+    if exit.hypercall_number == SEAL || resume {
+        let return_digest = !resume && exit.arg1 == 32;
+        if (exit.arg1 != 0 && !return_digest) || exit.arg0 == 0 || exit.arg0 > SEAL_LIMIT as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
-        if (exit.arg1 != 0 && !return_digest) || exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 {
+        let size = exit.arg0 as usize;
+        let mut message = [0; SEAL_LIMIT];
+        // SAFETY: 上で確認した停止中のIPM専用ページから、許可表だけを取り込む。
+        unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), size) };
+        if resume {
+            let Some(candidate) = publication.seal_successor(owner, &message[..size]) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            // IPM の専用ページの先頭 32 バイトは上で検査済み。
+            unsafe { copy_nonoverlapping(candidate.projection_digest.as_ptr(), guest as *mut u8, 32) };
+            return candidate.expected_generation.get();
+        }
+        let Some(candidate) = publication.seal(owner, &message[..size]) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        #[cfg(feature = "ea-reply-loss-test")]
+        serial::print(format_args!("[mBoot] EA recovery: SEAL\n"));
+        if return_digest {
+            let digest = &candidate.projection_digest;
+            // SAFETY: The checked control page still belongs to the stopped IPM.
+            unsafe { copy_nonoverlapping(digest.as_ptr(), guest as *mut u8, digest.len()) };
+        }
+        return candidate.reference.id.get();
+    }
+
+    let mut message = [0; FRAME_LIMIT];
+    if exit.hypercall_number == ea_publication::RECOVERY_CHECK {
+        let Some((epoch, digest)) = publication.recovery_evidence(owner, exit.arg0, exit.arg1) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        // 停止済み IPM の検査済み制御ページにだけ停止証拠を渡す。
+        unsafe { copy_nonoverlapping(digest.as_ptr(), guest as *mut u8, digest.len()) };
+        return epoch;
+    }
+    let reply = if matches!(exit.hypercall_number, READ_VIEW | READ_VIEW_PLAN) {
+        publication.read_view(owner, exit.arg0, exit.arg1, exit.arg2, &mut message)
+    } else {
+        if exit.arg1 != 0 || exit.arg0 == 0 || exit.arg0 > FRAME_LIMIT as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let size = exit.arg0 as usize;
         // SAFETY: The IPM's single vCPU is stopped on the measured entry. The
         // checked page is private and the request fits in the dedicated buffer.
         unsafe { copy_nonoverlapping(guest as *const u8, message.as_mut_ptr(), size) };
-        if resume {
-            let Some(candidate) = publication.seal_successor(owner, &message[..size]) else {
+        if matches!(exit.hypercall_number, ea_publication::LOGICAL_STATUS | ea_publication::LOGICAL_PUBLISH) {
+            publication.logical_control(owner, exit.hypercall_number, &mut message, size)
+        } else if exit.hypercall_number == ea_publication::LOGICAL_STOP {
+            let Some(digest) = publication.record_logical_stop(owner, &message[..size]) else {
                 return HYPERCALL_INVALID_ARGUMENT;
             };
-            // SAFETY: IPM の専用ページの先頭 32 バイトは上で検査済み。
-            unsafe { copy_nonoverlapping(candidate.projection_digest.as_ptr(), guest as *mut u8, 32) };
-            return candidate.expected_generation.get();
-        }
-        if exit.hypercall_number == SEAL {
-            let Some(candidate) = publication.seal(owner, &message[..size]) else {
-                return HYPERCALL_INVALID_ARGUMENT;
+            message[..32].copy_from_slice(&digest);
+            Some(32)
+        } else if exit.hypercall_number == ea_publication::CHECK_LOGICAL_RESUME {
+            return if publication.check_logical_resume(owner, &message[..size]) {
+                0
+            } else {
+                HYPERCALL_INVALID_ARGUMENT
             };
-            #[cfg(feature = "ea-reply-loss-test")]
-            serial::print(format_args!("[mBoot] EA recovery: SEAL\n"));
-            if return_digest {
-                let digest = &candidate.projection_digest;
-                // SAFETY: The checked control page still belongs to the stopped IPM.
-                unsafe { copy_nonoverlapping(digest.as_ptr(), guest as *mut u8, digest.len()) };
-            }
-            return candidate.reference.id.get();
-        }
-        if exit.hypercall_number == ea_publication::MEASURE {
+        } else if exit.hypercall_number == ea_publication::MEASURE {
             use sha2::{Digest, Sha256};
 
             #[cfg(feature = "ea-reply-loss-test")]
@@ -4304,6 +4848,55 @@ fn handle_ea_mapping(
 }
 
 #[cfg(feature = "ea-protected")]
+fn mapping_invalidation(domains: &[RuntimeDomain]) -> ea_publication::Invalidation {
+    use ea_publication::{Invalidation, MAPPING_DOMAIN};
+
+    let target = domains.iter().find(|item| item.domain.id().get() == MAPPING_DOMAIN);
+    match target {
+        Some(item) if item.domain.backend() == BackendKind::AmdSvm => {
+            Invalidation::OnEntry(item.virtualization.owner())
+        }
+        _ => Invalidation::Synchronous,
+    }
+}
+
+#[cfg(feature = "ea-protected")]
+fn drain_mapping_flush(
+    publication: &mut ea_publication::Publication,
+    domains: &mut [RuntimeDomain],
+    scratch: u64,
+) {
+    let index = domains.iter().position(|item| item.domain.id().get() == ea_publication::MAPPING_DOMAIN)
+        .unwrap_or_else(|| halt_with_error("EA mapping owner", mboot::Error::InvalidState));
+    let target = &mut domains[index];
+    let epoch = publication.flush_epoch(target.virtualization.owner())
+        .unwrap_or_else(|| halt_with_error("EA mapping epoch", mboot::Error::InvalidState));
+    // 全 vCPU は停止中。専用の VMCB と空の NPT は機器にもゲストにも渡さない。
+    if let Err(error) = unsafe { target.virtualization.drain_nested(scratch, target.guest) } {
+        halt_with_error("EA mapping drain", error);
+    }
+    confirm_mapping_flush(publication, domains, index, epoch);
+}
+
+#[cfg(feature = "ea-protected")]
+fn confirm_mapping_flush(
+    publication: &mut ea_publication::Publication,
+    domains: &[RuntimeDomain],
+    index: usize,
+    epoch: core::num::NonZeroU64,
+) {
+    let cpu = domains[index].virtualization.owner();
+    let target = domains.iter().find(|item| item.domain.id().get() == ea_publication::MAPPING_DOMAIN)
+        .unwrap_or_else(|| halt_with_error("EA flush target", mboot::Error::InvalidState));
+
+    // 並行実行した両 CPU が戻った後に、元の私有ページと権限を全範囲で照合する。
+    let verified = |range| unsafe { target.domain.nested_pages().verified_private_range(range).is_ok() };
+    if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, epoch, verified) {
+        halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
+    }
+}
+
+#[cfg(feature = "ea-protected")]
 fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::EffectGuestRange) {
     use ea_publication::MAPPING_DOMAIN;
 
@@ -4337,7 +4930,7 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
         if let Err(error) = target.virtualization.flush_nested(memory.hardware_root()) {
             halt_with_error("EA diagnostic revocation flush", error);
         }
-        // 停止を記録する前に全リーフが元の私有ページと権限に戻ったことを確認する。
+        // AMD ではこの時点で無効化は未完了。入場後に同じ範囲を再確認する。
         if let Err(error) = memory.verified_private_range(range) {
             halt_with_error("EA revocation backing mismatch", error);
         }
@@ -4501,14 +5094,18 @@ unsafe fn write_mailbox(page: u64, prefix: &[u8; ea_mailbox::PREFIX], frame: &[u
     }
 }
 
+// ストレージ VM の専用キューと転送領域。
+const DATA_DMA_OFFSET: u64 = 0x14_0000;
+const DATA_DMA_BYTES: u64 = 6 * 4096;
+
 // PVH の予約領域を下へ拡張する。共有窓と機器用のアドレスは変更しない。
-const STAGING_START: u64 = isolated::NVME.dma_bytes
+const STAGING_START: u64 = mboot::manifest::ISOLATED_DMA_BYTES
     - (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 - CodeStaging::SIZE;
 
 fn isolated_dma_exclusions(kernel: &[u8]) -> Result<mboot::memory::CodeRanges, mboot::Error> {
     let mut ranges = image::linux_code_ranges(kernel)?;
     // Linux に渡した通常 RAM の上端から、変更案・機器・共有窓をまとめて除外する。
-    ranges.insert(STAGING_START, isolated::NVME.dma_bytes - STAGING_START)?;
+    ranges.insert(STAGING_START, mboot::manifest::ISOLATED_DMA_BYTES - STAGING_START)?;
     Ok(ranges)
 }
 
@@ -4532,226 +5129,6 @@ fn external_device_window_start(memory: &NestedPageTable) -> u64 {
 
 fn device_window_start(memory: &NestedPageTable) -> u64 {
     grant_window_start(memory) - DEVICE_WINDOW_PAGES as u64 * 4096
-}
-
-fn prepare_intel_graphics_opregion(
-    memory: &NestedPageTable,
-    memory_map: &BootMemoryMap,
-    requester: u16,
-    report: &mut mboot::boot_log::ProbeReport,
-    image: &mut Vec<u8>,
-) -> Option<IntelGraphicsOpRegion> {
-    use core::fmt::Write;
-    // SAFETY: serialized PCI access for the firmware display selected by mBoot.
-    let raw_asls = unsafe { pci::config_read(requester, 0xfc) };
-    let _ = writeln!(report, "OPREGION HOST ASLS {:08x}", raw_asls.unwrap_or(u32::MAX));
-    // SAFETY: PCI configuration ownership belongs exclusively to mBoot here.
-    let Some(host_address) = (unsafe { pci::intel_graphics_opregion_address(requester) }) else {
-        let _ = writeln!(report, "OPREGION STOP: ABSENT / INVALID ASLS OR DEVICE");
-        return None;
-    };
-    if !memory_map.contains_firmware_memory(host_address, pci::INTEL_GRAPHICS_OPREGION_SIZE) {
-        let _ = writeln!(report, "OPREGION STOP: SOURCE NOT FIRMWARE MEMORY");
-        for region in memory_map.regions[..memory_map.len].iter().filter(|region| {
-            host_address < region.start.saturating_add(region.len)
-                && host_address.saturating_add(pci::INTEL_GRAPHICS_OPREGION_SIZE) > region.start
-        }).take(2) {
-            let _ = writeln!(report, "SOURCE REGION {:x}+{:x} USABLE {} MMIO {}",
-                region.start, region.len, region.usable, region.mmio);
-        }
-        log!(
-            "Intel graphics OpRegion {:#x} is not contained in firmware-owned SystemMemory",
-            host_address
-        );
-        return None;
-    }
-    if image.capacity() < DEVICE_WINDOW_BYTES as usize {
-        let _ = writeln!(report, "OPREGION STOP: PREALLOCATED STORAGE MISSING");
-        return None;
-    }
-    image.resize(pci::INTEL_GRAPHICS_OPREGION_SIZE as usize, 0);
-    // SAFETY: The firmware memory map contains this complete reserved range and
-    // mBoot retains the boot-time identity mapping after ExitBootServices.
-    unsafe {
-        copy_nonoverlapping(
-            host_address as *const u8,
-            image.as_mut_ptr(),
-            image.len(),
-        )
-    };
-    if image.get(..16) != Some(b"IntelGraphicsMem") {
-        let _ = writeln!(report, "OPREGION STOP: BAD SIGNATURE {:02x?}", &image[..16]);
-        log!(
-            "Intel graphics OpRegion at {:#x} has an invalid signature",
-            host_address
-        );
-        return None;
-    }
-    let version = pci::intel_opregion_version(&image).unwrap_or((0, 0));
-    let _ = writeln!(report, "OPREGION VERSION {}.{} MBOX {:08x}",
-        version.0, version.1, read_u32_le(&image, 88).unwrap_or(0));
-    if !copy_external_intel_vbt(
-        image,
-        host_address,
-        device_window_start(memory),
-        memory_map,
-        report,
-    ) {
-        return None;
-    }
-    let opregion = IntelGraphicsOpRegion {
-        requester,
-        guest_address: device_window_start(memory),
-        image_size: image.len(),
-    };
-    install_intel_graphics_opregion(memory, &opregion, image);
-    let _ = writeln!(report, "OPREGION COPY OK GPA {:x} HPA {:x} SIZE {:x}",
-        opregion.guest_address,
-        memory.guest_host_address(opregion.guest_address, opregion.image_size as u64).unwrap_or(0),
-        opregion.image_size);
-    log!(
-        "Intel graphics OpRegion copied for Hardware Domain: host={:#x} guest={:#x} size={}",
-        host_address,
-        opregion.guest_address,
-        opregion.image_size
-    );
-    Some(opregion)
-}
-
-fn copy_external_intel_vbt(
-    image: &mut Vec<u8>,
-    host_opregion: u64,
-    guest_opregion: u64,
-    memory_map: &BootMemoryMap,
-    report: &mut mboot::boot_log::ProbeReport,
-) -> bool {
-    use core::fmt::Write;
-    const MAILBOXES_OFFSET: usize = 88;
-    const MAILBOX_ASLE: u32 = 1 << 2;
-    const ASLE_RVDA_OFFSET: usize = 0x3ba;
-    const ASLE_RVDS_OFFSET: usize = 0x3c2;
-
-    let Some((major, minor)) = pci::intel_opregion_version(image) else {
-        return false;
-    };
-    let Some(mailboxes) = read_u32_le(image, MAILBOXES_OFFSET) else {
-        return false;
-    };
-    if major < 2 || mailboxes & MAILBOX_ASLE == 0 {
-        return true;
-    }
-    let Some(rvda) = read_u64_le(image, ASLE_RVDA_OFFSET) else {
-        return false;
-    };
-    let Some(rvds) = read_u32_le(image, ASLE_RVDS_OFFSET).map(u64::from) else {
-        return false;
-    };
-    let _ = writeln!(report, "VBT RVDA {:x} RVDS {:x}", rvda, rvds);
-    if rvda == 0 || rvds == 0 {
-        return true;
-    }
-
-    let relative = major > 2 || minor >= 1;
-    let (host_vbt, guest_offset) = if relative {
-        if rvda < pci::INTEL_GRAPHICS_OPREGION_SIZE {
-            let _ = writeln!(report, "VBT STOP: RELATIVE OFFSET OVERLAPS OPREGION");
-            log!("Intel graphics relative VBT overlaps its OpRegion");
-            return false;
-        }
-        let Some(host_vbt) = host_opregion.checked_add(rvda) else {
-            let _ = writeln!(report, "VBT STOP: HOST ADDRESS OVERFLOW");
-            return false;
-        };
-        (host_vbt, rvda)
-    } else {
-        (rvda, pci::INTEL_GRAPHICS_OPREGION_SIZE)
-    };
-    let Some(guest_end) = guest_offset.checked_add(rvds) else {
-        let _ = writeln!(report, "VBT STOP: GUEST RANGE OVERFLOW");
-        return false;
-    };
-    if guest_end > DEVICE_WINDOW_BYTES
-        || !memory_map.contains_firmware_memory(host_vbt, rvds)
-    {
-        let _ = writeln!(report, "VBT STOP: WINDOW_OK {} FIRMWARE_MEMORY {}",
-            guest_end <= DEVICE_WINDOW_BYTES, memory_map.contains_firmware_memory(host_vbt, rvds));
-        let _ = writeln!(report, "VBT HOST {:x} GUEST OFFSET {:x} SIZE {:x}", host_vbt, guest_offset, rvds);
-        log!(
-            "Intel graphics external VBT rejected: host={:#x} offset={:#x} size={}",
-            host_vbt,
-            guest_offset,
-            rvds
-        );
-        return false;
-    }
-    let Ok(guest_offset) = usize::try_from(guest_offset) else {
-        return false;
-    };
-    let Ok(guest_end) = usize::try_from(guest_end) else {
-        return false;
-    };
-    if guest_end > image.capacity() {
-        let _ = writeln!(report, "VBT STOP: PREALLOCATED STORAGE TOO SMALL");
-        return false;
-    }
-    image.resize(guest_end, 0);
-    // SAFETY: The complete VBT source lies in firmware-owned SystemMemory and
-    // the destination is the validated, exclusively owned Vec range.
-    unsafe {
-        copy_nonoverlapping(
-            host_vbt as *const u8,
-            image.as_mut_ptr().add(guest_offset),
-            rvds as usize,
-        )
-    };
-    if image.get(guest_offset..guest_offset + 4) != Some(b"$VBT") {
-        let _ = writeln!(report, "VBT STOP: BAD SIGNATURE");
-        log!("Intel graphics external VBT has an invalid signature");
-        return false;
-    }
-    if !relative {
-        let guest_vbt = guest_opregion + guest_offset as u64;
-        image[ASLE_RVDA_OFFSET..ASLE_RVDA_OFFSET + 8]
-            .copy_from_slice(&guest_vbt.to_le_bytes());
-    }
-    log!(
-        "Intel graphics external VBT copied: guest={:#x} size={} version={}.{}",
-        guest_opregion + guest_offset as u64,
-        rvds,
-        major,
-        minor
-    );
-    true
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
-}
-
-fn install_intel_graphics_opregion(
-    memory: &NestedPageTable,
-    opregion: &IntelGraphicsOpRegion,
-    storage: &[u8],
-) {
-    let Some(destination) = memory.guest_host_address(
-        opregion.guest_address,
-        opregion.image_size as u64,
-    ) else {
-        halt_with_error("Intel graphics OpRegion", mboot::Error::InvalidPage)
-    };
-    // SAFETY: The Domain is stopped and the Device Window is reserved from all
-    // image, stack, boot-module, and Grant allocations.
-    unsafe {
-        copy_nonoverlapping(
-            storage[..opregion.image_size].as_ptr(),
-            destination as *mut u8,
-            opregion.image_size,
-        )
-    };
 }
 
 const fn align_up_4k(value: u64) -> u64 {
@@ -4993,11 +5370,12 @@ fn allocate_nested_pages(
     boot_services: &BootServices,
     guest_pages: usize,
     private_driver: bool,
+    aperture: u64,
 ) -> Result<NestedPageResources, Status> {
     // The isolated driver receives only the compact window used by insert_native.
     let (level3_pages, level2_pages, device_level1_pages) = if private_driver {
         let start = (guest_pages as u64 * 4096).max(DEVICE_WINDOW_START);
-        NestedPageResources::compact_device_tables(start, DEVICE_WINDOW_BYTES)
+        NestedPageResources::compact_device_tables(start, aperture)
             .ok_or(Status::INVALID_PARAMETER)?
     } else {
         (

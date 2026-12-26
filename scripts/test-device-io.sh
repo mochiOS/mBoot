@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -203,7 +203,12 @@ QEMU_PID=$!
 verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if ((ISOLATED)); then
-        if [[ $1 == nvme-mismatch ]]; then
+        if [[ $1 == nvme-pages-reject ]]; then
+            if grep -Fq '[mBoot] stopped at init admission' "$SERIAL" 2>/dev/null; then
+                verified=1
+                break
+            fi
+        elif [[ $1 == nvme-mismatch ]]; then
             if grep -Fq '[mBoot] stopped at Unsupported isolated PCI endpoint' "$SERIAL" 2>/dev/null; then
                 verified=1
                 break
@@ -251,6 +256,18 @@ fi
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
+if [[ ${1:-} == nvme-pages-reject ]]; then
+    # 拒否時は VM の初回入場も、機器の有効化も発生しない。
+    if [[ $verified -ne 1 ]] || ! grep -Fq 'IPM reserved isolated NVMe for Driver 5' "$SERIAL" \
+        || ! grep -Fq 'IPM denied initial executable pages; all frozen' "$SERIAL" \
+        || grep -Eq 'IPM approved initial|init registered|starting mDriver Linux|active for Driver|DMA code exclusions' "$SERIAL"; then
+        tail -n 32 "$SERIAL" >&2
+        exit 1
+    fi
+    grep -F 'IPM denied initial executable pages' "$SERIAL"
+    echo 'test-device-io: PASS'
+    exit 0
+fi
 if [[ ${1:-} == nvme-mismatch ]]; then
     if [[ $verified -ne 1 ]] || grep -Eq 'DMA remapping:|IPM reserved|starting mDriver Linux' "$SERIAL"; then
         tail -n 32 "$SERIAL" >&2
@@ -260,6 +277,25 @@ if [[ ${1:-} == nvme-mismatch ]]; then
     grep -F '[mBoot] stopped at Unsupported isolated PCI endpoint' "$SERIAL"
     echo 'test-device-io: PASS'
     exit 0
+fi
+
+if [[ ${HV_EXPECT_EXEC_PAGES:-0} == 1 ]]; then
+    awk -v drivers="$((1 + PAIR))" '
+        /IPM reserved isolated NVMe/ { reserved++ }
+        /IPM approved initial executable pages count=[1-9]/ {
+            if (reserved != drivers || started) bad = 1
+            approved++
+        }
+        /\[Domain 1\] \[BOOT\] init registered/ {
+            if (approved != 1) bad = 1
+            registered++
+        }
+        /starting mDriver Linux/ {
+            if (approved != 1) bad = 1
+            started++
+        }
+        END { exit (bad || approved != 1 || registered != 1 || started != drivers) }
+    ' "$SERIAL" || verified=0
 fi
 
 if ((ISOLATED || PAIR)); then
@@ -392,7 +428,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

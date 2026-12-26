@@ -6,6 +6,8 @@ use crate::Error;
 pub const MANIFEST_MAGIC: &[u8; 8] = b"MBLHV1\0\0";
 pub const MANIFEST_VERSION: u16 = 6;
 const ISOLATED_VERSION: u16 = 7;
+const DISPLAY_VERSION: u16 = 8;
+const INPUT_VERSION: u16 = 9;
 pub const ISOLATED_DMA_BYTES: u64 = 512 * 1024 * 1024;
 const ISOLATED_COMMAND: &str =
     "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1";
@@ -111,6 +113,22 @@ pub struct ManifestDevice {
 }
 
 impl ManifestDevice {
+    pub const fn is_isolated_display(self) -> bool {
+        self.segment == 0
+            && crate::effect::isolated::valid_requester(self.requester)
+            && self.domain_id == crate::effect::isolated::DRIVER
+            && matches!(self.kind, ManifestDeviceKind::Display)
+            && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
+    }
+
+    pub const fn is_isolated_input(self) -> bool {
+        self.segment == 0
+            && crate::effect::isolated::valid_requester(self.requester)
+            && self.domain_id == crate::effect::isolated::DRIVER + 1
+            && matches!(self.kind, ManifestDeviceKind::Usb)
+            && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
+    }
+
     pub const fn is_isolated_nvme(self) -> bool {
         self.segment == 0
             && crate::effect::isolated::valid_requester(self.requester)
@@ -209,7 +227,7 @@ impl<'a> LaunchManifest<'a> {
             return Err(Error::ManifestDigestMismatch);
         }
         if bytes.get(..8) != Some(MANIFEST_MAGIC.as_slice())
-            || !matches!(read_u16(bytes, 8)?, MANIFEST_VERSION | ISOLATED_VERSION)
+            || !matches!(read_u16(bytes, 8)?, MANIFEST_VERSION | ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION)
             || usize::from(read_u16(bytes, 10)?) != MANIFEST_HEADER_SIZE
             || usize::from(read_u16(bytes, 12)?) != DOMAIN_ENTRY_SIZE
         {
@@ -219,6 +237,13 @@ impl<'a> LaunchManifest<'a> {
         let event_channel_count = usize::from(read_u16(bytes, 20)?);
         let device_count = usize::from(read_u16(bytes, 24)?);
         let isolated = read_u16(bytes, 8)? == ISOLATED_VERSION;
+        let input = read_u16(bytes, 8)? == INPUT_VERSION;
+        let display = input || read_u16(bytes, 8)? == DISPLAY_VERSION;
+        if display && (device_count != 2 + usize::from(input)
+            || domain_count != 4 + usize::from(input) || event_channel_count != 0)
+        {
+            return Err(Error::InvalidManifest);
+        }
         if isolated && (device_count == 0 || domain_count != 2 + device_count || event_channel_count != 0) {
             return Err(Error::InvalidManifest);
         }
@@ -250,9 +275,7 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || bytes[28..MANIFEST_HEADER_SIZE]
-                .iter()
-                .any(|byte| *byte != 0)
+            || read_u32(bytes, 28)? > 2
         {
             return Err(Error::InvalidManifest);
         }
@@ -265,6 +288,16 @@ impl<'a> LaunchManifest<'a> {
         let mut ipm = None;
         for index in 0..domain_count {
             let domain = manifest.domain(index)?;
+            if display && (!domain.is_required() || !domain.auto_starts()
+                || domain.vcpu_count != 1 || domain.restart_policy != ManifestRestartPolicy::Never
+                || !(input && (domain.id, domain.role, domain.capabilities) == (6, ManifestDomainRole::Driver, 0))
+                    && !matches!((domain.id, domain.role, domain.capabilities),
+                    (1, ManifestDomainRole::System, 0) | (2, ManifestDomainRole::Hardware, 3)
+                    | (4, ManifestDomainRole::Ipm, 0) | (5, ManifestDomainRole::Driver, 0))
+                || domain.id == 1 && domain.initramfs_path.is_none())
+            {
+                return Err(Error::InvalidManifest);
+            }
             if isolated
                 && (!domain.is_required()
                     || !domain.auto_starts()
@@ -314,7 +347,18 @@ impl<'a> LaunchManifest<'a> {
             let owner = manifest
                 .domain_by_id(device.domain_id)
                 .ok_or(Error::InvalidManifest)?;
-            if isolated {
+            if display {
+                let data = index == 0 && device.domain_id == 2 && device.segment == 0
+                    && device.requester == 0x18 && device.kind == ManifestDeviceKind::Block
+                    && device.is_writable() && device.is_required();
+                let output = index == 1 && device.is_isolated_display()
+                    && owner.memory_size == ISOLATED_DMA_BYTES;
+                let controller = input && index == 2 && device.is_isolated_input()
+                    && owner.memory_size == ISOLATED_DMA_BYTES;
+                if !data && !output && !controller {
+                    return Err(Error::InvalidManifest);
+                }
+            } else if isolated {
                 if !device.is_isolated_nvme()
                     || device.domain_id != crate::effect::isolated::DRIVER + index as u32
                     || owner.role != ManifestDomainRole::Driver
@@ -337,31 +381,55 @@ impl<'a> LaunchManifest<'a> {
                 }
             }
         }
-        if manifest.recovery_channel()? && ipm.is_none() {
+        let recovery = manifest.recovery_port()?;
+        if manifest.mapping_limit() > 1 {
+            let mut connected = false;
+            for index in 0..event_channel_count {
+                let channel = manifest.event_channel(index)?;
+                connected |= endpoint_matches(1, 11, channel) && endpoint_matches(4, 11, channel);
+            }
+            if !connected || isolated || ipm.is_none()
+                || manifest.domain_by_id(1).map(|entry| entry.role) != Some(ManifestDomainRole::System)
+                || manifest.domain_by_id(4).map(|entry| entry.role) != Some(ManifestDomainRole::Ipm)
+            {
+                return Err(Error::InvalidManifest);
+            }
+        }
+        if recovery.is_some() && ipm.is_none() {
             return Err(Error::InvalidManifest);
         }
         Ok(manifest)
     }
 
-    /// 復旧専用の非特権ゲストは IPM とだけ通信する。
+    /// ヘッダー末尾には追加枠数を格納する。従来のゼロは一件のまま。
+    pub fn mapping_limit(self) -> usize {
+        usize::from(self.bytes[28]) + 1
+    }
+
+    /// メモリ再発行の申請経路。論理停止の通知では有効にしない。
     pub fn recovery_channel(self) -> Result<bool, Error> {
+        Ok(self.recovery_port()? == Some(18))
+    }
+
+    /// 復旧専用の非特権ゲストは IPM とだけ通信する。
+    fn recovery_port(self) -> Result<Option<u32>, Error> {
         let mut connections = 0;
-        let mut enabled = false;
+        let mut port = None;
+        let mut operations = false;
         for index in 0..self.event_channel_count {
             let channel = self.event_channel(index)?;
             if channel.domain_a == 6 || channel.domain_b == 6 {
                 connections += 1;
             }
-            if endpoint_matches(4, 18, channel) {
-                if !endpoint_matches(6, 18, channel) {
+            operations |= endpoint_matches(1, 17, channel) && endpoint_matches(4, 17, channel);
+            if let Some(value) = [18, 19].into_iter().find(|&p| endpoint_matches(4, p, channel)) {
+                if !endpoint_matches(6, value, channel) {
                     return Err(Error::InvalidManifest);
                 }
-                enabled = true;
+                port = Some(value);
             }
         }
-        if !enabled {
-            return Ok(false);
-        }
+        let Some(port) = port else { return Ok(None) };
 
         let guest = self.domain_by_id(6).ok_or(Error::InvalidManifest)?;
         let monitor = self.domain_by_id(4).ok_or(Error::InvalidManifest)?;
@@ -377,7 +445,12 @@ impl<'a> LaunchManifest<'a> {
         {
             return Err(Error::InvalidManifest);
         }
-        Ok(true)
+        if port == 19 && (!operations || monitor.initramfs_path.is_none()
+            || self.domain_by_id(1).map(|entry| entry.role) != Some(ManifestDomainRole::System))
+        {
+            return Err(Error::InvalidManifest);
+        }
+        Ok(Some(port))
     }
 
     pub const fn domain_count(self) -> usize {
@@ -494,7 +567,7 @@ impl<'a> LaunchManifest<'a> {
             || role == ManifestDomainRole::Driver
                 && (image_format != ManifestImageFormat::LinuxPvh
                     || initramfs_path.is_none()
-                    || if read_u16(self.bytes, 8)? == ISOLATED_VERSION {
+                    || if matches!(read_u16(self.bytes, 8)?, ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION) {
                         command_line != ISOLATED_COMMAND
                     } else {
                         !valid_driver_command_line(command_line)
@@ -602,7 +675,10 @@ impl<'a> LaunchManifest<'a> {
         );
         if device.requester == 0
             || (device.flags & !DEVICE_FLAGS_KNOWN != 0
-                && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme()))
+                && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme())
+                && !(matches!(read_u16(self.bytes, 8)?, DISPLAY_VERSION | INPUT_VERSION)
+                    && device.is_isolated_display())
+                && !(read_u16(self.bytes, 8)? == INPUT_VERSION && device.is_isolated_input()))
             || device.domain_id == 0
             || (device.requester == AUTO_REQUESTER
                 && (device.segment != 0
@@ -816,7 +892,90 @@ mod tests {
             LaunchManifest::parse(data, Sha256::digest(data).into()).and_then(|m| m.recovery_channel())
         };
         assert_eq!(parse(&bytes), Ok(true));
+        // 入力 VM と同じ番号でも、ドライバーに復旧用の通信路を与えない。
+        bytes[guest + 4] = ManifestDomainRole::Driver as u8;
+        assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+        bytes[guest + 4] = ManifestDomainRole::Application as u8;
+
         for offset in [guest + 4, guest + 124, port + 4] {
+            bytes[offset] ^= 1;
+            assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+            bytes[offset] ^= 1;
+        }
+    }
+
+    #[test]
+    fn logical_notice_needs_signed_operations_and_never_enables_mapping_recovery() {
+        let mut bytes = manifest().to_vec();
+        bytes.extend_from_within(MANIFEST_HEADER_SIZE..);
+        bytes.extend_from_within(MANIFEST_HEADER_SIZE..MANIFEST_HEADER_SIZE + DOMAIN_ENTRY_SIZE);
+        let ipm = MANIFEST_HEADER_SIZE + DOMAIN_ENTRY_SIZE;
+        let guest = ipm + DOMAIN_ENTRY_SIZE;
+        bytes[ipm] = 4;
+        bytes[ipm + 4] = ManifestDomainRole::Ipm as u8;
+        bytes[guest] = 6;
+        bytes[guest + 4] = ManifestDomainRole::Application as u8;
+        let path = br"\EFI\MBOOT\RECOVERY.ELF";
+        bytes[guest + 72] = path.len() as u8;
+        bytes[guest + 112..guest + 112 + path.len()].copy_from_slice(path);
+
+        let port = bytes.len();
+        bytes.resize(port + 2 * EVENT_CHANNEL_ENTRY_SIZE, 0);
+        let size = bytes.len() as u32;
+        bytes[14] = 3;
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20] = 2;
+        for (index, value) in [6, 19, 4, 19].iter().enumerate() {
+            bytes[port + index * 4] = *value;
+        }
+        for (index, value) in [1, 17, 4, 17].iter().enumerate() {
+            bytes[port + EVENT_CHANNEL_ENTRY_SIZE + index * 4] = *value;
+        }
+
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).and_then(|m| m.recovery_channel())
+        };
+        assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+        let eam = br"\EFI\MBOOT\IPM.EAM";
+        bytes[ipm + 74] = eam.len() as u8;
+        bytes[ipm + 192..ipm + 192 + eam.len()].copy_from_slice(eam);
+        assert_eq!(parse(&bytes), Ok(false));
+        for offset in [port + 4, port + 12, port + EVENT_CHANNEL_ENTRY_SIZE + 4] {
+            bytes[offset] ^= 1;
+            assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+            bytes[offset] ^= 1;
+        }
+    }
+
+    #[test]
+    fn additional_mappings_require_a_measured_system_ipm_channel() {
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).map(|m| m.mapping_limit())
+        };
+        let mut bytes = manifest().to_vec();
+        assert_eq!(parse(&bytes), Ok(1));
+        bytes[28] = 1;
+        assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+
+        bytes.extend_from_within(MANIFEST_HEADER_SIZE..);
+        let ipm = MANIFEST_HEADER_SIZE + DOMAIN_ENTRY_SIZE;
+        bytes[ipm] = 4;
+        bytes[ipm + 4] = ManifestDomainRole::Ipm as u8;
+        let port = bytes.len();
+        bytes.resize(port + EVENT_CHANNEL_ENTRY_SIZE, 0);
+        for (index, value) in [1, 11, 4, 11].iter().enumerate() {
+            bytes[port + index * 4] = *value;
+        }
+        let size = bytes.len() as u32;
+        bytes[14] = 2;
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20] = 1;
+        assert_eq!(parse(&bytes), Ok(2));
+        let digest = Sha256::digest(&bytes).into();
+        bytes[28] = 2;
+        assert!(matches!(LaunchManifest::parse(&bytes, digest), Err(Error::ManifestDigestMismatch)));
+        assert_eq!(parse(&bytes), Ok(3));
+        for offset in [28, 29, 30, 31, port + 4, port + 12] {
             bytes[offset] ^= 1;
             assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
             bytes[offset] ^= 1;

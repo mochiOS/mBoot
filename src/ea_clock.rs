@@ -42,11 +42,28 @@ impl Clock {
             return Err(Error::InvalidState);
         }
 
+        // 時計の世代と制御通信の起動番号は別々に導出する。
+        let boot_epoch = crate::ea_publication::Publication::boot_epoch(entropy);
+
+        // 復旧通知には制御通信路の番号を流用しない。
+        let digest = Sha256::new()
+            .chain_update(b"mBoot EA recovery epoch v1")
+            .chain_update(entropy)
+            .finalize();
+        let recovery_epoch = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        if recovery_epoch == 0 {
+            return Err(Error::InvalidState);
+        }
+        #[cfg(feature = "ea-boot-replay-test")]
+        crate::serial::print(format_args!("[mBoot] EA recovery epoch {}\n", recovery_epoch));
+
         // 元のゲスト RAM は公開しない。通常の共有窓や DMA 領域と別の物理ページを使う。
         unsafe {
             memory.map_shared_page(ADDRESS, page, false)?;
             write_volatile(page as *mut u64, VERSION);
             write_volatile((page + 8) as *mut u64, epoch);
+            write_volatile((page + 64) as *mut u64, boot_epoch.get());
+            write_volatile((page + 72) as *mut u64, recovery_epoch);
         }
         Ok(Some(Self { page, sequence: 0 }))
     }

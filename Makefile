@@ -16,14 +16,15 @@ RUSTC ?= $(shell command -v rustc 2>/dev/null)
 BOOTUI_DIR ?= $(abspath $(CURDIR)/../libraries/bootui)
 MBOOT_UI_LOGO ?= $(abspath $(CURDIR)/../resources/system/icons/mochimochi-kun.png)
 MNU_ABI_PATCH = $(if $(wildcard $(MNU_DIR)/crates/abi/Cargo.toml),--config 'patch."https://github.com/mochiOS/mnu".mnu-abi.path="$(MNU_DIR)/crates/abi"')
+MNU_ABI_PATCH += $(if $(wildcard $(MNU_DIR)/crates/time-core/Cargo.toml),--config 'patch."https://github.com/mochiOS/mnu".mnu-time-core.path="$(MNU_DIR)/crates/time-core"')
 BOOTUI_INPUTS := $(shell find $(BOOTUI_DIR)/src -type f -print 2>/dev/null) \
 	$(wildcard $(BOOTUI_DIR)/Cargo.toml)
-MBOOT_INPUTS := $(shell find $(CURDIR)/src $(CURDIR)/scripts -type f -print 2>/dev/null) \
+MBOOT_INPUTS := $(CURDIR)/Makefile $(shell find $(CURDIR)/src $(CURDIR)/scripts -type f -print 2>/dev/null) \
 	$(CURDIR)/Cargo.toml $(CURDIR)/Cargo.lock $(CURDIR)/build.rs \
 	$(BOOTUI_INPUTS) $(MBOOT_UI_LOGO)
-MNU_INPUTS := $(shell find $(MNU_DIR)/src $(MNU_DIR)/crates/abi/src \
+MNU_INPUTS := $(shell find $(MNU_DIR)/src $(MNU_DIR)/crates/abi/src $(MNU_DIR)/crates/time-core/src \
 	-type f -print 2>/dev/null) \
-	$(wildcard $(MNU_DIR)/Cargo.toml $(MNU_DIR)/crates/abi/Cargo.toml)
+	$(wildcard $(MNU_DIR)/Cargo.toml $(MNU_DIR)/crates/abi/Cargo.toml $(MNU_DIR)/crates/time-core/Cargo.toml)
 MOCHIOS_SYSTEM_INPUTS := $(shell find $(MOCHIOS_SYSTEM_DIR)/src $(MOCHIOS_SYSTEM_DIR)/crates \
 	-type f -print 2>/dev/null) \
 	$(wildcard $(MOCHIOS_SYSTEM_DIR)/Cargo.toml $(MOCHIOS_SYSTEM_DIR)/Cargo.lock \
@@ -34,7 +35,7 @@ IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 
 	$(wildcard $(IPM_DIR)/CMakeLists.txt) $(IPM_MODULES)
 endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
-	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF))
+	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF) $(MBOOT_DATA_ADAPTER))
 
 .PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
@@ -60,23 +61,71 @@ test: development-key-test
 # 開発用の署名はこのビルドの間だけ使う。配布用の出力先と分ける。
 .PHONY: development-image development-key-test
 DEVELOPMENT_CASE ?= nvme-code-batch
+DEVELOPMENT_CONFIG := $(if $(filter system-%,$(DEVELOPMENT_CASE)),qemu-system,qemu-isolated-nvme)
+ifeq ($(DEVELOPMENT_CASE),system-disk-data)
+DEVELOPMENT_CONFIG := qemu-system-data
+else ifeq ($(DEVELOPMENT_CASE),system-disk-input)
+DEVELOPMENT_CONFIG := qemu-system-input
+else ifneq ($(filter system-disk-display system-disk-profile-reject,$(DEVELOPMENT_CASE)),)
+DEVELOPMENT_CONFIG := qemu-system-display
+endif
+
 development-image:
 	+@MDRIVER_KERNEL="$(MDRIVER_KERNEL)" bash scripts/development-image.sh "$(DEVELOPMENT_CASE)" \
-		$(MAKE) image CONFIG="$(CURDIR)/config/qemu-isolated-nvme.toml" \
+		$(MAKE) image CONFIG="$(CURDIR)/config/$(DEVELOPMENT_CONFIG).toml" \
 		OUTPUT_DIR="$(OUTPUT_DIR)/development" \
 		IMAGE="$(if $(filter command line,$(origin IMAGE)),$(IMAGE),$(OUTPUT_DIR)/development/mochiOS.img)" \
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
+
+.PHONY: system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test
+system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test:
+	$(MAKE) -C mdriver build
+	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
+		MDRIVER_INITRAMFS="$(CURDIR)/mdriver/output/artifacts/initramfs.cpio" \
+		bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
+
+.PHONY: system-operations-test
+system-operations-test:
+	+@IPM_DIR="$(IPM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		bash scripts/test-system-operations.sh "$(MAKE)"
+
+.PHONY: system-data-test
+system-data-test:
+	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		bash scripts/test-system-data.sh "$(MAKE)"
+
+.PHONY: system-disk-test
+system-disk-test:
+	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		bash scripts/test-system-disk.sh "$(MAKE)"
+
+.PHONY: system-code-test
+system-code-test:
+	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		bash scripts/test-system-code.sh "$(MAKE)"
+
+.PHONY: isolated-nvme-pages-test
+isolated-nvme-pages-test:
+	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		MDRIVER_KERNEL="$(MDRIVER_KERNEL)" MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)" \
+		bash scripts/test-nvme-pages.sh "$(MAKE)"
 
 development-key-test:
 	@bash scripts/test-development-key.sh
 
 image: $(IMAGE)
 
-# 起動設定、モジュール、公開鍵の差し替えや指定解除もイメージの更新条件に含める。
+# 署名設定は更新時刻に依存せず、最後に成功したビルドの内容と比較する。
 RULE_STAMP := $(IMAGE).code-rule-key
 .PHONY: check-rule-key
-$(RULE_STAMP): check-rule-key
+# 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
+effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
+query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
+window_stall := $(if $(and $(findstring command line,$(origin TEST_WINDOW_STALL)),$(filter 1,$(TEST_WINDOW_STALL))),1,0)
+
+$(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	@mkdir -p "$(@D)"
 	@set -eu; digest=none; \
 	if test -n "$${MBOOT_CODE_RULE_KEY:-}"; then \
@@ -86,23 +135,30 @@ $(RULE_STAMP): check-rule-key
 	if test -n "$${MBOOT_CODE_RULE:-}"; then \
 		rule=$$(sha256sum < "$$MBOOT_CODE_RULE"); rule=$${rule%% *}; \
 	fi; \
+	pages=none; \
+	if test -n "$${MBOOT_EXEC_PAGES:-}"; then \
+		pages=$$(sha256sum < "$$MBOOT_EXEC_PAGES"); pages=$${pages%% *}; \
+	fi; \
+	window=none; \
+	if test -n "$${MBOOT_PCI_WINDOW:-}"; then \
+		window=$$(sha256sum < "$$MBOOT_PCI_WINDOW"); window=$${window%% *}; \
+	fi; \
 	profile=$$(sha256sum < "$(CONFIG)"); modules=none; \
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	digest="$$digest $$rule $${profile%% *} $$modules"; \
-	if ! test -f "$@" || ! grep -Fqx "$$digest" "$@"; then \
-		printf '%s\n' "$$digest" > "$@.new"; mv -f "$@.new" "$@"; \
-	fi
-
-$(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) $(RULE_STAMP)
-	@test -f "$(MNU_DIR)/Cargo.toml" || { \
+	signature="v6 $(effect_test) $(query_test) $(window_stall) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
+	if test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
+		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
+	test -f "$(MNU_DIR)/Cargo.toml" || { \
 		echo 'mnu repository was not found; set MNU_DIR=/path/to/mnu' >&2; exit 1; \
-	}
-	@test -f "$(MOCHIOS_SYSTEM_DIR)/Cargo.toml" || { \
+	}; \
+	test -f "$(MOCHIOS_SYSTEM_DIR)/Cargo.toml" || { \
 		echo 'mochiOS system repository was not found; set MOCHIOS_SYSTEM_DIR=/path/to/mochiOS' >&2; exit 1; \
-	}
-	MBOOT_RULE_DIGEST="$$(cut -d' ' -f1 "$(RULE_STAMP)")" MBOOT_BODY_DIGEST="$$(cut -d' ' -f2 "$(RULE_STAMP)")" \
+	}; \
+	printf 'building\n' > "$(RULE_STAMP)"; \
+	MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
+	MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -118,9 +174,12 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) $(RULE_STAMP)
 		--system-dir "$(MOCHIOS_SYSTEM_DIR)" \
 		--output "$(IMAGE)" \
 		--pxe-output "$(PXE_DIR)" \
-		--uefi-net-output "$(UEFI_NET_DIR)"
+		--uefi-net-output "$(UEFI_NET_DIR)"; \
+	printf '%s\n' "$$signature" > "$(RULE_STAMP).new"; \
+	mv -f "$(RULE_STAMP).new" "$(RULE_STAMP)"
 
 image-test: image
+	HV_TEST_SYSTEM_EFFECT="$(effect_test)" HV_TEST_SYSTEM_QUERY="$(query_test)" \
 	HV_CONFIG="$(CONFIG)" HV_DISK_IMAGE="$(IMAGE)" scripts/test-image.sh
 
 device-io-test:
@@ -177,6 +236,20 @@ help:
 	@echo '  make device-io-test    Test PCI, DMA, IOMMU, and interrupt routing'
 	@echo '  make protected-device-io-test  Test an IPM-authorized sector read in a dedicated VM'
 	@echo '  make system-device-io-test Boot System with isolated mDriver and the block adapter'
+	@echo '  make system-profile-reject-test  Reject signed, unregistered PCI profiles before entry'
+	@echo '  make system-login-test    Verify the secure login screen on a temporary Data copy'
+	@echo '  make system-desktop-test  Check signed startup through Binder.app'
+	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'
+	@echo '  make system-input-failure-test  Verify both device groups are quarantined'
+	@echo '  make system-window-stall-test  Check revocation when IPM stops responding'
+	@echo '  make system-window-timeout-test  Check signed device renewal and final expiry'
+	@echo '  make system-peer-failure-test  Verify device quarantine on Data VM failure'
+	@echo '  make system-input-desktop-test  Verify keyboard and mouse input on the desktop'
+	@echo '  make system-display-failure-test  Verify display quarantine after driver failure'
+	@echo '  make system-display-test  Verify display device isolation alongside Data I/O'
+	@echo '  make system-data-test     Verify dedicated Data I/O across two boots'
+	@echo '  make system-disk-test     Verify the signed read-only System partition'
+	@echo '  make isolated-nvme-pages-test   Check signed init pages before NVMe startup'
 	@echo '  make isolated-nvme-test   Verify exclusive Linux NVMe access and revocation'
 	@echo '  make isolated-nvme-pair-test   Verify two independent Linux NVMe owners'
 	@echo '  make isolated-nvme-pair-failure-test   Revoke both devices after one driver fails'

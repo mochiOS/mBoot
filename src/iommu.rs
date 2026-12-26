@@ -1,3 +1,4 @@
+use crate::fdt::memory::Region;
 use crate::memory::CodeRanges;
 use core::slice;
 use core::{
@@ -231,6 +232,7 @@ pub struct IommuTopology {
     unit_count: usize,
     reserved_mappings: [ReservedMapping; MAX_RESERVED_MAPPINGS],
     reserved_mapping_count: usize,
+    private_ram: [Option<Region>; crate::manifest::MAX_DOMAIN_COUNT],
 }
 
 impl IommuTopology {
@@ -245,7 +247,34 @@ impl IommuTopology {
             unit_count: 0,
             reserved_mappings: [EMPTY_RESERVED_MAPPING; MAX_RESERVED_MAPPINGS],
             reserved_mapping_count: 0,
+            private_ram: [None; crate::manifest::MAX_DOMAIN_COUNT],
         }
+    }
+
+    /// 機器が参照しない物理 RAM を IOMMU 初期化前に固定する。
+    /// 既存の予約と後から作る変換表のいずれにも同じ境界を適用する。
+    pub fn exclude_private_ram(&mut self, base: u64, size: u64) -> Result<(), Error> {
+        let region = Region::new(base, size).map_err(|_| Error::InvalidResources)?;
+        if base == 0 || (base | size) & 0xfff != 0 || self.intersects_private(base, region.end() - 1) {
+            return Err(Error::InvalidResources);
+        }
+        if self.reserved_mappings().iter().any(|entry| {
+            entry.base < region.end() && base <= entry.limit
+        }) {
+            return Err(Error::InvalidResources);
+        }
+
+        let slot = self.private_ram.iter_mut().find(|entry| entry.is_none())
+            .ok_or(Error::InvalidResources)?;
+        *slot = Some(region);
+        Ok(())
+    }
+
+    // ACPI の予約上限は末尾を含み、Region の終端は含まない。
+    fn intersects_private(&self, base: u64, limit: u64) -> bool {
+        self.private_ram.iter().flatten().any(|region| {
+            base < region.end() && region.start() <= limit
+        })
     }
 
     /// Segment zero only. None means the firmware description is incomplete.
@@ -360,6 +389,9 @@ impl IommuTopology {
         Ok(())
     }
     fn push_reserved_mapping(&mut self, mapping: ReservedMapping) -> Result<(), Error> {
+        if self.intersects_private(mapping.base, mapping.limit) {
+            return Err(Error::InvalidResources);
+        }
         let mut merged = mapping;
         let mut index = 0;
         while index < self.reserved_mapping_count {
@@ -600,7 +632,9 @@ impl DmaRemapper {
         resources: &[IommuResources],
         deferred_requester: Option<u16>,
     ) -> Result<Self, Error> {
-        if resources.len() != topology.unit_count {
+        if resources.len() != topology.unit_count
+            || (deferred_requester.is_some() && topology.private_ram[0].is_some())
+        {
             return Err(Error::InvalidResources);
         }
         let mut remapper = Self {
@@ -690,6 +724,7 @@ impl DmaRemapper {
             || size == 0
             || size & 0xfff != 0
             || host_base.checked_add(size).is_none()
+            || self.topology.intersects_private(host_base, host_base + (size - 1))
         {
             return Err(Error::InvalidResources);
         }
@@ -2929,6 +2964,58 @@ mod tests {
         assert_eq!(low & 0xf, INTEL_CONTEXT_PRESENT);
         assert_eq!(high, (1_u64 << 8) | 2);
         assert_eq!(next_page, 5);
+    }
+
+    #[test]
+    fn private_ram_and_firmware_reservations_are_disjoint_in_either_order() {
+        let mut topology = IommuTopology::new(IommuKind::IntelVtd);
+        topology.push(IommuUnit {
+            register_base: 0xfed9_0000,
+            include_all: true,
+            ..EMPTY_UNIT
+        }).unwrap();
+        topology.reserve_identity_range(0, 1, 0x1000, 0x2fff).unwrap();
+        let invalid = Err(Error::InvalidResources);
+        assert_eq!(topology.exclude_private_ram(0x2000, 0x2000), invalid);
+        topology.exclude_private_ram(0x3000, 0x2000).unwrap();
+        assert_eq!(topology.reserve_identity_range(0, 2, 0x4000, 0x5fff), invalid);
+        assert_eq!(topology.reserve_identity_range(0, 1, 0x1000, 0x5fff), invalid);
+        topology.reserve_identity_range(0, 1, 0x5000, 0x5fff).unwrap();
+        assert_eq!(topology.reserved_mappings().len(), 2);
+    }
+
+    #[test]
+    fn device_assignment_checks_the_whole_physical_range_before_mmio() {
+        for kind in [IommuKind::AmdVi, IommuKind::IntelVtd] {
+            let mut topology = IommuTopology::new(kind);
+            topology.exclude_private_ram(0x3000, 0x2000).unwrap();
+            topology.exclude_private_ram(0x8000, 0x1000).unwrap();
+            // ユニットがないため、境界検査を通った範囲だけが機器検索まで進む。
+            let mut remapper = unsafe { DmaRemapper::initialize(topology, &[], None) }.unwrap();
+            for (base, size) in [(0x2000, 0x2000), (0x4000, 0x2000), (0x1000, 0x9000),
+                                 (0x8000, 0x1000), (u64::MAX - 4095, 4096)] {
+                assert_eq!(unsafe { remapper.assign(0, 1, 3, base, size) }, Err(Error::InvalidResources));
+            }
+            for (base, size) in [(0x1000, 0x2000), (0x5000, 0x3000), (0x9000, 0x1000)] {
+                assert_eq!(unsafe { remapper.assign(0, 1, 3, base, size) }, Err(Error::DeviceNotCovered));
+            }
+            assert!(matches!(unsafe { DmaRemapper::initialize(topology, &[], Some(1)) },
+                             Err(Error::InvalidResources)));
+        }
+    }
+
+    #[test]
+    fn private_ram_exclusions_fail_closed_on_invalid_or_excess_ranges() {
+        let mut topology = IommuTopology::new(IommuKind::AmdVi);
+        let invalid = Err(Error::InvalidResources);
+        for (base, size) in [(0, 4096), (1, 4096), (4096, 0), (4096, 4097), (u64::MAX - 4095, 4096)] {
+            assert_eq!(topology.exclude_private_ram(base, size), invalid);
+        }
+        for page in 1..=crate::manifest::MAX_DOMAIN_COUNT {
+            topology.exclude_private_ram(page as u64 * 4096, 4096).unwrap();
+        }
+        assert_eq!(topology.exclude_private_ram(0x100000, 4096), invalid);
+        assert!(topology.intersects_private(0x1000, 0x1fff));
     }
 
     #[test]

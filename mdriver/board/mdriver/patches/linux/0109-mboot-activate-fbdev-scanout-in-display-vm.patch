@@ -1,0 +1,15 @@
+Subject: [PATCH] mboot: commit initial fbdev mode without fbcon
+
+--- a/drivers/virt/mboot/mboot_surface.h
++++ b/drivers/virt/mboot/mboot_surface.h
+@@ -83,6 +83,10 @@
+ 	lock_fb_info(info);
+ 	fits = mboot_surface_fits(info, mboot_width, mboot_height);
+ 	unlock_fb_info(info);
++
++	/* fbcon を持たない専用 VM では、初回の出力先を DRM に明示する。 */
++	if (fits && drm_fb_helper_restore_fbdev_mode_unlocked(info->par))
++		fits = false;
+ 	put_fb_info(info);
+ 	if (!fits)
+ 		return -ENODEV;

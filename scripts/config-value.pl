@@ -9,7 +9,7 @@ use MbootConfig qw(read_mboot_config);
 @ARGV == 2 or die "usage: $0 CONFIG KEY\n";
 my ($file, $key) = @ARGV;
 my $config = read_mboot_config($file);
-if ($key eq 'mnu_queries' || $key eq 'mnu_effects') {
+if ($key eq 'mnu_queries' || $key eq 'mnu_effects' || $key eq 'repair_effect' || $key eq 'repair_arguments') {
     print(($config->{$key} // ''), "\n");
     exit 0;
 }
@@ -17,9 +17,24 @@ if ($key eq 'domain_count') {
     print scalar(@{$config->{domains}}), "\n";
     exit 0;
 }
+if ($key eq 'display_slot') {
+    ($config->{version} == 8 || $config->{version} == 9) or die "isolated display profile required\n";
+    printf "0x%x\n", $config->{devices}[1]{requester} >> 3;
+    exit 0;
+}
+if ($key eq 'input_slot') {
+    $config->{version} == 9 or die "isolated input profile required\n";
+    printf "0x%x\n", $config->{devices}[2]{requester} >> 3;
+    exit 0;
+}
 if ($key eq 'isolated_requester') {
     $config->{version} == 7 or die "isolated NVMe profile required\n";
     print $config->{devices}[0]{requester}, "\n";
+    exit 0;
+}
+if ($key eq 'protected_data') {
+    print(($config->{protected} && ($config->{version} == 6 ||  $config->{version} == 8 || $config->{version} == 9) && @{$config->{devices}}
+        && $config->{devices}[0]{writable}) ? "1\n" : "0\n");
     exit 0;
 }
 if ($key eq 'protected_block') {

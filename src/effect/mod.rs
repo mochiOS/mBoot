@@ -1,11 +1,19 @@
+mod admission;
 mod block;
 mod boot;
 mod cbor;
 mod control;
 mod dispatch;
+pub mod data;
+pub mod lease;
+pub mod surface;
 mod mapping;
+mod resume;
+mod logical;
 #[cfg(target_arch = "x86_64")]
 pub mod isolated;
+#[cfg(target_arch = "x86_64")]
+pub mod device_window;
 mod wire;
 
 pub use wire::{
@@ -15,9 +23,10 @@ pub use wire::{
 
 pub use control::{
     ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
-    PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
+    MappingStop, PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
 };
 
+pub use logical::{LogicalSlot, LogicalStop};
 pub use mapping::{MappingProfile, ResourceRef, SealedMapping};
 
 pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
@@ -25,5 +34,10 @@ pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 #[cfg(test)]
 mod tests;
 
+pub use admission::{read_exec_list, ExecState, MAX_EXEC_PAGES};
 pub use block::BlockAccess;
-pub use boot::{verify_code_rule, BootAuthorizationError, ModuleCatalog, VerifiedModules};
+pub use boot::{
+    system_disk, verify_code_rule, verify_exec_catalog, verify_exec_pages, BootAuthorizationError,
+    ExecCatalog, ModuleCatalog,
+    SystemDisk, VerifiedModules,
+};

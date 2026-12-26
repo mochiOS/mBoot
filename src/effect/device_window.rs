@@ -1,0 +1,341 @@
+//! 署名済みの PCI 資源窓。機器の操作方法はドライバーだけが扱う。
+
+use super::boot::verify_signature;
+use super::isolated::{Access, OFFER_BYTES};
+use crate::pci::RequesterGroups;
+
+pub const DISPLAY_PROFILE: u8 = 4;
+pub const INPUT_PROFILE: u8 = 5;
+const TAG: &[u8] = b"mBoot-PCI-Window-1";
+const RECORD: usize = TAG.len() + OFFER_BYTES + 64;
+
+pub struct Window {
+    policy: [u8; OFFER_BYTES],
+    requester: u16,
+    lifetime_ms: u32,
+    access: Access,
+}
+
+/// 初回の予約と更新で、署名の原本・測定値・共有設定を同じ順序で渡す。
+pub fn encode_windows(
+    out: &mut [u8],
+    windows: &[Window],
+    measured: &[[u8; OFFER_BYTES]],
+    plans: &[[u8; 24]],
+) -> Option<usize> {
+    if windows.len() != measured.len() || windows.len() > 2
+        || windows.len() != plans.len()
+    {
+        return None;
+    }
+
+    let pair = 2 * OFFER_BYTES;
+    let end = windows.len() * pair;
+    let size = end + plans.as_flattened().len();
+    let (records, mappings) = out.get_mut(..size)?.split_at_mut(end);
+    for ((record, window), observed) in records.chunks_exact_mut(pair).zip(windows).zip(measured) {
+        record[..OFFER_BYTES].copy_from_slice(window.policy());
+        record[OFFER_BYTES..].copy_from_slice(observed);
+    }
+    mappings.copy_from_slice(plans.as_flattened());
+    Some(size)
+}
+
+impl Window {
+    pub fn authenticate(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
+        Self::authenticate_for(file, key, DISPLAY_PROFILE)
+    }
+
+    pub fn authenticate_pair(file: &[u8], key: [u8; 32]) -> Result<(Self, Self), crate::Error> {
+        if file.len() != 2 * RECORD {
+            return Err(crate::Error::InvalidManifest);
+        }
+
+        let (display, input) = file.split_at(RECORD);
+        let output = Self::authenticate(display, key)?;
+        let controller = Self::authenticate_input(input, key)?;
+        if output.lifetime_ms != controller.lifetime_ms
+            || output.requester == controller.requester
+            || output.policy[6..8] == controller.policy[6..8]
+            || output.policy[12..16] == controller.policy[12..16]
+        {
+            return Err(crate::Error::InvalidManifest);
+        }
+        Ok((output, controller))
+    }
+
+    fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
+        Self::authenticate_for(file, key, INPUT_PROFILE)
+    }
+
+    // 必要な用途は署名ファイルを読む前に呼び出し側が決める。
+    fn authenticate_for(file: &[u8], key: [u8; 32], expected: u8) -> Result<Self, crate::Error> {
+        use crate::Error::{InvalidManifest, UnsupportedDomainConfig};
+
+        if file.len() != RECORD || !file.starts_with(TAG) {
+            return Err(InvalidManifest);
+        }
+        let (message, signature) = file.split_at(TAG.len() + OFFER_BYTES);
+        verify_signature(key, message, signature).map_err(|_| InvalidManifest)?;
+        let policy: [u8; OFFER_BYTES] = message[TAG.len()..].try_into().map_err(|_| InvalidManifest)?;
+
+        // 署名者は登録済みの方式を選べるが、新しい方式を追加することはできない。
+        if policy[1] != expected {
+            return Err(UnsupportedDomainConfig);
+        }
+        Self::decode(policy).ok_or(InvalidManifest)
+    }
+
+    fn decode(policy: [u8; OFFER_BYTES]) -> Option<Self> {
+        let requester = u16::from_le_bytes(policy[4..6].try_into().ok()?);
+        let group = u16::from_le_bytes(policy[6..8].try_into().ok()?);
+        let lifetime_ms = u32::from_le_bytes(policy[8..12].try_into().ok()?);
+
+        if policy[0] != 5
+            || policy[2..4] != [0, 1]
+            || requester == 0
+            || !(1..=256).contains(&group)
+            || !(1..=86_400_000).contains(&lifetime_ms)
+            || policy[12..16] == [0; 4]
+            || policy[16..24] != 1u64.to_le_bytes()
+            || policy[42..44] != [3, 0]
+        {
+            return None;
+        }
+
+        let access = Access {
+            dma_bytes: u64::from_le_bytes(policy[24..32].try_into().ok()?),
+            mmio_bytes: u64::from_le_bytes(policy[32..40].try_into().ok()?),
+            bar: policy[40],
+            interrupts: policy[41],
+            mmio_offset: u32::from_le_bytes(policy[44..48].try_into().ok()?),
+        };
+        if access.dma_bytes == 0
+            || access.mmio_bytes == 0
+            || access.bar >= 6
+            || !(1..=mnu_abi::hypervisor::PCI_DEVICE_INTERRUPT_COUNT)
+                .contains(&usize::from(access.interrupts))
+            || (access.dma_bytes | access.mmio_bytes | u64::from(access.mmio_offset)) & 4095 != 0
+        {
+            return None;
+        }
+        access
+            .mmio_bytes
+            .checked_add(u64::from(access.mmio_offset))?;
+        Some(Self {
+            policy,
+            requester,
+            lifetime_ms,
+            access,
+        })
+    }
+
+    /// 実行中の別の機器への付け替えを認めない。
+    pub fn matches_owner(&self, profile: u8, owner: u32, requester: u16) -> bool {
+        self.policy[1] == profile && self.requester == requester
+            && self.policy[12..16] == owner.to_le_bytes()
+    }
+
+    pub fn requester(&self) -> u16 {
+        self.requester
+    }
+
+    /// 起動時を基準にした署名済みの利用期限。再割り当てでも延長しない。
+    pub fn lifetime_ms(&self) -> u32 {
+        self.lifetime_ms
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    pub fn policy(&self) -> &[u8; OFFER_BYTES] {
+        &self.policy
+    }
+
+    /// 所有者とグループは mBoot の割当表と IOMMU の確認結果から取得する。
+    pub fn observe(
+        &self,
+        groups: &RequesterGroups<'_>,
+        group: u16,
+        owner: u32,
+        access: Access,
+    ) -> Option<[u8; OFFER_BYTES]> {
+        let index = groups.isolated_index(self.requester)?;
+        self.frame(index, group, owner, access)
+    }
+
+    fn frame(
+        &self,
+        index: u8,
+        group: u16,
+        owner: u32,
+        access: Access,
+    ) -> Option<[u8; OFFER_BYTES]> {
+        if access != self.access
+            || self.policy[6..8] != group.to_le_bytes()
+            || self.policy[12..16] != owner.to_le_bytes()
+        {
+            return None;
+        }
+
+        let mut frame = [0; OFFER_BYTES];
+        frame[..4].copy_from_slice(&[5, self.policy[1], index, 1]);
+        frame[4..6].copy_from_slice(&self.requester.to_le_bytes());
+        frame[6..8].copy_from_slice(&group.to_le_bytes());
+        frame[8..12].copy_from_slice(&self.lifetime_ms.to_le_bytes());
+        frame[12..16].copy_from_slice(&owner.to_le_bytes());
+        frame[16..24].copy_from_slice(&1u64.to_le_bytes());
+        access.encode(&mut frame, false);
+        Some(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn signed(profile: u8, bar: u8) -> ([u8; RECORD], [u8; 32]) {
+        signed_for(profile, bar, 3_600_000)
+    }
+
+    fn signed_for(profile: u8, bar: u8, lifetime_ms: u32) -> ([u8; RECORD], [u8; 32]) {
+        let mut file = [0; TAG.len() + OFFER_BYTES + 64];
+        let (message, signature) = file.split_at_mut(TAG.len() + OFFER_BYTES);
+        message[..TAG.len()].copy_from_slice(TAG);
+        let policy = &mut message[TAG.len()..];
+        policy[..8].copy_from_slice(&[5, profile, 0, 1, 0x38, 0, 5, 0]);
+        policy[8..12].copy_from_slice(&lifetime_ms.to_le_bytes());
+        policy[12] = 6;
+        policy[16] = 1;
+        policy[27] = 0x10;
+        policy[33] = 0x80;
+        policy[40..43].copy_from_slice(&[bar, 2, 3]);
+        let key = SigningKey::from_bytes(&[8; 32]);
+        signature.copy_from_slice(&key.sign(message).to_bytes());
+        (file, key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn window_records_preserve_plans_and_check_capacity_before_writing() {
+        let (file, key) = signed(DISPLAY_PROFILE, 2);
+        let (usb, _) = signed(INPUT_PROFILE, 4);
+        let devices = [Window::authenticate(&file, key).unwrap(), Window::authenticate_input(&usb, key).unwrap()];
+        let measured = [[7; OFFER_BYTES], [8; OFFER_BYTES]];
+        let plans = [[1; 24], [2; 24]];
+        let mut out = [0; 240];
+        assert_eq!(encode_windows(&mut out[..239], &devices, &measured, &plans), None);
+        assert_eq!(encode_windows(&mut out, &devices, &measured, &plans[..1]), None);
+        assert_eq!(encode_windows(&mut out, &devices, &measured[..1], &plans), None);
+        assert_eq!(out, [0; 240]);
+
+        assert_eq!(encode_windows(&mut out, &devices, &measured, &plans), Some(240));
+        assert_eq!(&out[..48], devices[0].policy());
+        assert_eq!(out[48..96], measured[0]);
+        assert_eq!(&out[96..144], devices[1].policy());
+        assert_eq!(out[144..192], measured[1]);
+        assert_eq!(out[192..216], plans[0]);
+        assert_eq!(out[216..], plans[1]);
+
+        let mut single = [0; 120];
+        let display = &devices[..1];
+        let observed = &measured[..1];
+        assert_eq!(encode_windows(&mut single, display, observed, &[]), None);
+        assert_eq!(encode_windows(&mut single, display, observed, &plans), None);
+        assert_eq!(encode_windows(&mut single[..119], display, observed, &plans[..1]), None);
+        assert_eq!(single, [0; 120]);
+        assert_eq!(encode_windows(&mut single, display, observed, &plans[..1]), Some(120));
+        assert_eq!(single[..96], out[..96]);
+        assert_eq!(single[96..], plans[0]);
+        assert_eq!(encode_windows(&mut out, &[], &[], &[]), Some(0));
+    }
+
+    #[test]
+    fn refuses_invalid_or_modified_contracts() {
+        let (mut file, key) = signed(DISPLAY_PROFILE, 2);
+        assert!(Window::authenticate(&file[1..], key).is_err());
+        file[TAG.len() + 40] ^= 1;
+        assert!(Window::authenticate(&file, key).is_err());
+        assert!(Window::authenticate(&signed(DISPLAY_PROFILE, 6).0, key).is_err());
+    }
+
+    #[test]
+    fn requires_a_signed_lifetime_within_one_day() {
+        for ms in [1, 86_400_000] {
+            let (mut file, key) = signed_for(DISPLAY_PROFILE, 2, ms);
+            let window = Window::authenticate(&file, key).unwrap();
+            assert_eq!(window.lifetime_ms(), ms);
+
+            file[TAG.len() + 8] ^= 2;
+            assert!(Window::authenticate(&file, key).is_err());
+        }
+
+        for ms in [0, 86_400_001, u32::MAX] {
+            let (file, key) = signed_for(DISPLAY_PROFILE, 2, ms);
+            assert!(Window::authenticate(&file, key).is_err());
+        }
+    }
+
+    #[test]
+    fn valid_signature_does_not_register_a_profile() {
+        for profile in [0, 1, 2, 3, 5, u8::MAX] {
+            let (file, key) = signed(profile, 2);
+            assert!(matches!(
+                Window::authenticate(&file, key),
+                Err(crate::Error::UnsupportedDomainConfig)
+            ));
+        }
+    }
+
+    #[test]
+    fn signed_input_and_display_contracts_are_not_interchangeable() {
+        let (display, key) = signed(DISPLAY_PROFILE, 4);
+        let (input, _) = signed(INPUT_PROFILE, 4);
+        assert!(Window::authenticate_input(&display, key).is_err());
+        assert!(Window::authenticate(&input, key).is_err());
+        let window = Window::authenticate_input(&input, key).unwrap();
+        assert!(window.matches_owner(INPUT_PROFILE, 6, 0x38));
+        assert!(!window.matches_owner(DISPLAY_PROFILE, 6, 0x38));
+        assert!(!window.matches_owner(INPUT_PROFILE, 5, 0x38));
+        assert!(!window.matches_owner(INPUT_PROFILE, 6, 0x30));
+    }
+
+    #[test]
+    fn signed_pair_requires_distinct_resources_and_both_signatures() {
+        let (mut display, key) = signed(DISPLAY_PROFILE, 4);
+        let (input, _) = signed(INPUT_PROFILE, 0);
+        let mut pair = [0; 2 * RECORD];
+        pair[RECORD..].copy_from_slice(&input);
+        let signing = SigningKey::from_bytes(&[8; 32]);
+        for offset in [4, 6, 12] {
+            assert!(Window::authenticate_pair(&pair, key).is_err());
+            let (body, signature) = display.split_at_mut(RECORD - 64);
+            body[TAG.len() + offset] -= if offset == 4 { 8 } else { 1 };
+            signature.copy_from_slice(&signing.sign(body).to_bytes());
+            pair[..RECORD].copy_from_slice(&display);
+        }
+        assert!(Window::authenticate_pair(&pair, key).is_ok());
+        assert!(Window::authenticate_pair(&pair[..RECORD], key).is_err());
+        let (short, _) = signed_for(INPUT_PROFILE, 0, 1);
+        pair[RECORD..].copy_from_slice(&short);
+        assert!(Window::authenticate_pair(&pair, key).is_err());
+
+        pair[RECORD..].copy_from_slice(&input);
+        pair[2 * RECORD - 1] ^= 1;
+        assert!(Window::authenticate_pair(&pair, key).is_err());
+    }
+
+    #[test]
+    fn matches_only_the_assigned_resources() {
+        let (file, key) = signed(DISPLAY_PROFILE, 2);
+        let window = Window::authenticate(&file, key).unwrap();
+        let access = window.access();
+        let observed = window.frame(1, 5, 6, access).unwrap();
+        assert_eq!(observed[2], 1);
+        assert_eq!(observed[3..], window.policy()[3..]);
+        assert!(window.frame(1, 3, 6, access).is_none());
+        assert!(window.frame(1, 5, 7, access).is_none());
+        assert!(window.frame(1, 5, 6, Access { bar: 1, ..access }).is_none());
+    }
+}

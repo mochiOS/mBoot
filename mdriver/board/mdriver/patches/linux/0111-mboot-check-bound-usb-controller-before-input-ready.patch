@@ -1,0 +1,220 @@
+Subject: [PATCH] mboot: require a bound USB controller before input readiness
+
+--- a/drivers/virt/mboot/mboot_events.h
++++ b/drivers/virt/mboot/mboot_events.h
+@@ -19,15 +19,40 @@
+ static DEFINE_SPINLOCK(mboot_event_lock);
+ static u64 mboot_event_serial;
+ 
++/* 専用 VM では割り当てられた USB コントローラー配下の入力だけを使う。 */
++static bool mboot_input_match(struct input_handler *handler, struct input_dev *dev)
++{
++	struct device *parent;
++
++	if (!mboot_isolated_pci)
++		return true;
++	if (dev->id.bustype != BUS_USB)
++		return false;
++
++	for (parent = dev->dev.parent; parent; parent = parent->parent) {
++		if (dev_is_pci(parent)) {
++			struct pci_dev *pdev = to_pci_dev(parent);
++
++			return mboot_pci_find(pdev->bus->number, pdev->devfn) ==
++			       &mboot_pci_devices[0];
++		}
++	}
++	return false;
++}
++
+ static void mboot_publish_event(u32 kind, s32 a, s32 b, s32 c, s32 d)
+ {
++	struct mboot_input_page *page = smp_load_acquire(&mboot_events);
+ 	struct mboot_input_record *entry;
+ 	unsigned long flags;
+ 	u64 serial;
+ 
++	/* 登録中に届いた操作を公開後に持ち越さない。 */
++	if (!page)
++		return;
+ 	spin_lock_irqsave(&mboot_event_lock, flags);
+ 	serial = ++mboot_event_serial;
+-	entry = &mboot_events->entries[(serial - 1) % ARRAY_SIZE(mboot_events->entries)];
++	entry = &page->entries[(serial - 1) % ARRAY_SIZE(page->entries)];
+ 	WRITE_ONCE(entry->serial, 0);
+ 	smp_wmb();
+ 	WRITE_ONCE(entry->kind, kind);
+@@ -36,7 +61,7 @@
+ 	WRITE_ONCE(entry->values[2], c);
+ 	WRITE_ONCE(entry->values[3], d);
+ 	smp_store_release(&entry->serial, serial);
+-	smp_store_release(&mboot_events->head, serial);
++	smp_store_release(&page->head, serial);
+ 	spin_unlock_irqrestore(&mboot_event_lock, flags);
+ }
+ 
+@@ -106,6 +131,7 @@
+ };
+ 
+ static struct input_handler mboot_keys = {
++	.match = mboot_input_match,
+ 	.event = mboot_key_event,
+ 	.connect = mboot_key_connect,
+ 	.disconnect = mboot_key_disconnect,
+@@ -113,26 +139,84 @@
+ 	.id_table = mboot_key_ids,
+ };
+ 
++static struct input_handler mboot_pointer_handler;
++static DEFINE_MUTEX(mboot_input_lock);
++
++/* HID 機器の有無には依存しない。コントローラーが初期化を完了するまで待つ。 */
++static bool mboot_input_controller_ready(void)
++{
++	const struct mboot_pci_frontend *device = &mboot_pci_devices[0];
++	u16 requester = device->info.requester;
++	struct pci_dev *pdev;
++	bool ready;
++
++	pdev = pci_get_domain_bus_and_slot(0, requester >> 8, requester & 0xff);
++	if (!pdev)
++		return false;
++
++	device_lock(&pdev->dev);
++	ready = device_is_bound(&pdev->dev) && device->irq_count &&
++		pdev->irq == device->irqs[0];
++	device_unlock(&pdev->dev);
++	pci_dev_put(pdev);
++	return ready;
++}
++
++static int mboot_input_start(void)
++{
++	struct mboot_input_page *page;
++	u64 address;
++	int err;
++
++	BUILD_BUG_ON(sizeof(*page) != 4096);
++	if (mboot_events)
++		return -EBUSY;
++	if (!mboot_input_controller_ready())
++		return -EAGAIN;
++
++	err = input_register_handler(&mboot_pointer_handler);
++	if (err)
++		return err;
++	err = input_register_handler(&mboot_keys);
++	if (err)
++		goto drop_pointer;
++
++	err = -EIO;
++	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		goto drop_keys;
++
++	address = mboot_hypercall(0x45410127, 0, 0, 0);
++	if (!address || !IS_ALIGNED(address, PAGE_SIZE))
++		goto drop_keys;
++
++	page = memremap(address, PAGE_SIZE, MEMREMAP_WB);
++	if (!page) {
++		err = -ENOMEM;
++		goto drop_keys;
++	}
++
++	smp_store_release(&mboot_events, page);
++	return 0;
++
++drop_keys:
++	input_unregister_handler(&mboot_keys);
++drop_pointer:
++	input_unregister_handler(&mboot_pointer_handler);
++	return err;
++}
++
+ static ssize_t mboot_input_ready_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				       const char *buf, size_t count)
+ {
+-	u64 address;
+-
+-	BUILD_BUG_ON(sizeof(struct mboot_input_page) != 4096);
+-	if (!sysfs_streq(buf, "1") || mboot_events)
++	int err;
++
++	if (!sysfs_streq(buf, "1"))
+ 		return -EINVAL;
+-	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
+-		return -EIO;
+-
+-	address = mboot_hypercall(0x45410127, 0, 0, 0);
+-	if (!address || !IS_ALIGNED(address, PAGE_SIZE))
+-		return -EINVAL;
+-
+-	smp_store_release(&mboot_events, memremap(address, PAGE_SIZE, MEMREMAP_WB));
+-	if (!mboot_events)
+-		return -ENOMEM;
+-	if (input_register_handler(&mboot_keys))
+-		return -EIO;
++	mutex_lock(&mboot_input_lock);
++	err = mboot_input_start();
++	mutex_unlock(&mboot_input_lock);
++	if (err)
++		return err;
+ 	return count;
+ }
+ 
+--- a/drivers/virt/mboot/mboot_input.h
++++ b/drivers/virt/mboot/mboot_input.h
+@@ -21,22 +21,27 @@
+ 
+ static void mboot_pointer_publish(struct mboot_pointer *pointer)
+ {
+-	struct mboot_pointer_report *report;
++	struct mboot_pointer_report report;
+ 	unsigned int i, buttons = 0;
+ 
+ 	for (i = 0; i < 3; i++)
+ 		if (mboot_pointer_buttons[i])
+ 			buttons |= BIT(i);
++	report.dx = clamp_t(s64, pointer->delta[0], S32_MIN, S32_MAX);
++	report.dy = clamp_t(s64, pointer->delta[1], S32_MIN, S32_MAX);
++	report.wheel = clamp_t(s64, pointer->delta[2], S32_MIN, S32_MAX);
++	report.buttons = buttons;
++	memset(pointer->delta, 0, sizeof(pointer->delta));
++
++	/* 入力専用 VM は従来の制御キューに複製しない。 */
++	if (mboot_isolated_pci) {
++		mboot_publish_event(1, report.dx, report.dy, report.wheel, buttons);
++		return;
++	}
++
+ 	if (mboot_pointer_head - mboot_pointer_tail == MBOOT_POINTER_SLOTS)
+ 		mboot_pointer_tail++;
+-	report = &mboot_pointer_reports[mboot_pointer_head++ % MBOOT_POINTER_SLOTS];
+-	report->dx = clamp_t(s64, pointer->delta[0], S32_MIN, S32_MAX);
+-	report->dy = clamp_t(s64, pointer->delta[1], S32_MIN, S32_MAX);
+-	report->wheel = clamp_t(s64, pointer->delta[2], S32_MIN, S32_MAX);
+-	report->buttons = buttons;
+-	if (smp_load_acquire(&mboot_events))
+-		mboot_publish_event(1, report->dx, report->dy, report->wheel, buttons);
+-	memset(pointer->delta, 0, sizeof(pointer->delta));
++	mboot_pointer_reports[mboot_pointer_head++ % MBOOT_POINTER_SLOTS] = report;
+ }
+ 
+ static void mboot_pointer_event(struct input_handle *handle,
+@@ -117,6 +122,7 @@
+ 	{ }
+ };
+ static struct input_handler mboot_pointer_handler = {
++	.match = mboot_input_match,
+ 	.event = mboot_pointer_event,
+ 	.connect = mboot_pointer_connect,
+ 	.disconnect = mboot_pointer_disconnect,
+@@ -178,7 +184,7 @@
+ 
+ static int __init mboot_pointer_init(void)
+ {
+-	if (!mboot_arch_present())
++	if (!mboot_arch_present() || mboot_isolated_pci)
+ 		return 0;
+ 	return input_register_handler(&mboot_pointer_handler);
+ }

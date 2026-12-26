@@ -88,7 +88,10 @@ if (defined $uefi_net_output) {
 }
 
 my $toolchain = "+$config->{toolchain}";
-my $mnu_abi = "$mnu_dir/crates/abi";
+my @mnu_patches = (
+    '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_dir/crates/abi"},
+    '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-time-core.path="$mnu_dir/crates/time-core"},
+);
 my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
@@ -133,6 +136,25 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
+my $system_feature = ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
+my $query_test = ($ENV{MBOOT_TEST_SYSTEM_QUERY} // '0') eq '1';
+my $effect_test = ($ENV{MBOOT_TEST_SYSTEM_EFFECT} // '0') eq '1';
+die "select one System test\n" if $query_test && $effect_test;
+if ($effect_test) {
+    my $operations = join ';', map { '::ipm::Ops::' . $_ . '@32' } qw(add del set);
+    ($config->{mnu_queries} // '') eq '::ipm::Ops::get'
+        && ($config->{mnu_effects} // '') eq $operations && !$config->{repair_effect} && !$prebuilt_system
+        or die "effect test requires a source-built System with get and add/del/set on 32\n";
+    $system_feature = 'system-effect-test';
+    $features .= ',ea-system-effect-test';
+}
+if ($query_test) {
+    ($config->{mnu_queries} // '') eq '::ipm::Queries::count' && !$config->{mnu_effects}
+        && !$config->{repair_effect} && !$prebuilt_system
+        or die "query test requires a source-built System with only ::ipm::Queries::count\n";
+    $system_feature = 'system-query-test';
+    $features .= ',ea-system-query-test';
+}
 if (defined $prebuilt_system && length $prebuilt_system) {
     $domain_images{'mochios-system'}->{path} = absolute_existing($prebuilt_system);
 }
@@ -179,12 +201,24 @@ for my $name (keys %required_initramfs) {
 }
 if ($protected) {
     my $ipm = $ENV{IPM_DIR} // "$mboot_dir/../ipm";
+    my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
+    die "IPM review stall requires the signed input fixture\n"
+        if $stall && ($config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // ''));
     run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
+        '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
+        '-DIPM_REPAIR_ARGUMENTS=' . ($config->{repair_arguments} // ''),
+        '-DIPM_REPAIR_EFFECT=' . ($config->{repair_effect} // ''),
         '-DIPM_MNU_EFFECTS=' . ($config->{mnu_effects} // ''),
         '-DIPM_MNU_QUERIES=' . ($config->{mnu_queries} // ''));
     run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');
+}
+# 署名した Data VM の実体をそのまま格納する。再コンパイルで測定値を変えない。
+if ($required_images{'block-adapter'} && length($ENV{MBOOT_EXEC_PAGES} // '')
+        && length($ENV{MBOOT_DATA_ADAPTER} // '')) {
+    $domain_images{'block-adapter'} = { path => absolute_existing($ENV{MBOOT_DATA_ADAPTER}) };
 }
 my @native_images = grep {
     defined $domain_images{$_}->{bin} && $_ ne 'mochios-system'
@@ -196,7 +230,7 @@ if (@native_images) {
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
         '--no-default-features', '--features', 'domain-probes', @bins,
-        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
+        @mnu_patches,
     );
 }
 if ($required_images{'mochios-system'} && !(defined $prebuilt_system && length $prebuilt_system)) {
@@ -204,10 +238,10 @@ if ($required_images{'mochios-system'} && !(defined $prebuilt_system && length $
         { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', (($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain'),
+        '--no-default-features', '--features', $system_feature,
         '--bin', 'mochios-system',
         '--config', qq{patch."https://github.com/mochiOS/mnu".mnu.path="$mnu_dir"},
-        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
+        @mnu_patches,
     );
 }
 if ($required_images{'mochios'}) {
@@ -216,7 +250,7 @@ if ($required_images{'mochios'}) {
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
         '--no-default-features', '--features', 'mdriver-probe', '--bin', 'mdriver-probe',
-        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
+        @mnu_patches,
     );
 }
 for my $name (keys %required_images) {
@@ -262,7 +296,7 @@ run_env(
     '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $target,
     '--package', 'mboot', '--features', $features,
     '--manifest-path', "$mboot_dir/Cargo.toml",
-    '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
+    @mnu_patches,
 );
 my $efi = "$target/x86_64-unknown-uefi/release/mboot.efi";
 -s $efi or die "mBoot UEFI binary was not produced: $efi\n";
@@ -277,7 +311,7 @@ if (defined $uefi_net_stage) {
         '--release', '--target', 'x86_64-unknown-uefi', '--target-dir', $network_target,
         '--package', 'mboot', '--features', "$features,uefi-net",
         '--manifest-path', "$mboot_dir/Cargo.toml",
-        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu-abi.path="$mnu_abi"},
+        @mnu_patches,
     );
     my $network_efi = "$network_target/x86_64-unknown-uefi/release/mboot.efi";
     -s $network_efi or die "mBoot UEFI network binary was not produced: $network_efi\n";

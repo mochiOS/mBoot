@@ -1,4 +1,4 @@
-//! 専用 Linux VM の初回コード変更。各 VM に一つだけ、再利用しない予約を持つ。
+//! System と専用 Linux VM の初回コード変更。各 VM に一つだけ、再利用しない予約を持つ。
 
 use alloc::vec::Vec;
 use mboot::memory::{CodeStaging, PublishedCode};
@@ -25,9 +25,16 @@ enum State {
 }
 
 pub struct Change {
+    stage: u64,
     page: u64,
     reservation: Reservation,
     state: State,
+}
+
+impl Change {
+    pub fn stage(&self) -> u64 {
+        self.stage
+    }
 }
 
 pub fn handles(call: u64) -> bool {
@@ -97,10 +104,25 @@ fn take_rule<'a>(rest: &mut &'a [u8], batch: bool) -> Result<&'a [u8], Error> {
     Ok(rule)
 }
 
-pub unsafe fn prepare(prepared: &mut PreparedDomain, memory: &NestedPageTable) -> Result<Option<Change>, Error> {
-    let Some(reservation) = prepared.code_reservation.as_mut() else {
-        return Ok(None);
+pub unsafe fn bind(
+    prepared: &mut PreparedDomain, memory: &mut NestedPageTable, staging: Option<CodeStaging>,
+    image_end: u64, module: u64,
+) -> Result<(Option<CodeStaging>, Option<Change>), Error> {
+    let (stage, staging) = match prepared.role {
+        DomainRole::System if staging.is_none() => {
+            // 初期ファイルシステム直前の整列済み32ページを通常 RAM から除く。
+            let start = module.checked_sub(CodeStaging::SIZE).ok_or(Error::InvalidPage)?
+                & !(CodeStaging::SIZE - 1);
+            if start < image_end {
+                return Err(Error::InvalidPage);
+            }
+            (start, unsafe { CodeStaging::install(memory, start, 0)? })
+        }
+        DomainRole::Driver => (STAGING_START, staging.ok_or(Error::InvalidState)?),
+        _ => return Err(Error::InvalidState),
     };
+
+    let mut reservation = prepared.code_reservation.take().ok_or(Error::InvalidState)?;
     let targets = &mut reservation.targets;
     let mut tables = reservation.tables.iter();
     for (index, &page) in reservation.pages.iter().enumerate() {
@@ -113,11 +135,12 @@ pub unsafe fn prepare(prepared: &mut PreparedDomain, memory: &NestedPageTable) -
     }
     let page = reservation.pages[0];
     let rule = &BOOT_CODE_RULE[..BOOT_CODE_RULE.len() - 64];
-    let address = memory.guest_host_address(STAGING_START + 4096, 4096).ok_or(Error::InvalidPage)?;
+    let address = memory.guest_host_address(stage + 4096, 4096).ok_or(Error::InvalidPage)?;
     let output = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
     output[..8].copy_from_slice(&(rule.len() as u64).to_le_bytes());
     output[8..8 + rule.len()].copy_from_slice(rule);
-    Ok(Some(Change { page, reservation: prepared.code_reservation.take().ok_or(Error::InvalidState)?, state: State::Initial }))
+    let change = Change { stage, page, reservation, state: State::Initial };
+    Ok((Some(staging), Some(change)))
 }
 
 fn flush(runtime: &mut RuntimeDomain) {
@@ -182,8 +205,8 @@ fn decide(driver: &mut RuntimeDomain, result: u64) -> Option<u64> {
     change.state = State::Published(published);
     flush(driver);
     serial::print(format_args!(
-        "[mBoot] IPM approved code page {:#x} for Driver {} count={}\n",
-        page, driver.domain.id().get(), count
+        "[mBoot] IPM approved code page {:#x} for {:?} {} count={}\n",
+        page, driver.domain.role(), driver.domain.id().get(), count
     ));
     Some(HYPERCALL_SUCCESS)
 }
@@ -206,13 +229,14 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
     if let Err(error) = checked {
         halt_with_error("driver code before claim", error);
     }
-    serial::print(format_args!("[mBoot] code mappings verified before claim count={}\n", targets.len()));
+    let event = if driver.domain.role() == DomainRole::System { "ready" } else { "claim" };
+    serial::print(format_args!("[mBoot] code mappings verified before {} count={}\n", event, targets.len()));
     true
 }
 
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
-    ipm: Option<usize>, assignments: &[Assignment], exit: VmExit,
+    ipm: Option<usize>, assignments: &[Assignment], query_only: bool, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
     if exit.arg2 != 0 || !domains[ipm].ready {
@@ -220,9 +244,13 @@ pub fn dispatch(
     }
     let driver = domains.iter().position(|item| item.change.is_some())?;
     let id = domains[driver].domain.id().get();
-    if domains[driver].domain.role() != DomainRole::Driver || domains[driver].restart_count != 0
-        || !assignments.iter().any(|item| item.owner() == id && item.phase() == Phase::Reserved)
-    {
+    let system = domains[driver].domain.role() == DomainRole::System;
+    let eligible = match domains[driver].domain.role() {
+        DomainRole::System => id == 1 && assignments.is_empty() && !domains[driver].ready,
+        DomainRole::Driver => assignments.iter().any(|item| item.owner() == id && item.phase() == Phase::Reserved),
+        _ => false,
+    };
+    if !eligible || domains[driver].restart_count != 0 {
         return None;
     }
     if caller == ipm {
@@ -232,7 +260,7 @@ pub fn dispatch(
                 let result = decide(&mut domains[driver], exit.arg0)?;
                 domains[driver].pending_result = result;
                 runnable[driver] = true;
-                runnable[ipm] = false;
+                runnable[ipm] = system && query_only;
                 return Some(0);
             }
             _ => return None,
@@ -248,9 +276,9 @@ pub fn dispatch(
         && exit.arg0 == 0 && exit.arg1 == 0
     {
         change.state = State::Offered;
-        return Some(STAGING_START);
+        return Some(change.stage);
     }
-    if exit.arg0 != STAGING_START || exit.arg1 != change.page {
+    if exit.arg0 != change.stage || exit.arg1 != change.page {
         return None;
     }
     match exit.hypercall_number {

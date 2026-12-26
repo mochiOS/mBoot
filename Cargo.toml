@@ -28,17 +28,23 @@ uefi-app = ["dep:uefi"]
 uefi-net = ["uefi-app"]
 ea-protected = ["uefi-app"]
 ea-status-probe = ["ea-protected"]
+ea-system-query-test = ["ea-protected"]
+ea-system-effect-test = ["ea-protected"]
+ea-boot-replay-test = ["ea-protected"]
 ea-reply-loss-test = ["ea-protected"]
 ea-execute-loss-test = ["ea-reply-loss-test"]
 ea-execute-recovery-test = ["ea-execute-loss-test"]
 ea-register-failure-test = ["ea-protected"]
 ea-publish-close-test = ["ea-reply-loss-test"]
+ea-last-revision-test = ["ea-reply-loss-test"]
+ea-prepare-close-test = ["ea-reply-loss-test"]
 ea-resume-close-test = ["ea-register-failure-test", "ea-reply-loss-test"]
 arm-diagnostics = []
 
 [dependencies]
 bootui = { git = "https://github.com/mochiOS/BootUI", rev = "4b0fca76023d9484d33a179946dc0fc5b770dd29" }
 mnu-abi = { git = "https://github.com/mochiOS/mnu" }
+mnu-time-core = { git = "https://github.com/mochiOS/mnu" }
 sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false }
 uefi = { version = "0.30", default-features = false, features = ["alloc", "global_allocator"], optional = true }

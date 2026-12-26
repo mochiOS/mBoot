@@ -15,22 +15,32 @@ case $mode in
     range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute) fixture=$mode; default_log=ea-status-$mode.log ;;
     latency) fixture=service; measure=ON; default_log=ea-latency.log ;;
     code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu) fixture=service; default_log=ea-$mode.log ;;
+    shorten) fixture=service; default_log=ea-shorten.log ;;
     timed-cpu) fixture=service; default_log=ea-timed-cpu.log ;;
     handoff-fault) fixture=service; default_log=ea-$mode.log ;;
+    boot-source|boot-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
-    modules-effect|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
+    modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
     query|modules-query) fixture=$mode; default_log=ea-$mode.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
-    modules-recovery-issued) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
-    execute-loss|modules-recovery-unknown) fixture=execute-loss; features=ea-execute-loss-test; default_log=ea-$mode.log ;;
-    recovery|recovery-next|modules-recovery|modules-recovery-budget) fixture=publish-close; features=ea-register-failure-test; default_log=ea-$mode.log ;;
+    modules-recovery-issued|recovery-batch-issued) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
+    execute-loss|recovery-batch-unknown|modules-recovery-unknown) fixture=execute-loss; features=ea-execute-loss-test; default_log=ea-$mode.log ;;
+    recovery|recovery-batch|recovery-batch-budget|recovery-next|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget) fixture=publish-close; features=ea-register-failure-test; default_log=ea-$mode.log ;;
+    recovery-source|recovery-replay) fixture=publish-close; features=ea-register-failure-test,ea-boot-replay-test; default_log=ea-$mode.log ;;
     recovery-close) fixture=publish-close; features=ea-resume-close-test; default_log=ea-$mode.log ;;
+    revision-stop-first) fixture=publish-close; features=ea-last-revision-test; default_log=ea-$mode.log ;;
+    revision-publish-first) fixture=publish-close; features=ea-last-revision-test,ea-publish-close-test; default_log=ea-$mode.log ;;
+    handoff-status) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
+    multi|multi-two) fixture=service; default_log=ea-$mode.log ;;
+    multi-loss|modules-multi-reserve) fixture=service; features=ea-reply-loss-test; default_log=ea-$mode.log ;;
+    parent-cutoff) fixture=publish-close; default_log=ea-$mode.log ;;
+    prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-repair-load|modules-import|modules-import-reject|modules-reject|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|handoff-fault|timed-cpu|latency|query|modules-query|modules-effect|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-missing|reply-loss|execute-loss|publish-close|recovery|recovery-next|recovery-close|modules-recovery|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-repair-load|modules-import|modules-import-reject|modules-reject|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -70,13 +80,53 @@ if [[ -n ${EA_EVIDENCE_DIR:-} ]]; then
 fi
 
 mkdir -p "$(dirname "$result_log")"
+# 初回起動の実際の番号を、別の起動の制御応答にだけ使う。
+unset MBOOT_TEST_PRIOR_EPOCH
+if [[ $mode == boot-replay ]]; then
+    EA_STATUS_LOG="$work/first.log" bash "$0" boot-source
+    prior=$(awk '/^\[mBoot\] EA current epoch / { sub(/\r$/, ""); print $NF }' "$work/first.log")
+    [[ $prior =~ ^[1-9][0-9]*$ ]]
+    export MBOOT_TEST_PRIOR_EPOCH="$prior"
+fi
+
 rule_args=()
+remote_repair=false
+logical_notice=false
+case $mode in
+    modules-repair-remote|modules-repair-remote-args) remote_repair=true; logical_notice=true ;;
+    modules-repair-notice|modules-repair-invalid-args) logical_notice=true ;;
+esac
+
+mixed_repair=false
+case $mode in
+    modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss) mixed_repair=true ;;
+esac
+if [[ $mode == modules-repair-replay ]]; then
+    EA_STATUS_LOG="$work/first.log" bash "$0" modules-repair-mixed
+    prior=$(awk '/^\[Domain 4\] IPM: accepted stop / { sub(/\r$/, ""); print $NF }' "$work/first.log")
+    [[ $prior =~ ^([0-9a-f]{2}){1,256}$ ]]
+    if [[ -n $evidence ]]; then cp -- "$work/first.log" "$evidence/first.log"; fi
+    rule_args+=("-DIPM_TEST_PRIOR_STOP=$prior")
+fi
+if [[ $mode == recovery-replay ]]; then
+    EA_STATUS_LOG="$work/first.log" bash "$0" recovery-source
+    prior=$(awk '/^\[mBoot\] EA recovery epoch / { sub(/\r$/, ""); print $NF }' "$work/first.log")
+    [[ $prior =~ ^[1-9][0-9]*$ ]]
+    rule_args+=("-DIPM_TEST_PRIOR_RECOVERY=$prior")
+fi
 if [[ $mode == handoff-fault ]]; then
     rule_args+=("-DIPM_TEST_HANDOFF_FAULT=ON")
 fi
 case $mode in
+    handoff-status) rule_args+=("-DIPM_TEST_HANDOFF_RECOVERY=ON") ;;
+    parent-cutoff) rule_args+=("-DIPM_TEST_PARENT_CUTOFF=ON") ;;
+    prepare-close) rule_args+=("-DIPM_TEST_PREPARE_CLOSE=ON") ;;
+    revision-stop-first) rule_args+=("-DIPM_TEST_LAST_REVISION=0") ;;
+    revision-publish-first) rule_args+=("-DIPM_TEST_LAST_REVISION=1") ;;
+    modules-seal) rule_args+=("-DIPM_TEST_SEAL=ON") ;;
+    shorten) rule_args+=("-DIPM_TEST_SHORTEN=ON") ;;
     timed-cpu) rule_args+=("-DIPM_TEST_TIMED_CPU=ON" "-DIPM_EXPECT_POLICY_REASON=10") ;;
-    modules-budget|modules-budget-resource) rule_args+=("-DIPM_EXPECT_POLICY_REASON=1") ;;
+    modules-budget|modules-budget-resource|modules-multi-reserve) rule_args+=("-DIPM_EXPECT_POLICY_REASON=1") ;;
     modules-budget-fault) rule_args+=("-DIPM_EXPECT_POLICY_REASON=4") ;;
     modules-budget-limit) rule_args+=("-DIPM_EXPECT_POLICY_REASON=5") ;;
 esac
@@ -114,7 +164,7 @@ if [[ $mode == code-rule* ]]; then
 fi
 
 recovery=false
-if [[ $mode == recovery-close || $mode == recovery || $mode == recovery-next || $mode == modules-recovery* ]]; then
+if [[ $mode == recovery-* || $mode == recovery || $mode == recovery-next || $mode == modules-recovery* ]]; then
     recovery=true
 fi
 
@@ -126,27 +176,34 @@ if $recovery; then
     { echo 'recovery = "mapping-result-unavailable@2"'; cat "$config"; } > "$work/recovery.toml"
     config="$work/recovery.toml"
     rule_args+=("-DIPM_RECOVERY=mapping-result-unavailable@2")
-    if [[ $mode == modules-recovery-issued ]]; then
+    if [[ $mode == modules-recovery-issued || $mode == recovery-batch-issued ]]; then
         rule_args+=("-DIPM_TEST_HANDOFF_RECOVERY=ON")
     fi
-    if [[ $mode == recovery-next || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
+    if [[ $mode == recovery-next || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON")
     elif [[ $mode == recovery-close ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON" "-DIPM_TEST_RESUME_CLOSE=ON")
+    elif [[ $mode == modules-recovery-batch-reserve ]]; then
+        rule_args+=("-DIPM_TEST_RESUME_DENIED=ON")
     elif [[ $mode == modules-recovery-budget ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON" "-DIPM_TEST_RESUME_DENIED=ON")
     fi
 fi
 if [[ $fixture == modules-query ]]; then
+    if [[ $mode == modules-query-busy ]]; then rule_args+=("-DIPM_TEST_QUERY_BUSY=ON"); fi
     if [[ $mode == modules-query-timed || $mode == modules-effect-timed ]]; then
         rule_args+=("-DIPM_TEST_TIMED_OPERATION=ON")
     fi
     names=::ipm::Queries::count
     [[ $mode != modules-query && $mode != modules-query-import ]] || names+=,::ipm::Queries::limit,::ipm::Queries::report
     [[ $mode != modules-query-missing ]] || names+=,::ipm::Queries::missing
-    if [[ $mode == modules-effect || $mode == modules-effect-timed ]]; then
+    if [[ $mode == modules-lifetime ]]; then
         names=::ipm::Ops::get
-        printf 'mnu_effects = "::ipm::Ops::duo@32+95,::ipm::Ops::set@32,::ipm::Ops::del@33,::ipm::Ops::tie@32+95,::ipm::Ops::rev@32+95,::ipm::Ops::cut@32+95,::ipm::Ops::own@32+95,::ipm::Ops::aud@32+95,::ipm::Ops::use@32+33,::ipm::Ops::via@32+33+95,::ipm::Ops::zap@33+95"\n' > "$work/queries.toml"
+        rule_args+=("-DIPM_TEST_LIFETIME=ON")
+        printf 'mnu_effects = "::ipm::Ops::gen@32+33,::ipm::Ops::use@32+34+35,::ipm::Ops::cut@32+33+34,::ipm::Ops::zap@32+34,::ipm::Ops::aud@32+34,::ipm::Ops::dep@32,::ipm::Ops::off@32,::ipm::Ops::pin@34,::ipm::Ops::rel@32+34"\n' > "$work/queries.toml"
+    elif [[ $mode == modules-effect || $mixed_repair == true || $mode == modules-effect-timed ]]; then
+        names=::ipm::Ops::get
+        printf 'mnu_effects = "::ipm::Ops::duo@32+95,::ipm::Ops::set@32,::ipm::Ops::del@33,::ipm::Ops::tie@32+95,::ipm::Ops::rev@32+95,::ipm::Ops::cut@32+95,::ipm::Ops::own@32+95,::ipm::Ops::aud@32+95,::ipm::Ops::use@32+33,::ipm::Ops::via@32+33+95,::ipm::Ops::zap@33+95,::ipm::Ops::pin@33+95,::ipm::Ops::pop@33+95"\n' > "$work/queries.toml"
     fi
     { printf 'mnu_queries = "%s"\n' "$names"; cat "$config"; } >> "$work/queries.toml"
     config="$work/queries.toml"
@@ -154,7 +211,48 @@ if [[ $fixture == modules-query ]]; then
     effects=$("$root/scripts/config-value.pl" "$config" mnu_effects)
     rule_args+=("-DIPM_MNU_QUERIES=$allowed" "-DIPM_MNU_EFFECTS=$effects")
 fi
-cmake -S "$ipm" "${rule_args[@]}" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+if [[ $mode == multi* || $mode == modules-multi-reserve || $mode == recovery-batch* || $mode == modules-recovery-batch* ]]; then
+    requested=3
+    if [[ $mode == multi-two || $mode == recovery-batch-budget ]]; then requested=2; fi
+    { echo "mapping_limit = $requested"; cat "$config"; } > "$work/multi.toml"
+    config="$work/multi.toml"
+fi
+if [[ $mode == modules-repair-* ]]; then
+    case $mode in
+        modules-repair-load) operation=set@32+33 ;;
+        modules-repair-missing) operation=missing@32+33 ;;
+        modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay) operation=put@32+95 ;;
+        modules-repair-issue) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=issue") ;;
+        modules-repair-resume) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=resume") ;;
+        modules-repair-cutoff-loss) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=cutoff-loss") ;;
+        modules-repair-cutoff) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=cutoff") ;;
+        modules-repair-loss) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=loss") ;;
+        *) exit 2 ;;
+    esac
+    { printf 'repair_effect = "::ipm::Ops::%s"\n' "$operation"; cat "$config"; } > "$work/repair.toml"
+    config="$work/repair.toml"
+    if $logical_notice; then
+        { echo 'recovery = "logical-stop-notice"'; cat "$config"; } > "$work/notice.toml"
+        config="$work/notice.toml"
+        rule_args+=("-DIPM_RECOVERY=logical-stop-notice")
+        if [[ $mode == modules-repair-invalid-args ]]; then
+            { echo 'repair_arguments = "8201f4"'; cat "$config"; } > "$work/invalid.toml"
+            config="$work/invalid.toml"
+        fi
+        if $remote_repair; then
+            arguments=820108
+            if [[ $mode == modules-repair-remote-args ]]; then arguments=820109; fi
+            { printf 'repair_arguments = "%s"\n' "$arguments"; cat "$config"; } > "$work/remote.toml"
+            config="$work/remote.toml"
+            rule_args+=("-DIPM_TEST_REMOTE_REPAIR=ON")
+        fi
+    fi
+    repair=$("$root/scripts/config-value.pl" "$config" repair_effect)
+    arguments=$("$root/scripts/config-value.pl" "$config" repair_arguments)
+    rule_args+=("-DIPM_REPAIR_EFFECT=$repair" "-DIPM_REPAIR_ARGUMENTS=$arguments")
+fi
+limit=$("$root/scripts/config-value.pl" "$config" mapping_limit)
+cmake -S "$ipm" "-DIPM_MAPPING_LIMIT=$limit" "${rule_args[@]}" -B "$work/ipm" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DIPM_BUILD_MBOOT_STATUS_GUESTS=ON "-DIPM_MBOOT_TEST=$fixture" "-DIPM_MEASURE_STATUS=$measure"
 cmake --build "$work/ipm" --target ipm_mboot_status_guests --parallel 2
 cp "$work/ipm/SYSTEM.ELF" "$work/ipm/APP.ELF" "$work/"
@@ -165,7 +263,7 @@ else
 fi
 
 modules=()
-if $recovery; then
+if $recovery || $logical_notice; then
     cp "$work/ipm/domain/RECOVERY.ELF" "$work/"
     modules=(--image "recovery=$work/RECOVERY.ELF")
 fi
@@ -174,7 +272,7 @@ if [[ $mode == modules* ]]; then
     idl=boot.idl
     source=boot_pass.c
     [[ $mode != modules-reject ]] || source=boot_reject.c
-    if [[ $mode == modules-budget* || $mode == modules-recovery-budget ]]; then
+    if [[ $mode == modules-budget* || $mode == modules-multi-reserve || $mode == modules-recovery-budget || $mode == modules-recovery-batch-reserve ]]; then
         module=::ipm
         idl=boot_budget.idl
         source=boot_budget.c
@@ -184,7 +282,11 @@ if [[ $mode == modules* ]]; then
         fi
         [[ $mode != modules-budget-fault ]] || source=boot_budget_fault.c
         [[ $mode != modules-budget-limit ]] || source=boot_budget_limit.c
-    elif [[ $mode == modules-repair-load ]]; then
+    elif [[ $mode == modules-seal* ]]; then
+        module=::ipm
+        idl=boot_seal.idl
+        source=boot_seal.c
+    elif [[ $mode == modules-repair-load || $mode == modules-repair-missing ]]; then
         module=::ipm
         idl=boot_repair.idl
         source=boot_repair.c
@@ -193,21 +295,28 @@ if [[ $mode == modules* ]]; then
         idl=boot_query.idl
         [[ $mode != modules-query-import ]] || idl=boot_import_query.idl
         source=boot_query.c
-        if [[ $mode == modules-effect || $mode == modules-effect-timed ]]; then
+        if [[ $mode == modules-lifetime ]]; then
+            idl=boot_lifetime.idl
+            source=boot_lifetime.c
+        elif [[ $mode == modules-effect || $mixed_repair == true || $mode == modules-effect-timed ]]; then
             idl=boot_effect.idl
             source=boot_effect.c
         fi
-    elif [[ $mode == modules-state* || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
+    elif [[ $mode == modules-state* || $mode == modules-recovery-batch || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
         module=::ipm
         idl=boot_state.idl
         source=boot_state.c
         [[ $mode != modules-state-range ]] || source=boot_state_range.c
     fi
 
-    # Ephemeral test identity. Only the catalog and signed module enter the VM.
-    openssl genpkey -algorithm ED25519 -out "$work/test.pem"
-    openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
-    openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    # 一時鍵は試験ディレクトリ内だけで扱う。
+    test_identity() (
+        umask 077
+        openssl genpkey -algorithm ED25519 -out "$work/test.pem"
+        openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
+        openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    )
+    test_identity
     imports=()
     catalog=(--module "$work/boot.eam" "$work/key")
     files=("$work/boot.eam")
@@ -260,7 +369,22 @@ if [[ $mode == modules* ]]; then
         fi
     fi
 
+    if [[ $mode == modules-seal* ]]; then
+        eac compile --module ::maintenance --version 1.0.0 --import "$work/boot.eam" \
+            --idl "$ipm/tests/boot_maintain.idl" --source "$ipm/tests/boot_maintain.c" \
+            --output "$work/maintenance.unsigned"
+        eac sign --input "$work/maintenance.unsigned" --key "$work/seed" --output "$work/maintenance.eam"
+        catalog+=(--module "$work/maintenance.eam" "$work/key")
+        files+=("$work/maintenance.eam")
+    fi
+
     eac catalog --output "$work/catalog" "${catalog[@]}"
+    if [[ $mode == modules-invalid-signature ]]; then
+        # カタログと本体を維持し、起動設定を作る前に署名だけを無効にする。
+        head -c -64 "$work/boot.eam" > "$work/invalid.eam"
+        head -c 64 /dev/zero >> "$work/invalid.eam"
+        files=("$work/invalid.eam")
+    fi
     cat "$work/catalog" "${files[@]}" > "$work/IPM.EAM"
     modules+=(--initramfs "eam=$work/IPM.EAM")
 fi
@@ -269,6 +393,18 @@ perl "$root/scripts/create-launch-manifest.pl" --config "$config" "${modules[@]}
     --image "system=$work/SYSTEM.ELF" --image "app=$work/APP.ELF" --image "ipm=$work/IPM.ELF" \
     --output "$work/LAUNCH.MF"
 
+if [[ $mode == modules-replaced ]]; then
+    # 起動設定を固定した後、同じ未署名本体から別の鍵で有効な一式を作る。
+    cp "$work/IPM.EAM" "$work/pinned.eam"
+    test_identity
+    eac sign --input "$work/unsigned.eam" --key "$work/seed" --output "$work/replacement.eam"
+    eac catalog --output "$work/replacement.catalog" --module "$work/replacement.eam" "$work/key"
+    cat "$work/replacement.catalog" "$work/replacement.eam" > "$work/IPM.EAM"
+    [[ $(stat -c %s "$work/IPM.EAM") == $(stat -c %s "$work/pinned.eam") ]]
+    if cmp -s "$work/IPM.EAM" "$work/pinned.eam"; then exit 1; fi
+    files+=("$work/unsigned.eam" "$work/pinned.eam" "$work/replacement.eam")
+fi
+
 target=${EA_CARGO_TARGET_DIR:-"$work/target"}
 MBOOT_LAUNCH_MANIFEST="$work/LAUNCH.MF" MBOOT_UI_LOGO="$logo" \
     RUSTFLAGS='-C panic=abort -C debug-assertions=yes --cfg curve25519_dalek_backend="serial"' \
@@ -276,6 +412,7 @@ MBOOT_LAUNCH_MANIFEST="$work/LAUNCH.MF" MBOOT_UI_LOGO="$logo" \
     --release --target x86_64-unknown-uefi --target-dir "$target" \
     --manifest-path "$root/Cargo.toml" --bin mboot --features "$features" \
     --config "patch.\"https://github.com/mochiOS/mnu\".mnu-abi.path=\"$abi\"" \
+    --config "patch.\"https://github.com/mochiOS/mnu\".mnu-time-core.path=\"$abi/../time-core\"" \
     --config "patch.\"https://github.com/mochiOS/BootUI\".bootui.path=\"$bootui\""
 
 esp="$work/esp.img"
@@ -285,7 +422,7 @@ mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/EFI/MBOOT
 mcopy -i "$esp" "$target/x86_64-unknown-uefi/release/mboot.efi" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$esp" "$work/LAUNCH.MF" "$work/IPM.ELF" "$work/APP.ELF" ::/EFI/MBOOT/
 mcopy -i "$esp" "$work/SYSTEM.ELF" ::/EFI/MBOOT/SYSTEM.ELF
-if $recovery; then
+if $recovery || $logical_notice; then
     mcopy -i "$esp" "$work/RECOVERY.ELF" ::/EFI/MBOOT/RECOVERY.ELF
 fi
 if [[ -f $work/IPM.EAM ]]; then
@@ -310,18 +447,31 @@ scenario_ids() {
         clock-write|clock-execute) echo 'T16 T26' ;;
         write|execute) echo 'T26' ;;
         revoke) echo 'T14 T50 T52' ;;
+        multi|multi-two) echo 'T18 T50 T52' ;;
+        modules-multi-reserve) echo 'T07 T08 T50 T51' ;;
+    multi-loss) echo 'T50 T51' ;;
+        parent-cutoff) echo 'T50' ;;
+        shorten) echo 'T18' ;;
         timed-cpu) echo 'T57' ;;
         service) echo 'T26 T52 T54' ;;
         query) echo 'T04 T05 T17' ;;
-        modules-effect-timed|modules-query-timed) echo 'T42' ;;
+        modules-effect-timed|modules-query-timed) echo 'T42 T53' ;;
+        modules-lifetime) echo 'T02 T21' ;;
         modules-effect) echo 'T07 T08 T19' ;;
+        modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss) echo 'T46 T55' ;;
+        modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice) echo 'T04 T07 T08 T19 T55' ;;
+        modules-query-busy) echo 'T04 T05 T17 T32' ;;
         modules-query|modules-query-restricted|modules-query-missing) echo 'T04 T17 T29 T32' ;;
         reply-loss) echo 'T46 T51' ;;
         execute-loss) echo 'T07 T08 T46' ;;
+        recovery-source|recovery-replay) echo 'T27 T46 T60' ;;
         recovery-close) echo 'T08 T38 T46 T60' ;;
-        recovery|recovery-next|modules-recovery|modules-recovery-budget|modules-recovery-issued|modules-recovery-unknown) echo 'T27 T46 T60' ;;
+        recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget|modules-recovery-issued|modules-recovery-unknown) echo 'T27 T46 T60' ;;
+        revision-stop-first|revision-publish-first) echo 'T38 T46 T58' ;;
+        prepare-close|handoff-status) echo 'T07 T08 T46 T52' ;;
         publish-close) echo 'T08 T38 T46' ;;
-        failure|handoff-fault) echo 'T46' ;;
+        boot-source|boot-replay|failure|handoff-fault) echo 'T46' ;;
+        modules-seal*) echo T01 ;;
         modules-query-import) echo 'T04 T17 T29 T32 T49' ;;
         modules-import*) echo 'T29 T30 T49' ;;
         modules-budget-resource) echo 'T07 T08' ;;
@@ -329,7 +479,8 @@ scenario_ids() {
         modules-budget-fault) echo 'T07 T08 T35' ;;
         modules-budget-limit) echo "T07 T08 T33" ;;
         modules-state|modules-state-range) echo 'T10 T22 T34 T35' ;;
-        modules|modules-repair-load|modules-reject) echo 'T29 T30' ;;
+        modules-repair-load|modules-repair-missing) echo 'T29 T30 T55' ;;
+        modules|modules-reject|modules-replaced|modules-invalid-signature) echo 'T29 T30' ;;
         eap1-status) echo 'T36 T37' ;;
         latency) echo 'measurement' ;;
     esac
@@ -348,7 +499,7 @@ if [[ -n $evidence ]]; then
     } > "$evidence/environment"
     {
         record_hash config "$config"
-        if $recovery; then
+        if $recovery || $logical_notice; then
             record_hash RECOVERY.ELF "$work/RECOVERY.ELF"
         fi
         record_hash test-ea-status.sh "${BASH_SOURCE[0]}"
@@ -419,6 +570,9 @@ passed() {
     grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
         grep -Fq 'Domain 4 stopped: reason=0 ' "$log" || return 1
 
+    if [[ $mode == modules-repair-load ]]; then
+        grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || return 1
+    fi
     if [[ $fixture == status ]]; then
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
             grep -Fq '[Domain 4] EAP1 STATUS: matched MBOOT reply; stale generation and replay rejected' "$log" &&
@@ -437,6 +591,9 @@ passed() {
         fi
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" || return 1
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
+        if [[ $mode == modules-effect-timed || $mode == modules-query-timed ]]; then
+            grep -Fq '[Domain 4] IPM: clock and explicit stop retained at first cutoff' "$log" || return 1
+        fi
         if [[ $mode == modules-effect-timed ]]; then
             grep -Fq '[Domain 1] EA01 EFFECT: unbounded clock denied commit and retry' "$log"
             return
@@ -445,8 +602,56 @@ passed() {
             grep -Fq '[Domain 1] EA01 QUERY: unbounded clock denied disclosure and status' "$log"
             return
         fi
-        if [[ $mode == modules-effect ]]; then
+        if [[ $mode == modules-lifetime ]]; then
+            grep -Fq '[Domain 1] EA01 EFFECT: explicit and automatic retirement blocked new references; dependency released; reuse denied' "$log"
+            return
+        fi
+        if [[ $mode == modules-effect || $mixed_repair == true ]]; then
+            if $logical_notice; then
+                if $remote_repair; then
+                    local value=8
+                    if [[ $mode == modules-repair-remote-args ]]; then value=9; fi
+                    grep -Fq "[Domain 4] IPM: repaired object 95 value=$value" "$log" &&
+                    grep -Fq '[Domain 4] IPM: repaired candidate sealed; separate resume authority required' "$log" &&
+                    grep -Fq '[Domain 6] EA recovery: repair once; mismatch and duplicate denied' "$log" &&
+                        grep -Fq '[Domain 4] IPM: recovery VM repair committed without reopening' "$log" || return 1
+                else
+                    grep -Fq '[Domain 6] EA recovery: notification grants no repair' "$log" || return 1
+                fi
+                grep -Fq '[Domain 6] EA recovery: mismatched receipt rejected' "$log" &&
+                grep -Fq '[Domain 6] EA recovery: logical stop acknowledged' "$log" &&
+                    grep -Fq '[Domain 4] IPM: logical receipt verified while stopped' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-issue ]]; then
+                grep -Fq '[Domain 1] EA01 EFFECT: new authorities used and stopped' "$log" || return 1
+                grep -Fq '[Domain 1] EA01 EFFECT: two prior generations retained through third stop' "$log" || return 1
+                grep -Fq '[Domain 4] IPM: successor control records verified' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-resume || $mode == modules-repair-loss ]]; then
+                grep -Fq '[Domain 4] IPM: publication verified and retired at epoch 2' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-cutoff-loss ]]; then
+                grep -Fq '[Domain 4] IPM: both replies discarded' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-cutoff* ]]; then
+                grep -Fq '[Domain 4] IPM: publication closed before status and retired without grants' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-loss ]]; then
+                grep -Fq '[Domain 4] IPM: lost publication resolved by status' "$log" || return 1
+            fi
+            if [[ $mode == modules-repair-replay ]]; then
+                grep -Fq '[Domain 4] IPM: prior boot stop rejected before and after registration' "$log" || return 1
+            fi
+            if [[ $mode != modules-effect ]]; then
+                grep -Fq '[Domain 4] IPM: logical scopes stopped and retired independently; new stop digest verified' "$log" || return 1
+            fi
+            grep -Fq '[Domain 1] EA01 EFFECT: typed relation linked, filtered and removed' "$log" &&
             grep -Fq '[Domain 1] EA01 EFFECT: target, authority, relation, projection, replay, constraint and stop verified' "$log"
+            return
+        fi
+        if [[ $mode == modules-query-busy ]]; then
+            grep -Fq '[Domain 4] IPM: refused disclosure charged once without confirmation' "$log" &&
+                grep -Fq '[Domain 1] EA01 QUERY: occupied mailbox; disclosure cancelled and retired' "$log"
             return
         fi
         if [[ $mode == modules-query-restricted ]]; then
@@ -470,6 +675,34 @@ passed() {
             return
         fi
         if $recovery; then
+            if [[ $mode == recovery-batch-unknown ]]; then
+                grep -Fq 'Domain 6 ready: role=Application capabilities=0x0 ' "$log" &&
+                    [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 2 ]] &&
+                    [[ $(grep -Fc 'EA recovery: EXECUTE' "$log") == 2 ]] &&
+                    ! grep -Fq 'EA recovery: new plan required' "$log" &&
+                    grep -Fq '[Domain 1] EA recovery: second result unresolved; both pages restored' "$log"
+                return
+            fi
+            if [[ $mode == recovery-batch* || $mode == modules-recovery-batch* ]]; then
+                grep -Fq 'Domain 6 stopped: reason=0 ' "$log" || return 1
+                if [[ $mode == recovery-batch-issued ]]; then
+                    [[ $(grep -Fc '[mBoot] EA recovery: EXECUTE' "$log") == 3 ]] &&
+                        [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 1 ]] &&
+                        [[ $(grep -Fc 'EA recovery: HANDOFF_STATUS_RESTORED' "$log") == 2 ]] || return 1
+                fi
+                if [[ $mode == modules-recovery-batch-reserve ]]; then
+                    grep -Fq 'EA recovery: request verified; access denied; mapping remains blocked' "$log" &&
+                        ! grep -Fq 'EA recovery: new plan required' "$log" &&
+                        grep -Fq '[Domain 1] EA recovery: signed reserve retained; both mappings stopped' "$log"
+                elif [[ $mode == recovery-batch || $mode == recovery-batch-issued || $mode == modules-recovery-batch ]]; then
+                    grep -Fq 'EA recovery: new plan required; mapping remains blocked' "$log" &&
+                        grep -Fq '[Domain 1] EA recovery: only second mapping retried and revoked' "$log"
+                else
+                    grep -Fq 'EA recovery: request verified; access denied; mapping remains blocked' "$log" &&
+                        grep -Fq '[Domain 1] EA recovery: both mappings stopped; budget exhausted' "$log"
+                fi
+                return
+            fi
             if [[ $mode == recovery-close ]]; then
                 local recovery_trace
                 recovery_trace=$(awk '/^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }' "$log")
@@ -479,6 +712,12 @@ passed() {
                     grep -Fq '[Domain 1] EA MAP: second publication closed; private backing retained' "$log"
                 return
             fi
+            if [[ $mode == recovery-replay ]]; then
+                local current
+                current=$(awk '/^\[mBoot\] EA recovery epoch / { sub(/\r$/, ""); print $NF }' "$log")
+                [[ $current =~ ^[1-9][0-9]*$ && $current != "$prior" ]] &&
+                    grep -Fq '[Domain 6] EA recovery: prior boot request rejected' "$log" || return 1
+            fi
             if [[ $mode == modules-recovery-unknown ]]; then
                 grep -Fq 'Domain 6 ready: role=Application capabilities=0x0 ' "$log" &&
                     [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 2 ]] &&
@@ -487,7 +726,7 @@ passed() {
                     grep -Fq 'EA MAP: handoff unresolved after stop; private backing retained' "$log"
                 return
             fi
-            if [[ $mode == recovery-next || $mode == modules-recovery || $mode == modules-recovery-issued ]]; then
+            if [[ $mode == recovery-next || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued ]]; then
                 if [[ $mode == modules-recovery-issued ]]; then
                     [[ $(grep -Fc 'EA recovery: EXECUTE' "$log") == 2 ]] &&
                         grep -Fq 'EA recovery: LOST_HANDOFF_STATUS' "$log" &&
@@ -504,21 +743,59 @@ passed() {
                 grep -Fq 'EA MAP: publication closed before registration; private backing retained' "$log"
             return
         fi
-        if [[ $mode == reply-loss || $mode == execute-loss || $mode == publish-close ]]; then
+        if [[ $mode == multi* || $mode == modules-multi-reserve ]]; then
+            if [[ $mode == multi-loss || $mode == modules-multi-reserve ]]; then
+                local issued=3
+                if [[ $mode == modules-multi-reserve ]]; then issued=2; fi
+                for event in PUBLISH PLAN_REGISTER EXECUTE; do
+                    [[ $(grep -Fc "[mBoot] EA recovery: $event" "$log") == "$issued" ]] || return 1
+                done
+            fi
+            if [[ $mode == modules-multi-reserve ]]; then
+                grep -Fq '[Domain 1] EA MAP: signed reserve denied third mapping; first two restored' "$log"
+                return
+            fi
+            grep -Fq "[Domain 1] EA MAP: overlapping request refused; $requested independent pages restored" "$log"
+            return
+        fi
+        if [[ $mode == parent-cutoff ]]; then
+            grep -Fq '[Domain 4] EA MAP: reserved child denied after parent restriction; unspent' "$log" &&
+                grep -Fq '[Domain 1] EA MAP: parent restricted before handoff; private backing retained' "$log"
+            return
+        fi
+        if [[ $mode == reply-loss || $mode == execute-loss || $fixture == publish-close ]]; then
             local trace publication
             trace=$(awk '/^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }' "$log")
             publication=$'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS'
+            if [[ $mode == handoff-status ]]; then
+                [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS\nLOST_HANDOFF_STATUS\nSTATUS\nHANDOFF_STATUS_RESTORED' ]] &&
+                    grep -Fq 'EA MAP: original handoff confirmed after release; private backing retained' "$log"
+                return
+            fi
+            if [[ $mode == prepare-close ]]; then
+                [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nCANCELLED_BEFORE_HANDOFF\nSTATUS\nSTATUS' ]] &&
+                    grep -Fq 'EA MAP: cancelled before handoff; private backing retained' "$log"
+                return
+            fi
             if [[ $mode == execute-loss ]]; then
-                [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS\nLOST_HANDOFF_STATUS' ]] &&
+                [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS\nLOST_HANDOFF_STATUS\nSTATUS\nLOST_HANDOFF_STATUS' ]] &&
                     grep -Fq 'EA MAP: handoff unresolved after stop; private backing retained' "$log"
                 return
             fi
-            if [[ $mode == publish-close ]]; then
+            if [[ $mode == revision-* ]]; then
+                grep -Fq '[Domain 4] EA revision: maximum reached; permanently closed' "$log" || return 1
+            fi
+            if [[ $fixture == publish-close ]]; then
                 [[ $trace == "$publication" ]] &&
                     grep -Fq 'EA MAP: publication closed before registration; private backing retained' "$log"
                 return
             fi
             [[ $trace == "$publication"$'\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS' ]] || return 1
+        fi
+        if [[ $mode == shorten ]]; then
+            grep -Fq '[Domain 1] EA MAP: shared backing read and replaced by private backing after gate closure' "$log" &&
+                grep -Fq '[Domain 1] EA MAP: shortened parent stopped live mapping and refused fresh child' "$log"
+            return
         fi
         grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
         return
@@ -553,7 +830,25 @@ passed() {
     fi
 }
 
+module_error=
+case $mode in
+    modules-replaced) module_error=CatalogDigest ;;
+    modules-invalid-signature) module_error=ModuleSignature ;;
+esac
+
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
+    if [[ -n $module_error ]]; then
+        if grep -Fqx "[mBoot] IPM boot module verification failed: $module_error"$'\r' "$log"; then
+            if grep -Eq 'IPM boot modules verified:|IPM ready;|\[Domain [134]\]|bootstrap complete;' "$log"; then
+                break
+            fi
+            printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
+            exit 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        continue
+    fi
     if [[ $mode == handoff-fault ]]; then
         if grep -Fq 'stopped at IPM unavailable; protected dispatch stopped' "$log"; then
             fault=$(grep -F '[mBoot] Domain 4 crashed and was isolated:' "$log" | tr -d '\r') || break
@@ -589,15 +884,25 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ $fixture == failure || $mode == modules-import-reject || $mode == modules-reject || $mode == modules-state-range || $mode == modules-query-missing || $mode == code-rule-* ]]; then
+    if [[ $mode == boot-replay || $fixture == failure || $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
+        if [[ $mode == boot-replay ]] && grep -Fq 'IPM ready;' "$log"; then break; fi
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
             reason=41
             case $mode in
+                boot-replay)
+                    grep -Fqx "[mBoot] EA prior epoch $prior"$'\r' "$log" || break
+                    current=$(awk '/^\[mBoot\] EA current epoch / { sub(/\r$/, ""); print $NF }' "$log")
+                    [[ $current =~ ^[1-9][0-9]*$ && $current != "$prior" ]] || break
+                    reason=17 ;;
                 code-rule-wrong-key|code-rule-unpinned) reason=51 ;;
+                modules-repair-invalid-args)
+                    grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || break
+                    if grep -Fq '[Domain 6]' "$log"; then break; fi
+                    reason=80 ;;
                 code-rule-wrong-image) reason=52 ;;
                 code-rule-wrong-cpu) reason=53 ;;
             esac
-            if [[ $mode == modules-import-reject || $mode == modules-reject || $mode == modules-state-range || $mode == modules-query-missing ]]; then
+            if [[ $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing ]]; then
                 grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || break
                 reason=47
             fi
@@ -615,6 +920,9 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if grep -Eq 'Domain ([34] crashed|[134] stopped: reason=[1-9])' "$log" || ! kill -0 "$pid" 2>/dev/null; then
         break
     fi
+    # 判定中に終了行が届いた場合は、次の周回で全ログを照合する。
+    completed=false
+    if grep -Fq '[mBoot] bootstrap complete;' "$log"; then completed=true; fi
     fault=$(read_fault_record)
     if [[ -n $fault ]]; then
         [[ $mode == write || $mode == execute || $mode == text-write || $mode == data-execute ]] && expected_page_fault "$fault" || break
@@ -651,9 +959,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
         exit 0
     fi
-    if grep -Fq '[mBoot] bootstrap complete;' "$log"; then
-        break
-    fi
+    if $completed; then break; fi
     sleep 0.1
 done
 tail -n 80 "$log" >&2

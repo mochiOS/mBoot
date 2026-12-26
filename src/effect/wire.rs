@@ -42,6 +42,14 @@ pub struct Deadline {
 }
 
 impl Deadline {
+    pub(super) fn read_optional(data: &mut Decoder<'_>) -> Result<Option<Self>> {
+        if data.null() {
+            return Ok(None);
+        }
+        data.fixed_array(3)?;
+        Self::new(nonzero(data.uint()?)?, data.uint()?, data.uint()?).map(Some)
+    }
+
     fn new(clock_epoch: NonZeroU64, not_before: u64, expires_at: u64) -> Result<Self> {
         if not_before >= expires_at {
             return Err(WireError::Malformed);
@@ -259,16 +267,7 @@ fn decode_request(kind: u16, payload: &[u8]) -> Result<ControlRequest<'_>> {
             let digest = digest32(&mut data)?;
             let projection = reference(&mut data)?;
             let projection_digest = digest32(&mut data)?;
-            let deadline = if data.null() {
-                None
-            } else {
-                data.fixed_array(3)?;
-                Some(Deadline::new(
-                    nonzero(data.uint()?)?,
-                    data.uint()?,
-                    data.uint()?,
-                )?)
-            };
+            let deadline = Deadline::read_optional(&mut data)?;
             ControlRequest::Publish(Publish {
                 expected_generation,
                 candidate,

@@ -1,0 +1,385 @@
+//! 署名済み起動ページの一括申請。割当先は起動ごとに mnu が選び、IPM が内容を照合する。
+
+use super::{
+    ea_control_page, halt_with_error, serial, DomainRole, RuntimeDomain, BOOT_EXEC_PAGES,
+    CODE_RULE_KEY, HYPERCALL_SUCCESS, HYPERCALL_UNSUPPORTED,
+};
+use alloc::vec::Vec;
+use mboot::effect::{read_exec_list, ExecCatalog, ExecState as State};
+use mboot::{effect::verify_exec_catalog, memory::EffectGuestRange, Error, VmExit};
+use sha2::{Digest, Sha256};
+
+const INFO: u64 = 0x4541_0118;
+const SUBMIT: u64 = 0x4541_0119;
+const READ: u64 = 0x4541_011a;
+const DECIDE: u64 = 0x4541_011b;
+const LOOKUP: u64 = 0x4541_011e;
+const ROW: usize = 40;
+const BATCH: usize = 50;
+
+pub fn handles(number: u64) -> bool {
+    number == LOOKUP || (INFO..=DECIDE).contains(&number)
+}
+
+pub struct Admission {
+    system: usize,
+    query: bool,
+    catalog: ExecCatalog<'static>,
+    slot: usize,
+    issued: u64,
+    entries: &'static [u8],
+    pages: Vec<u64>,
+    state: State,
+    samples_left: u8,
+}
+
+impl Admission {
+    pub fn new(
+        domains: &[RuntimeDomain],
+        system_change: bool,
+        query: bool,
+        drivers: &[usize],
+        data: bool,
+        pages: Vec<u64>,
+    ) -> Result<Self, Error> {
+        let mut admission = Self {
+            system: 0,
+            query,
+            catalog: ExecCatalog::default(),
+            slot: 0,
+            issued: 0,
+            entries: &[],
+            pages,
+            state: State::Idle,
+            samples_left: 0,
+        };
+        if !system_change && BOOT_EXEC_PAGES.is_empty() {
+            return Ok(admission);
+        }
+        // 起動マニフェストと IOMMU の所有者照合を済ませた専用 VM だけを追加する。
+        if domains.len() != 2 + drivers.len() + usize::from(data)
+            || drivers
+                .iter()
+                .any(|&i| domains[i].domain.role() != DomainRole::Driver)
+            || (!drivers.is_empty() && (query || system_change))
+            || !domains
+                .iter()
+                .any(|item| item.domain.role() == DomainRole::Ipm)
+        {
+            return Err(Error::InvalidState);
+        }
+
+        let index = domains
+            .iter()
+            .position(|item| item.domain.role() == DomainRole::System)
+            .ok_or(Error::InvalidState)?;
+        if domains[index].domain.backend() != super::BackendKind::AmdSvm
+            || domains[index].domain.id().get() != 1
+        {
+            return Err(Error::InvalidState);
+        }
+        let images = &domains[index].images;
+        let module = images.initramfs.as_deref().ok_or(Error::InvalidImage)?;
+        let init = mnu_abi::boot_module::decode(module).map_err(|_| Error::InvalidImage)?;
+        let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
+        admission.catalog = verify_exec_catalog(
+            BOOT_EXEC_PAGES,
+            key,
+            images.image_digest,
+            init.initial_image,
+        )
+        .map_err(|_| Error::InvalidImage)?;
+        admission.system = index;
+
+        if admission.catalog.additional() && (query || (!drivers.is_empty() && !data)) {
+            return Err(Error::InvalidState);
+        }
+        admission.entries = admission.catalog.initial;
+        Ok(admission)
+    }
+
+    // 観測は診断専用。許可判定や起動順序には影響させない。
+    pub fn observe(&mut self, index: usize, runtime: &RuntimeDomain, reason: mboot::VmExitReason) {
+        if self.samples_left == 0 || self.state != State::Published || self.system != index {
+            return;
+        }
+        if !matches!(
+            reason,
+            mboot::VmExitReason::Preempted | mboot::VmExitReason::Cpuid
+        ) {
+            return;
+        }
+
+        self.samples_left -= 1;
+        // VM 退出後、再入場前に所有 CPU 上で読み取る。
+        let Ok(Some(ip)) = (unsafe { runtime.virtualization.user_instruction_pointer() }) else {
+            return;
+        };
+        if ip.wrapping_sub(self.start()) < self.count() as u64 * 4096 {
+            self.samples_left = 0;
+            serial::print(format_args!(
+                "[mBoot] System CPL3 in initial executable range\n"
+            ));
+        }
+    }
+
+    pub fn published_for(&self, index: usize) -> bool {
+        self.state == State::Published && self.system == index
+    }
+
+    pub fn hold_drivers(&self, runnable: &mut [bool], drivers: &[usize]) {
+        if !self.entries.is_empty() {
+            for &driver in drivers {
+                runnable[driver] = false;
+            }
+        }
+    }
+
+    pub fn revoke(&mut self) -> bool {
+        self.state.revoke()
+    }
+
+    // 照合途中で機器の期限が切れた場合は、凍結を維持して隔離通知へ移る。
+    pub fn cancel_at_decision(&mut self, exit: VmExit) -> bool {
+        if !matches!(self.state, State::Revoked(_))
+            || exit.hypercall_number != DECIDE
+            || exit.arg1 != 0
+            || exit.arg2 != 0
+        {
+            return false;
+        }
+        self.state = State::Cancelled;
+        true
+    }
+
+    fn start(&self) -> u64 {
+        u64::from_le_bytes(self.entries[..8].try_into().unwrap())
+    }
+
+    fn count(&self) -> usize {
+        self.entries.len() / ROW
+    }
+
+    fn lookup(&self, system: &RuntimeDomain, exit: VmExit) -> Option<u64> {
+        if exit.arg0 & 4095 != 0 || exit.arg1 != 0 || exit.arg2 != 0 {
+            return None;
+        }
+        if !system.boot_ram.contains(&exit.arg0) {
+            return None;
+        }
+        let memory = system.domain.nested_pages();
+        let range = EffectGuestRange::new(exit.arg0, 4096).ok()?;
+        let address = unsafe { memory.verified_private_range(range).ok()? };
+        let digest = unsafe { core::slice::from_raw_parts(address as *const u8, 32) };
+        let slot = self.catalog.lookup(digest)?;
+        let rows = self.catalog.rows(slot)?;
+        if self.issued & (1 << slot) != 0 {
+            return None;
+        }
+        let start = u64::from_le_bytes(rows[..8].try_into().ok()?);
+        Some((slot as u64) << 48 | start | (rows.len() / ROW) as u64)
+    }
+
+    fn submit(&mut self, system: &mut RuntimeDomain, scratch: u64, exit: VmExit) -> Option<()> {
+        let slot = (exit.arg2 >> 32) as usize;
+        let rows = self.catalog.rows(slot)?;
+        if (slot == 0) != (self.state == State::Idle) || self.issued & (1 << slot) != 0 {
+            return None;
+        }
+        let count = rows.len() / ROW;
+        if exit.arg1.to_le_bytes() != rows[..8]
+            || exit.arg2 as u32 as usize != count
+            || exit.arg0 & 4095 != 0
+        {
+            return None;
+        }
+
+        if !system.boot_ram.contains(&exit.arg0) {
+            return None;
+        }
+        let memory = system.domain.nested_pages();
+        let pages = self.pages.get_mut(..count)?;
+        read_exec_list(exit.arg0, pages, |address, target| {
+            if !system.boot_ram.contains(&address) {
+                return None;
+            }
+            let range = EffectGuestRange::new(address, 4096).ok()?;
+            let host = unsafe { memory.verified_private_range(range).ok()? };
+            let input = unsafe { core::slice::from_raw_parts(host as *const u64, target.len()) };
+            target.copy_from_slice(input);
+            Some(())
+        })?;
+        if pages.iter().any(|page| !system.boot_ram.contains(page)) {
+            return None;
+        }
+
+        // 一覧全体を複製してから対象ページをまとめて凍結する。
+        unsafe {
+            let frozen = memory
+                .freeze_exec_pages(pages)
+                .unwrap_or_else(|error| halt_with_error("exec freeze", error));
+            if !frozen {
+                return None;
+            }
+            system
+                .virtualization
+                .drain_nested(scratch, system.guest)
+                .unwrap_or_else(|error| halt_with_error("init drain", error));
+        }
+        self.slot = slot;
+        self.entries = rows;
+        self.state = State::Checking(0);
+        Some(())
+    }
+
+    fn read(&mut self, system: &RuntimeDomain, ipm: &RuntimeDomain, cursor: usize) -> Option<u64> {
+        if self.state.cursor()? != cursor || cursor >= self.count() {
+            return None;
+        }
+        let address = ea_control_page(ipm, 4096)?;
+        let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
+        let end = self.count().min(cursor + BATCH);
+        out[..8].copy_from_slice(&(self.count() as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&(cursor as u64).to_le_bytes());
+        let memory = system.domain.nested_pages();
+        for i in cursor..end {
+            let row = &mut out[16 + (i - cursor) * 80..][..80];
+            let host = unsafe { memory.frozen_exec_page(self.pages[i]).ok()? };
+            let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
+            row[..40].copy_from_slice(&self.entries[i * ROW..][..ROW]);
+            row[40..48].copy_from_slice(&self.pages[i].to_le_bytes());
+            row[48..].copy_from_slice(&Sha256::digest(bytes));
+        }
+        self.state.advance(cursor, end)?;
+        Some((end - cursor) as u64)
+    }
+
+    fn decide(&mut self, system: &mut RuntimeDomain, approved: u64) -> u64 {
+        let accepted = self.state.approved(self.count(), approved);
+        if self.slot == 0 || accepted {
+            self.publish(system, approved);
+            self.issued |= 1 << self.slot;
+            return HYPERCALL_SUCCESS;
+        }
+
+        // 初期プロセスは稼働中のまま、新規申請だけを取り消す。
+        let memory = system.domain.nested_pages();
+        unsafe {
+            memory
+                .cancel_exec_pages(&self.pages[..self.count()])
+                .unwrap_or_else(|error| halt_with_error("exec cancel", error));
+            system
+                .virtualization
+                .flush_nested(memory.hardware_root())
+                .unwrap_or_else(|error| halt_with_error("exec cancel flush", error));
+        }
+        self.state = State::Published;
+        serial::print(format_args!(
+            "[mBoot] IPM denied executable slot {}; NX restored\n",
+            self.slot
+        ));
+        super::HYPERCALL_INVALID_ARGUMENT
+    }
+
+    fn publish(&mut self, system: &mut RuntimeDomain, approved: u64) {
+        if !self.state.approved(self.count(), approved) {
+            for &page in &self.pages[..self.count()] {
+                unsafe { system.domain.nested_pages().frozen_exec_page(page) }
+                    .unwrap_or_else(|error| halt_with_error("init isolation", error));
+            }
+            serial::print(format_args!(
+                "[mBoot] IPM denied initial executable pages; all frozen\n"
+            ));
+            halt_with_error("init admission", Error::InvalidImage);
+        }
+        let memory = system.domain.nested_pages();
+        unsafe {
+            memory
+                .publish_exec_pages(&self.pages[..self.count()])
+                .unwrap_or_else(|error| halt_with_error("init publish", error));
+            system
+                .virtualization
+                .flush_nested(memory.hardware_root())
+                .unwrap_or_else(|error| halt_with_error("init flush", error));
+        }
+        self.state = State::Published;
+        if self.slot != 0 {
+            serial::print(format_args!(
+                "[mBoot] IPM approved executable slot {} count={}\n",
+                self.slot,
+                self.count()
+            ));
+            return;
+        }
+        // ゲストが停止した場合も所有 CPU への照会を繰り返し続けない。
+        self.samples_left = 64;
+        serial::print(format_args!(
+            "[mBoot] IPM approved initial executable pages count={}\n",
+            self.count()
+        ));
+    }
+
+    pub fn dispatch(
+        &mut self,
+        domains: &mut [RuntimeDomain],
+        runnable: &mut [bool],
+        caller: usize,
+        monitor: Option<usize>,
+        scratch: u64,
+        drivers: &[usize],
+        exit: VmExit,
+    ) -> Option<u64> {
+        if self.entries.is_empty() {
+            return Some(HYPERCALL_UNSUPPORTED);
+        }
+        let ipm = monitor?;
+        if !domains[ipm].ready || !domains[self.system].ready {
+            return None;
+        }
+        if caller == ipm && exit.arg1 == 0 && exit.arg2 == 0 && !runnable[self.system] {
+            return match exit.hypercall_number {
+                READ => self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize),
+                DECIDE if matches!(self.state, State::Checking(_)) => {
+                    let first = self.slot == 0;
+                    let result = self.decide(&mut domains[self.system], exit.arg0);
+                    self.entries = self.catalog.initial;
+                    self.slot = 0;
+                    domains[self.system].pending_result = result;
+                    runnable[self.system] = true;
+                    if first && result == HYPERCALL_SUCCESS {
+                        for &driver in drivers {
+                            runnable[driver] = true;
+                        }
+                    }
+                    runnable[ipm] = self.query;
+                    Some(0)
+                }
+                _ => None,
+            };
+        }
+        if caller != self.system
+            || runnable[ipm]
+            || !matches!(self.state, State::Idle | State::Published)
+        {
+            return None;
+        }
+        match exit.hypercall_number {
+            LOOKUP if self.state == State::Published => self.lookup(&domains[self.system], exit),
+            INFO if self.state == State::Idle && exit.arg0 | exit.arg1 | exit.arg2 == 0 => {
+                Some(self.start() | self.count() as u64)
+            }
+            SUBMIT => {
+                if self.query && !matches!(domains[ipm].waiting, super::WaitState::Mailbox { .. }) {
+                    return None;
+                }
+                self.submit(&mut domains[self.system], scratch, exit)?;
+                domains[ipm].waiting = super::WaitState::Running;
+                runnable[self.system] = false;
+                domains[ipm].pending_result = SUBMIT;
+                runnable[ipm] = true;
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}

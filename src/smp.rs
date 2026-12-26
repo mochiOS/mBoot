@@ -225,12 +225,16 @@ pub enum ResumeKind {
 }
 
 pub struct Entry {
+    #[cfg(feature = "ea-protected")]
+    pub flush_epoch: Option<core::num::NonZeroU64>,
     pub start: Option<mboot::GuestConfig>,
     pub resume: ResumeKind,
     pub result: u64,
 }
 
 pub struct GuestExit {
+    #[cfg(feature = "ea-protected")]
+    pub flush_epoch: Option<core::num::NonZeroU64>,
     pub exit: mboot::VmExit,
     pub kernel_hypercall: bool,
 }
@@ -240,6 +244,18 @@ type ExitResult = Result<GuestExit, mboot::Error>;
 impl Entry {
     /// The backend is stopped, exclusively borrowed, and on its owning CPU.
     unsafe fn run(self, backend: &mut mboot::Virtualization) -> ExitResult {
+        // 所有 CPU での今回の入場だけに停止世代を結び付ける。
+        #[cfg(feature = "ea-protected")]
+        if self.flush_epoch.is_some() {
+            let mboot::Virtualization::Amd(svm) = backend else {
+                return Err(mboot::Error::InvalidState);
+            };
+            // 初回入場は initialize_guest が全 ASID の失効を指定する。
+            if self.start.is_none() {
+                unsafe { svm.flush_nested()? };
+            }
+        }
+
         // SAFETY: The request completes this vCPU's previous exit, or starts it.
         let mut exit = unsafe {
             if let Some(config) = self.start {
@@ -271,7 +287,12 @@ impl Entry {
         let kernel_hypercall = exit.reason == mboot::VmExitReason::Hypercall
             // SAFETY: The backend still owns the just-exited VMCS or VMCB.
             && unsafe { backend.guest_privilege_level() } == Ok(0);
-        Ok(GuestExit { exit, kernel_hypercall })
+        Ok(GuestExit {
+            exit,
+            kernel_hypercall,
+            #[cfg(feature = "ea-protected")]
+            flush_epoch: self.flush_epoch,
+        })
     }
 }
 
@@ -322,6 +343,17 @@ impl PinnedVirtualization {
         })
     }
 
+    #[cfg(feature = "ea-protected")]
+    pub unsafe fn drain_nested(&mut self, scratch: u64, guest: mboot::GuestConfig) -> Result<(), mboot::Error> {
+        // AP も含め、停止中の仮想 CPU を所有する CPU で完了を待つ。
+        unsafe {
+            self.with_mut(|backend| match backend {
+                mboot::Virtualization::Amd(svm) => svm.drain_nested(scratch, guest),
+                _ => Err(mboot::Error::InvalidState),
+            })
+        }
+    }
+
     pub fn owner(&self) -> Option<u32> {
         self.owner.map(|ap| ap.id)
     }
@@ -359,6 +391,19 @@ impl PinnedVirtualization {
         set_interrupt_window(enabled: bool) -> ();
         flush_nested(root: u64) -> ();
         write_guest_msr(msr: u32, value: u64) -> ();
+    }
+
+    #[cfg(feature = "ea-protected")]
+    pub unsafe fn user_instruction_pointer(&self) -> Result<Option<u64>, mboot::Error> {
+        // 停止中の同一 vCPU から特権レベルと命令位置をまとめて取得する。
+        unsafe {
+            self.with_ref(|backend| {
+                if backend.guest_privilege_level()? != 3 {
+                    return Ok(None);
+                }
+                backend.guest_instruction_pointer().map(Some)
+            })
+        }
     }
 
     pub unsafe fn guest_instruction_pointer(&self) -> Result<u64, mboot::Error> {

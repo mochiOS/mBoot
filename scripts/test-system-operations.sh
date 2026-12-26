@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+make=$1
+: "${IPM_DIR:?IPM source directory required}"
+: "${MOCHIOS_INITFS:?System initfs required}"
+test -s "$MOCHIOS_INITFS" || { echo "missing initfs: $MOCHIOS_INITFS" >&2; exit 1; }
+
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# 秘密鍵は署名処理の間だけ保持し、起動イメージの作業領域に置かない。
+sign_module() {
+    local source="$IPM_DIR/tests/boot_$1"
+    eac compile --module ::ipm --version 1.0.0 --idl "$source.idl" \
+        --source "$source.c" --output "$work/$1.unsigned"
+    openssl genpkey -algorithm ED25519 -out "$work/test.pem"
+    openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
+    openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    eac sign --input "$work/$1.unsigned" --key "$work/seed" --output "$work/$1.eam"
+    rm -f -- "$work/test.pem" "$work/seed"
+
+    eac catalog --output "$work/$1.catalog" --module "$work/$1.eam" "$work/key"
+    cat "$work/$1.catalog" "$work/$1.eam" > "$work/$1.bundle"
+}
+
+boot() {
+    local role=$1 query=$2 effect=$3
+    local config=${4:-config/qemu-system-$role.toml}
+    local log="$work/$(basename "$config")-$query-$effect.log"
+    HV_SERIAL_LOG="$log" "$make" image-test CONFIG="$config" \
+        IPM_MODULES="$work/$role.bundle" MOCHIOS_SYSTEM_ELF= \
+        OUTPUT_DIR="$work/output" IMAGE="$work/output/mochiOS.img" \
+        PXE_DIR="$work/output/pxe" UEFI_NET_DIR="$work/output/uefi-net" \
+        TEST_SYSTEM_QUERY="$query" TEST_SYSTEM_EFFECT="$effect" || {
+            if [[ -f $log ]]; then tail -50 "$log"; fi
+            return 1
+        }
+    grep -F '[Domain 1] IPM ' "$log"
+}
+
+# 同じ出力先で通常起動に戻し、試験用の要求が残らないことも確認する。
+sign_module query
+boot query 1 0
+boot query 0 0
+sign_module effect
+boot effect 0 1
+
+# 署名済みモジュールと System を固定し、修復対象だけを変えて起動する。
+check_binding() {
+    local profile=$1 config=$2
+    local files="$work/output/pxe/EFI/MBOOT"
+    boot effect 0 0 "$config"
+    cmp "$work/effect.bundle" "$files/IPM.EAM"
+    cmp "$work/output/launch.manifest" "$files/LAUNCH.MF"
+    (
+        cd "$files"
+        sha256sum IPM.ELF LAUNCH.MF MOCHIOS.ELF > "$work/$profile.sha256"
+    )
+}
+
+for targets in 32+33 32+95; do
+    config="$work/repair-$targets.toml"
+    {
+        printf 'repair_effect = "::ipm::Ops::put@%s"\n' "$targets"
+        cat config/qemu-system-effect.toml
+    } > "$config"
+    check_binding "$targets" "$config"
+done
+check_binding ordinary config/qemu-system-effect.toml
+
+# 予約を外した構成も区別する。署名済みモジュールだけの比較では対象の変更を検出できない。
+for file in IPM.ELF LAUNCH.MF MOCHIOS.ELF; do
+    expected=3
+    if [[ $file == MOCHIOS.ELF ]]; then expected=1; fi
+    distinct=$(awk -v file="$file" '$2 == file {print $1}' "$work"/*.sha256 | sort -u | wc -l)
+    if (( distinct != expected )); then
+        echo "unexpected number of distinct $file images: $distinct (expected $expected)" >&2
+        exit 1
+    fi
+done
+echo "System repair bindings: PASS"

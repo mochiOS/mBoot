@@ -57,6 +57,45 @@ fn main() {
         assert_eq!(actual, expected, "code rule changed");
     }
 
+    println!("cargo:rerun-if-env-changed=MBOOT_PCI_WINDOW");
+    println!("cargo:rerun-if-env-changed=MBOOT_WINDOW_DIGEST");
+    let window = env::var_os("MBOOT_PCI_WINDOW").filter(|path| !path.is_empty()).map(|path| {
+        assert!(env::var_os("CARGO_FEATURE_EA_PROTECTED").is_some(), "PCI window requires EA");
+        assert!(key.is_some(), "PCI window requires a pinned key");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_PCI_WINDOW");
+        let record = b"mBoot-PCI-Window-1".len() + 48 + 64;
+        assert!(bytes.len() == record || bytes.len() == 2 * record);
+        bytes
+    }).unwrap_or_default();
+
+    if let Ok(expected) = env::var("MBOOT_WINDOW_DIGEST") {
+        let actual = if window.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&window))
+        };
+        assert_eq!(actual, expected, "PCI window changed");
+    }
+
+    println!("cargo:rerun-if-env-changed=MBOOT_EXEC_PAGES");
+    println!("cargo:rerun-if-env-changed=MBOOT_EXEC_DIGEST");
+    let pages = env::var_os("MBOOT_EXEC_PAGES").filter(|path| !path.is_empty()).map(|path| {
+        assert!(env::var_os("CARGO_FEATURE_EA_PROTECTED").is_some(), "page list requires EA");
+        assert!(key.is_some(), "MBOOT_EXEC_PAGES requires a pinned key");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_EXEC_PAGES");
+        assert!((192..=677576).contains(&bytes.len()), "invalid signed page list size");
+        bytes
+    }).unwrap_or_default();
+
+    if let Ok(expected) = env::var("MBOOT_EXEC_DIGEST") {
+        let actual = if pages.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&pages))
+        };
+        assert_eq!(actual, expected, "executable page list changed");
+    }
+
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     fs::write(
@@ -64,6 +103,8 @@ fn main() {
         format!(
             "pub const EMBEDDED_LAUNCH_MANIFEST_SHA256: [u8; 32] = {digest:?};\n\
              pub const CODE_RULE_KEY: Option<[u8; 32]> = {key:?};\n\
+             pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
+             pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
              pub const BOOT_CODE_RULE: &[u8] = &{rule:?};\n"
         ),
     )

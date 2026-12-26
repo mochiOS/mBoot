@@ -1,0 +1,272 @@
+//! 専用 Data 媒体の仲介。System を止めている間だけ、私有ページを転送に使う。
+
+use super::{ea_control_page, RuntimeDomain, HYPERCALL_INVALID_ARGUMENT};
+use mboot::effect::data::{Channel, Request, FLUSH, READ, WRITE};
+use mboot::memory::EffectGuestRange;
+use mboot::VmExit;
+
+pub const SUBMIT: u64 = 0x4541_0120;
+const DECIDE: u64 = 0x4541_0121;
+const FETCH: u64 = 0x4541_0122;
+pub const REPORT: u64 = 0x4541_0123;
+
+pub enum Outcome {
+    Handled,
+    CompletionDenied,
+}
+
+pub struct Volume {
+    pub system: usize,
+    adapter: usize,
+    monitor: usize,
+    channel: Channel,
+    buffer: Option<EffectGuestRange>,
+    checking_report: bool,
+    active: Option<Request>,
+    pub accepted: bool,
+    pub claimed: bool,
+    pub offered: bool,
+    observed: u32,
+}
+
+impl Volume {
+    pub fn new(system: usize, adapter: usize, monitor: usize) -> Self {
+        Self {
+            system,
+            adapter,
+            monitor,
+            channel: Channel::default(),
+            buffer: None,
+            checking_report: false,
+            active: None,
+            accepted: false,
+            claimed: false,
+            offered: false,
+            observed: 0,
+        }
+    }
+
+    pub fn offer(
+        &mut self,
+        monitor: &RuntimeDomain,
+        inventory: &[mboot::pci::PciFunction],
+        windows: &[mboot::effect::device_window::Window],
+        measured: &[[u8; 48]],
+        plans: &[[u8; 24]],
+    ) -> Option<u64> {
+        if self.offered {
+            return None;
+        }
+        let frame = mboot::effect::BlockAccess::Pending.offer(inventory)?;
+        if frame[8..10] != 0x1042u16.to_le_bytes() {
+            return None;
+        }
+
+        let mut bytes = [0u8; 288];
+        bytes[..24].copy_from_slice(&frame);
+        bytes[..2].copy_from_slice(&[4, 3]);
+        bytes[32..40].copy_from_slice(&mboot::effect::data::SECTORS.to_le_bytes());
+        bytes[40] = 1;
+        bytes[44] = 1;
+
+        let size = 48 + mboot::effect::device_window::encode_windows(
+            &mut bytes[48..], windows, measured, plans,
+        )?;
+        let address = ea_control_page(monitor, size as u64)?;
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size) };
+        self.offered = true;
+        Some(size as u64)
+    }
+
+    pub fn claim(&mut self, index: usize, requester: u16) -> bool {
+        if !self.accepted
+            || self.claimed
+            || self.active.is_none()
+            || index != self.adapter
+            || requester != 0x18
+        {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
+
+    fn send(&self, guests: &mut [RuntimeDomain], run: &mut [bool], frame: [u8; 40]) -> Option<()> {
+        let page = ea_control_page(&guests[self.monitor], 40)?;
+        // IPM 停止中の制御ページに、送信元が確定したフレームだけを置く。
+        unsafe { (page as *mut [u8; 40]).write(frame) };
+        guests[self.monitor].pending_result = SUBMIT;
+        run[self.monitor] = true;
+        run[self.system] = false;
+        run[self.adapter] = false;
+        Some(())
+    }
+
+    fn submit(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        exit: VmExit,
+    ) -> Option<()> {
+        if !self.accepted || run[self.monitor] || run[self.adapter] || self.active.is_some() {
+            return None;
+        }
+        let operation = (exit.arg2 >> 32) as u32;
+        let sectors = exit.arg2 as u32;
+        let system = &guests[self.system];
+        self.buffer = if operation == FLUSH && exit.arg1 == 0 {
+            None
+        } else {
+            if !matches!(operation, READ | WRITE) || !system.boot_ram.contains(&exit.arg1) {
+                return None;
+            }
+            let range = EffectGuestRange::new(exit.arg1, 4096).ok()?;
+            unsafe { system.domain.nested_pages().verified_private_range(range).ok()? };
+            Some(range)
+        };
+        let frame = self.channel.submit(exit.arg0, sectors, operation)?;
+        self.send(guests, run, frame)
+    }
+
+    // 申請時のホストアドレスは保持しない。転送直前にも私有・書込み可・実行不可を確認する。
+    fn transfer_page(&self, guests: &[RuntimeDomain], run: &[bool]) -> Option<u64> {
+        if run[self.system] || run[self.adapter] {
+            return None;
+        }
+        let memory = guests[self.system].domain.nested_pages();
+        unsafe { memory.verified_private_range(self.buffer?).ok() }
+    }
+
+    fn adapter_page(&self, guests: &[RuntimeDomain], page: u64) -> Option<u64> {
+        // 0x30000 と 0x31000 は専用 VM の私有ページ。機器の DMA 窓には含めない。
+        guests[self.adapter]
+            .domain
+            .nested_pages()
+            .guest_host_address(page, 4096)
+    }
+
+    fn start(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        request: Request,
+    ) -> Option<()> {
+        let page = self.adapter_page(guests, 0x31000)?;
+        let data = self.adapter_page(guests, 0x30000)?;
+        let info = [
+            request.serial,
+            request.lba,
+            (request.operation as u64) << 32 | request.sectors as u64,
+        ];
+        let source = if request.operation == WRITE {
+            Some(self.transfer_page(guests, run)?)
+        } else {
+            None
+        };
+        unsafe {
+            (page as *mut [u64; 3]).write(info);
+            core::ptr::write_bytes(data as *mut u8, 0, 4096);
+            if let Some(source) = source {
+                core::ptr::copy_nonoverlapping(
+                    source as *const u8,
+                    data as *mut u8,
+                    request.bytes(),
+                );
+            }
+        }
+        self.active = Some(request);
+        guests[self.adapter].pending_result = 0;
+        run[self.adapter] = true;
+        Some(())
+    }
+
+    fn finish(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+    ) -> Option<()> {
+        let request = self.channel.complete(true)?;
+        if self.active.take() != Some(request) {
+            return None;
+        }
+        if request.operation == READ {
+            let data = self.adapter_page(guests, 0x30000)?;
+            let destination = self.transfer_page(guests, run)?;
+            // 両 VM とも停止中。承認済みの読み取り以外は System に返さない。
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data as *const u8,
+                    destination as *mut u8,
+                    request.bytes(),
+                );
+            }
+        }
+        if self.observed & request.operation == 0 {
+            self.observed |= request.operation;
+            super::serial::print(format_args!(
+                "[mBoot] IPM confirmed Data operation {}\n",
+                request.operation
+            ));
+        }
+        self.buffer = None;
+        self.checking_report = false;
+        guests[self.system].pending_result = 0;
+        run[self.system] = true;
+        Some(())
+    }
+
+    pub fn stop(&mut self) {
+        self.buffer = None;
+        self.channel.stop();
+    }
+
+    pub fn confirms_quarantine(&self, exit: VmExit) -> bool {
+        self.accepted && self.channel.confirms_quarantine(exit.arg0, exit.arg1, exit.arg2)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        caller: usize,
+        exit: VmExit,
+    ) -> Option<Outcome> {
+        match exit.hypercall_number {
+            SUBMIT if caller == self.system => self.submit(guests, run, exit),
+            FETCH if caller == self.adapter && self.active.is_some() => Some(()),
+            REPORT if caller == self.adapter && self.claimed && exit.arg2 == 0 => {
+                let frame = self.channel.report(exit.arg0, exit.arg1 == 1)?;
+                self.checking_report = true;
+                self.send(guests, run, frame)
+            }
+            DECIDE if caller == self.monitor && exit.arg0 <= 1 && exit.arg1 | exit.arg2 == 0 => {
+                return self.decide(guests, run, exit.arg0 == 1);
+            }
+            _ => None,
+        }.map(|_| Outcome::Handled)
+    }
+
+    fn decide(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        approved: bool,
+    ) -> Option<Outcome> {
+        run[self.monitor] = false;
+        // 拒否は正当な判定。どちらの VM も再開せず、未確定の要求を残す。
+        if self.checking_report && !approved {
+            self.stop();
+            return Some(Outcome::CompletionDenied);
+        }
+        if self.checking_report {
+            self.finish(guests, run)?;
+        } else if let Some(request) = self.channel.authorize(approved) {
+            self.start(guests, run, request)?;
+        } else {
+            self.buffer = None;
+            guests[self.system].pending_result = HYPERCALL_INVALID_ARGUMENT;
+            run[self.system] = true;
+        }
+        Some(Outcome::Handled)
+    }
+}

@@ -14,7 +14,7 @@ const EXPIRED_CAUSE: u64 = 1 << 2;
 // 時計の信頼喪失と未登録の原因は故障として広く遮断する。
 const FAULT_CAUSE: u64 = 1 << 63;
 
-fn cause_bit(encoded: &[u8]) -> u64 {
+pub(super) fn cause_bit(encoded: &[u8]) -> u64 {
     match super::cbor::Decoder::new(encoded).uint() {
         Ok(index @ 0..=62) => 1 << index,
         _ => FAULT_CAUSE,
@@ -71,7 +71,7 @@ pub struct ClockSample {
 }
 
 impl ClockSample {
-    fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
+    pub(super) fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
         if self.earliest > self.latest || self.epoch != deadline.clock_epoch {
             return Err(ControlError::ClockUnavailable);
         }
@@ -105,10 +105,33 @@ pub struct FrozenCandidate {
     pub projection_digest: [u8; 32],
 }
 
+impl FrozenCandidate {
+    pub(super) fn matches(&self, publish: &super::Publish) -> bool {
+        self.expected_generation == publish.expected_generation
+            && self.reference == publish.candidate && self.digest == publish.digest
+            && self.projection == publish.projection && self.projection_digest == publish.projection_digest
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublishedState {
     pub generation: NonZeroU64,
     pub candidate: Option<FrozenCandidate>,
+}
+
+/// mBoot の停止判定に結び付く記録。IPM に渡すのはダイジェストだけ。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MappingStop {
+    pub(super) binding: ScopeBinding,
+    pub(super) revision: NonZeroU64,
+    pub(super) candidate: FrozenCandidate,
+    pub(super) digest: [u8; 32],
+}
+
+impl MappingStop {
+    pub fn digest(self) -> [u8; 32] {
+        self.digest
+    }
 }
 
 /// Returned only after matching the complete registration to a published row.
@@ -151,6 +174,16 @@ struct StoredPlan<const BYTES: usize> {
 }
 
 impl<const BYTES: usize> StoredPlan<BYTES> {
+    // 停止済みでも、引き渡し結果の不明な発行は再開の根拠にしない。
+    fn stopped_mapping(&self) -> Result<Option<(NonZeroU64, EffectGuestRange)>> {
+        let Some(sequence) = self.permit.issue_sequence else { return Ok(None) };
+        if !self.permit.mapping_revoked || self.permit.state != PermitState::HandedOff {
+            return Err(ControlError::Conflict);
+        }
+        let range = self.mapping.ok_or(ControlError::Conflict)?;
+        Ok(Some((sequence, range)))
+    }
+
     // Completing the request does not remove a continuing CPU mapping.
     // Only trusted stop evidence clears the issued range.
     fn live_mapping(&self, permit: Permit, stop: Option<StopPhase>) -> Option<EffectGuestRange> {
@@ -260,7 +293,10 @@ impl<const PLANS: usize, const BYTES: usize> PreparedIssue<'_, PLANS, BYTES> {
         self.scope
     }
 
-    pub(super) fn handoff(self, transfer: impl FnOnce(&[u8]) -> Handoff) -> Result<PermitState> {
+    pub(super) fn handoff(
+        self,
+        transfer: impl FnOnce(&[u8], Option<EffectGuestRange>) -> Handoff,
+    ) -> Result<PermitState> {
         let scope = &mut *self.scope;
         if scope.phase != ScopePhase::Ready {
             return Err(ControlError::Denied);
@@ -275,7 +311,7 @@ impl<const PLANS: usize, const BYTES: usize> PreparedIssue<'_, PLANS, BYTES> {
         scope.last_issue = Some(scope.published.generation);
         plan.permit.issue_sequence = scope.last_issue;
         plan.permit.state = PermitState::HandedOff;
-        plan.permit.state = match transfer(&plan.bytes[..plan.len]) {
+        plan.permit.state = match transfer(&plan.bytes[..plan.len], plan.mapping) {
             Handoff::NotIssued => {
                 scope.last_issue = previous_issue;
                 plan.permit.issue_sequence = None;
@@ -288,6 +324,11 @@ impl<const PLANS: usize, const BYTES: usize> PreparedIssue<'_, PLANS, BYTES> {
     }
 }
 
+// BSP は None で表す。無効化待ち自体がない状態とは区別する。
+struct FlushOwner {
+    cpu: Option<u32>,
+}
+
 /// Private state owned by the MBOOT dispatcher. The same exclusive borrow
 /// orders gate closure, physical issue and descriptor publication.
 pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
@@ -297,6 +338,8 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     published: PublishedState,
     permanent_closed: bool,
     stopped: bool,
+    stop_digest: Option<(NonZeroU64, [u8; 32])>,
+    pending_flush: Option<FlushOwner>,
     stop_causes: u64,
     last_issue: Option<NonZeroU64>,
     last_clock: Option<ClockSample>,
@@ -312,6 +355,8 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             plans: [const { None }; PLANS],
             permanent_closed: false,
             stopped: false,
+            stop_digest: None,
+            pending_flush: None,
             stop_causes: 0,
             last_issue: None,
             last_clock: None,
@@ -474,7 +519,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             request,
             &mut (),
             |_| boundary(sample_clock, proven_issue_delay),
-            |_, bytes| handoff(bytes),
+            |_, bytes, _| handoff(bytes),
         )
     }
 
@@ -483,10 +528,13 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         request: &AuthenticatedRequest<'_>,
         backend: &mut B,
         timing: impl FnOnce(&mut B) -> Option<TimedBoundary>,
-        handoff: impl FnOnce(&mut B, &[u8]) -> Handoff,
+        handoff: impl FnOnce(&mut B, &[u8], Option<EffectGuestRange>) -> Handoff,
     ) -> Result<PermitState> {
         let prepared = self.prepare_issue(request, || timing(backend))?;
-        prepared.handoff(|bytes| handoff(backend, bytes))
+        // VM 試験では準備済み・引き渡し前の境界で停止を先行させる。
+        #[cfg(all(feature = "ea-prepare-close-test", target_os = "uefi"))]
+        prepared.scope.block();
+        prepared.handoff(|bytes, mapping| handoff(backend, bytes, mapping))
     }
 
     pub(super) fn prepare_issue(
@@ -591,13 +639,14 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         sample_clock: impl FnOnce() -> Option<ClockSample>,
         proven_publish_delay: Option<u64>,
     ) -> Result<PublishedState> {
-        self.publish_with(request, measured, || boundary(sample_clock, proven_publish_delay))
+        self.publish_with(request, measured, None, || boundary(sample_clock, proven_publish_delay))
     }
 
     pub(super) fn publish_with(
         &mut self,
         request: &AuthenticatedRequest<'_>,
         measured: FrozenCandidate,
+        preserved: Option<FrozenCandidate>,
         timing: impl FnOnce() -> Option<TimedBoundary>,
     ) -> Result<PublishedState> {
         self.authenticate(request)?;
@@ -608,21 +657,16 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         if publish.expected_generation != self.published.generation {
             return Err(ControlError::Conflict);
         }
-        if measured.expected_generation != publish.expected_generation
-            || measured.reference != publish.candidate
-            || measured.digest != publish.digest
-            || measured.projection != publish.projection
-            || measured.projection_digest != publish.projection_digest
-        {
+        if !measured.matches(publish) {
             return Err(ControlError::Denied);
         }
         if let Some(deadline) = publish.deadline {
             self.check_clock(deadline, timing())?;
         }
         self.advance()?;
-        // Without a proof of continuity, cut off all old grants. Slots are
-        // allocated in order and never recycled, so no scan is needed here.
-        if self.plans.first().is_some_and(Option::is_some) {
+        // 測定済みの直前の候補と全行の継続を確認できない置換は、旧許可を遮断する。
+        let extends = preserved.is_some() && preserved == self.published.candidate;
+        if !extends && self.plans.first().is_some_and(Option::is_some) {
             self.phase = ScopePhase::Blocked;
             self.stop_causes |= FAULT_CAUSE;
         }
@@ -686,6 +730,9 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         range: EffectGuestRange,
     ) -> Result<()> {
         self.check_stop(target, epoch)?;
+        if self.pending_flush.is_some() {
+            return Err(ControlError::Conflict);
+        }
         let index = self.find(key).ok_or(ControlError::Denied)?;
         let stored = self.plans[index].as_mut().unwrap();
         if stored.mapping != Some(range) || stored.permit.issue_sequence.is_none() {
@@ -704,6 +751,103 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         });
         let _ = self.advance();
         Ok(())
+    }
+
+    /// 遮断前に発行した範囲を一巡する。復元と変換の無効化を確認した分だけ
+    /// 解除し、確認できなかった範囲は次の呼び出しに残す。
+    pub fn revoke_residual_mappings(
+        &mut self,
+        target: Reference,
+        epoch: NonZeroU64,
+        mut confirm: impl FnMut(PlanKey, EffectGuestRange) -> bool,
+    ) -> Result<usize> {
+        self.check_stop(target, epoch)?;
+        if self.pending_flush.is_some() {
+            return Err(ControlError::Conflict);
+        }
+        let Some(cutoff) = self.cutoff_sequence() else {
+            return Ok(0);
+        };
+        if self.stopped {
+            return Ok(0);
+        }
+
+        let mut revoked = 0;
+        let mut pending = false;
+        for plan in self.plans.iter_mut().flatten() {
+            let Some(sequence) = plan.permit.issue_sequence else {
+                continue;
+            };
+            if plan.permit.mapping_revoked {
+                continue;
+            }
+
+            // マッピング以外の発行分には別の停止証拠が必要。
+            if sequence > cutoff || !plan.mapping.is_some_and(|range| confirm(plan.key, range)) {
+                pending = true;
+                continue;
+            }
+
+            plan.preserve(self.view.as_ref());
+            plan.permit.mapping_revoked = true;
+            revoked += 1;
+        }
+
+        // 排他区間の途中の状態を公開せず、停止記録を一度だけ進める。
+        if revoked != 0 {
+            self.stopped = !pending;
+            let _ = self.advance();
+        }
+        Ok(revoked)
+    }
+
+    /// 変換表の復元だけでは停止にしない。全範囲を同一 CPU の無効化にまとめる。
+    pub fn defer_mapping_flush(
+        &mut self,
+        target: Reference,
+        epoch: NonZeroU64,
+        cpu: Option<u32>,
+        mut restore: impl FnMut(EffectGuestRange),
+    ) -> Result<usize> {
+        let mut count = 0;
+        self.revoke_residual_mappings(target, epoch, |_, range| {
+            restore(range);
+            count += 1;
+            false
+        })?;
+        if count != 0 {
+            self.pending_flush = Some(FlushOwner { cpu });
+        }
+        Ok(count)
+    }
+
+    pub fn flush_pending(&self) -> bool {
+        self.pending_flush.is_some()
+    }
+
+    pub fn flush_epoch(&self, cpu: Option<u32>) -> Option<NonZeroU64> {
+        let owner = self.pending_flush.as_ref()?;
+        (owner.cpu == cpu).then_some(self.binding.issue_epoch)
+    }
+
+    /// 所有 CPU で無効化を指定した入場が成功した後、各ページの復元を再確認する。
+    pub fn complete_mapping_flush(
+        &mut self,
+        cpu: Option<u32>,
+        epoch: NonZeroU64,
+        mut verified: impl FnMut(EffectGuestRange) -> bool,
+    ) -> Result<usize> {
+        if self.flush_epoch(cpu) != Some(epoch) {
+            return Err(ControlError::Denied);
+        }
+        let target = self.binding.target;
+        self.check_stop(target, epoch)?;
+        let owner = self.pending_flush.take();
+        let result = self.revoke_residual_mappings(target, epoch, |_, range| verified(range));
+        if !self.stopped {
+            self.pending_flush = owner;
+        }
+        result
     }
 
     fn check_stop(&self, target: Reference, epoch: NonZeroU64) -> Result<()> {
@@ -738,6 +882,16 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         expected: ScopeBinding,
         revision: NonZeroU64,
     ) -> Result<ScopeBinding> {
+        let next = self.successor_binding(expected, revision)?;
+        if self.current_stop_digest().is_none() {
+            for plan in self.plans.iter().flatten() {
+                plan.stopped_mapping()?;
+            }
+        }
+        Ok(next)
+    }
+
+    fn successor_binding(&self, expected: ScopeBinding, revision: NonZeroU64) -> Result<ScopeBinding> {
         if self.binding != expected
             || self.published.generation != revision
             || self.stop_causes != RESULT_UNAVAILABLE
@@ -747,16 +901,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
 
-        if self.view.is_some() || revision == NonZeroU64::MAX {
-            return Err(ControlError::Conflict);
-        }
-
-        // 停止だけでは結果不明の操作を確定できない。旧計画と発行番号も残す。
-        if self.plans.iter().flatten().any(|plan| {
-            plan.permit.issue_sequence.is_some()
-                && (plan.mapping.is_none() || !plan.permit.mapping_revoked
-                    || plan.permit.state != PermitState::HandedOff)
-        }) {
+        if self.view.is_some() || self.pending_flush.is_some() || revision == NonZeroU64::MAX {
             return Err(ControlError::Conflict);
         }
 
@@ -768,11 +913,67 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         Ok(next)
     }
 
+    // 計画の変更や停止原因の追加では必ず版が進む。版を使い切った場合は永久閉鎖する。
+    pub(super) fn current_stop_digest(&self) -> Option<[u8; 32]> {
+        let (revision, digest) = self.stop_digest?;
+        (revision == self.published.generation && !self.permanent_closed).then_some(digest)
+    }
+
+    /// 同じ範囲の全ゲートに対する停止証拠。未確認の発行や変換があれば作らない。
+    pub fn mapping_stop(&mut self, expected: ScopeBinding) -> Result<(ScopeBinding, MappingStop)> {
+        let revision = self.published.generation;
+        let next = self.successor_binding(expected, revision)?;
+        let candidate = self.published.candidate.ok_or(ControlError::Denied)?;
+        let digest = match self.current_stop_digest() {
+            Some(digest) => digest,
+            None => {
+                let digest = self.measure_stop(candidate)?;
+                self.stop_digest = Some((revision, digest));
+                digest
+            }
+        };
+        Ok((next, MappingStop { binding: expected, revision, candidate, digest }))
+    }
+
+    fn measure_stop(&self, candidate: FrozenCandidate) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let expected = self.binding;
+        let revision = self.published.generation;
+        let mut hash = Sha256::new();
+        hash.update(b"mBoot-EA-Mapping-Stop-1");
+        for value in [
+            expected.boot_epoch, revision, expected.issue_epoch, expected.target.id,
+            expected.target.generation, expected.control.id, expected.control.generation,
+            expected.stop_reservation.id, expected.stop_reservation.generation,
+            candidate.reference.id, candidate.reference.generation,
+            candidate.projection.id, candidate.projection.generation,
+        ] {
+            hash.update(value.get().to_le_bytes());
+        }
+        hash.update(candidate.digest);
+        hash.update(candidate.projection_digest);
+        hash.update(self.stop_causes.to_le_bytes());
+        hash.update(self.last_issue.map_or(0, NonZeroU64::get).to_le_bytes());
+
+        for plan in self.plans.iter().flatten() {
+            let Some((sequence, range)) = plan.stopped_mapping()? else { continue };
+            hash.update(sequence.get().to_le_bytes());
+            hash.update(plan.key.operation.id.get().to_le_bytes());
+            hash.update(plan.key.operation.generation.get().to_le_bytes());
+            hash.update(plan.key.step.to_le_bytes());
+            hash.update(range.start().to_le_bytes());
+            hash.update(range.length().to_le_bytes());
+        }
+        Ok(hash.finalize().into())
+    }
+
     /// 旧世代の停止記録を残したまま、未公開の空の予約を用意する。
     pub(super) fn prepare_mapping_successor(&self, expected: ScopeBinding) -> Result<Self> {
         let revision = self.published.generation;
         let binding = self.next_mapping_binding(expected, revision)?;
-        let mut next = Self::new(binding, revision.checked_add(1).ok_or(ControlError::Limit)?);
+        // 準備中は停止時の版を照合し、公開が成功したときだけ版を進める。
+        let mut next = Self::new(binding, revision);
         next.view_generation = self.view_generation;
         next.last_clock = self.last_clock;
         Ok(next)

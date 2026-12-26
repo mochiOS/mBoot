@@ -112,6 +112,18 @@ impl RequesterGroups<'_> {
                 .any(|a| a.target == id || contains(a, id))
     }
 
+    /// 他の機能や DMA 別名と共有しない要求元だけを IPM の機器番号に変換する。
+    pub(crate) fn isolated_index(&self, requester: u16) -> Option<u8> {
+        let functions = self.report.inventory();
+        if functions.len() > 256 || !self.single_requester(requester) {
+            return None;
+        }
+
+        let mut matches = functions.iter().enumerate().filter(|(_, f)| f.requester == requester);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index as u8)
+    }
+
     pub fn members(&self, requester: u16) -> Option<impl Iterator<Item = u16> + '_> {
         let functions = self.report.inventory();
         let index = functions.iter().position(|f| f.requester == requester)?;
@@ -154,6 +166,9 @@ mod tests {
         assert!(groups.members(9).unwrap().eq([8, 9]));
         assert!(groups.members(0x200).unwrap().eq([16, 0x100, 0x108, 0x200]));
         assert!(groups.members(24).unwrap().eq([24]));
+        assert_eq!(groups.isolated_index(24), Some(3));
+        assert_eq!(groups.isolated_index(8), None);
+        assert_eq!(groups.isolated_index(0x300), None);
         assert!(groups.members(0x300).is_none());
     }
 
@@ -208,6 +223,7 @@ mod tests {
 
         assert!(!groups.single_requester(8));
         assert!(!groups.single_requester(16));
+        assert_eq!(groups.isolated_index(16), None);
         assert!(groups.single_requester(24));
         assert!(!groups.single_requester(32));
     }

@@ -1,0 +1,194 @@
+Subject: [PATCH] mboot: publish isolated USB input through a one-way page
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -931,6 +931,19 @@
+ 			return -EIO;
+ 		}
+ 
++		/* PCI のサイズ照会には 2 の累乗が必要。末尾の未公開ページは
++		 * mBoot がマップせず、Linux からも MSI-X 表には到達できない。 */
++		if (mboot_isolated_pci && !is_power_of_2(resource->length)) {
++			if (resource->length > SZ_256K) {
++				kfree(resource);
++				return -EINVAL;
++			}
++			resource->length = roundup_pow_of_two(resource->length);
++			if (!IS_ALIGNED(resource->guest_address, resource->length)) {
++				kfree(resource);
++				return -EINVAL;
++			}
++		}
+ 		device->resources[index] = *resource;
+ 		attributes = device->config[PCI_BASE_ADDRESS_0 / 4 +
+ 					    resource->bar_index] &
+@@ -3303,6 +3316,7 @@
+ 	return result ?: -ENOENT;
+ }
+ 
++#include "mboot_events.h"
+ #include "mboot_input.h"
+ #include "mboot_scoped_storage.h"
+ 
+@@ -4245,6 +4259,8 @@
+ 	if (mboot_isolated_pci) {
+ 		if (mboot_pci_device_count != 1)
+ 			return -ENODEV;
++		if (mboot_control_device_kind(&mboot_pci_devices[0].info) == MBOOT_DEVICE_KIND_USB)
++			return sysfs_create_file(kernel_kobj, &mboot_input_ready_attr.attr);
+ 		/* 表示用 VM はストレージの試験や終了通知を行わない。 */
+ 		if (mboot_pci_devices[0].info.class == PCI_BASE_CLASS_DISPLAY)
+ 			return sysfs_create_file(kernel_kobj, &mboot_display_ready_attr.attr);
+--- a/drivers/virt/mboot/mboot_input.h
++++ b/drivers/virt/mboot/mboot_input.h
+@@ -34,6 +34,8 @@
+ 	report->dy = clamp_t(s64, pointer->delta[1], S32_MIN, S32_MAX);
+ 	report->wheel = clamp_t(s64, pointer->delta[2], S32_MIN, S32_MAX);
+ 	report->buttons = buttons;
++	if (smp_load_acquire(&mboot_events))
++		mboot_publish_event(1, report->dx, report->dy, report->wheel, buttons);
+ 	memset(pointer->delta, 0, sizeof(pointer->delta));
+ }
+ 
+--- /dev/null
++++ b/drivers/virt/mboot/mboot_events.h
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include <linux/input.h>
++
++/* 読み出し位置を共有しない。通番 0 は書き込み中または未使用。 */
++struct mboot_input_record {
++	u64 serial;
++	u32 kind;
++	s32 values[4];
++	u32 reserved;
++};
++
++struct mboot_input_page {
++	u64 head;
++	u64 reserved[3];
++	struct mboot_input_record entries[127];
++};
++
++static struct mboot_input_page *mboot_events;
++static DEFINE_SPINLOCK(mboot_event_lock);
++static u64 mboot_event_serial;
++
++static void mboot_publish_event(u32 kind, s32 a, s32 b, s32 c, s32 d)
++{
++	struct mboot_input_record *entry;
++	unsigned long flags;
++	u64 serial;
++
++	spin_lock_irqsave(&mboot_event_lock, flags);
++	serial = ++mboot_event_serial;
++	entry = &mboot_events->entries[(serial - 1) % ARRAY_SIZE(mboot_events->entries)];
++	WRITE_ONCE(entry->serial, 0);
++	smp_wmb();
++	WRITE_ONCE(entry->kind, kind);
++	WRITE_ONCE(entry->values[0], a);
++	WRITE_ONCE(entry->values[1], b);
++	WRITE_ONCE(entry->values[2], c);
++	WRITE_ONCE(entry->values[3], d);
++	smp_store_release(&entry->serial, serial);
++	smp_store_release(&mboot_events->head, serial);
++	spin_unlock_irqrestore(&mboot_event_lock, flags);
++}
++
++struct mboot_keyboard {
++	struct input_handle handle;
++	DECLARE_BITMAP(held, 128);
++};
++
++static void mboot_key_event(struct input_handle *handle,
++			    unsigned int type, unsigned int code, int value)
++{
++	struct mboot_keyboard *keyboard = container_of(handle, struct mboot_keyboard, handle);
++
++	if (type != EV_KEY || !code || code >= 128 || (unsigned int)value > 2)
++		return;
++	if (value == 2 && !test_bit(code, keyboard->held))
++		return;
++
++	__assign_bit(code, keyboard->held, value != 0);
++	mboot_publish_event(2, code, value, 0, 0);
++}
++
++static int mboot_key_connect(struct input_handler *handler, struct input_dev *dev,
++			     const struct input_device_id *id)
++{
++	struct mboot_keyboard *keyboard;
++	int err;
++
++	keyboard = kzalloc(sizeof(*keyboard), GFP_KERNEL);
++	if (!keyboard)
++		return -ENOMEM;
++
++	keyboard->handle.dev = dev;
++	keyboard->handle.handler = handler;
++	keyboard->handle.name = "mboot-keyboard";
++	err = input_register_handle(&keyboard->handle);
++	if (err)
++		goto free;
++	err = input_open_device(&keyboard->handle);
++	if (!err)
++		return 0;
++	input_unregister_handle(&keyboard->handle);
++free:
++	kfree(keyboard);
++	return err;
++}
++
++static void mboot_key_disconnect(struct input_handle *handle)
++{
++	struct mboot_keyboard *keyboard = container_of(handle, struct mboot_keyboard, handle);
++	unsigned long code;
++
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	for_each_set_bit(code, keyboard->held, 128)
++		mboot_publish_event(2, code, 0, 0, 0);
++	kfree(keyboard);
++}
++
++static const struct input_device_id mboot_key_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
++		.evbit = { BIT_MASK(EV_KEY) },
++		.keybit = { [BIT_WORD(KEY_A)] = BIT_MASK(KEY_A) },
++	},
++	{ }
++};
++
++static struct input_handler mboot_keys = {
++	.event = mboot_key_event,
++	.connect = mboot_key_connect,
++	.disconnect = mboot_key_disconnect,
++	.name = "mboot-keyboard",
++	.id_table = mboot_key_ids,
++};
++
++static ssize_t mboot_input_ready_store(struct kobject *kobj, struct kobj_attribute *attr,
++				       const char *buf, size_t count)
++{
++	u64 address;
++
++	BUILD_BUG_ON(sizeof(struct mboot_input_page) != 4096);
++	if (!sysfs_streq(buf, "1") || mboot_events)
++		return -EINVAL;
++	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		return -EIO;
++
++	address = mboot_hypercall(0x45410127, 0, 0, 0);
++	if (!address || !IS_ALIGNED(address, PAGE_SIZE))
++		return -EINVAL;
++
++	smp_store_release(&mboot_events, memremap(address, PAGE_SIZE, MEMREMAP_WB));
++	if (!mboot_events)
++		return -ENOMEM;
++	if (input_register_handler(&mboot_keys))
++		return -EIO;
++	return count;
++}
++
++static struct kobj_attribute mboot_input_ready_attr = __ATTR_WO(mboot_input_ready);

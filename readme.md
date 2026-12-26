@@ -116,6 +116,12 @@ make device-io-test MNU_DIR=/path/to/mnu
 関係を変更する操作には両端のIDが必要です。省略時は変更を許可しません。照会と変更は別々に停止できます。
 `scripts/test-ea-status.sh modules-effect` で権限・対象・再送・停止を検証できます。
 
+保護構成のメモリ割り当ては既定で1回です。起動設定の先頭に `mapping_limit = 2` または
+`mapping_limit = 3` を指定すると、システムとIPMのポート11から3ページの窓内で重ならない範囲を
+追加できます。解除後も消費した枠は戻りません。
+`scripts/test-ea-status.sh multi-two` と `multi` はそれぞれ2件と3件の発行・一括遮断を、
+`multi-loss` は3件の応答喪失時に発行を繰り返さないことを検証します。
+
 固定メモリの保護試験では、起動設定に recovery = "mapping-result-unavailable@2" を指定すると、
 対象2の停止を確認した後に専用の非特権VMが再開を申請します。
 発行済みの場合は、旧操作の引き渡し記録と実メモリの解除証拠の両方が必要です。
@@ -124,6 +130,15 @@ recovery-next は試験用に通常権限を2回分に設定し、新規要求�
 modules-recovery と modules-recovery-budget は署名済みの規則による再開と拒否を検証します。
 modules-recovery-issued は停止後の照会で旧発行を確認し、次世代での新規要求だけを許可します。
 modules-recovery-unknown は照会応答を失い続けた場合に、旧要求の再発行と確認応答による破棄を拒否します。
+複数件の設定では、全件の停止を確認し、残り枠がある場合に限り最後の要求と同じ範囲を
+新しい要求で1回だけ申請できます。旧表への追加はできません。
+`recovery-batch` は2件目の登録失敗、`recovery-batch-issued` は実行結果の照会応答の喪失、
+`recovery-batch-budget` は2件で枠を使い切った場合の拒否を検証します。
+`recovery-batch-unknown` は停止後も結果が不明な場合に記録を保持し、再発行しないことを検証します。
+署名済み規則の試験は上限3件で行います。`modules-multi-reserve` は1回分を残す規則で
+通常の3件目だけを拒否します。`modules-recovery-batch` と `modules-recovery-batch-reserve` は
+同じ障害に対して、規則に応じて再申請の許可と拒否が分かれることを検証します。
+障害がないまま申請元が終了した場合、IPMは復旧VMに購読の終了を伝え、切断を待ちます。
 再開による権限の追加はありません。デスクトップと機器は対象外です。
 
 ```sh

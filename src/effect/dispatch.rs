@@ -1,5 +1,7 @@
 use core::num::NonZeroU64;
 
+use crate::memory::EffectGuestRange;
+
 use super::{
     wire::HEADER_LEN, AuthenticatedRequest, ClockSample, ControlError, ControlRequest,
     ControlScope, FrozenCandidate, Handoff, PermitState, Plan, PlanKey, PublishedState, Reference,
@@ -24,7 +26,18 @@ pub trait ControlBackend {
     ) -> Option<ValidatedPlan>;
     fn issue_timing(&mut self) -> Option<TimedBoundary>;
     fn handoff(&mut self, frozen_plan: &[u8]) -> Handoff;
+
+    /// 発行と停止で同じ範囲を使う。登録後の候補から範囲を引き直さない。
+    fn handoff_mapping(&mut self, frozen_plan: &[u8], _range: EffectGuestRange) -> Handoff {
+        self.handoff(frozen_plan)
+    }
+
     fn frozen_candidate(&mut self, reference: Reference) -> Option<FrozenCandidate>;
+    /// 旧行をすべて検証し、変更せず一件だけ追記した場合に限り旧候補を返す。
+    fn preserved_candidate(&self) -> Option<FrozenCandidate> {
+        None
+    }
+
     fn publication_timing(&mut self) -> Option<TimedBoundary>;
 }
 
@@ -64,6 +77,30 @@ pub struct ControlReply {
 impl ControlReply {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+
+    pub(super) fn logical_close(sequence: NonZeroU64, result: Result<(), ControlError>) -> Self {
+        Self::new(sequence, result.map(|()| ReplyValue::None))
+    }
+
+    pub(super) fn logical_publication(
+        sequence: NonZeroU64,
+        result: Result<PublishedState, ControlError>,
+    ) -> Self {
+        let value = result.and_then(|state| {
+            let candidate = state.candidate.ok_or(ControlError::Denied)?;
+            Ok(ReplyValue::Published(state.generation, candidate))
+        });
+        Self::new(sequence, value)
+    }
+
+    pub(super) fn logical_state(
+        sequence: NonZeroU64,
+        boot: NonZeroU64,
+        state: PublishedState,
+        closed: bool,
+    ) -> Self {
+        Self::new(sequence, Ok(ReplyValue::State(boot, state, closed, false)))
     }
 
     fn new(sequence: NonZeroU64, result: Result<ReplyValue, ControlError>) -> Self {
@@ -198,23 +235,32 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         ControlReply::new(request.sequence(), result)
     }
 
-    /// 固定メモリの再開は公開と同じ排他区間で確定する。旧記録は停止状態で保持する。
-    pub fn publish_mapping_successor(
+    /// 一括公開後は、全行のダイジェストと再申請する一行のダイジェストが異なる。
+    pub fn publish_mapping_retry<const SIZE: usize>(
         &mut self,
         request: AuthenticatedRequest<'_>,
         measured: FrozenCandidate,
+        mapping: &super::SealedMapping<SIZE>,
         retired: &mut Option<Self>,
     ) -> ControlReply {
-        let result = self.commit_successor(&request, measured, retired);
+        let result = if mapping.digests() != (measured.digest, measured.projection_digest) {
+            Err(ControlError::Denied)
+        } else if let Some(old) = mapping.retry_of() {
+            self.commit_successor(&request, measured, retired, old)
+                .map(|state| ReplyValue::Published(state.generation, measured))
+        } else {
+            Err(ControlError::Denied)
+        };
         ControlReply::new(request.sequence(), result)
     }
 
-    fn commit_successor(
+    pub(super) fn commit_successor(
         &mut self,
         request: &AuthenticatedRequest<'_>,
         measured: FrozenCandidate,
         retired: &mut Option<Self>,
-    ) -> Result<ReplyValue, ControlError> {
+        stop: super::MappingStop,
+    ) -> Result<PublishedState, ControlError> {
         self.authenticate(request)?;
         let ControlRequest::Publish(publish) = request.request() else {
             return Err(ControlError::Invalid);
@@ -225,10 +271,14 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
 
         // 候補の準備後に追加された停止原因、未解放の読取り枠、世代の変更も検査する。
         let previous = self.published().candidate.ok_or(ControlError::Denied)?;
+        if stop.binding != self.binding || stop.revision != self.published().generation
+            || stop.candidate != previous || self.current_stop_digest() != Some(stop.digest())
+        {
+            return Err(ControlError::Denied);
+        }
+
         let mut next = self.prepare_mapping_successor(self.binding)?;
-        if previous.digest != measured.digest
-            || previous.reference.id != measured.reference.id
-            || previous.projection.id != measured.projection.id
+        if measured.reference.id.get() != 1 || measured.projection.id.get() != 2
             || measured.reference.generation != next.binding.issue_epoch
             || measured.projection.generation != next.binding.issue_epoch
         {
@@ -239,7 +289,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         next.activate_initialized()?;
         let state = next.publish(request, measured, || None, None)?;
         *retired = Some(core::mem::replace(self, next));
-        Ok(ReplyValue::Published(state.generation, measured))
+        Ok(state)
     }
 
     fn dispatch_authenticated(
@@ -255,7 +305,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
                 })
                 .map(ReplyValue::Permit),
             ControlRequest::Execute(_) => self
-                .execute_with(request, backend, ControlBackend::issue_timing, ControlBackend::handoff)
+                .execute_with(request, backend, ControlBackend::issue_timing, |backend, plan, mapping| {
+                    match mapping {
+                        Some(range) => backend.handoff_mapping(plan, range),
+                        None => backend.handoff(plan),
+                    }
+                })
                 .map(ReplyValue::Permit),
             ControlRequest::Close { .. } => self.close(request).map(|()| ReplyValue::None),
             ControlRequest::Status { reference, step } => {
@@ -287,7 +342,9 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
                 let measured = backend
                     .frozen_candidate(publish.candidate)
                     .ok_or(ControlError::Denied)?;
-                let state = self.publish_with(request, measured, || backend.publication_timing())?;
+                let state = self.publish_with(request, measured, backend.preserved_candidate(), || {
+                    backend.publication_timing()
+                })?;
                 Ok(ReplyValue::Published(state.generation, measured))
             }
             ControlRequest::StateStatus => Ok(ReplyValue::State(

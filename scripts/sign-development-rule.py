@@ -1,7 +1,22 @@
 """開発用の署名を一回だけ作る。秘密鍵はプロセスのメモリとパイプだけに置く。"""
 from pathlib import Path
+from struct import pack
+import os
 import subprocess
 import sys
+
+
+DEFAULT_WINDOW_MS = 3_600_000
+
+
+def development_window_ms():
+    # 期限切れの試験に限り、開発用の利用時間を短縮できる。
+    value = os.environ.get("MBOOT_DEVELOPMENT_WINDOW_MS")
+    if value is None:
+        return DEFAULT_WINDOW_MS
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= DEFAULT_WINDOW_MS:
+        raise ValueError("invalid MBOOT_DEVELOPMENT_WINDOW_MS")
+    return int(value)
 
 
 def openssl(*args, data=None):
@@ -10,11 +25,77 @@ def openssl(*args, data=None):
     ).stdout
 
 
-def sign(directory):
+def window_bodies(config, unregistered):
+    import tomllib
+
+    with config.open("rb") as stream:
+        manifest = tomllib.load(stream)
+    version = manifest["version"]
+    if version not in (8, 9) or manifest["protected"] is not True:
+        raise ValueError("expected protected device configuration")
+
+    # 署名の用途は機器の列挙順に依存させない。
+    expected = {"display": ("window", 255 if unregistered else 4)}
+    if version == 9:
+        expected["usb"] = ("input", 5)
+
+    devices = [d for d in manifest["devices"] if d["profile"] == "isolated-passthrough"]
+    if len(devices) != len(expected) or {d["kind"] for d in devices} != expected.keys():
+        raise ValueError("unexpected device roles")
+    adapter, = [d for d in manifest["devices"] if d["profile"] == "mediated"]
+    if len(manifest["devices"]) != len(devices) + 1 or adapter["kind"] != "block":
+        raise ValueError("expected one storage adapter")
+    for field in ("domain", "group", "requester"):
+        values = [device[field] for device in devices]
+        if len(set(values)) != len(values) or adapter.get(field) in values:
+            raise ValueError(f"shared PCI {field}")
+
+    lifetime_ms = development_window_ms()
+    bodies = {}
+    for kind, (name, profile) in expected.items():
+        device, = [item for item in devices if item["kind"] == kind]
+        driver, = [d for d in manifest["domains"] if d["id"] == device["domain"]]
+        if driver["role"] != "driver" or device["segment"] != 0:
+            raise ValueError("expected dedicated PCI owner")
+        bodies[name] = window_body(driver, device, profile, lifetime_ms)
+    return bodies
+
+
+def window_body(driver, device, profile, lifetime_ms):
+    # 列挙番号は実機で決まる。所有者、資源範囲、起動からの期限を署名する。
+    return b"mBoot-PCI-Window-1" + pack(
+        "<4BHHIIQQQ4BI", 5, profile, 0, 1, device["requester"], device["group"], lifetime_ms,
+        driver["id"], 1, driver["memory_mib"] << 20, device["mmio_bytes"],
+        device["bar"], device["interrupts"], 3, 0, device["mmio_offset"],
+    )
+
+
+def sign(directory, pages_only=False, config=None, unregistered=False):
     body = directory / "body"
     public = directory / "rule.der"
     key = openssl("genpkey", "-algorithm", "ED25519")
     public.write_bytes(openssl("pkey", "-pubout", "-outform", "DER", data=key))
+    pages = directory / "pages.body"
+    names = ["pages"] if pages.exists() else []
+    if config is not None:
+        for name, contents in window_bodies(config, unregistered).items():
+            (directory / (name + ".body")).write_bytes(contents)
+            names.append(name)
+    for name in names:
+        source = directory / (name + ".body")
+        signed = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
+                         "-in", source, data=key)
+        openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                "-inkey", public, "-in", source, "-sigfile", "/dev/stdin", data=signed)
+        (directory / name).write_bytes(source.read_bytes() + signed)
+    if "input" in names:
+        windows = (directory / "window").read_bytes() + (directory / "input").read_bytes()
+        (directory / "windows").write_bytes(windows)
+    if pages_only:
+        if not pages.exists():
+            raise ValueError("missing executable page list")
+        return
+
     signature = openssl(
         "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", body, data=key,
     )
@@ -27,4 +108,13 @@ def sign(directory):
 
 
 if __name__ == "__main__":
-    sign(Path(sys.argv[1]))
+    import argparse
+    args = argparse.ArgumentParser()
+    args.add_argument("directory", type=Path)
+    args.add_argument("--pages-only", action="store_true")
+    args.add_argument("--window", type=Path)
+    args.add_argument("--unregistered-profile", action="store_true")
+    options = args.parse_args()
+    if options.unregistered_profile and not options.window:
+        args.error("--unregistered-profile requires --window")
+    sign(options.directory, options.pages_only, options.window, options.unregistered_profile)

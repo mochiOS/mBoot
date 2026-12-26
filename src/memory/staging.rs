@@ -19,6 +19,81 @@ pub struct CodeStaging {
     frozen: bool,
 }
 
+impl NestedPageTable {
+    /// # Safety
+    /// 対象は起動主体が占有する通常 RAM に限る。全 vCPU と DMA を停止して呼ぶ。
+    /// 凍結後は変換を失効させ、再開前に全ページを再確認する。
+    /// 不適切な申請は変更前に拒否し、書換え中の異常とは区別する。
+    pub unsafe fn freeze_exec_pages(&self, pages: &[u64]) -> Result<bool, Error> {
+        if unsafe { self.check_exec_pages(pages) }.is_err() {
+            return Ok(false);
+        }
+        unsafe { self.set_exec_leaves(pages, NPT_PRESENT_USER_NO_EXECUTE)? };
+        Ok(true)
+    }
+
+    unsafe fn check_exec_pages(&self, pages: &[u64]) -> Result<(), Error> {
+        if self.backend != BackendKind::AmdSvm || self.code.is_none() || pages.is_empty() || pages.len() > crate::effect::MAX_EXEC_PAGES {
+            return Err(Error::InvalidState);
+        }
+        for (index, &page) in pages.iter().enumerate() {
+            if pages[..index].contains(&page) {
+                return Err(Error::InvalidPage);
+            }
+            let range = EffectGuestRange::new(page, PAGE_SIZE)?;
+            unsafe { self.verified_private_range(range)? };
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// 書込み停止と変換失効を確認し、同じ一覧を IPM が許可した直後にだけ呼ぶ。
+    pub unsafe fn publish_exec_pages(&self, pages: &[u64]) -> Result<(), Error> {
+        for &page in pages {
+            unsafe { self.frozen_exec_page(page)? };
+        }
+        unsafe { self.set_exec_leaves(pages, EXECUTABLE) }
+    }
+
+    /// # Safety
+    /// 未公開の申請を拒否した場合に、停止中の私有ページだけを書込み可能・実行不可へ戻す。
+    /// 再開前に変換を失効させる。
+    pub unsafe fn cancel_exec_pages(&self, pages: &[u64]) -> Result<(), Error> {
+        for &page in pages {
+            unsafe { self.frozen_exec_page(page)? };
+        }
+        unsafe { self.set_exec_leaves(pages, WRITABLE) }
+    }
+
+    /// # Safety
+    /// 凍結から検査終了まで専有を維持し、ほかの書込み経路を与えないこと。
+    pub unsafe fn frozen_exec_page(&self, page: u64) -> Result<u64, Error> {
+        let host = self.owned_page_host_address(page).ok_or(Error::InvalidPage)?;
+        self.check_shared_range(page, host, PAGE_SIZE)?;
+        let (table, index) = self.page_entry(page)?;
+        let value = unsafe { read_volatile((table as *const u64).add(index)) };
+        if self.backend != BackendKind::AmdSvm || self.code.is_none()
+            || value & !ACCESSED != host | NPT_PRESENT_USER_NO_EXECUTE
+        {
+            return Err(Error::InvalidState);
+        }
+        Ok(host)
+    }
+
+    unsafe fn set_exec_leaves(&self, pages: &[u64], flags: u64) -> Result<(), Error> {
+        for &page in pages {
+            let (table, index) = self.page_entry(page)?;
+            let entry = unsafe { (table as *mut u64).add(index) };
+            let value = (self.guest_base + page) | flags;
+            unsafe { write_volatile(entry, value) };
+            if unsafe { read_volatile(entry) } != value {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CodeStaging {
     pub const SIZE: u64 = 32 * PAGE_SIZE;
     pub const CAPACITY: usize = 31;
@@ -32,20 +107,21 @@ impl CodeStaging {
     /// 初回起動前の専用 NPT に限る。大ページを使う場合は未使用の表を1枚渡す。
     /// 対象は通常 RAM・共有窓・DMA から除外し、ほかの経路で再割り当てしない。
     pub unsafe fn install(
-        memory: &NestedPageTable,
+        memory: &mut NestedPageTable,
         start: u64,
         spare: u64,
     ) -> Result<Self, Error> {
         let range = EffectGuestRange::new(start, Self::SIZE)?;
         let slot = start / LARGE_PAGE_SIZE;
-        if memory.backend != BackendKind::AmdSvm || range.end > memory.guest_memory_size()
+        if memory.staging.is_some() || memory.backend != BackendKind::AmdSvm || range.end > memory.guest_memory_size()
             || slot != (range.end - 1) / LARGE_PAGE_SIZE
         {
             return Err(Error::InvalidPage);
         }
 
+        let host = memory.guest_base.checked_add(start).ok_or(Error::InvalidPage)?;
+        memory.check_shared_range(start, host, Self::SIZE)?;
         let parent = memory.level2 + slot * 8;
-        let host = memory.guest_base + start;
         let first = ((start % LARGE_PAGE_SIZE) / PAGE_SIZE) as usize;
         let table = if memory.level1_pages == 0 {
             unsafe { split_large(memory, slot, parent, spare)? }
@@ -54,7 +130,10 @@ impl CodeStaging {
         };
 
         let mut window = Self { parent, table, first, host, frozen: false };
-        unsafe { window.replace(NPT_PRESENT_WRITE_USER, WRITABLE, 0)? };
+        // 固定コードを持つ VM では候補の全ページが既に書込み可・実行不可であること。
+        let expected = if memory.code.is_some() { WRITABLE } else { NPT_PRESENT_WRITE_USER };
+        unsafe { window.replace(expected, WRITABLE, 0)? };
+        memory.staging = Some(range);
         Ok(window)
     }
 
@@ -153,12 +232,7 @@ impl CodeTarget {
         };
         let entry = table + (page % LARGE_PAGE_SIZE) / PAGE_SIZE * 8;
         let target = Self { parent, table, entry, original };
-        unsafe {
-            target.check(original | NPT_PRESENT_WRITE_USER)?;
-            write_volatile(entry as *mut u64, original | EXECUTABLE);
-            target.check(original | EXECUTABLE)?;
-        }
-        Ok(target)
+        unsafe { target.prepare(memory, page) }
     }
 
     /// # Safety
@@ -171,12 +245,21 @@ impl CodeTarget {
         }
         let entry = self.table + (page % LARGE_PAGE_SIZE) / PAGE_SIZE * 8;
         let target = Self { parent, table: self.table, entry, original };
-        unsafe {
-            target.check(original | NPT_PRESENT_WRITE_USER)?;
-            write_volatile(entry as *mut u64, original | EXECUTABLE);
-            target.check(original | EXECUTABLE)?;
+        unsafe { target.prepare(memory, page) }
+    }
+
+    unsafe fn prepare(self, memory: &NestedPageTable, page: u64) -> Result<Self, Error> {
+        // 固定コードの VM では、既存の実行ページだけを対象にする。
+        match memory.code {
+            Some(code) if !(code.start..code.end).contains(&page) => return Err(Error::InvalidPage),
+            Some(_) => {}
+            None => unsafe {
+                self.check(self.original | NPT_PRESENT_WRITE_USER)?;
+                write_volatile(self.entry as *mut u64, self.original | EXECUTABLE);
+            },
         }
-        Ok(target)
+        unsafe { self.check(self.original | EXECUTABLE)? };
+        Ok(self)
     }
 
     pub fn guest_page(&self, memory: &NestedPageTable) -> u64 {
@@ -271,6 +354,112 @@ mod tests {
     struct Page([u64; ENTRY_COUNT]);
 
     #[test]
+    fn transfer_page_must_remain_private_and_writable() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
+        let range = EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let pages = [PAGE_SIZE];
+        unsafe {
+            memory.restore_owned_range(0, 2).unwrap();
+            assert_eq!(memory.verified_private_range(range), Ok(host + PAGE_SIZE));
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            assert!(memory.verified_private_range(range).is_err());
+            memory.cancel_exec_pages(&pages).unwrap();
+            assert_eq!(memory.verified_private_range(range), Ok(host + PAGE_SIZE));
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            memory.publish_exec_pages(&pages).unwrap();
+            assert!(memory.verified_private_range(range).is_err());
+        }
+    }
+
+    #[test]
+    fn boot_pages_require_a_clean_frozen_batch() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
+        let pages = [PAGE_SIZE, PAGE_SIZE * 2];
+
+        // 末尾が別名・重複・固定コードの場合、先頭の権限も変更しない。
+        unsafe {
+            memory.restore_owned_range(0, 3).unwrap();
+            leaves.0[2] ^= PAGE_SIZE;
+            assert_eq!(memory.freeze_exec_pages(&pages), Ok(false));
+            leaves.0[2] ^= PAGE_SIZE;
+            assert_eq!(memory.freeze_exec_pages(&[PAGE_SIZE, PAGE_SIZE]), Ok(false));
+            assert_eq!(memory.freeze_exec_pages(&[PAGE_SIZE, 0]), Ok(false));
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | WRITABLE);
+
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            leaves.0[2] |= DIRTY;
+            assert!(memory.publish_exec_pages(&pages).is_err());
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | NPT_PRESENT_USER_NO_EXECUTE);
+            assert!(memory.cancel_exec_pages(&pages).is_err());
+            leaves.0[2] &= !DIRTY;
+            memory.cancel_exec_pages(&pages).unwrap();
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | WRITABLE);
+            assert_eq!(leaves.0[2], (host + 2 * PAGE_SIZE) | WRITABLE);
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            memory.publish_exec_pages(&pages).unwrap();
+            assert!(memory.cancel_exec_pages(&pages).is_err());
+            assert_eq!(leaves.0[2], (host + PAGE_SIZE * 2) | EXECUTABLE);
+            assert_eq!(memory.freeze_exec_pages(&pages), Ok(false));
+        }
+    }
+
+    #[test]
+    fn fixed_code_keeps_candidates_private_after_publication() {
+        let mut directory = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let start = 16 * PAGE_SIZE;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        memory.code = Some(EffectGuestRange::new(0, 2 * PAGE_SIZE).unwrap());
+        memory.level2 = directory.0.as_mut_ptr() as u64;
+        directory.0[0] = memory.level1 | NPT_PRESENT_WRITE_USER;
+
+        // 先頭2ページは読取り・実行専用、残りは書込み可・実行不可。
+        unsafe {
+            memory.restore_owned_range(0, ENTRY_COUNT as u32).unwrap();
+            assert!(CodeStaging::install(&mut memory, 0, 0).is_err());
+            assert!(memory.staging.is_none());
+            let mut stage = CodeStaging::install(&mut memory, start, 0).unwrap();
+            assert!(CodeStaging::install(&mut memory, 64 * PAGE_SIZE, 0).is_err());
+            assert!(CodeTarget::install(&memory, start, 0).is_err());
+            let first = CodeTarget::install(&memory, 0, 0).unwrap();
+            assert!(first.next_in_table(&memory, 2 * PAGE_SIZE).is_err());
+            let second = first.next_in_table(&memory, PAGE_SIZE).unwrap();
+
+            stage.freeze().unwrap();
+            let targets = [first, second];
+            let published = CodeTarget::publish_batch(&targets, stage).unwrap();
+            let other = start - PAGE_SIZE;
+            memory.map_shared_page(other, 0x8000_0000, true).unwrap();
+            let before = leaves.0;
+
+            assert!(memory.restore_owned_page(0).is_err());
+            assert!(memory.restore_owned_range(other, 2).is_err());
+            assert!(memory.map_shared_page(other, host + start, true).is_err());
+            assert!(memory.map_shared_page(start, 0x8000_0000, false).is_err());
+            assert!(memory.map_device_page(other, host + start).is_err());
+            assert!(memory.map_device_page(start, 0x8000_0000).is_err());
+            assert!(memory.output_address(other, PAGE_SIZE + 1, &Default::default()).is_none());
+            assert_eq!(leaves.0, before);
+            memory.restore_owned_page(other).unwrap();
+            assert_eq!(directory.0[0], memory.level1 | NPT_PRESENT_WRITE_USER);
+            published.verify(&targets).unwrap();
+        }
+    }
+
+    #[test]
     fn final_target_failure_preserves_the_entire_batch() {
         extern crate std;
         let mut directory = Page([0; ENTRY_COUNT]);
@@ -292,7 +481,7 @@ mod tests {
             for i in 1..CodeStaging::CAPACITY {
                 targets.push(targets[i - 1].next_in_table(&memory, i as u64 * PAGE_SIZE).unwrap());
             }
-            let mut stage = CodeStaging::install(&memory, 64 * PAGE_SIZE, 0).unwrap();
+            let mut stage = CodeStaging::install(&mut memory, 64 * PAGE_SIZE, 0).unwrap();
             stage.freeze().unwrap();
             leaves.0[CodeStaging::CAPACITY - 1] |= DIRTY;
             let before = leaves.0;
@@ -320,7 +509,7 @@ mod tests {
             // 模擬表の先頭が元ページ、後続32ページが Linux の候補領域。
             unsafe {
                 let target = CodeTarget::install(&memory, 0, 0).unwrap();
-                let mut stage = CodeStaging::install(&memory, PAGE_SIZE, 0).unwrap();
+                let mut stage = CodeStaging::install(&mut memory, PAGE_SIZE, 0).unwrap();
                 assert!(stage.verify_frozen().is_err());
                 stage.freeze().unwrap();
                 if invalid {
@@ -362,8 +551,8 @@ mod tests {
 
         // ローカルの模擬 NPT だけを操作する。
         unsafe {
-            assert!(CodeStaging::install(&memory, start, 0).is_err());
-            let mut stage = CodeStaging::install(&memory, start, spare).unwrap();
+            assert!(CodeStaging::install(&mut memory, start, 0).is_err());
+            let mut stage = CodeStaging::install(&mut memory, start, spare).unwrap();
             assert_eq!(root.0[0], spare | NPT_PRESENT_WRITE_USER);
             assert_eq!(leaves.0[15], (host + start - PAGE_SIZE) | NPT_PRESENT_WRITE_USER);
             assert_eq!(leaves.0[48], (host + start + CodeStaging::SIZE) | NPT_PRESENT_WRITE_USER);

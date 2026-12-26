@@ -1,0 +1,58 @@
+Subject: [PATCH] mboot: copy XRGB8888 scanlines and notify DRM of damage
+
+--- a/drivers/virt/mboot/mboot_surface.h
++++ b/drivers/virt/mboot/mboot_surface.h
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ /* 画素は CPU で読み取る。機器に共有領域のアドレスを渡さない。 */
++#include <drm/drm_fb_helper.h>
++
+ #define MBOOT_SURFACE 0x45410125
+ 
+ static const u8 *mboot_pixels;
+@@ -11,7 +13,10 @@
+ static bool mboot_surface_fits(struct fb_info *info, u32 width, u32 height)
+ {
+ 	return info->state == FBINFO_STATE_RUNNING && info->fbops &&
+-		info->fbops->fb_imageblit && info->var.bits_per_pixel == 32 &&
++		info->fbops->fb_pan_display == drm_fb_helper_pan_display &&
++		info->screen_base && !info->var.xoffset && !info->var.yoffset &&
++		info->var.bits_per_pixel == 32 && info->fix.line_length >= width * 4 &&
++		(u64)info->fix.line_length * height <= info->screen_size &&
+ 		info->var.red.offset == 16 && info->var.green.offset == 8 &&
+ 		!info->var.blue.offset && info->var.red.length == 8 &&
+ 		info->var.green.length == 8 && info->var.blue.length == 8 &&
+@@ -20,7 +25,7 @@
+ 
+ static void mboot_surface_update(struct work_struct *work)
+ {
+-	struct fb_image image = { };
++	u32 row;
+ 	struct fb_info *info;
+ 	u64 rows;
+ 	u32 first, end;
+@@ -40,12 +45,17 @@
+ 	lock_fb_info(info);
+ 	if (!mboot_surface_fits(info, mboot_width, mboot_height))
+ 		panic("mboot: incompatible display mode");
+-	image.dy = first;
+-	image.width = mboot_width;
+-	image.height = end - first;
+-	image.depth = 32;
+-	image.data = (const char *)mboot_pixels + first * mboot_width * 4;
+-	info->fbops->fb_imageblit(info, &image);
++	/* fb_imageblit のカラー入力はパレット番号。XRGB8888 は直接転送する。 */
++	for (row = first; row < end; row++) {
++		size_t offset = row * (size_t)info->fix.line_length;
++		const u8 *src = mboot_pixels + row * mboot_width * 4;
++
++		if (info->flags & FBINFO_VIRTFB)
++			memcpy(info->screen_buffer + offset, src, mboot_width * 4);
++		else
++			memcpy_toio(info->screen_base + offset, src, mboot_width * 4);
++	}
++	drm_fb_helper_damage_area(info, 0, first, mboot_width, end - first);
+ 	unlock_fb_info(info);
+ 	put_fb_info(info);
+ 	if (mboot_hypercall(MBOOT_SURFACE, 3, rows, 0))

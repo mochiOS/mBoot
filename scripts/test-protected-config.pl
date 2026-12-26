@@ -27,7 +27,24 @@ sub rejects {
     like($@, $reason, "$reason");
 }
 
+is(read_mboot_config($config)->{mapping_limit}, 1, 'one mapping by default');
+for my $limit (1 .. 3) {
+    my $file = File::Temp->new();
+    print {$file} "mapping_limit = $limit\n", $source;
+    close $file;
+    is(read_mboot_config($file->filename)->{mapping_limit}, $limit, "mapping limit $limit");
+}
+for my $bad (0, 4, -1, 'true', '"2"', '02') {
+    rejects("mapping_limit = $bad\n$source", qr/mapping_limit must be/);
+}
+rejects($source . "\nmapping_limit = 3\n", qr/mapping_limit must be/);
+rejects("mapping_limit = 2\n" . ($source =~ s/port_a = 11/port_a = 19/r), qr/multiple mappings require/);
+
 my $recovery = qq{recovery = "mapping-result-unavailable\@2"\n};
+my $multiple = File::Temp->new();
+print {$multiple} "mapping_limit = 3\n$recovery$source";
+close $multiple;
+is(read_mboot_config($multiple->filename)->{mapping_limit}, 3, 'multiple mappings with recovery');
 open my $signed_input, '<', "$FindBin::Bin/../config/qemu-ea-modules.toml" or die "$!\n";
 my $signed_source = do { local $/; <$signed_input> };
 close $signed_input;
@@ -71,6 +88,52 @@ for my $invalid ('::ipm::*', '::other::count', '::ipm::a,::ipm::a', '::ipm::a,',
     rejects(qq{mnu_queries = "$invalid"\n} . $system, qr/invalid or duplicate mnu query/);
 }
 
+my $repair = qq{repair_effect = "::ipm::Ops::set\@32+33"\n};
+my $repair_file = File::Temp->new();
+print {$repair_file} $repair, $system;
+close $repair_file;
+my $reserved = read_mboot_config($repair_file->filename);
+is($reserved->{repair_effect}, '::ipm::Ops::set@32+33', 'fixed logical repair targets');
+is_deeply($reserved->{channels}, [], 'repair reservation grants no communication channel');
+rejects($repair . $source, qr/require protected IPM modules/);
+rejects($repair . qq{mnu_effects = "::ipm::Ops::set\@34"\n} . $system, qr/duplicate repair effect/);
+rejects($repair . qq{mnu_queries = "::ipm::Ops::set"\n} . $system, qr/duplicate repair effect/);
+rejects($system . "\n" . $repair, qr/repair_effect must be a root/);
+for my $bad ('::ipm::Ops::set@32+32', '::ipm::Ops::set@96', '::ipm::Ops::set@32,::ipm::Ops::add@33') {
+    rejects(qq{repair_effect = "$bad"\n} . $system, qr/invalid .*effect/);
+}
+
+my $notice = qq{recovery = "logical-stop-notice"\n};
+my $change = qq{mnu_effects = "::ipm::Ops::add\@32"\n};
+my $args = qq{repair_arguments = "820108"\n};
+my $operations = $queries . $change . $repair . $signed_source;
+my $pinned = File::Temp->new();
+print {$pinned} $args, $operations;
+close $pinned;
+my $binding = read_mboot_config($pinned->filename);
+is($binding->{repair_arguments}, '820108', 'repair arguments are bound to the IPM image');
+ok(!exists $binding->{recovery}, 'arguments alone grant no recovery channel');
+rejects($args . $queries . $change . $signed_source, qr/invalid repair arguments/);
+rejects($args . $repair . $signed_source, qr/invalid repair arguments/);
+rejects($operations . "\n" . $args, qr/repair_arguments must be a root/);
+for my $invalid ('', '1', '001', '8a 01', 'zz', '00' x 1025) {
+    rejects(qq{repair_arguments = "$invalid"\n} . $operations, qr/invalid repair arguments/);
+}
+
+my $logical = File::Temp->new();
+print {$logical} $notice, $queries, $change, $repair, $signed_source;
+close $logical;
+my $notification = read_mboot_config($logical->filename);
+is_deeply($notification->{channels}[-1], {domain_a => 6, port_a => 19, domain_b => 4, port_b => 19},
+    'only the dedicated guest receives logical stop notices');
+is($notification->{domains}[-1]{capabilities}, 0, 'logical notices confer no device rights');
+is(scalar(grep { $_->{port_b} == 18 } @{$notification->{channels}}), 0, 'no memory recovery channel');
+for my $missing ($queries . $change, $queries . $repair, $change . $repair) {
+    rejects($notice . $missing . $signed_source, qr/unsupported recovery contract/);
+}
+rejects($notice . $queries . $change . $repair . $system, qr/unsupported recovery contract/);
+rejects($signed_source . ($foreign =~ s/domain_b = 6/domain_b = 4/r =~ s/18/19/gr), qr/reserved IPM recovery port/);
+
 my $effect = File::Temp->new();
 print {$effect} qq{mnu_effects = "::ipm::Ops::set\@32+95,::ipm::Ops::add\@32"\n}, $system;
 close $effect;
@@ -98,6 +161,46 @@ my $disk = do { local $/; <$block> };
 close $block;
 
 ok(read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml")->{protected}, 'isolated block adapter');
+
+my $display_path = "$FindBin::Bin/../config/qemu-system-display.toml";
+my $display = read_mboot_config($display_path);
+is($display->{devices}[1]{kind}, 'display', 'dedicated display owner');
+is($display->{domains}[3]{capabilities}, 0, 'display VM has no legacy capabilities');
+open my $display_input, '<', $display_path or die "$display_path: $!\n";
+my $display_config = do { local $/; <$display_input> };
+close $display_input;
+rejects($display_config =~ s/requester = 0x28/requester = 0x18/r, qr/invalid protected display/);
+rejects($display_config =~ s/mmio_bytes = 16384/mmio_bytes = 4097/r, qr/invalid PCI window/);
+rejects($display_config =~ s/bar = 4/bar = 6/r, qr/invalid PCI window/);
+rejects($display_config =~ s/group = 3/group = 1/r, qr/invalid PCI window/);
+rejects($display_config =~ s/interrupts = 2/interrupts = 0/r, qr/invalid PCI window/);
+rejects($display_config =~ s/domain = 5/domain = 1/r, qr/invalid protected display/);
+
+my $input_path = "$FindBin::Bin/../config/qemu-system-input.toml";
+my $input_profile = read_mboot_config($input_path);
+is($input_profile->{devices}[2]{kind}, 'usb', 'dedicated input controller');
+is($input_profile->{domains}[4]{capabilities}, 0, 'input VM has no legacy capabilities');
+open my $input_file, '<', $input_path or die "$input_path: $!\n";
+my $input_config = do { local $/; <$input_file> };
+close $input_file;
+rejects($input_config =~ s/requester = 0x38/requester = 0x28/r, qr/invalid protected usb/);
+rejects($input_config =~ s/requester = 0x38/requester = 0x18/r, qr/invalid protected usb/);
+rejects($input_config =~ s/group = 5/group = 3/r, qr/invalid PCI window/);
+rejects($input_config =~ s/domain = 6/domain = 5/r, qr/invalid protected usb/);
+rejects($input_config =~ s/kind = "usb"/kind = "display"/r, qr/invalid protected usb/);
+rejects($input_config =~ s/version = 9/version = 8/r, qr/invalid protected/);
+
+my $data_path = "$FindBin::Bin/../config/qemu-system-data.toml";
+my $volume = read_mboot_config($data_path);
+is(scalar @{$volume->{domains}}, 3, 'System, IPM and the Data adapter');
+is(scalar @{$volume->{channels}}, 0, 'no direct data channel');
+is($volume->{devices}[0]{writable}, 1, 'dedicated writable Data disk');
+open my $data_input, '<', $data_path or die "$data_path: $!\n";
+my $data_config = do { local $/; <$data_input> };
+close $data_input;
+rejects($data_config =~ s/requester = 0x18/requester = 0x20/r, qr/direct device assignment/);
+rejects($data_config =~ s/profile = "mediated"\n//r, qr/direct device assignment/);
+rejects($data_config =~ s/writable = true/read_only = true/r, qr/direct device assignment/);
 
 my $mediated = read_mboot_config("$FindBin::Bin/../config/qemu-protected-block.toml");
 is($mediated->{devices}[0]{profile}, 'mediated', 'explicit adapter profile');

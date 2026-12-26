@@ -32,18 +32,9 @@ const MSIX_ENTRY_MASKED: u32 = 1;
 const PCIE_DEVICE_CAP_FLR: u32 = 1 << 28;
 const PCIE_DEVICE_CONTROL_FLR: u16 = 1 << 15;
 const PCIE_TRANSACTIONS_PENDING: u16 = 1 << 5;
-const INTEL_VENDOR_ID: u16 = 0x8086;
 const PCI_CLASS_STORAGE_RAID: u16 = 0x0104;
 const VMD_VMCONFIG: u8 = 0x44;
 const VMD_VMCONFIG_MSI_REMAP: u16 = 1 << 1;
-const INTEL_GRAPHICS_REQUESTER: u16 = 0x0010;
-const INTEL_GRAPHICS_ASLS: u8 = 0xfc;
-pub const INTEL_GRAPHICS_OPREGION_SIZE: u64 = 8 * 1024;
-const INTEL_BDSM: u8 = 0xb0;
-const INTEL_BGSM: u8 = 0xb4;
-const INTEL_TOLUD: u8 = 0xbc;
-const INTEL_MEMORY_BASE_MASK: u32 = 0xfff0_0000;
-const MAX_INTEL_STOLEN_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const MAX_DEVICE_BARS: usize = 6;
 const MAX_BARS: usize = MAX_DEVICE_BARS;
 pub(crate) const MAX_ASSIGNMENTS: usize = 32;
@@ -58,7 +49,14 @@ const APIC_ISR_BASE: usize = 0x100;
 const MAX_ACTIVE_REQUESTERS: usize = 32;
 const MAX_INVENTORY_FUNCTIONS: usize = 256;
 
+mod config;
 mod groups;
+mod firmware;
+
+pub use firmware::{
+    intel_graphics_opregion_address, intel_graphics_stolen_range, intel_opregion_version,
+    firmware_pointer, INTEL_GRAPHICS_ASLS, INTEL_GRAPHICS_OPREGION_SIZE,
+};
 pub use groups::RequesterGroups;
 
 static PENDING_DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
@@ -202,10 +200,22 @@ pub struct PciDescriptor {
     pcie_capability: u8,
     original_vmd_config: Option<u16>,
     guest_window: Option<PciBar>,
+    identity: u32,
+    original_bars: [u32; MAX_BARS],
+    approved: Option<ApprovedWindow>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ApprovedWindow {
+    policy: [u8; crate::effect::isolated::OFFER_BYTES],
+    entries: u16,
+    table: u32,
+    pending: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Assignment {
+    config: Option<config::Config>,
     valid: bool,
     active: bool,
     domain_id: u32,
@@ -271,6 +281,7 @@ impl AssignmentTable {
     pub const fn new() -> Self {
         Self {
             assignments: [Assignment {
+                config: None,
                 valid: false,
                 active: false,
                 domain_id: 0,
@@ -292,6 +303,9 @@ impl AssignmentTable {
                     pcie_capability: 0,
                     original_vmd_config: None,
                     guest_window: None,
+                    identity: 0,
+                    original_bars: [0; MAX_BARS],
+                    approved: None,
                 },
             }; MAX_ASSIGNMENTS],
         }
@@ -384,6 +398,7 @@ impl AssignmentTable {
                 .ok_or(PciError::DeviceWindowExhausted)?;
         }
         self.assignments[slot] = Assignment {
+            config: None,
             valid: true,
             active: false,
             domain_id,
@@ -421,19 +436,30 @@ impl AssignmentTable {
         resource.validate().then_some(resource)
     }
 
+    /// # Safety
+    /// 呼び出し元は PCI 構成空間へのアクセスを直列化する。
     pub unsafe fn config_read(
-        &self,
+        &mut self,
         domain_id: u32,
         requester: u16,
         offset: u16,
     ) -> Result<u32, PciError> {
-        self.assignment(domain_id, requester)
-            .ok_or(PciError::InvalidState)?;
         if offset > 0xfc || offset & 3 != 0 {
             return Err(PciError::InvalidState);
         }
-        let (bus, device, function) = requester_parts(requester)?;
-        Ok(unsafe { read_u32(bus, device, function, offset as u8) })
+        let assignment = self.assignments.iter_mut().find(|item| {
+            item.valid && item.domain_id == domain_id && item.descriptor.requester == requester
+        }).ok_or(PciError::InvalidState)?;
+
+        let read = |address| unsafe { config_read(requester, address) };
+        let config = match assignment.config {
+            Some(config) => config,
+            None => *assignment.config.insert(config::Config::inspect(read)?),
+        };
+        if !config.permits(offset) {
+            return Ok(0);
+        }
+        read(offset)
     }
 
     pub unsafe fn activate(
@@ -599,12 +625,70 @@ impl AssignmentTable {
         })
     }
 
+    /// 許可時の割り当てと現在の設定を照合する。BAR のサイズは再測定しない。
+    ///
+    /// # Safety
+    /// 全 VM を停止し、PCI 設定空間を排他的に保持すること。
+    pub unsafe fn window_unchanged(
+        &self,
+        owner: u32,
+        window: &crate::effect::device_window::Window,
+        active: bool,
+    ) -> bool {
+        let requester = window.requester();
+        let Some(assignment) = self.assignment(owner, requester) else {
+            return false;
+        };
+        let descriptor = &assignment.descriptor;
+        let Some(approved) = descriptor.approved else {
+            return false;
+        };
+        if assignment.active != active || &approved.policy != window.policy()
+            || approved.policy[12..16] != owner.to_le_bytes()
+            || !assignment.matches_interrupts(approved.entries)
+            || !descriptor.matches_window(window.access(), approved)
+        {
+            return false;
+        }
+
+        for (kind, offset) in [
+            (CAPABILITY_MSIX, descriptor.msix_capability),
+            (CAPABILITY_MSI, descriptor.msi_capability),
+            (CAPABILITY_PCIE, descriptor.pcie_capability),
+        ] {
+            // 設定空間の排他は呼び出し元が保証する。
+            if unsafe { find_capability(requester, kind) } != Ok(offset) {
+                return false;
+            }
+        }
+        descriptor.matches_registers(approved, active, |offset| {
+            // 割り当て時の PCI 設定レジスタに限り、機器の MMIO には触れない。
+            unsafe { config_read(requester, offset).ok() }
+        }).is_some()
+    }
+
     fn assignment(&self, domain_id: u32, requester: u16) -> Option<&Assignment> {
         self.assignments.iter().find(|assignment| {
             assignment.valid
                 && assignment.domain_id == domain_id
                 && assignment.descriptor.requester == requester
         })
+    }
+}
+
+impl Assignment {
+    fn matches_interrupts(&self, entries: u16) -> bool {
+        if !self.active {
+            return self.interrupt_mode.is_none() && self.interrupt_count == 0
+                && self.guest_vectors == [0; PCI_DEVICE_INTERRUPT_COUNT];
+        }
+
+        let Some(mode) = select_interrupt_mode(usize::from(entries), false) else {
+            return false;
+        };
+        self.interrupt_mode == Some(mode)
+            && usize::from(self.interrupt_count) == mode.interrupt_count()
+            && valid_guest_vectors(&self.guest_vectors, mode.interrupt_count())
     }
 }
 
@@ -644,81 +728,6 @@ pub struct QuarantineReport {
     inventory_count: usize,
     upstream: [Option<u16>; 256],
     ambiguous_bus: bool,
-}
-
-/// Returns the Intel integrated graphics memory reserved below TOLUD.
-///
-/// The range contains both the GTT stolen area and the graphics data stolen
-/// area. It is read from the Intel host bridge rather than guessed from the
-/// framebuffer address. Only the conventional integrated display requester is
-/// accepted so these chipset-specific registers are never interpreted for a
-/// discrete GPU.
-///
-/// # Safety
-/// The caller must exclusively own PCI configuration-space access.
-pub unsafe fn intel_graphics_stolen_range(requester: u16) -> Option<(u64, u64)> {
-    if requester != INTEL_GRAPHICS_REQUESTER
-        || unsafe { read_u16(0, 0, 0, 0) } != INTEL_VENDOR_ID
-        || unsafe { read_u8(0, 0, 0, 0x0b) } != 0x06
-        || unsafe { read_u16(0, 2, 0, 0) } != INTEL_VENDOR_ID
-        || unsafe { read_u8(0, 2, 0, 0x0b) } != 0x03
-    {
-        return None;
-    }
-    let bdsm = unsafe { read_u32(0, 0, 0, INTEL_BDSM) };
-    let bgsm = unsafe { read_u32(0, 0, 0, INTEL_BGSM) };
-    let tolud = unsafe { read_u32(0, 0, 0, INTEL_TOLUD) };
-    intel_graphics_stolen_range_from_registers(bdsm, bgsm, tolud)
-}
-
-/// Returns the firmware ACPI OpRegion used by an Intel integrated display.
-///
-/// The ASLS register contains a 32-bit SystemMemory byte address. The
-/// caller must still verify that the returned range belongs to firmware-owned
-/// memory before reading it.
-///
-/// # Safety
-/// The caller must exclusively own PCI configuration-space access.
-pub unsafe fn intel_graphics_opregion_address(requester: u16) -> Option<u64> {
-    if requester != INTEL_GRAPHICS_REQUESTER
-        || unsafe { read_u16(0, 2, 0, 0) } != INTEL_VENDOR_ID
-        || unsafe { read_u8(0, 2, 0, 0x0b) } != 0x03
-    {
-        return None;
-    }
-    intel_opregion_address_from_asls(unsafe { read_u32(0, 2, 0, INTEL_GRAPHICS_ASLS) })
-}
-
-fn intel_opregion_address_from_asls(asls: u32) -> Option<u64> {
-    // i915 memremap() uses ASLS verbatim. Firmware may place the header
-    // within a page; rounding down would read a different signature/VBT.
-    (asls != 0 && asls != u32::MAX).then_some(u64::from(asls))
-}
-
-pub fn intel_opregion_version(image: &[u8]) -> Option<(u8, u8)> {
-    // OpRegion header: signature[16], size[4], version[4], then BIOS text.
-    Some((*image.get(23)?, *image.get(22)?))
-}
-
-fn intel_graphics_stolen_range_from_registers(
-    bdsm: u32,
-    bgsm: u32,
-    tolud: u32,
-) -> Option<(u64, u64)> {
-    let data_base = u64::from(bdsm & INTEL_MEMORY_BASE_MASK);
-    let gtt_base = u64::from(bgsm & INTEL_MEMORY_BASE_MASK);
-    let top = u64::from(tolud & INTEL_MEMORY_BASE_MASK);
-    let base = data_base.min(gtt_base);
-    let size = top.checked_sub(base)?;
-    if base == 0
-        || data_base >= top
-        || gtt_base >= top
-        || size == 0
-        || size > MAX_INTEL_STOLEN_MEMORY
-    {
-        return None;
-    }
-    Some((base, top - 1))
 }
 
 impl Default for QuarantineReport {
@@ -815,6 +824,141 @@ impl PciDescriptor {
         Some(())
     }
 
+    /// MSI-X のテーブルと保留ビットを含むページはゲストに渡さない。
+    ///
+    /// # Safety
+    /// 機器を停止し、PCI 設定空間を排他的に保持すること。
+    pub unsafe fn restrict_window(&mut self, policy: &crate::effect::device_window::Window, dma_bytes: u64)
+        -> Option<crate::effect::isolated::Access> {
+        let cap = self.msix_capability;
+        if self.requester != policy.requester() || !(0x40..=0xf4).contains(&cap) {
+            return None;
+        }
+
+        let (bus, slot, function) = requester_parts(self.requester).ok()?;
+        let control = unsafe { read_u16(bus, slot, function, cap + 2) };
+        let table = unsafe { read_u32(bus, slot, function, cap + 4) };
+        let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
+        let entries = (control & 0x7ff) + 1;
+        self.restrict_msix(policy.access(), entries, table, pending)?;
+        self.approved = Some(ApprovedWindow { policy: *policy.policy(), entries, table, pending });
+
+        let window = self.guest_window?;
+        let original = self.bars[..self.bar_count].iter().find(|bar| bar.index == window.index)?;
+        Some(crate::effect::isolated::Access {
+            dma_bytes,
+            mmio_bytes: window.length,
+            bar: window.index,
+            interrupts: select_interrupt_mode(usize::from(entries), false)?.interrupt_count() as u8,
+            mmio_offset: u32::try_from(window.physical_address.checked_sub(original.physical_address)?).ok()?,
+        })
+    }
+
+    fn matches_window(&self, access: crate::effect::isolated::Access, approved: ApprovedWindow) -> bool {
+        let mut candidate = *self;
+        candidate.guest_window = None;
+        if candidate.restrict_msix(access, approved.entries, approved.table, approved.pending).is_none() {
+            return false;
+        }
+
+        // 挿入時にゲスト側 BAR の先頭を移すため、窓のオフセットも復元する。
+        let Some(mut window) = candidate.guest_window else {
+            return false;
+        };
+        let Some(address) = window.guest_address.checked_add(u64::from(access.mmio_offset)) else {
+            return false;
+        };
+        window.guest_address = address;
+        self.guest_window == Some(window)
+    }
+
+    fn matches_registers(
+        &self,
+        approved: ApprovedWindow,
+        active: bool,
+        read: impl Fn(u16) -> Option<u32>,
+    ) -> Option<()> {
+        if read(0)? != self.identity || read(0x0c)? >> 16 & 0x7f != 0 {
+            return None;
+        }
+        for (index, bar) in self.original_bars.iter().enumerate() {
+            if read(0x10 + index as u16 * 4)? != *bar {
+                return None;
+            }
+        }
+
+        let mut command = self.original_command & !COMMAND_BUS_MASTER | COMMAND_INTERRUPT_DISABLE;
+        if active {
+            command |= COMMAND_MEMORY | COMMAND_BUS_MASTER;
+        }
+        if read(4)? as u16 != command {
+            return None;
+        }
+        let msi = u16::from(self.msi_capability);
+        if msi != 0 && (read(msi)? >> 16) as u16 & MSI_ENABLE != 0 {
+            return None;
+        }
+
+        let cap = u16::from(self.msix_capability);
+        let control = (read(cap)? >> 16) as u16;
+        let flags = if active { MSIX_ENABLE } else { MSIX_FUNCTION_MASK };
+        if control & (MSIX_ENABLE | MSIX_FUNCTION_MASK) != flags
+            || (control & 0x7ff) + 1 != approved.entries
+            || read(cap + 4)? != approved.table
+            || read(cap + 8)? != approved.pending
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    fn restrict_msix(
+        &mut self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32,
+    ) -> Option<()> {
+        // テーブルの長さと、VM に公開する割り込み本数は異なる。
+        let mode = select_interrupt_mode(usize::from(entries), false)?;
+        if mode.interrupt_count() != usize::from(access.interrupts) {
+            return None;
+        }
+
+        // すべての検査が済むまでは公開範囲を変更しない。
+        let bars = self.bars.get(..self.bar_count)?;
+        if bars.iter().filter(|bar| bar.index == access.bar).count() != 1 {
+            return None;
+        }
+        let mut candidate = *self;
+        candidate.restrict_registers(access, u64::MAX)?;
+        let window = candidate.guest_window?;
+        let end = window.physical_address.checked_add(window.length)?;
+        for bar in bars {
+            if bar.index == window.index {
+                continue;
+            }
+            let (base, length) = bar.host_page_range()?;
+            if base < end && window.physical_address < base.checked_add(length)? {
+                return None;
+            }
+        }
+
+        let count = u64::from(entries);
+        for (location, bytes) in [(table, 16 * count), (pending, 8 * count.div_ceil(64))] {
+            let index = (location & MSIX_TABLE_BIR) as u8;
+            let mut matches = bars.iter().filter(|bar| bar.index == index);
+            let bar = matches.next()?;
+            let offset = u64::from(location & MSIX_TABLE_OFFSET);
+            if matches.next().is_some() || offset.checked_add(bytes)? > bar.length {
+                return None;
+            }
+            let start = bar.physical_address.checked_add(offset)?;
+            if start < end && window.physical_address < start.checked_add(bytes)? {
+                return None;
+            }
+        }
+
+        self.guest_window = Some(window);
+        Some(())
+    }
+
     pub fn restrict_nvme(&mut self) -> Option<()> {
         let bar = self.bars[0];
         if self.bar_count != 1 || bar.index != 0 || bar.length != 0x4000
@@ -835,7 +979,8 @@ impl PciDescriptor {
 pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError> {
     clear_bar_probe_failure();
     let (bus, device, function) = requester_parts(requester)?;
-    if unsafe { read_u16(bus, device, function, 0) } == 0xffff {
+    let identity = unsafe { read_u32(bus, device, function, 0) };
+    if identity as u16 == 0xffff {
         return Err(PciError::InvalidRequester);
     }
     if unsafe { read_u8(bus, device, function, 0x0e) } & 0x7f != 0 {
@@ -854,6 +999,7 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
     let result = (|| {
         let mut descriptor = PciDescriptor {
             requester,
+            identity,
             original_command,
             ..PciDescriptor::default()
         };
@@ -869,6 +1015,7 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
         while usize::from(index) < MAX_BARS {
             let offset = 0x10 + index * 4;
             let low = unsafe { read_u32(bus, device, function, offset) };
+            descriptor.original_bars[usize::from(index)] = low;
             if low == 0 || low == u32::MAX {
                 index += 1;
                 continue;
@@ -883,7 +1030,9 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
                 return Err(PciError::UnsupportedBar);
             }
             let high = if is_64 {
-                unsafe { read_u32(bus, device, function, offset + 4) }
+                let high = unsafe { read_u32(bus, device, function, offset + 4) };
+                descriptor.original_bars[usize::from(index) + 1] = high;
+                high
             } else {
                 0
             };
@@ -1176,21 +1325,14 @@ unsafe fn enable_msix(
         .find(|bar| bar.index == bar_index)
         .ok_or(PciError::InvalidBar)?;
     if table_offset
-        .checked_add((vector_count * 16) as u64)
+        .checked_add((table_entries * 16) as u64)
         .is_none_or(|end| end > bar.length)
     {
         return Err(PciError::InvalidBar);
     }
     let table = (bar.physical_address + table_offset) as *mut u32;
-    for (index, vector) in vectors.iter().copied().take(vector_count).enumerate() {
-        let entry = unsafe { table.add(index * 4) };
-        unsafe {
-            write_volatile(entry.add(3), MSIX_ENTRY_MASKED);
-            write_volatile(entry, address as u32);
-            write_volatile(entry.add(1), (address >> 32) as u32);
-            write_volatile(entry.add(2), u32::from(vector));
-        }
-    }
+    // BAR 内に収まる全エントリを、機器全体をマスクした状態で設定する。
+    unsafe { program_msix(table, table_entries, address, &vectors[..vector_count]) };
     asm_fence();
     // Entries remain masked until Linux installs an IRQ handler and calls the
     // virtual irq_chip's unmask callback.
@@ -1201,6 +1343,25 @@ unsafe fn enable_msix(
         return Err(PciError::RegisterWriteFailed);
     }
     Ok(())
+}
+
+/// # Safety
+/// テーブル全体が書き込み可能で、機器は停止中かつ全割り込みをマスク済みであること。
+unsafe fn program_msix(table: *mut u32, table_entries: usize, address: u64, vectors: &[u8]) {
+    assert!(vectors.len() <= table_entries);
+    // VM に渡さないエントリも、機器全体のマスクを解除する前に停止する。
+    for index in vectors.len()..table_entries {
+        unsafe { write_volatile(table.add(index * 4 + 3), MSIX_ENTRY_MASKED) };
+    }
+    for (index, vector) in vectors.iter().copied().enumerate() {
+        let entry = unsafe { table.add(index * 4) };
+        unsafe {
+            write_volatile(entry.add(3), MSIX_ENTRY_MASKED);
+            write_volatile(entry, address as u32);
+            write_volatile(entry.add(1), (address >> 32) as u32);
+            write_volatile(entry.add(2), u32::from(vector));
+        }
+    }
 }
 
 unsafe fn enable_msi(descriptor: &PciDescriptor, address: u64, vector: u8) -> Result<(), PciError> {
@@ -1417,19 +1578,31 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
 
 static RESET_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Prepare the FLR delay before firmware timers disappear. A late return
-/// from Stall only lengthens the wait. Do not change scheduler timing.
-pub fn prepare_device_clock(stall: impl FnOnce(usize)) -> u64 {
-    let ticks = timer::tsc_frequency_hz().map_or_else(
-        || {
-            let start = timer::now();
-            stall(1_000);
-            timer::now().wrapping_sub(start).checked_mul(100).unwrap_or(0)
-        },
-        |hz| hz.div_ceil(10),
-    );
-    RESET_WAIT_TICKS.store(ticks, Ordering::Release);
-    ticks / 100
+/// CPUID で周波数が得られない場合だけ、UEFI のタイマーを使う。
+/// 1 ms の換算値と、機器リセット後に待つ時間を別々に求める。
+pub fn prepare_device_clock(mut stall: impl FnMut(usize)) -> u64 {
+    let (lease, reset) = match timer::tsc_frequency_hz() {
+        Some(hz) => (hz / 1_000, hz.div_ceil(10)),
+        None => {
+            let samples = core::array::from_fn(|_| {
+                let start = timer::now();
+                stall(1_000);
+                timer::now().wrapping_sub(start)
+            });
+            device_clock_samples(samples).unwrap_or((0, 0))
+        }
+    };
+    RESET_WAIT_TICKS.store(reset, Ordering::Release);
+    lease
+}
+
+// ホストの割り込みで一度だけ長く待たされた値を、機器の利用期限に使わない。
+// 5% 以内に収まる3点がなければ、期限の設定とリセット完了の判定を拒否する。
+fn device_clock_samples(mut samples: [u64; 5]) -> Option<(u64, u64)> {
+    samples.sort_unstable();
+    let group = samples.windows(3).find(|s| s[0] != 0 && s[2] - s[0] <= s[0] / 20)?;
+    // 利用期限には短い側、FLR の最小待ち時間には長い側を用いる。
+    Some((group[0], group[2].checked_mul(100)?))
 }
 
 unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
@@ -1706,6 +1879,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_clock_separates_expiry_from_reset_wait() {
+        assert_eq!(
+            device_clock_samples([6_933_948, 3_600_000, 3_595_000, 3_610_000, 3_620_000]),
+            Some((3_595_000, 361_000_000)),
+        );
+        assert_eq!(device_clock_samples([0, 1, 100, 102, 105]), Some((100, 10500)));
+    }
+
+    #[test]
+    fn device_clock_rejects_unstable_or_unrepresentable_samples() {
+        assert_eq!(device_clock_samples([0; 5]), None);
+        assert_eq!(device_clock_samples([10, 20, 30, 40, 50]), None);
+        assert_eq!(device_clock_samples([u64::MAX; 5]), None);
+    }
+
+    #[test]
     fn configuration_address_keeps_bdf_and_aligned_offset() {
         assert_eq!(config_address(2, 3, 4, 0x0f), 0x8002_1c0c);
     }
@@ -1786,27 +1975,6 @@ mod tests {
         assert!(function_has_bus_master_control(0x03, 0x00));
     }
 
-    #[test]
-    fn intel_graphics_range_covers_gtt_and_data_stolen_memory() {
-        assert_eq!(
-            intel_graphics_stolen_range_from_registers(0x7800_0001, 0x7780_0001, 0x8000_0001),
-            Some((0x7780_0000, 0x7fff_ffff))
-        );
-    }
-
-    #[test]
-    fn invalid_intel_graphics_ranges_are_rejected() {
-        assert_eq!(intel_graphics_stolen_range_from_registers(0, 0, 0), None);
-        assert_eq!(
-            intel_graphics_stolen_range_from_registers(0x8000_0000, 0x7f00_0000, 0x8000_0000),
-            None
-        );
-        assert_eq!(
-            intel_graphics_stolen_range_from_registers(0x5000_0000, 0x4000_0000, 0x9000_0000),
-            None
-        );
-    }
-
     fn descriptor(requester: u16, bar_lengths: &[u64]) -> PciDescriptor {
         let mut descriptor = PciDescriptor {
             requester,
@@ -1822,6 +1990,116 @@ mod tests {
             descriptor.bar_count += 1;
         }
         descriptor
+    }
+
+    #[test]
+    fn unassigned_msix_entries_remain_masked() {
+        let mut table = [0u32; 16];
+        table[8] = 0x1234;
+        // 実機の代わりに通常メモリ上の 3 エントリを使い、末尾の番兵も確認する。
+        unsafe { program_msix(table.as_mut_ptr(), 3, 0x1234_ffff_0000, &[40, 41]) };
+        assert_eq!(&table[..4], &[0xffff0000, 0x1234, 40, 1]);
+        assert_eq!(&table[4..8], &[0xffff0000, 0x1234, 41, 1]);
+        assert_eq!(&table[8..12], &[0x1234, 0, 0, 1]);
+        assert_eq!(&table[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn renewal_checks_config_without_reprobing_the_device() {
+        let mut device = descriptor(0x30, &[0x8000]);
+        device.identity = 0x1234_5678;
+        device.original_bars = [0x8000_0004, 1, 0, 0, 0, 0];
+        device.msi_capability = 0x40;
+        device.msix_capability = 0x80;
+        let approved = ApprovedWindow {
+            policy: [0; crate::effect::isolated::OFFER_BYTES],
+            entries: 4,
+            table: 0x3000,
+            pending: 0x4000,
+        };
+
+        let mut words = [0u32; 64];
+        words[0] = device.identity;
+        words[1] = u32::from(COMMAND_INTERRUPT_DISABLE);
+        words[4..10].copy_from_slice(&device.original_bars);
+        words[0x80 / 4] = u32::from(MSIX_FUNCTION_MASK | 3) << 16;
+        words[0x84 / 4] = approved.table;
+        words[0x88 / 4] = approved.pending;
+        let matches = |active, config: &[u32; 64]| {
+            device.matches_registers(approved, active, |offset| {
+                config.get(usize::from(offset / 4)).copied()
+            }).is_some()
+        };
+        assert!(matches(false, &words));
+        assert!(!matches(true, &words));
+
+        words[1] |= u32::from(COMMAND_MEMORY | COMMAND_BUS_MASTER);
+        assert!(!matches(true, &words));
+        words[0x80 / 4] = u32::from(MSIX_ENABLE | 3) << 16;
+        assert!(matches(true, &words));
+        assert!(!matches(false, &words));
+        for (offset, change) in [
+            (0, 1), (4, 4), (0x0c, 1 << 16), (0x10, 8), (0x14, 1), (0x24, 0x1000),
+            (0x40, 1 << 16), (0x80, 1 << 16), (0x80, 1 << 30), (0x84, 8), (0x88, 8),
+        ] {
+            let mut changed = words;
+            changed[offset / 4] ^= change;
+            assert!(!matches(true, &changed), "offset {offset:#x}");
+        }
+        assert!(device.matches_registers(approved, true, |_| None).is_none());
+    }
+
+    #[test]
+    fn renewal_checks_guest_offset_and_interrupt_assignment() {
+        let mut device = descriptor(0x30, &[0x1000, 0x8000]);
+        let access = crate::effect::isolated::Access {
+            dma_bytes: 0x200000, mmio_bytes: 0x2000, bar: 1, interrupts: 2, mmio_offset: 0x1000,
+        };
+        let approved = ApprovedWindow {
+            policy: [0; crate::effect::isolated::OFFER_BYTES],
+            entries: 4,
+            table: 0,
+            pending: 0x800,
+        };
+        device.restrict_msix(access, approved.entries, approved.table, approved.pending).unwrap();
+        let mut table = AssignmentTable::new();
+        table.insert_native(5, device, 0x2000_0000, 0x9000).unwrap();
+        let mut assigned = *table.assignment(5, 0x30).unwrap();
+        assert!(assigned.descriptor.matches_window(access, approved));
+        assigned.descriptor.guest_window.as_mut().unwrap().guest_address += 0x1000;
+        assert!(!assigned.descriptor.matches_window(access, approved));
+
+        assert!(assigned.matches_interrupts(4));
+        assigned.active = true;
+        assert!(!assigned.matches_interrupts(4));
+        assigned.interrupt_count = 2;
+        assigned.interrupt_mode = Some(PciInterruptMode::MsixSplit);
+        assigned.guest_vectors = [0x60, 0x61];
+        assert!(assigned.matches_interrupts(4));
+        assert!(!assigned.matches_interrupts(1));
+        assigned.guest_vectors = [0x60, 0x60];
+        assert!(!assigned.matches_interrupts(4));
+    }
+
+    #[test]
+    fn window_must_exclude_both_msix_structures_and_aliases() {
+        let mut device = descriptor(0x30, &[0x1000, 0x8000]);
+        let access = crate::effect::isolated::Access {
+            dma_bytes: 0x200000, mmio_bytes: 0x2000, bar: 1, interrupts: 2, mmio_offset: 0x1000,
+        };
+        let mut alias = device;
+        alias.bars[0].physical_address = device.bars[1].physical_address + 4096;
+        assert!(alias.restrict_msix(access, 4, 0, 0x800).is_none());
+        assert!(device.restrict_msix(access, 4, 0x1001, 0x800).is_none());
+        assert!(device.restrict_msix(access, 4, 0, 0x2001).is_none());
+        assert!(device.restrict_msix(access, 4, 0xff8, 0x800).is_none());
+        assert!(device.restrict_msix(access, 4, 0, 0x802).is_none());
+        assert!(device.restrict_msix(access, 1, 0, 0x800).is_none());
+        assert_eq!(device.guest_bars().len(), 2);
+        device.restrict_msix(access, 4, 0, 0x3001).unwrap();
+        assert_eq!(device.guest_bars().len(), 1);
+        assert_eq!(device.guest_bars()[0].index, 1);
+        assert_eq!(device.guest_bars()[0].length, 0x2000);
     }
 
     #[test]
@@ -1924,28 +2202,6 @@ mod tests {
         assert_eq!(assignments.assigned_bar(3, 0x10, 0), None);
         assert_eq!(assignments.assigned_bar(2, 0x18, 0), None);
         assert_eq!(assignments.assigned_bar(2, 0x10, 2), None);
-    }
-
-    #[test]
-    fn opregion_version_uses_header_not_bios_text() {
-        let mut header = [0_u8; 32];
-        header[22] = 1;
-        header[23] = 2;
-        header[24..28].copy_from_slice(b"BIOS");
-        assert_eq!(intel_opregion_version(&header), Some((2, 1)));
-        header[22] = 0;
-        assert_eq!(intel_opregion_version(&header), Some((2, 0)));
-        header[23] = 3;
-        assert_eq!(intel_opregion_version(&header), Some((3, 0)));
-        assert_eq!(intel_opregion_version(&header[..23]), None);
-    }
-
-    #[test]
-    fn opregion_asls_preserves_firmware_byte_address() {
-        assert_eq!(intel_opregion_address_from_asls(0x43ab_d018), Some(0x43ab_d018));
-        assert_eq!(intel_opregion_address_from_asls(0x43ab_d000), Some(0x43ab_d000));
-        assert_eq!(intel_opregion_address_from_asls(0), None);
-        assert_eq!(intel_opregion_address_from_asls(u32::MAX), None);
     }
 
     #[test]

@@ -561,6 +561,74 @@ fn dispatched_frames_correlate_and_do_not_reissue_uncertain_operations() {
 }
 
 #[test]
+fn reverse_handoff_uses_each_registered_range_until_revocation() {
+    use crate::memory::EffectGuestRange;
+
+    struct Mappings {
+        ranges: [EffectGuestRange; 2],
+        issued: Vec<EffectGuestRange>,
+    }
+
+    impl ControlBackend for Mappings {
+        fn validate_contract(&mut self, candidate: FrozenCandidate, plan: &Plan<'_>) -> Option<ValidatedPlan> {
+            let mut row = validate(candidate, plan)?;
+            row.mapping = Some(*self.ranges.get(plan.key.step.checked_sub(1)? as usize)?);
+            Some(row)
+        }
+
+        fn issue_timing(&mut self) -> Option<TimedBoundary> {
+            Some(TimedBoundary { sample: valid_clock()?, max_delay: 1 })
+        }
+
+        fn handoff(&mut self, _: &[u8]) -> Handoff {
+            panic!("登録した範囲が失われた")
+        }
+
+        fn handoff_mapping(&mut self, plan: &[u8], range: EffectGuestRange) -> Handoff {
+            let step = 2 - self.issued.len() as u8;
+            assert_eq!(plan, &register(step, 9, 1)[super::wire::HEADER_LEN..]);
+            self.issued.push(range);
+            Handoff::HandedOff
+        }
+
+        fn frozen_candidate(&mut self, _: Reference) -> Option<FrozenCandidate> {
+            unreachable!()
+        }
+
+        fn publication_timing(&mut self) -> Option<TimedBoundary> {
+            unreachable!()
+        }
+    }
+
+    let mut state = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    let first = EffectGuestRange::new(0x33000, 8192).unwrap();
+    let second = EffectGuestRange::new(0x37000, 4096).unwrap();
+    let mut backend = Mappings { ranges: [first, second], issued: Vec::new() };
+    for data in [register(1, 9, 2), register(2, 9, 3)] {
+        state.dispatch(receive(&mut channel, &data), &mut backend);
+    }
+
+    // 登録後に参照元の並びを変え、逆順で実行しても登録時の範囲を使う。
+    backend.ranges.swap(0, 1);
+    for data in [execute(2, 4), execute(1, 5), execute(2, 6), close(7)] {
+        state.dispatch(receive(&mut channel, &data), &mut backend);
+    }
+    assert_eq!(backend.issued, [second, first]);
+    assert_eq!(state.residual_mapping(key(1)), Some(first));
+    assert_eq!(state.residual_mapping(key(2)), Some(second));
+    let mut drained = Vec::new();
+    let count = state.revoke_residual_mappings(r(2), n(5), |plan, range| {
+        drained.push((plan, range));
+        true
+    }).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(drained, [(key(1), first), (key(2), second)]);
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+}
+
+#[test]
 fn lost_operation_replies_are_observed_without_repeating_the_handoff() {
     let mut scope = scope::<1, 64>();
     scope.activate_initialized().unwrap();
@@ -662,6 +730,60 @@ fn dispatcher_denies_a_request_authenticated_for_another_channel() {
         frame(6, 1, &[0x82, 1, 0xf6])
     );
     assert_eq!(scope.phase(), ScopePhase::Ready);
+}
+
+// 旧端点で認証済みの要求を、同じ版・同じ操作番号を持つ現行の処理へ渡す。
+// 現行の端点でも同じ内容を処理し、形式不正や前提不足による拒否と区別する。
+fn check_replaced_endpoint(previous: EndpointIdentity) {
+    let mut state = scope::<1, 64>();
+    state.activate_initialized().unwrap();
+    let mut old = ControlEndpoint::new(previous.ipm, previous.channel);
+    let mut current = channel();
+    let mut backend = DispatchBackend {
+        samples: 0,
+        permits: 0,
+        handoff_result: Handoff::HandedOff,
+    };
+
+    let requests = [
+        publish(1, 1),
+        register(1, 9, 2),
+        frame(9, 3, &[0x81, 3]),
+        frame(10, 4, &[0x81, 0x82, 11, 1]),
+        execute(1, 5),
+        frame(4, 6, &[0x82, 0x82, 1, 1, 1]),
+        frame(8, 7, &[0x80]),
+        close(8),
+    ];
+    for (index, data) in requests.iter().enumerate() {
+        let sequence = index as u64 + 1;
+        let published = state.published();
+        let counters = (backend.samples, backend.permits);
+        let stale = old.receive(previous.ipm, previous.channel, data).unwrap();
+        let reply = state.dispatch(stale, &mut backend);
+        assert_eq!(reply.as_bytes(), frame(6, sequence, &[0x82, 1, 0xf6]));
+        assert_eq!(state.published(), published);
+        assert_eq!(state.phase(), ScopePhase::Ready);
+        assert_eq!((backend.samples, backend.permits), counters);
+
+        let reply = state.dispatch(receive(&mut current, data), &mut backend);
+        let payload = &reply.as_bytes()[super::wire::HEADER_LEN..];
+        assert_eq!(&payload[..2], &[0x82, 0], "現行端点の要求 {sequence}");
+    }
+    assert_eq!((backend.samples, backend.permits), (1, 1));
+    assert_eq!(state.phase(), ScopePhase::Blocked);
+}
+
+#[test]
+fn previous_channel_cannot_dispatch_any_control_request() {
+    check_replaced_endpoint(EndpointIdentity { channel: n(10), ..endpoint() });
+}
+
+#[test]
+fn previous_ipm_generation_cannot_dispatch_any_control_request() {
+    let mut previous = endpoint();
+    previous.ipm.generation = n(8);
+    check_replaced_endpoint(previous);
 }
 
 #[test]
@@ -806,11 +928,15 @@ fn view_pins_the_first_version_of_a_permit_across_issue_and_completion() {
 
 fn resume_candidate(state: &ControlScope<1, 64>, sequence: u64) -> (FrozenCandidate, Vec<u8>) {
     let mut candidate = measured();
-    candidate.expected_generation = state.published().generation.checked_add(1).unwrap();
+    candidate.expected_generation = state.published().generation;
+    candidate.reference.id = n(1);
+    candidate.projection.id = n(2);
     candidate.reference.generation = n(6);
     candidate.projection.generation = n(6);
 
     let mut bytes = publish(candidate.expected_generation.get() as u8, sequence);
+    bytes[super::wire::HEADER_LEN + 3] = 1;
+    bytes[super::wire::HEADER_LEN + 40] = 2;
     bytes[super::wire::HEADER_LEN + 4] = 6;
     bytes[super::wire::HEADER_LEN + 41] = 6;
     (candidate, bytes)
@@ -829,23 +955,39 @@ fn successor_is_visible_only_after_verified_publication() {
     let mut retired = None;
 
     // 失敗した公開は読取り中の状態も停止済みの世代も変更しない。
+    let (_, proof) = state.mapping_stop(state.binding).unwrap();
     let view = state.acquire(old.generation).unwrap();
+    assert!(state.mapping_stop(state.binding).is_err());
     let (candidate, bytes) = resume_candidate(&state, 3);
-    state.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+    assert!(state.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).is_err());
     assert!(retired.is_none());
     assert_eq!(state.published(), old);
     state.release(view).unwrap();
 
     let (candidate, mut bytes) = resume_candidate(&state, 4);
     bytes[super::wire::HEADER_LEN + 44] ^= 1;
-    state.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+    assert!(state.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).is_err());
     assert!(retired.is_none());
     assert_eq!(state.published(), old);
     assert_eq!(state.phase(), ScopePhase::Blocked);
     assert_eq!(state.current_binding().issue_epoch, n(5));
 
     let (candidate, bytes) = resume_candidate(&state, 5);
-    state.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+
+    // 再開用の公開経路でも、停止証拠が正しいだけでは旧端点から公開できない。
+    let mut previous_ipm = endpoint();
+    previous_ipm.ipm.generation = n(8);
+    for previous in [previous_ipm, EndpointIdentity { channel: n(10), ..endpoint() }] {
+        let mut old_channel = ControlEndpoint::new(previous.ipm, previous.channel);
+        let request = old_channel.receive(previous.ipm, previous.channel, &bytes).unwrap();
+        assert_eq!(state.commit_successor(&request, candidate, &mut retired, proof), Err(ControlError::Denied));
+        assert!(retired.is_none());
+        assert_eq!(state.published(), old);
+        assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+    }
+
+    state.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).unwrap();
+    assert_eq!(state.published().generation, old.generation.checked_add(1).unwrap());
     let previous = retired.as_ref().unwrap();
     assert_eq!(previous.published(), old);
     assert_eq!(previous.stop_phase(), Some(StopPhase::Stopped));
@@ -853,6 +995,41 @@ fn successor_is_visible_only_after_verified_publication() {
     assert_eq!(state.phase(), ScopePhase::Ready);
     assert_eq!(state.published().candidate, Some(candidate));
     assert_eq!(state.status(key(1)), None);
+}
+
+#[test]
+fn successor_requires_the_same_boot_revision_and_stopped_candidate() {
+    let mut state = scope::<1, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+
+    let mut unavailable = close(2);
+    *unavailable.last_mut().unwrap() = 1;
+    state.close(&receive(&mut channel, &unavailable)).unwrap();
+    state.record_stopped(r(2), n(5)).unwrap();
+
+    let stopped = state.published();
+    let (_, proof) = state.mapping_stop(state.binding).unwrap();
+    let mut foreign = proof;
+    foreign.binding.boot_epoch = proof.binding.boot_epoch.checked_add(1).unwrap();
+    let mut stale = proof;
+    stale.revision = proof.revision.checked_add(1).unwrap();
+    let mut changed = proof;
+    changed.candidate.digest[0] ^= 1;
+    let mut other_stop = proof;
+    other_stop.digest[0] ^= 1;
+    assert_eq!(state.current_stop_digest(), Some(proof.digest()));
+    assert_eq!(state.mapping_stop(state.binding).unwrap().1, proof);
+
+    let mut retired = None;
+    for (sequence, invalid) in [(3, foreign), (4, stale), (5, changed), (6, other_stop)] {
+        let (candidate, bytes) = resume_candidate(&state, sequence);
+        let request = receive(&mut channel, &bytes);
+        assert!(state.commit_successor(&request, candidate, &mut retired, invalid).is_err());
+        assert!(retired.is_none());
+        assert_eq!(state.published(), stopped);
+        assert_eq!(state.phase(), ScopePhase::Blocked);
+    }
 }
 
 #[test]
@@ -864,12 +1041,14 @@ fn revocation_between_seal_and_publication_prevents_resume() {
     *unavailable.last_mut().unwrap() = 1;
     state.close(&receive(&mut channel, &unavailable)).unwrap();
     state.record_stopped(r(2), n(5)).unwrap();
+    let (_, proof) = state.mapping_stop(state.binding).unwrap();
     let (candidate, bytes) = resume_candidate(&state, 4);
 
     state.close(&receive(&mut channel, &close(3))).unwrap();
+    assert_eq!(state.current_stop_digest(), None);
     let stopped = state.published();
     let mut retired = None;
-    state.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+    assert!(state.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).is_err());
     assert!(retired.is_none());
     assert_eq!(state.published(), stopped);
     assert_eq!(state.current_binding().issue_epoch, n(5));
@@ -906,7 +1085,7 @@ fn mapping_recovery_requires_current_stopped_evidence() {
     let successor = state.prepare_mapping_successor(binding).unwrap();
     assert_eq!(successor.phase(), ScopePhase::Preparing);
     assert_eq!(successor.binding, next);
-    assert!(successor.published().generation > revision);
+    assert_eq!(successor.published().generation, revision);
     assert_eq!(successor.published().candidate, None);
     assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
 
@@ -941,13 +1120,16 @@ fn issued_mapping_requires_handoff_and_release_before_recovery() {
 
         if matches!(outcome, Handoff::Unknown) {
             assert!(old.prepare_mapping_successor(old.binding).is_err());
+            assert!(old.mapping_stop(old.binding).is_err());
+            assert_eq!(old.current_stop_digest(), None);
             assert_eq!(old.status(key(1)), Some(PermitState::Unknown));
             continue;
         }
 
+        let (_, proof) = old.mapping_stop(old.binding).unwrap();
         let (candidate, bytes) = resume_candidate(&old, 5);
         let mut retired = None;
-        old.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+        old.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).unwrap();
         let mut next = old;
         let old = retired.unwrap();
 
@@ -963,6 +1145,35 @@ fn issued_mapping_requires_handoff_and_release_before_recovery() {
 }
 
 #[test]
+fn late_completion_invalidates_measured_stop_before_publication() {
+    let mut state = scope::<1, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    state.register(&receive(&mut channel, &register(1, 1, 2)), validate).unwrap();
+    state.execute(&receive(&mut channel, &execute(1, 3)), valid_clock, Some(1), |_| Handoff::HandedOff)
+        .unwrap();
+
+    let mut unavailable = close(4);
+    *unavailable.last_mut().unwrap() = 1;
+    state.close(&receive(&mut channel, &unavailable)).unwrap();
+    let range = state.residual_mapping(key(1)).unwrap();
+    state.record_mapping_revoked(r(2), n(5), key(1), range).unwrap();
+    let (_, proof) = state.mapping_stop(state.binding).unwrap();
+    let (candidate, bytes) = resume_candidate(&state, 5);
+
+    state.record_completion(key(1), n(5), [9; 32]).unwrap();
+    assert_eq!(state.current_stop_digest(), None);
+    assert!(state.mapping_stop(state.binding).is_err());
+
+    let mut retired = None;
+    let request = receive(&mut channel, &bytes);
+    assert!(state.commit_successor(&request, candidate, &mut retired, proof).is_err());
+    assert!(retired.is_none());
+    assert_eq!(state.phase(), ScopePhase::Blocked);
+    assert_eq!(state.status(key(1)), Some(PermitState::Done));
+}
+
+#[test]
 fn resumed_mapping_rejects_old_permits_and_control_ids() {
     let mut old = scope::<1, 64>();
     let mut channel = channel();
@@ -974,9 +1185,10 @@ fn resumed_mapping_rejects_old_permits_and_control_ids() {
     old.close(&receive(&mut channel, &unavailable)).unwrap();
     old.record_stopped(r(2), n(5)).unwrap();
 
+    let (_, proof) = old.mapping_stop(old.binding).unwrap();
     let (candidate, bytes) = resume_candidate(&old, 4);
     let mut retired = None;
-    old.publish_mapping_successor(receive(&mut channel, &bytes), candidate, &mut retired);
+    old.commit_successor(&receive(&mut channel, &bytes), candidate, &mut retired, proof).unwrap();
     let mut next = old;
     let old = retired.unwrap();
 
@@ -1129,8 +1341,50 @@ fn replacement_closes_old_grants_without_erasing_their_status() {
     assert!(scope.view(endpoint(), pinned).is_none());
 }
 
-#[test]
-fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
+fn mapping_row(source: &mut Vec<u8>, operation: u8, epoch: u8, arguments: &[u8], envelope: &[u8]) {
+    source.extend([0x8e, 0x82, operation, epoch, 1, epoch, 0x74]);
+    source.extend(b"memory.map_region.v1");
+    source.extend([
+        0x82, 1, 1, 0x82, 2, 1, 0xf6, 0x82, 0x82, 0x82, 8, 1, 1, 0x82, 0x82, 10, 1, 2, 0x88,
+    ]);
+    for id in 11..=18 {
+        source.extend([0x82, 0x82, id, 1, epoch]);
+    }
+    source.extend([0xf6, 0x58, 32]);
+    source.extend(<sha2::Sha256 as sha2::Digest>::digest(arguments));
+    source.extend(envelope);
+    source.extend([0x82, 9, epoch, 0]);
+}
+
+fn window_source(profile: &MappingProfile<'_>, pages: &[u8]) -> Vec<u8> {
+    let epoch = profile.issue_epoch.get() as u8;
+    let mut source = Vec::new();
+    let mut rows = Vec::new();
+    if pages.len() > 1 {
+        source.push(0x80 + pages.len() as u8);
+    }
+    for (index, &page) in pages.iter().enumerate() {
+        let mut args = vec![0x86, 0x82, 3, 1, 0x82, 2, 1, 0x1a, 0, 3, 0x20 + page * 16, 0];
+        let mut envelope = vec![0x87, 0x82, 1, 1];
+        let offset = if page == 0 { vec![0] } else { vec![0x19, page * 16, 0] };
+        args.extend(&offset);
+        envelope.extend(offset);
+        args.extend([0x19, 0x10, 0, 1]);
+        envelope.extend([0x19, 0x10, 0, 1, 0, 0x82, 1, 1, 0xf6]);
+        mapping_row(&mut rows, 7 + index as u8, epoch, &args, &envelope);
+        source.extend(args);
+    }
+    source.extend([0x83, 0x88]);
+    for (gate, class) in profile.gates {
+        source.extend([0x83, 0x82, gate.id.get() as u8, 1, epoch, *class]);
+    }
+    source.push(0x80 + pages.len() as u8);
+    source.extend(rows);
+    source.push(0x80);
+    source
+}
+
+fn with_mapping_profile(test: impl FnOnce(MappingProfile<'_>)) {
     let profile = MappingProfile {
         key: PlanKey {
             operation: r(7),
@@ -1161,28 +1415,405 @@ fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
         ],
         authorities: &[(r(8), n(1)), (r(10), n(2))],
     };
+    test(profile);
+}
+
+fn logical_stop_row() -> Vec<u8> {
+    let mut row = b"\x8a\x6bipm.stop.v4".to_vec();
+    row.extend([11, 1, 3, 0, 0, 2, 3, 0x87, 21, 1, 20, 1, 3, 5, 1, 0x87, 22, 1, 0x18, 24, 1, 23, 7, 1]);
+    row
+}
+
+#[test]
+fn logical_stop_preserves_the_first_cutoff_and_accumulates_causes() {
+    let mut slot = LogicalSlot::new(n(11), endpoint());
+    let mut row = logical_stop_row();
+    for (i, value) in [(12, b'3'), (20, 0x85), (28, 0x85), (27, 0), (27, 2), (36, 4), (36, 5), (36, 9)] {
+        let mut malformed = row.clone();
+        malformed[i] = value;
+        assert!(slot.record(&malformed).is_err(), "位置 {i}");
+    }
+
+    let first = slot.record(&row).unwrap();
+    row[25] = 4;
+    row[27] = 3;
+    row[36] = 3;
+    let combined = slot.record(&row).unwrap();
+    assert_ne!(first, combined);
+
+    for (i, value) in [(26, 4), (26, 6), (27, 1), (35, 6), (35, 8), (36, 1)] {
+        let mut changed = row.clone();
+        changed[14] += 1;
+        changed[i] = value;
+        assert_eq!(slot.record(&changed), Err(WireError::ReplayedSequence), "位置 {i}");
+        assert_eq!(slot.record(&row), Ok(combined));
+    }
+
+    let mut exhausted = LogicalSlot::new(n(11), endpoint());
+    row.splice(35..36, [0x1b, 255, 255, 255, 255, 255, 255, 255, 255]);
+    assert!(exhausted.record(&row).is_err());
+    *row.last_mut().unwrap() = 5;
+    let initial = exhausted.record(&row).unwrap();
+    *row.last_mut().unwrap() = 7;
+    assert_ne!(exhausted.record(&row).unwrap(), initial);
+}
+
+#[test]
+fn logical_stop_retains_both_scopes_and_rejects_rollback() {
+    let mut row = logical_stop_row();
+    let mut slot = None;
+    let record = |slot: &mut Option<LogicalStop>, data: &[u8]| LogicalStop::record(slot, n(11), data);
+    let first = record(&mut slot, &row).unwrap();
+    assert_eq!(record(&mut slot, &row), Ok(first));
+    let original = slot;
+    for (i, value) in [(13, 10), (14, 0), (15, 4), (16, 1), (17, 1), (18, 3), (19, 7),
+                       (21, 22), (22, 2), (23, 24), (25, 2), (29, 21), (32, 25), (34, 22)] {
+        let mut changed = row.clone();
+        changed[i] = value;
+        assert!(record(&mut slot, &changed).is_err(), "位置 {i}");
+        assert_eq!(slot, original);
+    }
+    let before = row.clone();
+    row[14] = 2;
+    assert_ne!(record(&mut slot, &row).unwrap(), first);
+    assert!(record(&mut slot, &before).is_err());
+
+    let stopped = row.clone();
+    row[15..18].copy_from_slice(&[4, 7, 1]);
+    assert!(record(&mut None, &row).is_err());
+    let repaired = record(&mut slot, &row).unwrap();
+    assert!(record(&mut slot, &stopped).is_err());
+    row[16] = 8;
+    assert!(record(&mut slot, &row).is_err());
+    row[16] = 7;
+    assert_eq!(record(&mut slot, &row), Ok(repaired));
+
+    let mut table = vec![
+        0x83, 0x83, 0x83, 0x82, 11, 1, 1, 0,
+        0x83, 0x82, 21, 1, 8, 6, 0x83, 0x82, 22, 1, 8, 6, 0x80,
+        0x82, 0x85, 0x82, 21, 1, 7, 8, 0x82, 20, 1, 0x58, 32,
+    ];
+    table.extend(repaired);
+    table.extend([0x85, 0x82, 22, 1, 7, 8, 0x82, 0x18, 24, 1, 0x58, 32]);
+    table.extend(repaired);
+    assert!(original.unwrap().verify_resume(n(1), &table).is_err());
+    assert_eq!(slot.unwrap().verify_resume(n(1), &table), Ok(()));
+    assert!(slot.unwrap().verify_resume(n(2), &table).is_err());
+    assert!(slot.unwrap().verify_resume(n(1), &table[21..]).is_err());
+    for index in [0, 1, 4, 5, 6, 7, 10, 12, 13, 16, 18, 19, 20, 24, 26, 27, 29, 33, 67, 69, 70, 77] {
+        let mut changed = table.clone();
+        changed[index] ^= 1;
+        assert!(slot.unwrap().verify_resume(n(1), &changed).is_err());
+    }
+
+    row[14] += 1;
+    assert_ne!(record(&mut slot, &row).unwrap(), repaired);
+    assert!(slot.unwrap().verify_resume(n(1), &table).is_err());
+}
+
+#[test]
+fn logical_publication_binds_both_gates_and_the_rebuilt_state() {
+    let mut slot = LogicalSlot::new(n(11), endpoint());
+    let mut stop = logical_stop_row();
+    stop[27] = 3;
+    stop[36] = 3;
+    slot.record(&stop).unwrap();
+    stop[15..18].copy_from_slice(&[4, 7, 1]);
+    let digest = slot.record(&stop).unwrap();
+
+    let mut projection = vec![
+        0x83, 0x83, 0x83, 0x82, 11, 1, 1, 0,
+        0x83, 0x82, 21, 1, 8, 6, 0x83, 0x82, 22, 1, 8, 6, 0x80,
+        0x82, 0x85, 0x82, 21, 1, 7, 8, 0x82, 20, 1, 0x58, 32,
+    ];
+    projection.extend(digest);
+    projection.extend([0x85, 0x82, 22, 1, 7, 8, 0x82, 0x18, 24, 1, 0x58, 32]);
+    projection.extend(digest);
+    let mut state = b"\x89\x6dipm.resume.v2".to_vec();
+    state.extend([11, 0x58, 32]);
+    state.extend(digest);
+    state.extend([5, 8, 0, 0, 0x83, 7, 10, 20, 0x81, 0x87, 0x82, 1, 1, 1, 0, 0x83, 0xf6, 0xf6, 0xf6, 0, 1, 2]);
+
+    for index in [15, 18, 50, 51, 54, 58, 59, 62, 63, 65, 70] {
+        let mut changed = state.clone();
+        changed[index] ^= 1;
+        assert!(slot.seal(n(1), &projection, &changed).is_none(), "位置 {index}");
+    }
+    let candidate = slot.seal(n(1), &projection, &state).unwrap();
+    let mut payload = vec![0x86, 4, 0x82, 0x18, 25, 8, 0x58, 32];
+    payload.extend(candidate.digest);
+    payload.extend([0x82, 0x18, 26, 8, 0x58, 32]);
+    payload.extend(candidate.projection_digest);
+    payload.extend([0x83, 7, 10, 20]);
+    let limit = Deadline { clock_epoch: n(7), not_before: 10, expires_at: 20 };
+    let clock = || Some(TimedBoundary { sample: valid_clock().unwrap(), max_delay: 1 });
+    let mut channel = channel();
+    let mut changed = payload.clone();
+    changed[8] ^= 1;
+    let mismatch = frame(7, 1, &changed);
+    let invalid = receive(&mut channel, &mismatch);
+    assert_eq!(slot.publish(invalid, n(1), |_| Ok(Some(limit)), clock), Err(ControlError::Conflict));
+
+    // 申請と最終認可の両方が期限を外しても、固定時の有効期間を越えられない。
+    let mut unlimited = payload[..payload.len() - 4].to_vec();
+    unlimited.push(0xf6);
+    let message = frame(7, 2, &unlimited);
+    let omitted = receive(&mut channel, &message);
+    assert_eq!(slot.publish(omitted, n(1), |_| Ok(None), clock), Err(ControlError::Denied));
+    let mut extended = payload.clone();
+    *extended.last_mut().unwrap() = 21;
+    let message = frame(7, 3, &extended);
+    let longer = receive(&mut channel, &message);
+    let changed = Deadline { expires_at: 21, ..limit };
+    assert_eq!(slot.publish(longer, n(1), |_| Ok(Some(changed)), clock), Err(ControlError::Denied));
+
+    let messages: Vec<_> = (4..=10).map(|seq| frame(7, seq, &payload)).collect();
+    let mut messages = messages.iter();
+    let mut request = || receive(&mut channel, messages.next().unwrap());
+    assert_eq!(slot.publish(request(), n(2), |_| Ok(Some(limit)), clock), Err(ControlError::Conflict));
+    assert_eq!(slot.publish(request(), n(1), |_| Err(ControlError::Denied), clock), Err(ControlError::Denied));
+    assert_eq!(slot.publish(request(), n(1), |_| Ok(None), clock), Err(ControlError::Denied));
+    assert_eq!(slot.publish(request(), n(1), |_| Ok(Some(limit)), || None), Err(ControlError::ClockUnavailable));
+    let late = || Some(TimedBoundary { sample: valid_clock().unwrap(), max_delay: 3 });
+    assert_eq!(slot.publish(request(), n(1), |_| Ok(Some(limit)), late), Err(ControlError::OutsideWindow));
+    assert!(slot.published(n(1)).is_none());
+
+    let expected = (state.clone(), projection.clone());
+    state.fill(0);
+    projection.fill(0);
+    let reply = slot.publish_from_ipm(request(), n(1), clock);
+    let mut committed = vec![0x82, 0, 0x85, 5];
+    committed.extend_from_slice(&payload[2..payload.len() - 4]);
+    assert_eq!(reply.as_bytes(), frame(6, 9, &committed));
+    let result = PublishedState { generation: n(5), candidate: Some(candidate) };
+    assert_eq!(slot.published(n(1)), Some((result, expected.0.as_slice(), expected.1.as_slice())));
+    assert!(slot.verify_published(n(2), &expected.1, &expected.0).is_none());
+    assert!(slot.verify_published(n(1), &projection, &expected.0).is_none());
+    assert!(slot.verify_published(n(1), &expected.1, &state).is_none());
+    assert_eq!(slot.verify_published(n(1), &expected.1, &expected.0), Some(candidate));
+    assert!(slot.published(n(2)).is_none());
+    let denied = slot.publish_reply(request(), n(1), |_| Ok(Some(limit)), clock);
+    assert_eq!(denied.as_bytes(), frame(6, 10, &[0x82, 1, 0xf6]));
+    assert!(slot.record(&stop).is_err());
+    assert!(slot.published(n(1)).is_some());
+
+    // 公開応答を失った側は、再発行せずに両方の参照とダイジェストを確認できる。
+    let mut descriptor = vec![0x82, 0, 0x88, 11, 5];
+    descriptor.extend_from_slice(&payload[2..payload.len() - 4]);
+    descriptor.extend([0xf4, 0xf4]);
+    let inspect = |slot: &LogicalSlot, channel: &mut ControlEndpoint, sequence, epoch| {
+        let message = frame(8, sequence, &[0x80]);
+        slot.status(receive(channel, &message), epoch).unwrap()
+    };
+    assert_eq!(inspect(&slot, &mut channel, 11, Some(n(1))).as_bytes(), frame(6, 11, &descriptor));
+    let closed = descriptor.len() - 2;
+    descriptor[closed] = 0xf5;
+    assert_eq!(inspect(&slot, &mut channel, 12, None).as_bytes(), frame(6, 12, &descriptor));
+
+    // 別の制御先や旧世代を使う遮断は拒否する。正しい遮断を繰り返しても記述子は残る。
+    for (seq, target, epoch, status) in [(13, 22, 8, 1), (14, 21, 7, 1), (15, 21, 8, 0), (16, 21, 8, 0)] {
+        let message = frame(3, seq, &[0x84, 0x82, 20, 1, 0x82, target, 1, epoch, 0]);
+        let reply = slot.close_reply(receive(&mut channel, &message));
+        assert_eq!(reply.as_bytes(), frame(6, seq, &[0x82, status, 0xf6]));
+        assert_eq!(slot.published(n(1)).is_some(), status != 0);
+    }
+    assert_eq!(inspect(&slot, &mut channel, 17, Some(n(1))).as_bytes(), frame(6, 17, &descriptor));
+
+    stop[14..18].copy_from_slice(&[2, 5, 0, 0]);
+    // 公開後に権限を発行せず退役しても、元の境界と原因を失ってはならない。
+    for (i, value) in [(26, 6), (27, 1), (35, 0), (36, 1)] {
+        let mut changed = stop.clone();
+        changed[i] = value;
+        assert_eq!(slot.record(&changed), Err(WireError::ReplayedSequence));
+    }
+    stop[25] = 4;
+    assert!(slot.record(&stop).is_err());
+    stop[24] = 8;
+    assert!(slot.record(&stop).is_err());
+    stop[33] = 8;
+
+    // 新世代では発行通番と原因だけを初期化できる。
+    stop[26..28].copy_from_slice(&[0, 1]);
+    stop[35..37].copy_from_slice(&[0, 1]);
+    let mut rollback = stop.clone();
+    rollback[34] -= 1;
+    assert!(slot.record(&rollback).is_err());
+    slot.record(&stop).unwrap();
+    let mut old = stop.clone();
+    old[24] = 1;
+    old[33] = 1;
+    assert!(slot.record(&old).is_err());
+    assert!(slot.published(n(1)).is_none());
+    assert!(slot.verify_published(n(1), &expected.1, &expected.0).is_none());
+    assert_eq!(inspect(&slot, &mut channel, 18, Some(n(1))).as_bytes(), frame(6, 18, &descriptor));
+    stop[15..18].copy_from_slice(&[6, 7, 2]);
+    assert!(slot.record(&stop).is_err());
+    stop[16] = 8;
+    slot.record(&stop).unwrap();
+    assert_eq!(inspect(&slot, &mut channel, 19, Some(n(1))).as_bytes(), frame(6, 19, &descriptor));
+    assert!(slot.published(n(1)).is_none());
+}
+
+#[test]
+fn resume_requires_every_registered_stop_in_order() {
+    use super::resume::{verify, StoppedGate};
+
+    let read = [0x31; 32];
+    let write = [0x72; 32];
+    let check_table = |bytes: &[u8], second_gate: Reference, second_digest: &[u8; 32], successor| {
+        let registered = [(r(5), r(20), &read), (second_gate, r(24), second_digest)];
+        let expected = registered.iter().map(|&(gate, control, digest)| StoppedGate {
+            gate,
+            control,
+            digest,
+            epoch: n(7),
+            successor,
+        });
+        verify(cbor::Decoder::new(bytes), expected)
+    };
+    let check = |bytes: &[u8]| check_table(bytes, r(6), &write, n(8));
+
+    let mut table = vec![0x82, 0x85, 0x82, 5, 1, 7, 8, 0x82, 20, 1, 0x58, 32];
+    table.extend(read);
+    let second = table.len();
+    table.extend([0x85, 0x82, 6, 1, 7, 8, 0x82, 0x18, 24, 1, 0x58, 32]);
+    table.extend(write);
+    assert_eq!(check(&table), Ok(()));
+
+    // 先頭が正しくても、後続の欠落・別の停止証拠・余分なデータを認めない。
+    for end in 0..table.len() {
+        assert!(check(&table[..end]).is_err());
+    }
+    for i in 0..table.len() {
+        table[i] ^= 1;
+        assert!(check(&table).is_err(), "再開表の変更を受理した位置 {i}");
+        table[i] ^= 1;
+    }
+    let mut duplicate = table[..second].to_vec();
+    duplicate.extend(&table[1..second]);
+    assert!(check(&duplicate).is_err());
+    let mut extra = table.clone();
+    extra.push(0x80);
+    assert!(check(&extra).is_err());
+
+    // IPM の論理停止記録は照会と変更を一緒に計測する。制御参照は別々に照合する。
+    table[second + 12..].copy_from_slice(&read);
+    assert!(check(&table).is_err());
+    assert!(check_table(&table, r(6), &read, n(8)).is_ok());
+    table[second + 2] = 5;
+    assert!(check_table(&table, r(5), &read, n(8)).is_err());
+    table[second + 2] = 6;
+    table[6] = 9;
+    table[second + 5] = 9;
+    assert!(check_table(&table, r(6), &read, n(9)).is_err());
+}
+
+#[test]
+fn mapping_retry_binds_only_the_last_range_in_the_next_epoch() {
+    with_mapping_profile(|mut profile| {
+        profile.length = 3 * 4096;
+        let first = profile.seal_next::<768>(&window_source(&profile, &[0]), 3, None).unwrap();
+        let old = profile.seal_next(&window_source(&profile, &[0, 1]), 3, Some(&first)).unwrap();
+        let evidence = [0x67; 32];
+        let (digest, projection_digest) = old.digests();
+        let proof = MappingStop {
+            binding: ScopeBinding {
+                issue_epoch: n(1),
+                control: r(9),
+                stop_reservation: r(9),
+                ..scope::<1, 64>().binding
+            },
+            revision: n(4),
+            candidate: FrozenCandidate { digest, projection_digest, ..measured() },
+            digest: evidence,
+        };
+        profile.key.operation.generation = n(2);
+        profile.issue_epoch = n(2);
+        profile.reservation.generation = n(2);
+        let retry = |page| {
+            let mut source = window_source(&profile, &[page]);
+            source.pop();
+            source.push(0x88);
+            for (gate, _) in profile.gates {
+                source.extend([0x85, 0x82, gate.id.get() as u8, 1, 1, 2, 0x82, 9, 1, 0x58, 32]);
+                source.extend(evidence);
+            }
+            source
+        };
+        let seal = |source: &[u8]| profile.seal_retry(source, &old, proof);
+        assert!(seal(&retry(0)).is_err());
+        assert!(seal(&retry(2)).is_err());
+        let ordinary = window_source(&profile, &[1]);
+        assert!(seal(&ordinary).is_err());
+        let mut source = retry(1);
+        assert!(profile.seal_window::<768>(&source).is_err());
+        let mut stale = proof;
+        stale.digest = [0; 32];
+        assert!(profile.seal_retry(&source, &old, stale).is_err());
+        stale = proof;
+        stale.binding.control = r(8);
+        assert!(profile.seal_retry(&source, &old, stale).is_err());
+        for i in ordinary.len() - 1..source.len() {
+            source[i] ^= 1;
+            assert!(seal(&source).is_err(), "再開表の変更を受理した位置 {i}");
+            source[i] ^= 1;
+        }
+        let bound = seal(&source).unwrap();
+        assert_eq!(bound.retry_of(), Some(proof));
+
+        // 新しい登録と再開表の内部だけで整合しても、旧ゲートの役割は置換できない。
+        let mut gates = profile.gates.to_vec();
+        gates[4].1 = 4;
+        gates[5].1 = 3;
+        let changed = MappingProfile { gates: &gates, ..profile };
+        let mut changed_source = window_source(&changed, &[1]);
+        changed_source.pop();
+        changed_source.extend_from_slice(&source[ordinary.len() - 1..]);
+        assert!(changed.seal_retry(&changed_source, &old, proof).is_err());
+    });
+}
+
+#[test]
+fn mapping_window_only_appends_disjoint_rows_within_the_boot_limit() {
+    with_mapping_profile(|mut profile| {
+        profile.length = 3 * 4096;
+        let source = |pages: &[u8]| window_source(&profile, pages);
+        let single = profile.seal_window::<768>(&source(&[1])).unwrap();
+        assert!(profile.seal_next(&source(&[1, 0]), 3, Some(&single)).is_err());
+        let first = profile.seal_next::<768>(&source(&[1]), 3, None).unwrap();
+        let wider = MappingProfile { length: 4 * 4096, ..profile };
+        assert!(wider.seal_next(&source(&[1, 3]), 3, Some(&first)).is_err());
+        assert!(profile.seal_window::<768>(&source(&[1, 0])).is_err());
+        assert!(profile.seal_next(&source(&[1, 0]), 1, Some(&first)).is_err());
+        assert!(profile.seal_next(&source(&[1, 0]), 4, Some(&first)).is_err());
+        for pages in [&[1, 1][..], &[0, 1], &[1, 3], &[1, 0, 2]] {
+            assert!(profile.seal_next(&source(pages), 3, Some(&first)).is_err());
+        }
+
+        let second = profile.seal_next(&source(&[1, 0]), 3, Some(&first)).unwrap();
+        let mut all = source(&[1, 0, 2]);
+        let third = profile.seal_next(&all, 3, Some(&second)).unwrap();
+        assert_ne!(second.digests(), third.digests());
+        assert!(profile.seal_next(&all, 3, Some(&third)).is_err());
+        for i in 0..all.len() {
+            all[i] ^= 1;
+            assert!(profile.seal_next(&all, 3, Some(&second)).is_err(), "offset {i}");
+            all[i] ^= 1;
+        }
+    });
+}
+
+#[test]
+fn checks_mapping_projection_and_every_field_of_the_registered_plan() {
+    with_mapping_profile(check_single_mapping);
+}
+
+fn check_single_mapping(profile: MappingProfile<'_>) {
     let arguments = [
         0x86, 0x82, 3, 1, 0x82, 2, 1, 0x1a, 0, 3, 0x20, 0, 0, 0x19, 0x10, 0, 1,
     ];
     let envelope = [0x87, 0x82, 1, 1, 0, 0x19, 0x10, 0, 1, 0, 0x82, 1, 1, 0xf6];
-    let mut source = arguments.to_vec();
-    source.extend([0x83, 0x88]);
-    for (gate, class) in profile.gates {
-        source.extend([0x83, 0x82, gate.id.get() as u8, 1, 1, *class]);
-    }
-    source.extend([0x81, 0x8e, 0x82, 7, 1, 1, 1, 0x74]);
-    source.extend(b"memory.map_region.v1");
-    source.extend([
-        0x82, 1, 1, 0x82, 2, 1, 0xf6, 0x82, 0x82, 0x82, 8, 1, 1, 0x82, 0x82, 10, 1, 2, 0x88,
-    ]);
-    for id in 11..=18 {
-        source.extend([0x82, 0x82, id, 1, 1]);
-    }
-    source.extend([0xf6, 0x58, 32]);
-    source.extend(<sha2::Sha256 as sha2::Digest>::digest(arguments));
-    source.extend(envelope);
-    source.extend([0x82, 9, 1, 0, 0x80]);
-
+    let mut source = window_source(&profile, &[0]);
     let sealed = profile.seal::<256>(&source).unwrap();
     let wrong_base = MappingProfile {
         gpa: 0x31000,
@@ -1354,7 +1985,7 @@ fn close_during_preparation_cancels_only_the_unspent_plan() {
     assert_eq!(current.record_completion(key(2), n(5), [7; 32]), Err(ControlError::Conflict));
     current.close(&receive(&mut channel, &close(6))).unwrap();
     assert_eq!(current.permit_status(key(2)), Some((PermitState::Cancelled, false)));
-    assert_eq!(prepared.handoff(|_| panic!("遮断後に引き渡した")), Err(ControlError::Denied));
+    assert_eq!(prepared.handoff(|_, _| panic!("遮断後に引き渡した")), Err(ControlError::Denied));
 
     assert_eq!(state.cutoff_sequence(), Some(issued));
     assert_eq!(state.residual_mapping(key(2)), None);
@@ -1431,6 +2062,150 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
     assert_eq!(view.cutoff_sequence(), Some(issued));
     assert_eq!(view.plan(key(1)).unwrap().live_mapping, Some(range));
     assert_eq!(view.plan(key(2)).unwrap().live_mapping, None);
+}
+
+#[test]
+fn deferred_flush_requires_the_owning_cpu_epoch_and_restored_leaves() {
+    use crate::memory::EffectGuestRange;
+
+    let mut state = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    let range = EffectGuestRange::new(0x33000, 8192).unwrap();
+    state.register(&receive(&mut channel, &register(1, 9, 2)), |candidate, plan| {
+        let mut row = validate(candidate, plan)?;
+        row.mapping = Some(range);
+        Some(row)
+    }).unwrap();
+    state.execute(&receive(&mut channel, &execute(1, 3)), valid_clock, Some(1), |_| Handoff::HandedOff).unwrap();
+    let mut unavailable = close(4);
+    *unavailable.last_mut().unwrap() = 1;
+    state.close(&receive(&mut channel, &unavailable)).unwrap();
+
+    let key = key(1);
+    assert_eq!(state.defer_mapping_flush(r(2), n(5), None, |item| assert_eq!(item, range)), Ok(1));
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+    assert!(state.mapping_stop(state.binding).is_err());
+    assert_eq!(state.flush_epoch(Some(0)), None);
+    assert_eq!(state.flush_epoch(None), Some(n(5)));
+    assert_eq!(state.complete_mapping_flush(Some(0), n(5), |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.complete_mapping_flush(None, n(4), |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.record_mapping_revoked(r(2), n(5), key, range), Err(ControlError::Conflict));
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| true), Err(ControlError::Conflict));
+    assert_eq!(state.complete_mapping_flush(None, n(5), |_| false), Ok(0));
+    assert_eq!(state.residual_mapping(key), Some(range));
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+    assert!(state.mapping_stop(state.binding).is_err());
+
+    assert_eq!(state.complete_mapping_flush(None, n(5), |item| item == range), Ok(1));
+    assert!(state.mapping_stop(state.binding).is_ok());
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+    assert_eq!(state.residual_mapping(key), None);
+    assert_eq!(state.complete_mapping_flush(None, n(5), |_| true), Err(ControlError::Denied));
+}
+
+#[test]
+fn drain_retries_only_unconfirmed_mappings_at_the_original_cutoff() {
+    use crate::memory::EffectGuestRange;
+
+    let mut state = scope::<4, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    let ranges = [0x33000, 0x35000, 0x37000, 0x39000]
+        .map(|start| EffectGuestRange::new(start, 4096).unwrap());
+
+    for (index, &range) in ranges.iter().enumerate() {
+        let data = register(index as u8 + 1, 9, index as u64 + 2);
+        state.register(&receive(&mut channel, &data), |candidate, plan| {
+            let mut row = validate(candidate, plan)?;
+            row.mapping = Some(range);
+            Some(row)
+        }).unwrap();
+    }
+    for (step, outcome) in [(1, Handoff::HandedOff), (2, Handoff::Unknown), (3, Handoff::HandedOff)] {
+        let data = execute(step, u64::from(step) + 5);
+        state.execute(&receive(&mut channel, &data), valid_clock, Some(1), |_| outcome).unwrap();
+    }
+    let cutoff = state.published().generation;
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| unreachable!()), Err(ControlError::Conflict));
+    state.close(&receive(&mut channel, &close(9))).unwrap();
+    assert_eq!(state.revoke_residual_mappings(r(2), n(6), |_, _| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.revoke_residual_mappings(r(3), n(5), |_, _| unreachable!()), Err(ControlError::Denied));
+
+    let revision = state.published().generation;
+    let pinned = state.acquire(revision).unwrap();
+    let mut calls = Vec::new();
+    let count = state.revoke_residual_mappings(r(2), n(5), |plan, range| {
+        calls.push((plan, range));
+        plan != key(2)
+    }).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(calls, [(key(1), ranges[0]), (key(2), ranges[1]), (key(3), ranges[2])]);
+    assert_eq!(state.published().generation.get(), revision.get() + 1);
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+    assert_eq!(state.residual_mapping(key(2)), Some(ranges[1]));
+    assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
+    assert_eq!(state.status(key(4)), Some(PermitState::Cancelled));
+
+    state.block();
+    state.record_completion(key(2), n(5), [7; 32]).unwrap();
+    let partial = state.published().generation;
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| false), Ok(0));
+    assert_eq!(state.published().generation, partial);
+    calls.clear();
+    let count = state.revoke_residual_mappings(r(2), n(5), |plan, range| {
+        calls.push((plan, range));
+        true
+    }).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(calls, [(key(2), ranges[1])]);
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+    assert_eq!(state.cutoff_sequence(), Some(cutoff));
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| unreachable!()), Ok(0));
+
+    let view = state.view(endpoint(), pinned).unwrap();
+    for (index, range) in ranges[..3].iter().enumerate() {
+        let plan = key(index as u32 + 1);
+        assert_eq!(view.plan(plan).unwrap().live_mapping, Some(*range));
+        assert_eq!(state.residual_mapping(plan), None);
+    }
+}
+
+#[test]
+fn draining_mappings_does_not_confirm_an_unrelated_handoff() {
+    let mut state = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+
+    for step in [1, 2] {
+        let data = register(step, 9, u64::from(step) + 1);
+        state.register(&receive(&mut channel, &data), |candidate, plan| {
+            let mut row = validate(candidate, plan)?;
+            if step == 2 {
+                row.mapping = None;
+            }
+            Some(row)
+        }).unwrap();
+    }
+    for step in [1, 2] {
+        let data = execute(step, u64::from(step) + 3);
+        state.execute(&receive(&mut channel, &data), valid_clock, Some(1), |_| Handoff::Unknown).unwrap();
+    }
+
+    state.block();
+    let range = state.residual_mapping(key(1)).unwrap();
+    let count = state.revoke_residual_mappings(r(2), n(5), |plan, observed| {
+        assert_eq!((plan, observed), (key(1), range));
+        true
+    }).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(state.residual_mapping(key(1)), None);
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| unreachable!()), Ok(0));
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+
+    state.record_stopped(r(2), n(5)).unwrap();
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
 }
 
 #[test]

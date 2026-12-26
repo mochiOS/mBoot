@@ -29,16 +29,15 @@ pub const NVME: Access = Access {
 };
 
 impl Access {
-    fn encode(self, frame: &mut [u8; OFFER_BYTES]) {
+    pub(super) fn encode(self, frame: &mut [u8; OFFER_BYTES], reset: bool) {
         const DMA_READ_WRITE: u8 = 3;
-        const FUNCTION_LEVEL_RESET: u8 = 1;
 
         frame[24..32].copy_from_slice(&self.dma_bytes.to_le_bytes());
         frame[32..40].copy_from_slice(&self.mmio_bytes.to_le_bytes());
         frame[40] = self.bar;
         frame[41] = self.interrupts;
         frame[42] = DMA_READ_WRITE;
-        frame[43] = FUNCTION_LEVEL_RESET;
+        frame[43] = u8::from(reset);
         frame[44..].copy_from_slice(&self.mmio_offset.to_le_bytes());
     }
 }
@@ -83,6 +82,7 @@ pub enum StopReason {
     Expired,
     DriverStopped,
     DriverCrashed,
+    PeerStopped,
 }
 
 impl StopReason {
@@ -91,7 +91,31 @@ impl StopReason {
             Self::Expired => "lease expired",
             Self::DriverStopped => "driver stopped",
             Self::DriverCrashed => "driver crashed",
+            Self::PeerStopped => "peer stopped",
         }
+    }
+}
+
+/// DMA と共有の解除後、IPM が隔離を記録するまでの待機。機器の利用期間は延長しない。
+pub struct PendingStop {
+    pub reason: StopReason,
+    last: u64,
+    until: u64,
+}
+
+impl PendingStop {
+    pub fn new(reason: StopReason, start: u64, ticks_per_ms: u64) -> Option<Self> {
+        const CONFIRM_MS: u64 = 5_000;
+        let until = start.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
+        (until > start).then_some(Self { reason, last: start, until })
+    }
+
+    pub fn expired(&mut self, now: u64) -> bool {
+        if now < self.last {
+            self.until = 0;
+        }
+        self.last = now;
+        now >= self.until
     }
 }
 
@@ -178,9 +202,24 @@ impl Assignment {
         frame[10..12].copy_from_slice(&LEASE_MS.to_le_bytes());
         frame[12..16].copy_from_slice(&self.owner.to_le_bytes());
         frame[16..24].copy_from_slice(&1_u64.to_le_bytes());
-        NVME.encode(&mut frame);
+        NVME.encode(&mut frame, true);
         self.phase = Phase::Offered;
         Some(frame)
+    }
+
+    /// 機器の停止中に、署名済みの資源窓と実際の割り当てを照合する。
+    pub fn offer_window(
+        &mut self,
+        policy: &super::device_window::Window,
+        groups: &crate::pci::RequesterGroups<'_>,
+        access: Access,
+    ) -> Option<[u8; OFFER_BYTES]> {
+        if self.phase != Phase::Pending || self.requester != policy.requester() {
+            return None;
+        }
+        let observed = policy.observe(groups, self.group() as u16, self.owner, access)?;
+        self.phase = Phase::Offered;
+        Some(observed)
     }
 
     pub fn permits_owner(self, owner: u32) -> bool {
@@ -271,6 +310,23 @@ mod tests {
             assert!(state.acknowledge(1, 1, SEQUENCE));
             assert_eq!(state.stop_reason(Stopped, false), None);
         }
+    }
+
+    #[test]
+    fn quarantine_wait_uses_a_single_deadline_and_rejects_clock_rollback() {
+        let reason = StopReason::Expired;
+        assert!(PendingStop::new(reason, 0, 0).is_none());
+        assert!(PendingStop::new(reason, 0, u64::MAX).is_none());
+        assert!(PendingStop::new(reason, u64::MAX, 1).is_none());
+
+        let mut pending = PendingStop::new(reason, 99, 2).unwrap();
+        assert!(!pending.expired(10_098));
+        assert!(pending.expired(10_099));
+
+        let mut pending = PendingStop::new(reason, 99, 2).unwrap();
+        assert!(!pending.expired(200));
+        assert!(pending.expired(199));
+        assert!(pending.expired(201));
     }
 
     #[test]

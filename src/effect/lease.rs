@@ -1,0 +1,155 @@
+//! 専用 VM の割当期間。署名の上限と、再検査の応答期限を別々に保持する。
+
+const INTERVAL_MS: u64 = 5_000;
+
+pub struct Lease {
+    start: u64,
+    last: u64,
+    ticks_per_ms: u64,
+    limit: u64,
+    check_at: u64,
+    until: u64,
+    serial: u64,
+    review_started: Option<u64>,
+}
+
+impl Lease {
+    pub fn new(start: u64, ticks_per_ms: u64, lifetime_ms: u32) -> Option<Self> {
+        if ticks_per_ms == 0 || lifetime_ms == 0 {
+            return None;
+        }
+        let limit = start.checked_add(ticks_per_ms.checked_mul(u64::from(lifetime_ms))?)?;
+        let mut lease = Self {
+            start, last: start, ticks_per_ms, limit, check_at: 0, until: 0, serial: 0, review_started: None,
+        };
+        lease.extend(start);
+        Some(lease)
+    }
+
+    fn extend(&mut self, now: u64) {
+        let interval = self.ticks_per_ms.saturating_mul(INTERVAL_MS);
+        self.check_at = now.saturating_add(interval).min(self.limit);
+        // IPM に伝えた経過ミリ秒を基準に、端数で応答期限が延びないようにする。
+        let sample = now - (now - self.start) % self.ticks_per_ms;
+        self.until = sample.saturating_add(interval.saturating_mul(2)).min(self.limit);
+    }
+
+    pub fn expired(&self, now: u64) -> bool {
+        now < self.last || now >= self.until
+    }
+
+    // 期限到達と時刻の逆行を記録する。次の標本が正常でも再開しない。
+    pub fn observe(&mut self, now: u64) -> bool {
+        if now < self.last {
+            self.until = 0;
+        }
+        self.last = now;
+        !self.expired(now)
+    }
+
+    pub fn signed_limit_reached(&self, now: u64) -> bool {
+        self.until == self.limit && now >= self.limit
+    }
+
+    pub fn checking(&self) -> bool {
+        self.review_started.is_some()
+    }
+
+    pub fn pending_serial(&self) -> Option<u64> {
+        self.checking().then_some(self.serial)
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        !self.checking() && self.check_at < self.limit && now >= self.check_at && !self.expired(now)
+    }
+
+    pub fn begin(&mut self, now: u64) -> Option<(u64, u64)> {
+        if !self.observe(now) || !self.due(now) {
+            return None;
+        }
+        self.serial = self.serial.checked_add(1)?;
+        self.review_started = Some(now);
+        Some((self.serial, (now - self.start) / self.ticks_per_ms))
+    }
+
+    pub fn decide(&mut self, now: u64, serial: u64, approved: bool) -> bool {
+        let started = self.review_started.take();
+        if let Some(sample) = started.filter(|_| self.serial == serial && approved && self.observe(now)) {
+            self.extend(sample);
+            return true;
+        }
+
+        self.until = 0;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_cannot_extend_the_signed_limit() {
+        let mut lease = Lease::new(9, 2, 12_000).unwrap();
+        assert!(!lease.due(10_008));
+        assert_eq!(lease.begin(10_009), Some((1, 5000)));
+        assert!(!lease.due(10_010));
+        assert!(lease.decide(10_011, 1, true));
+        assert_eq!(lease.begin(20_011), Some((2, 10_001)));
+        assert!(lease.decide(20_012, 2, true));
+        assert!(!lease.signed_limit_reached(24_008));
+        assert!(lease.signed_limit_reached(24_009));
+        assert!(!lease.expired(24_008));
+        assert!(lease.expired(24_009));
+        assert!(!lease.due(24_009));
+    }
+
+    #[test]
+    fn review_latency_does_not_extend_the_inspection_window() {
+        let mut lease = Lease::new(3, 10, 60_000).unwrap();
+        assert_eq!(lease.begin(50_012), Some((1, 5000)));
+        assert_eq!(lease.pending_serial(), Some(1));
+        assert!(lease.observe(80_000));
+        assert!(lease.decide(99_999, 1, true));
+        assert_eq!(lease.pending_serial(), None);
+        assert!(!lease.due(100_011));
+        assert!(lease.due(100_012));
+        assert!(!lease.expired(150_002));
+        assert!(lease.expired(150_003));
+        assert!(lease.begin(150_003).is_none());
+    }
+
+    #[test]
+    fn missing_late_replayed_and_denied_responses_close_access() {
+        for (now, serial, approved) in [(10_000, 1, true), (5001, 0, true), (5001, 1, false)] {
+            let mut lease = Lease::new(0, 1, 60_000).unwrap();
+            assert_eq!(lease.begin(5000), Some((1, 5000)));
+            assert!(lease.expired(10_000));
+            assert!(!lease.signed_limit_reached(60_000));
+            assert!(!lease.decide(now, serial, approved));
+            assert!(lease.expired(now));
+            assert!(lease.begin(15_000).is_none());
+        }
+    }
+
+    #[test]
+    fn a_clock_rollback_never_reopens_access() {
+        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        assert_eq!(lease.begin(8000), Some((1, 8000)));
+        assert!(!lease.decide(6000, 1, true));
+        assert!(!lease.observe(9000));
+
+        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        assert!(lease.observe(100));
+        assert!(!lease.observe(99));
+        assert!(!lease.observe(101));
+    }
+
+    #[test]
+    fn unrepresentable_deadlines_fail_closed() {
+        assert!(Lease::new(0, 0, 1).is_none());
+        assert!(Lease::new(0, 1, 0).is_none());
+        assert!(Lease::new(u64::MAX, 1, 1).is_none());
+        assert!(Lease::new(0, u64::MAX, 2).is_none());
+    }
+}

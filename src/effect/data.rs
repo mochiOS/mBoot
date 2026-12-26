@@ -1,0 +1,193 @@
+//! Data 専用 VM の同期入出力。要求元、機器、完了報告を同じ発行番号に結び付ける。
+
+pub const SECTORS: u64 = 262144;
+pub const READ: u32 = 1;
+pub const WRITE: u32 = 2;
+pub const FLUSH: u32 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub serial: u64,
+    pub lba: u64,
+    pub sectors: u32,
+    pub operation: u32,
+}
+
+impl Request {
+    pub fn bytes(self) -> usize {
+        self.sectors as usize * 512
+    }
+
+    fn frame(self, report: Option<bool>) -> [u8; 40] {
+        let mut frame = [0; 40];
+        frame[0] = 1;
+        frame[1] = if report.is_some() { 2 } else { 1 };
+        frame[2] = u8::from(report == Some(true));
+        // System は 1、専用 VM は 2。双方とも再起動なしの第 1 世代。
+        frame[4] = frame[1];
+        frame[8] = 1;
+        frame[16..24].copy_from_slice(&self.serial.to_le_bytes());
+        frame[24..32].copy_from_slice(&self.lba.to_le_bytes());
+        frame[32..36].copy_from_slice(&self.sectors.to_le_bytes());
+        frame[36..].copy_from_slice(&self.operation.to_le_bytes());
+        frame
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking(Request),
+    Running(Request),
+    Confirming(Request),
+    Stopped,
+}
+
+#[derive(Default)]
+pub struct Channel {
+    phase: Phase,
+    issued: u64,
+}
+
+impl Channel {
+    pub fn submit(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
+        if self.phase != Phase::Idle {
+            return None;
+        }
+        match operation {
+            FLUSH if lba == 0 && sectors == 0 => {}
+            READ | WRITE if (1..=8).contains(&sectors) && lba <= SECTORS - u64::from(sectors) => {}
+            _ => return None,
+        }
+        let request = Request {
+            serial: self.issued.checked_add(1)?,
+            lba,
+            sectors,
+            operation,
+        };
+        self.phase = Phase::Checking(request);
+        Some(request.frame(None))
+    }
+
+    pub fn authorize(&mut self, approved: bool) -> Option<Request> {
+        let Phase::Checking(request) = self.phase else {
+            return None;
+        };
+        if !approved {
+            self.phase = Phase::Idle;
+            return None;
+        }
+
+        self.issued = request.serial;
+        self.phase = Phase::Running(request);
+        Some(request)
+    }
+
+    pub fn report(&mut self, serial: u64, success: bool) -> Option<[u8; 40]> {
+        let Phase::Running(request) = self.phase else {
+            return None;
+        };
+        let valid = success && serial == request.serial;
+        self.phase = if valid {
+            Phase::Confirming(request)
+        } else {
+            Phase::Stopped
+        };
+        Some(request.frame(Some(valid)))
+    }
+
+    pub fn complete(&mut self, confirmed: bool) -> Option<Request> {
+        let Phase::Confirming(request) = self.phase else {
+            return None;
+        };
+        if !confirmed {
+            self.phase = Phase::Stopped;
+            return None;
+        }
+
+        self.phase = Phase::Idle;
+        Some(request)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.phase == Phase::Stopped
+    }
+
+    // Data は起動中に一度だけ発行するグループ 1、第 1 世代。
+    pub fn confirms_quarantine(&self, group: u64, generation: u64, sequence: u64) -> bool {
+        self.stopped() && (group, generation, sequence) == (1, 1, 1)
+    }
+
+    pub fn stop(&mut self) {
+        self.phase = Phase::Stopped;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_operations_advance_the_channel() {
+        let mut channel = Channel::default();
+        let frame = channel.submit(SECTORS - 8, 8, WRITE).unwrap();
+        assert_eq!(frame[..12], [1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(frame[16], 1);
+        assert_eq!(frame[24..32], (SECTORS - 8).to_le_bytes());
+        assert_eq!(frame[32..], [8, 0, 0, 0, 2, 0, 0, 0]);
+        assert!(channel.report(1, true).is_none());
+        let request = channel.authorize(true).unwrap();
+        assert_eq!(request.bytes(), 4096);
+        assert!(channel.submit(0, 0, FLUSH).is_none());
+        assert!(channel.complete(true).is_none());
+        let report = channel.report(1, true).unwrap();
+        assert_eq!(report[..5], [1, 2, 1, 0, 2]);
+        assert_eq!(report[16..], frame[16..]);
+        assert!(channel.report(1, true).is_none());
+        assert_eq!(channel.complete(true), Some(request));
+        assert!(channel.complete(true).is_none());
+        assert_eq!(channel.submit(0, 0, FLUSH).unwrap()[16], 2);
+    }
+
+    #[test]
+    fn quarantine_requires_a_stopped_volume_and_the_current_lease() {
+        let mut channel = Channel::default();
+        assert!(!channel.confirms_quarantine(1, 1, 1));
+        channel.submit(0, 1, WRITE).unwrap();
+        channel.authorize(true).unwrap();
+        channel.report(1, true).unwrap();
+        assert!(channel.complete(false).is_none());
+        assert!(channel.confirms_quarantine(1, 1, 1));
+        assert!(!channel.confirms_quarantine(3, 1, 1));
+        assert!(!channel.confirms_quarantine(1, 2, 1));
+        assert!(!channel.confirms_quarantine(1, 1, 2));
+        assert!(channel.submit(0, 1, WRITE).is_none());
+    }
+
+    #[test]
+    fn uncertain_completion_keeps_the_volume_closed() {
+        for (serial, success) in [(0, true), (1, false), (2, true)] {
+            let mut channel = Channel::default();
+            channel.submit(0, 1, READ).unwrap();
+            channel.authorize(true).unwrap();
+            assert_eq!(channel.report(serial, success).unwrap()[2], 0);
+            assert!(channel.complete(true).is_none());
+            assert!(channel.submit(0, 1, WRITE).is_none());
+        }
+    }
+
+    #[test]
+    fn rejection_does_not_spend_a_serial_or_allow_out_of_range_io() {
+        let mut channel = Channel::default();
+        assert!(channel.submit(u64::MAX, 2, WRITE).is_none());
+        assert!(channel.submit(SECTORS - 1, 2, READ).is_none());
+        assert!(channel.submit(1, 0, FLUSH).is_none());
+        assert!(channel.submit(0, 1, READ | WRITE).is_none());
+        channel.submit(0, 1, WRITE).unwrap();
+        assert!(channel.authorize(false).is_none());
+        assert_eq!(channel.submit(0, 1, READ).unwrap()[16], 1);
+        channel.stop();
+        assert!(channel.authorize(true).is_none());
+    }
+}

@@ -1,0 +1,55 @@
+Subject: [PATCH] mboot: report isolated display readiness through fbdev
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -4147,6 +4147,40 @@
+ 	.notifier_call = mboot_fb_event,
+ };
+ 
++/* 表示 VM 内で Linux が登録した画面だけを確認する。通知に権限は伴わない。 */
++extern struct fb_info *get_fb_info(unsigned int idx);
++extern void put_fb_info(struct fb_info *info);
++
++static ssize_t mboot_display_ready_store(struct kobject *kobj,
++					 struct kobj_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct fb_info *info;
++	bool available;
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	info = get_fb_info(0);
++	if (IS_ERR_OR_NULL(info))
++		return -EAGAIN;
++
++	lock_fb_info(info);
++	available = info->state == FBINFO_STATE_RUNNING &&
++		    info->var.xres && info->var.yres &&
++		    info->var.bits_per_pixel == 32 &&
++		    info->fbops && info->fbops->fb_imageblit;
++	unlock_fb_info(info);
++	put_fb_info(info);
++	if (!available)
++		return -ENODEV;
++
++	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
++		return -EIO;
++	return count;
++}
++
++static struct kobj_attribute mboot_display_ready_attr = __ATTR_WO(mboot_display_ready);
++
+ /* The host owns the MSI-X pages. Report readiness only after init has
+  * successfully used the assigned disk through the Linux block layer. */
+ static ssize_t mboot_nvme_ready_store(struct kobject *kobj,
+@@ -4207,6 +4241,9 @@
+ 	if (mboot_isolated_pci) {
+ 		if (mboot_pci_device_count != 1)
+ 			return -ENODEV;
++		/* 表示用 VM はストレージの試験や終了通知を行わない。 */
++		if (mboot_pci_devices[0].info.class == PCI_BASE_CLASS_DISPLAY)
++			return sysfs_create_file(kernel_kobj, &mboot_display_ready_attr.attr);
+ 		return sysfs_create_file(kernel_kobj, &mboot_nvme_ready_attr.attr);
+ 	}
+ 	if (mboot_mmio_check) {

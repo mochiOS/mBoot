@@ -50,7 +50,8 @@ my $header = pack(
     "MBLHV1\0\0", $config->{version}, $header_size, $entry_size, $domain_count,
     $header_size + $entry_size * $domain_count + $channel_entry_size * $channel_count
         + $device_entry_size * $device_count,
-    $channel_count, $channel_entry_size, $device_count, $device_entry_size, 0,
+    $channel_count, $channel_entry_size, $device_count, $device_entry_size,
+    $config->{mapping_limit} - 1,
 );
 
 my %image_bytes;

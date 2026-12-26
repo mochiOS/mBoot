@@ -149,6 +149,28 @@ static int prepare_isolated_nvme(void)
     return result;
 }
 
+/* 非同期のドライバー登録を待つ。失敗時に通常の機器サービスへ移行しない。 */
+static int prepare_isolated_device(const char *path)
+{
+    static const struct kernel_timespec delay = { .nanoseconds = 10000000 };
+    long ready = open_output(path);
+    long result = -1;
+
+    if (ready == -2)
+        return 0;
+    if (ready < 0)
+        return -1;
+
+    for (unsigned int attempt = 0; attempt < 500; attempt++) {
+        result = syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0);
+        if (result != -11)
+            break;
+        syscall5(SYS_NANOSLEEP, (long)&delay, 0, 0, 0, 0);
+    }
+    syscall5(SYS_CLOSE, ready, 0, 0, 0, 0);
+    return result == 1 ? 1 : -1;
+}
+
 static int prepare_protected_block(void)
 {
     unsigned char sector[512];
@@ -219,7 +241,7 @@ __attribute__((noreturn)) void _start(void)
     static const char starting[] = "mDriver starting\n";
     static const char ready[] = "mDriver OK\n";
     long log;
-    int protected_block;
+    int isolated;
 
     mount_filesystem("devtmpfs", "/dev", "devtmpfs");
     log = open_output("/dev/kmsg");
@@ -238,18 +260,22 @@ __attribute__((noreturn)) void _start(void)
         write_message(log, error, sizeof(error) - 1);
     }
 
-    protected_block = prepare_protected_block();
-    if (!protected_block)
-        protected_block = prepare_isolated_nvme();
-    if (protected_block < 0) {
-        static const char error[] = "mDriver: protected block initialization failed\n";
+    isolated = prepare_isolated_device("/sys/kernel/mboot_display_ready");
+    if (!isolated)
+        isolated = prepare_isolated_device("/sys/kernel/mboot_input_ready");
+    if (!isolated)
+        isolated = prepare_protected_block();
+    if (!isolated)
+        isolated = prepare_isolated_nvme();
+    if (isolated < 0) {
+        static const char error[] = "mDriver: isolated device initialization failed\n";
         write_message(log, error, sizeof(error) - 1);
         syscall5(SYS_EXIT, 1, 0, 0, 0, 0);
         for (;;)
             ;
     }
 
-    if (!protected_block && prepare_boot_disk()) {
+    if (!isolated && prepare_boot_disk()) {
         static const char error[] = "mDriver: boot RAM disk initialization failed\n";
         write_message(log, error, sizeof(error) - 1);
         syscall5(SYS_EXIT, 1, 0, 0, 0, 0);
@@ -257,7 +283,7 @@ __attribute__((noreturn)) void _start(void)
             ;
     }
 
-    if (!protected_block)
+    if (!isolated)
         start_device_services();
 
     write_message(log, ready, sizeof(ready) - 1);

@@ -251,7 +251,7 @@ fn valid_module_name(name: &str) -> bool {
     })
 }
 
-fn verify_signature(public_key: [u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
+pub(super) fn verify_signature(public_key: [u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
     let invalid = BootAuthorizationError::ModuleSignature;
     let key = VerifyingKey::from_bytes(&public_key).map_err(|_| invalid)?;
     if key.is_weak() || key.to_edwards().compress().to_bytes() != public_key {
@@ -278,6 +278,195 @@ pub fn verify_code_rule(file: &[u8], pinned_key: [u8; 32]) -> Result<&[u8]> {
     Ok(body)
 }
 
+/// System の読み取り範囲と、ゲストだけに見せる単一パーティションの GPT。
+#[derive(Clone, Copy)]
+pub struct SystemDisk<'a> {
+    pub first: u64,
+    pub sectors: u64,
+    pub digest: [u8; 32],
+    header: &'a [u8],
+    entry: &'a [u8],
+    pub adapter: Option<[u8; 32]>,
+}
+
+impl SystemDisk<'_> {
+    pub const START: u64 = 2048 * 512;
+
+    pub fn payload_offset(&self, offset: u64, len: usize) -> Option<usize> {
+        let start = offset.checked_sub(Self::START)?;
+        let end = start.checked_add(len as u64)?;
+        (len > 0 && end <= self.sectors * 512).then_some(start as usize)
+    }
+
+    pub fn metadata(&self, offset: u64, bytes: &mut [u8]) -> bool {
+        if bytes.is_empty() || offset >= 34 * 512 || bytes.len() as u64 > 34 * 512 - offset {
+            return false;
+        }
+        bytes.fill(0);
+        for (pos, data) in [(512usize, self.header), (1024, self.entry)] {
+            let start = pos.max(offset as usize);
+            let end = (pos + data.len()).min(offset as usize + bytes.len());
+            if start < end {
+                bytes[start - offset as usize..end - offset as usize]
+                    .copy_from_slice(&data[start - pos..end - pos]);
+            }
+        }
+        true
+    }
+}
+
+fn has_catalog(file: &[u8]) -> bool {
+    matches!(file.get(..16), Some(b"mBoot-ExecPage-3" | b"mBoot-ExecPage-4"))
+}
+
+fn exec_header(file: &[u8]) -> Result<usize> {
+    let header = match file.get(..16) {
+        Some(b"mBoot-ExecPage-1") => 88,
+        Some(b"mBoot-ExecPage-2" | b"mBoot-ExecPage-3") => 88 + 48 + 92 + 128,
+        Some(b"mBoot-ExecPage-4") => 88 + 48 + 92 + 256 + 32,
+        _ => return Err(BootAuthorizationError::Format),
+    };
+    if file.len() < header + 40 + SIGNATURE_LEN {
+        return Err(BootAuthorizationError::Format);
+    }
+    let count = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
+    let minimum = header + count.min(512) * 40 + SIGNATURE_LEN;
+    if !(1..=512).contains(&count) || file.len() < minimum
+        || (file.len() != minimum && !has_catalog(file))
+    {
+        return Err(BootAuthorizationError::Format);
+    }
+    Ok(header)
+}
+
+/// 署名と範囲を確認してから、ファームウェアの読み取りを開始する。
+pub fn system_disk(file: &[u8], key: [u8; 32]) -> Result<Option<SystemDisk<'_>>> {
+    if exec_header(file)? == 88 {
+        return Ok(None);
+    }
+    let (body, signature) = file.split_at(file.len() - SIGNATURE_LEN);
+    verify_signature(key, body, signature)?;
+    let first = u64::from_le_bytes(body[88..96].try_into().unwrap());
+    let sectors = u64::from_le_bytes(body[96..104].try_into().unwrap());
+    if body[16..20] != 1u32.to_le_bytes() || first < 34 || !(1..=4194304).contains(&sectors)
+        || first.checked_add(sectors).is_none()
+    {
+        return Err(BootAuthorizationError::Format);
+    }
+    let data = body.starts_with(b"mBoot-ExecPage-4");
+    if data {
+        let start = SystemDisk::START / 512 + sectors;
+        let end = start + super::data::SECTORS - 1;
+        if body[260..268] != (SystemDisk::START / 512).to_le_bytes()
+            || body[268..276] != (start - 1).to_le_bytes()
+            || body[356..372] != *b"hcomOi\x00S\x80\x00mPart\x02"
+            || body[388..396] != start.to_le_bytes() || body[396..404] != end.to_le_bytes()
+        {
+            return Err(BootAuthorizationError::Format);
+        }
+    }
+    Ok(Some(SystemDisk {
+        first, sectors,
+        digest: body[104..136].try_into().unwrap(),
+        header: &body[136..228],
+        entry: &body[228..if data { 484 } else { 356 }],
+        adapter: data.then(|| body[484..516].try_into().unwrap()),
+    }))
+}
+
+/// 一覧の0番は初期プロセス専用。追加イメージの名前やパスは認可に使わない。
+#[derive(Default)]
+pub struct ExecCatalog<'a> {
+    pub initial: &'a [u8],
+    images: [&'a [u8]; 32],
+}
+
+impl<'a> ExecCatalog<'a> {
+    pub fn additional(&self) -> bool {
+        !self.images[0].is_empty()
+    }
+
+    pub fn lookup(&self, digest: &[u8]) -> Option<usize> {
+        let index = self.images.iter().position(|image| image.get(..32) == Some(digest))?;
+        Some(index + 1)
+    }
+
+    pub fn rows(&self, slot: usize) -> Option<&'a [u8]> {
+        if slot == 0 {
+            return Some(self.initial);
+        }
+        self.images.get(slot - 1)?.get(36..)
+    }
+}
+
+fn check_rows(rows: &[u8]) -> Result<()> {
+    let mut next = u64::from_le_bytes(rows[..8].try_into().unwrap());
+    for entry in rows.chunks_exact(40) {
+        let page = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        if page < 0x400000 || page & 4095 != 0 || page >= (1 << 47) || page != next {
+            return Err(BootAuthorizationError::Format);
+        }
+        next += 4096;
+    }
+    Ok(())
+}
+
+fn additional_image(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    let field = bytes.get(32..36).ok_or(BootAuthorizationError::Format)?;
+    let count = u32::from_le_bytes(field.try_into().unwrap()) as usize;
+    if !(1..=super::MAX_EXEC_PAGES).contains(&count) || bytes.len() < 36 + count * 40 {
+        return Err(BootAuthorizationError::Format);
+    }
+    let (image, tail) = bytes.split_at(36 + count * 40);
+    check_rows(&image[36..])?;
+    Ok((image, tail))
+}
+
+/// カーネル、初期イメージ、System 領域、後続の実行ページを一つの署名で固定する。
+pub fn verify_exec_catalog<'a>(
+    file: &'a [u8], key: [u8; 32], system: [u8; 32], initial: &[u8],
+) -> Result<ExecCatalog<'a>> {
+    let header = exec_header(file)?;
+    let (body, signature) = file.split_at(file.len() - SIGNATURE_LEN);
+    verify_signature(key, body, signature)?;
+    if body[16..20] != 1u32.to_le_bytes() || body[24..56] != system || body[56..88] != sha256(initial) {
+        return Err(BootAuthorizationError::ModuleIdentity);
+    }
+
+    let count = u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize;
+    let (rows, extra) = body[header..].split_at(count * 40);
+    check_rows(rows)?;
+    let mut catalog = ExecCatalog { initial: rows, ..Default::default() };
+    if !has_catalog(body) {
+        return Ok(catalog);
+    }
+
+    let field = extra.get(..4).ok_or(BootAuthorizationError::Format)?;
+    let size = u32::from_le_bytes(field.try_into().unwrap()) as usize;
+    if !(1..=catalog.images.len()).contains(&size) {
+        return Err(BootAuthorizationError::Format);
+    }
+    let mut remaining = &extra[4..];
+    for slot in 0..size {
+        let (image, tail) = additional_image(remaining)?;
+        if image[..32] == body[56..88] || catalog.lookup(&image[..32]).is_some() {
+            return Err(BootAuthorizationError::Format);
+        }
+        catalog.images[slot] = image;
+        remaining = tail;
+    }
+    if !remaining.is_empty() {
+        return Err(BootAuthorizationError::Format);
+    }
+    Ok(catalog)
+}
+
+pub fn verify_exec_pages<'a>(
+    file: &'a [u8], key: [u8; 32], system: [u8; 32], initial: &[u8],
+) -> Result<&'a [u8]> {
+    Ok(verify_exec_catalog(file, key, system, initial)?.initial)
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -290,6 +479,171 @@ mod tests {
     use std::{vec, vec::Vec};
 
     use super::*;
+
+    #[test]
+    fn signed_pages_bind_each_address_and_both_images() {
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let public = key.verifying_key().to_bytes();
+        let mut body = b"mBoot-ExecPage-1".to_vec();
+        body.extend(1u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend([7; 32]);
+        body.extend(sha256(b"init"));
+        for page in [0x400000u64, 0x401000] {
+            body.extend(page.to_le_bytes());
+            body.extend([9; 32]);
+        }
+        let mut file = body.clone();
+        file.extend(key.sign(&body).to_bytes());
+        assert_eq!(verify_exec_pages(&file, public, [7; 32], b"init").unwrap(), &body[88..]);
+        assert!(verify_exec_pages(&file, public, [8; 32], b"init").is_err());
+        assert!(verify_exec_pages(&file, public, [7; 32], b"other").is_err());
+        file[167] ^= 1;
+        assert!(verify_exec_pages(&file, public, [7; 32], b"init").is_err());
+        body[128..136].copy_from_slice(&0x400000u64.to_le_bytes());
+        body.extend(key.sign(&body).to_bytes());
+        assert!(verify_exec_pages(&body, public, [7; 32], b"init").is_err());
+    }
+
+    fn disk_file(first: u64, sectors: u64) -> (Vec<u8>, [u8; 32]) {
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let mut body = b"mBoot-ExecPage-2".to_vec();
+        body.extend(1u32.to_le_bytes());
+        body.extend(1u32.to_le_bytes());
+        body.extend([7; 32]);
+        body.extend(sha256(b"init"));
+        body.extend(first.to_le_bytes());
+        body.extend(sectors.to_le_bytes());
+        body.extend([8; 32]);
+        body.extend([1; 92]);
+        body.extend([2; 128]);
+        body.extend(0x400000u64.to_le_bytes());
+        body.extend([9; 32]);
+        body.extend(key.sign(&body).to_bytes());
+        (body, key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn system_snapshot_binds_extent_content_and_initial_image() {
+        let (file, key) = disk_file(395264, 2486272);
+        let disk = system_disk(&file, key).unwrap().unwrap();
+        assert_eq!(disk.digest, [8; 32]);
+        assert_eq!(verify_exec_pages(&file, key, [7; 32], b"init").unwrap().len(), 40);
+        assert!(verify_exec_pages(&file, key, [7; 32], b"other").is_err());
+        for index in [88, 96, 104, 136, 228, 356] {
+            let mut changed = file.clone();
+            changed[index] ^= 1;
+            assert!(system_disk(&changed, key).is_err());
+        }
+    }
+
+    #[test]
+    fn system_snapshot_rejects_invalid_signed_extents() {
+        for (start, count) in [(33, 1), (34, 0), (u64::MAX, 1), (34, 4194305)] {
+            let (file, key) = disk_file(start, count);
+            assert!(system_disk(&file, key).is_err());
+        }
+    }
+
+    #[test]
+    fn system_snapshot_limits_reads_to_virtual_gpt_and_payload() {
+        let (file, key) = disk_file(395264, 8);
+        let disk = system_disk(&file, key).unwrap().unwrap();
+        let mut meta = [9; 1024];
+        assert!(disk.metadata(500, &mut meta));
+        assert_eq!(&meta[..12], &[0; 12]);
+        assert_eq!(&meta[12..104], &[1; 92]);
+        assert_eq!(&meta[104..524], &[0; 420]);
+        assert_eq!(&meta[524..652], &[2; 128]);
+        assert_eq!(&meta[652..], &[0; 372]);
+        assert!(!disk.metadata(33 * 512, &mut meta));
+        assert!(!disk.metadata(u64::MAX, &mut meta));
+        let start = SystemDisk::START;
+        assert_eq!(disk.payload_offset(start, 4096), Some(0));
+        assert_eq!(disk.payload_offset(start + 4095, 1), Some(4095));
+        assert_eq!(disk.payload_offset(start - 1, 1), None);
+        assert_eq!(disk.payload_offset(start + 4095, 2), None);
+        assert_eq!(disk.payload_offset(start, 0), None);
+        assert_eq!(disk.payload_offset(u64::MAX, 4096), None);
+    }
+
+    fn catalog_file(ids: &[[u8; 32]], trailing: bool) -> (Vec<u8>, [u8; 32]) {
+        let (mut body, public) = disk_file(395264, 8);
+        body.truncate(body.len() - SIGNATURE_LEN);
+        body[..16].copy_from_slice(b"mBoot-ExecPage-3");
+        body.extend((ids.len() as u32).to_le_bytes());
+        for id in ids {
+            body.extend(id);
+            body.extend(1u32.to_le_bytes());
+            body.extend(0x400000u64.to_le_bytes());
+            body.extend(sha256(id));
+        }
+        if trailing {
+            body.push(0);
+        }
+        body.extend(SigningKey::from_bytes(&[4; 32]).sign(&body).to_bytes());
+        (body, public)
+    }
+
+    #[test]
+    fn data_volume_requires_a_signed_separate_extent_and_adapter() {
+        let (mut body, public) = catalog_file(&[[1; 32]], false);
+        body.truncate(body.len() - SIGNATURE_LEN);
+        body[..16].copy_from_slice(b"mBoot-ExecPage-4");
+        body[260..268].copy_from_slice(&2048u64.to_le_bytes());
+        body[268..276].copy_from_slice(&2055u64.to_le_bytes());
+        let mut extra = [0; 160];
+        extra[..16].copy_from_slice(b"hcomOi\x00S\x80\x00mPart\x02");
+        extra[32..40].copy_from_slice(&2056u64.to_le_bytes());
+        extra[40..48].copy_from_slice(&(2055 + super::super::data::SECTORS).to_le_bytes());
+        extra[128..].fill(7);
+        body.splice(356..356, extra);
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let mut file = body.clone();
+        file.extend(key.sign(&body).to_bytes());
+        let layout = system_disk(&file, public).unwrap().unwrap();
+        assert_eq!(layout.adapter, Some([7; 32]));
+        assert!(verify_exec_catalog(&file, public, [7; 32], b"init").unwrap().additional());
+        assert!(layout.payload_offset(2056 * 512, 512).is_none());
+        file[484] ^= 1;
+        assert!(system_disk(&file, public).is_err());
+
+        for index in [260, 268, 356, 388, 396] {
+            let mut changed = body.clone();
+            changed[index] ^= 1;
+            changed.extend(key.sign(&changed).to_bytes());
+            assert!(system_disk(&changed, public).is_err());
+        }
+    }
+
+    #[test]
+    fn executable_catalog_distinguishes_overlapping_virtual_addresses() {
+        let (mut file, key) = catalog_file(&[[1; 32], [2; 32]], false);
+        let catalog = verify_exec_catalog(&file, key, [7; 32], b"init").unwrap();
+        assert_eq!(catalog.lookup(&[1; 32]), Some(1));
+        assert_eq!(catalog.lookup(&[2; 32]), Some(2));
+        assert_eq!(catalog.lookup(&[0; 32]), None);
+        assert_eq!(catalog.lookup(&sha256(b"init")), None);
+        assert_eq!(&catalog.rows(2).unwrap()[8..], &sha256(&[2; 32]));
+        assert_eq!(catalog.rows(3), None);
+        assert_eq!(catalog.rows(usize::MAX), None);
+        let last = file.len() - SIGNATURE_LEN - 1;
+        file[last] ^= 1;
+        assert!(verify_exec_catalog(&file, key, [7; 32], b"init").is_err());
+    }
+
+    #[test]
+    fn executable_catalog_rejects_ambiguous_or_incomplete_sets() {
+        for (file, key) in [
+            catalog_file(&[], false),
+            catalog_file(&[[1; 32], [1; 32]], false),
+            catalog_file(&[sha256(b"init")], false),
+            catalog_file(&[[1; 32]], true),
+            catalog_file(&[[1; 32]; 33], false),
+        ] {
+            assert!(verify_exec_catalog(&file, key, [7; 32], b"init").is_err());
+        }
+    }
 
     #[test]
     fn code_rule_binds_context_and_edits_to_pinned_key() {

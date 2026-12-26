@@ -312,6 +312,7 @@ impl Svm {
 
         // SAFETY: `enable` established exclusive ownership of this mapped VMCB.
         unsafe { initialize_guest(self.vmcb_phys, self.guest_asid, config) };
+        self.check_flush_request()?;
 
         self.run_context = SvmRunContext {
             rdi: if config.boot_mode == GuestBootMode::Long64 {
@@ -441,7 +442,62 @@ impl Svm {
             return Err(Error::InvalidState);
         }
         unsafe { write_u8(self.vmcb_phys, VMCB_TLB_CONTROL, TLB_CONTROL_FLUSH_ALL) };
+        self.check_flush_request()
+    }
+
+    fn check_flush_request(&self) -> Result<(), Error> {
+        // VMCB の設定確認だけでは完了にならない。成功した入場の結果を別に確認する。
+        let field = (self.vmcb_phys + VMCB_TLB_CONTROL as u64) as *const u8;
+        if unsafe { field.read_volatile() } != TLB_CONTROL_FLUSH_ALL {
+            return Err(Error::InvalidState);
+        }
         Ok(())
+    }
+
+    /// 待機中の vCPU を再開せず、その CPU 上で変換を失効させる。
+    ///
+    /// # Safety
+    /// 所有 CPU で全 vCPU を停止し、連続する専用の2ページを排他的に保持する。
+    /// config の I/O・MSR 許可表は mBoot 管理下にあること。
+    pub unsafe fn drain_nested(&mut self, scratch: u64, mut config: GuestConfig) -> Result<(), Error> {
+        validate_page(scratch)?;
+        scratch.checked_add(8192).ok_or(Error::InvalidPage)?;
+        let root = scratch + 4096;
+        if !self.active || !self.started || [scratch, root].contains(&self.vmcb_phys)
+            || [scratch, root].contains(&self.hsave_phys)
+        {
+            return Err(Error::InvalidState);
+        }
+
+        // 元の VMCB とレジスタを触らず、対象 ASID を排他的に使う。
+        // 空の NPT では最初のページ表読取りで停止し、命令には到達しない。
+        config.boot_mode = GuestBootMode::Long64;
+        config.nested_root = root;
+        config.page_table_root = 0;
+        config.entry = 0;
+        config.stack = 0;
+        config.boot_info = 0;
+        unsafe { write_bytes(root as *mut u8, 0, 4096) };
+        let mut drain = Self {
+            hsave_phys: self.hsave_phys,
+            vmcb_phys: scratch,
+            guest_asid: self.guest_asid,
+            active: true,
+            owns_svm_operation: false,
+            started: false,
+            run_context: SvmRunContext::default(),
+        };
+
+        // 割込みで先に戻った場合は停止の証拠にせず、失効指定からやり直す。
+        for _ in 0..8 {
+            let exit = unsafe { drain.run(config)? };
+            match exit.reason {
+                VmExitReason::NestedPageFault if exit.fault_address == 0 => return Ok(()),
+                VmExitReason::Preempted => continue,
+                _ => return Err(Error::UnexpectedVmExit(exit.raw_reason)),
+            }
+        }
+        Err(Error::InvalidState)
     }
 
     /// Reads the hardware-saved privilege level, not a guest claim.
@@ -825,6 +881,36 @@ const fn valid_guest_asid(asid: u32, address_space_ids: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_rejects_aliases_and_overflow_before_using_hardware() {
+        let mut svm = Svm {
+            hsave_phys: 0x2000,
+            vmcb_phys: 0x5000,
+            guest_asid: 1,
+            active: true,
+            owns_svm_operation: false,
+            started: true,
+            run_context: SvmRunContext::default(),
+        };
+        let config = GuestConfig {
+            boot_mode: GuestBootMode::Long64,
+            nested_root: 0x7000,
+            page_table_root: 0,
+            entry: 0,
+            stack: 0,
+            boot_info: 0,
+            io_permission_map: 0x8000,
+            msr_permission_map: 0xb000,
+            msr_state_page: 0xd000,
+        };
+        for address in [0, 1, u64::MAX - 4095, u64::MAX - 8191] {
+            assert_eq!(unsafe { svm.drain_nested(address, config) }, Err(Error::InvalidPage));
+        }
+        for address in [0x1000, 0x2000, 0x4000, 0x5000] {
+            assert_eq!(unsafe { svm.drain_nested(address, config) }, Err(Error::InvalidState));
+        }
+    }
 
     #[test]
     fn port_io_never_reaches_the_host() {
