@@ -118,6 +118,8 @@ macro_rules! log {
 }
 
 mod firmware_display;
+mod pci_shutdown;
+use pci_shutdown::release_pci_device;
 
 #[derive(Clone, Copy)]
 struct MemoryRegion {
@@ -854,8 +856,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
 
-    // Prepared and runtime domain indices are identical. Allocate all storage
-    // for the lease set while Boot Services are still available.
+    // 終了時の機器一覧も、ファームウェアがメモリを割り当てられる間に予約する。
+    let joint_count = if direct_pci || data_disk { manifest.device_count() } else { 0 };
+    let mut pci_shutdown = pci_shutdown::Shutdown::new(joint_count);
     let mut direct_indices = Vec::with_capacity(assignments.len());
     // 直接割り当てと併用する場合も、Data の変換表と割り込み表を別に確保する。
     let mut isolated_pages = if direct_pci && data_disk {
@@ -1808,8 +1811,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
                 serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
             }
-            // Both vCPUs are stopped. Revoke any remaining device ownership
-            // before stopping dispatch, even if the failing peer was not the owner.
+            // 全 vCPU が停止中。先行機器のリセット待ちを後続機器の DMA 遮断に持ち込まない。
+            pci_shutdown.stop(
+                &mut runtime_domains,
+                &mut devices,
+                &mut pci_assignments,
+                &mut dma_remapper,
+            );
             for adapter in adapter_index.into_iter().chain(direct_indices.iter().copied()) {
                 if runtime_domains[adapter].domain.state() != DomainState::Running {
                     continue;
@@ -1823,6 +1831,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
+                    &mut pci_shutdown,
                 );
             }
             runnable.fill(false);
@@ -2018,6 +2027,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
+                    &mut pci_shutdown,
                     manifest,
                     raw_reason,
                     instruction_pointer,
@@ -2144,6 +2154,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
+                &mut pci_shutdown,
                 manifest,
                 vm_exit.raw_reason,
                 vm_exit.fault_address,
@@ -2167,6 +2178,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
+                &mut pci_shutdown,
                 manifest,
                 vm_exit.raw_reason,
                 instruction_pointer,
@@ -2319,7 +2331,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if !dispatched && index != volume.system {
                 isolate_crashed_domain(
                     index, &mut runtime_domains, &mut runnable, &mut grants, &mut event_channels,
-                    &mut devices, &mut pci_assignments, &mut dma_remapper, manifest,
+                    &mut devices, &mut pci_assignments, &mut dma_remapper, &mut pci_shutdown, manifest,
                     vm_exit.raw_reason, 0, 0,
                 );
             }
@@ -2872,6 +2884,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && vm_exit.arg1 == 0
                 && vm_exit.arg2 == 0
                 && requester.is_some_and(|requester| {
+                    #[cfg(feature = "ea-protected")]
+                    if window.is_some() && direct.is_some() {
+                        // 表示・入力の片側を終了すると、両方の共有が終了する。
+                        if devices.can_release(domain_id, requester).is_err() {
+                            return false;
+                        }
+                        pci_shutdown.stop(
+                            &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper,
+                        );
+                        return true;
+                    }
                     release_pci_device(
                         index,
                         &mut runtime_domains,
@@ -2955,6 +2978,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
+                    &mut pci_shutdown,
                     manifest,
                     vm_exit.raw_reason,
                     0,
@@ -2972,6 +2996,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
+                &mut pci_shutdown,
             );
             let runtime = &mut runtime_domains[index];
             if let Err(error) = runtime.domain.stop() {
@@ -3656,6 +3681,7 @@ fn isolate_crashed_domain(
     devices: &mut DeviceTable,
     pci_assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
+    pci_shutdown: &mut pci_shutdown::Shutdown,
     manifest: LaunchManifest<'_>,
     raw_reason: u64,
     fault_address: u64,
@@ -3686,6 +3712,7 @@ fn isolate_crashed_domain(
         devices,
         pci_assignments,
         dma_remapper,
+        pci_shutdown,
     );
     log!(
         "Domain {} crashed and was isolated: exit={:#x} address={:#x} info={:#x}",
@@ -3739,10 +3766,15 @@ fn cleanup_domain_resources(
     devices: &mut DeviceTable,
     pci_assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
+    pci_shutdown: &mut pci_shutdown::Shutdown,
 ) {
     let domain_id = runtime_domains[index].domain.id();
     #[cfg(feature = "ea-protected")]
     ea_stream::disconnect(runtime_domains, index);
+    // 専用 VM の障害でも、最初の機器のリセット前に同じ構成の全機器を遮断する。
+    if devices.claimed_requesters(domain_id.get()).next().is_some() {
+        pci_shutdown.stop(runtime_domains, devices, pci_assignments, dma_remapper);
+    }
     let crashed = runtime_domains[index].domain.state() == DomainState::Crashed;
     let mut released_devices = 0;
     loop {
@@ -4440,56 +4472,6 @@ fn claim_pci_device(
             "firmware display {:04x} DMA ownership transferred to the Hardware Domain",
             requester
         );
-    }
-    true
-}
-
-fn release_pci_device(
-    index: usize,
-    runtime_domains: &mut [RuntimeDomain],
-    devices: &mut DeviceTable,
-    assignments: &mut pci::AssignmentTable,
-    dma_remapper: &mut Option<iommu::DmaRemapper>,
-    requester: u16,
-) -> bool {
-    let domain_id = runtime_domains[index].domain.id().get();
-    if devices.can_release(domain_id, requester).is_err() {
-        return false;
-    }
-    // 所有権の確認後は、停止に失敗した機器をゲストに戻さない。
-    let Some(remapper) = dma_remapper.as_mut() else {
-        halt_with_error("PCI DMA remapper missing", mboot::Error::InvalidState)
-    };
-    let descriptor = unsafe { assignments.deactivate(domain_id, requester) }
-        .unwrap_or_else(|error| {
-            log!("PCI requester {:04x} shutdown failed: {:?}", requester, error);
-            halt_with_error("PCI device shutdown", mboot::Error::InvalidState)
-        });
-
-    if let Err(error) = unsafe { remapper.detach(0, requester, domain_id) } {
-        log!("PCI requester {:04x} DMA revocation failed: {:?}", requester, error);
-        halt_with_error("PCI DMA revocation incomplete", mboot::Error::InvalidState)
-    }
-    if !restore_pci_mapping(index, runtime_domains, descriptor.guest_bars()) {
-        halt_with_error("PCI mapping restore", mboot::Error::InvalidState)
-    }
-
-    // DMA and guest register mappings are gone before the reset starts.
-    let reset = unsafe { pci::function_level_reset(&descriptor) };
-    let reusable = !cfg!(feature = "ea-protected")
-        && reset == pci::ResetStatus::Responsive
-        && unsafe { pci::restore_descriptor(&descriptor) }.is_ok();
-    let release = if !reusable {
-        serial::print(format_args!(
-            "[mBoot] PCI requester {:04x} retired until reboot; FLR {:?}\n",
-            requester, reset
-        ));
-        devices.retire(domain_id, requester)
-    } else {
-        devices.release(domain_id, requester)
-    };
-    if assignments.remove(domain_id, requester).is_err() || release.is_err() {
-        halt_with_error("PCI release state", mboot::Error::InvalidState)
     }
     true
 }

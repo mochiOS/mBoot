@@ -5,6 +5,8 @@ use warnings;
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Copy qw(copy move);
+use File::Compare qw(compare);
+use File::Temp ();
 use File::Path qw(make_path remove_tree);
 use File::Spec;
 use FindBin;
@@ -253,9 +255,15 @@ if ($required_images{'mochios'}) {
         @mnu_patches,
     );
 }
-for my $name (keys %required_images) {
+# 並行ビルドで元のパスが差し替わっても、起動マニフェストと全媒体に同じ内容を使う。
+my $inputs = File::Temp->newdir('inputs-XXXXXXXX', DIR => $work);
+for my $name (sort keys %required_images) {
     my $path = $domain_images{$name}->{path};
     -s $path or die "Domain image was not produced: $path\n";
+    $domain_images{$name}->{path} = stage_input($path, "$inputs/image-$name");
+}
+for my $name (sort keys %required_initramfs) {
+    $initramfs_images{$name} = stage_input($initramfs_images{$name}, "$inputs/ramdisk-$name");
 }
 
 run(
@@ -351,6 +359,9 @@ for my $domain (@{$config->{domains}}) {
     }
 }
 
+# 大きな initramfs をディスク組み立て中まで残さない。
+undef $inputs;
+
 my $temporary = "$output_file.new";
 unlink $temporary if -e $temporary;
 run('truncate', '-s', "$config->{disk_size_mib}M", $temporary);
@@ -397,6 +408,13 @@ if (defined $uefi_net_stage) {
     move($uefi_net_stage, $uefi_net_output)
         or die "cannot publish UEFI network directory $uefi_net_output: $!\n";
     print "[done] UEFI network directory: $uefi_net_output\n";
+}
+
+sub stage_input {
+    my ($source, $destination) = @_;
+    copy($source, $destination) or die "cannot stage $source: $!\n";
+    compare($source, $destination) == 0 or die "input changed while staging: $source\n";
+    return $destination;
 }
 
 sub write_network_bundle {

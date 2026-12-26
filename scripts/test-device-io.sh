@@ -318,11 +318,15 @@ if ((PAIR)); then
     # Both controllers must be active together. Either VM can finish first.
     awk -v expected="$expected" '
         /Driver 6 reported panic/ { panic++ }
+        /PCI DMA detached before reset:/ {
+            if (panic != 1 || a || b || $NF + 0 != 2) bad = 1
+            detached++
+        }
         /isolated NVMe 0018 active for Driver 5 / { first++ }
         /isolated NVMe 0028 active for Driver 6 / { second++ }
         /retired until reboot; FLR Responsive/ {
             if (first != 1 || second != 1) bad = 1
-            if (expected == "driver crashed" && panic != 1) bad = 1
+            if (expected == "driver crashed" && (panic != 1 || detached != 1)) bad = 1
             if ($4 == "0018") a++
             if ($4 == "0028") b++
         }
@@ -428,7 +432,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|IPM confirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

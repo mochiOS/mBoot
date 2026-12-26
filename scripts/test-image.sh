@@ -177,6 +177,22 @@ wait_for_quarantine() {
     done
 }
 
+# 全機器の IOMMU 遮断が、最初のリセットより先に完了することを確認する。
+check_group_stop() {
+    local display input
+    printf -v display '%04x' "$((slot << 3))"
+    printf -v input '%04x' "$((input_slot << 3))"
+    awk -v display="$display" -v input="$input" '
+        /PCI DMA detached before reset:/ { if (count || retired) bad=1; count=$NF }
+        /PCI requester .* retired until reboot;/ {
+            if (!count || seen[$4]++) bad=1
+            retired++
+        }
+        /input mappings revoked:/ { if (retired != count) bad=1 }
+        END { if (bad || count < 2 || retired != count || !seen[display] || !seen[input]) exit 1 }
+    ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+}
+
 if [[ ${1:-} == --window-stall ]]; then
     [[ $VERSION == 9 ]] || exit 2
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
@@ -198,6 +214,7 @@ if [[ ${1:-} == --window-stall ]]; then
         /device inspection failed|device review denied|reported panic|protected peer/ { bad=1 }
         END { if (bad || order != 6 || display != 1 || input != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    check_group_stop
     echo 'IPM review stall: PASS (DMA revoked, quarantine unconfirmed)'
     exit 0
 fi
@@ -222,6 +239,7 @@ if [[ ${1:-} == --window-timeout ]]; then
         /IPM confirmed device quarantine/ { step(7) }
         END { if (bad || order != 7 || display != 1 || input != 1 || limit != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    check_group_stop
     echo 'signed device renewal and expiry: PASS'
     exit 0
 fi
