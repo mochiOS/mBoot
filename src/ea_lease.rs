@@ -7,6 +7,21 @@ use mboot::pci::AssignmentTable;
 pub const REVIEW: u64 = 0x4541_0128;
 pub const DECIDE: u64 = 0x4541_0129;
 
+pub fn report_failure(failure: mboot::effect::lease::Failure) {
+    use mboot::effect::lease::Failure;
+    use super::serial;
+
+    match failure {
+        Failure::ClockRollback => serial::print(format_args!("[mBoot] device clock moved backwards\n")),
+        Failure::SignedLimit => serial::print(format_args!("[mBoot] signed device limit reached\n")),
+        Failure::ReviewTimeout(Some(ticket)) => {
+            serial::print(format_args!("[mBoot] device review timed out: {}\n", ticket))
+        }
+        Failure::ReviewTimeout(None) => serial::print(format_args!("[mBoot] device review not dispatched in time\n")),
+        Failure::Denied => serial::print(format_args!("[mBoot] device review denied\n")),
+    }
+}
+
 fn unchanged(table: &AssignmentTable, assignment: Assignment, window: &Window) -> bool {
     let owner = assignment.owner();
     if !assignment.permits(owner, window.requester()) {

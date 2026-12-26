@@ -1845,12 +1845,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 // Do not dispatch a queued exit after revocation. Only IPM
                 // may run, to record quarantine before the protected stop.
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
-                if let Some(limit) = lease.take().filter(|_| reason == isolated::StopReason::Expired) {
-                    if limit.signed_limit_reached(window_time) {
-                        serial::print(format_args!("[mBoot] signed device limit reached\n"));
-                    } else if let Some(ticket) = limit.pending_serial() {
-                        serial::print(format_args!("[mBoot] device review timed out: {}\n", ticket));
-                    }
+                if let Some(cause) = lease.take().and_then(|limit| limit.failure()) {
+                    ea_lease::report_failure(cause);
                 }
                 deadline = None;
                 let stopped_at = timer::now();
@@ -1929,9 +1925,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         #[cfg(not(feature = "ea-protected"))]
         let review: Option<usize> = None;
+        // PCI と共有ページの照合中に期限に達した場合は、VM に戻る前に停止する。
+        let dispatch_time = timer::now();
+        #[cfg(feature = "ea-protected")]
+        if lease.as_mut().is_some_and(|limit| !limit.observe(dispatch_time)) {
+            continue;
+        }
         let queued = completed.take();
         let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
-            .or_else(|| scheduler.next_in_slice(&runnable, timer::now(), slice_ticks)) else {
+            .or_else(|| scheduler.next_in_slice(&runnable, dispatch_time, slice_ticks)) else {
             if pci_assignments.has_active() {
                 // SAFETY: The mBoot IDT owns every enabled device vector. STI is
                 // immediately followed by HLT, and the handler returns with IF clear.
@@ -2229,9 +2231,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let approved = vm_exit.arg1 == 1
                 && vm_exit.arg2 == 0
                 && ea_lease::devices_match(&pci_assignments, &assignments, &windows);
-            if !limit.decide(timer::now(), vm_exit.arg0, approved) {
-                serial::print(format_args!("[mBoot] device review denied or late\n"));
-            } else if vm_exit.arg0 == 1 {
+            if limit.decide(timer::now(), vm_exit.arg0, approved) && vm_exit.arg0 == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
             }
             continue;

@@ -2,6 +2,14 @@
 
 const INTERVAL_MS: u64 = 5_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    ClockRollback,
+    SignedLimit,
+    ReviewTimeout(Option<u64>),
+    Denied,
+}
+
 pub struct Lease {
     start: u64,
     last: u64,
@@ -11,6 +19,7 @@ pub struct Lease {
     until: u64,
     serial: u64,
     review_started: Option<u64>,
+    failure: Option<Failure>,
 }
 
 impl Lease {
@@ -20,7 +29,7 @@ impl Lease {
         }
         let limit = start.checked_add(ticks_per_ms.checked_mul(u64::from(lifetime_ms))?)?;
         let mut lease = Self {
-            start, last: start, ticks_per_ms, limit, check_at: 0, until: 0, serial: 0, review_started: None,
+            start, last: start, ticks_per_ms, limit, check_at: 0, until: 0, serial: 0, review_started: None, failure: None,
         };
         lease.extend(start);
         Some(lease)
@@ -35,20 +44,29 @@ impl Lease {
     }
 
     pub fn expired(&self, now: u64) -> bool {
-        now < self.last || now >= self.until
+        self.failure.is_some() || now < self.last || now >= self.until
     }
 
-    // 期限到達と時刻の逆行を記録する。次の標本が正常でも再開しない。
+    // 最初の停止理由を固定する。解除中の時刻や遅れて届いた応答では変更しない。
     pub fn observe(&mut self, now: u64) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
         if now < self.last {
-            self.until = 0;
+            self.failure = Some(Failure::ClockRollback);
+        } else if now >= self.until {
+            self.failure = Some(if self.until == self.limit {
+                Failure::SignedLimit
+            } else {
+                Failure::ReviewTimeout(self.pending_serial())
+            });
         }
         self.last = now;
-        !self.expired(now)
+        self.failure.is_none()
     }
 
-    pub fn signed_limit_reached(&self, now: u64) -> bool {
-        self.until == self.limit && now >= self.limit
+    pub fn failure(&self) -> Option<Failure> {
+        self.failure
     }
 
     pub fn checking(&self) -> bool {
@@ -73,13 +91,15 @@ impl Lease {
     }
 
     pub fn decide(&mut self, now: u64, serial: u64, approved: bool) -> bool {
-        let started = self.review_started.take();
-        if let Some(sample) = started.filter(|_| self.serial == serial && approved && self.observe(now)) {
+        if !self.observe(now) {
+            return false;
+        }
+        if let Some(sample) = self.review_started.take().filter(|_| self.serial == serial && approved) {
             self.extend(sample);
             return true;
         }
 
-        self.until = 0;
+        self.failure = Some(Failure::Denied);
         false
     }
 }
@@ -97,10 +117,10 @@ mod tests {
         assert!(lease.decide(10_011, 1, true));
         assert_eq!(lease.begin(20_011), Some((2, 10_001)));
         assert!(lease.decide(20_012, 2, true));
-        assert!(!lease.signed_limit_reached(24_008));
-        assert!(lease.signed_limit_reached(24_009));
+        assert!(lease.observe(24_008));
         assert!(!lease.expired(24_008));
-        assert!(lease.expired(24_009));
+        assert!(!lease.observe(24_009));
+        assert_eq!(lease.failure(), Some(Failure::SignedLimit));
         assert!(!lease.due(24_009));
     }
 
@@ -125,11 +145,39 @@ mod tests {
             let mut lease = Lease::new(0, 1, 60_000).unwrap();
             assert_eq!(lease.begin(5000), Some((1, 5000)));
             assert!(lease.expired(10_000));
-            assert!(!lease.signed_limit_reached(60_000));
+            assert_eq!(lease.failure(), None);
             assert!(!lease.decide(now, serial, approved));
             assert!(lease.expired(now));
             assert!(lease.begin(15_000).is_none());
         }
+    }
+
+    #[test]
+    fn late_decision_preserves_the_first_expired_boundary() {
+        for (ms, cause) in [
+            (9_000, Failure::SignedLimit),
+            (12_000, Failure::ReviewTimeout(Some(1))),
+        ] {
+            let mut lease = Lease::new(0, 1, ms).unwrap();
+            assert_eq!(lease.begin(5000), Some((1, 5000)));
+            assert!(!lease.decide(13_000, 1, true));
+            assert!(!lease.observe(14_000));
+            assert!(!lease.decide(15_000, 1, false));
+            assert_eq!(lease.failure(), Some(cause));
+        }
+    }
+
+    #[test]
+    fn unavailable_monitor_and_rejected_review_are_distinct() {
+        let mut busy = Lease::new(0, 1, 30_000).unwrap();
+        assert!(!busy.observe(10_000));
+        assert_eq!(busy.failure(), Some(Failure::ReviewTimeout(None)));
+
+        let mut denied = Lease::new(0, 1, 30_000).unwrap();
+        assert_eq!(denied.begin(5000), Some((1, 5000)));
+        assert!(!denied.decide(5001, 1, false));
+        assert!(!denied.observe(30_000));
+        assert_eq!(denied.failure(), Some(Failure::Denied));
     }
 
     #[test]
@@ -138,6 +186,7 @@ mod tests {
         assert_eq!(lease.begin(8000), Some((1, 8000)));
         assert!(!lease.decide(6000, 1, true));
         assert!(!lease.observe(9000));
+        assert_eq!(lease.failure(), Some(Failure::ClockRollback));
 
         let mut lease = Lease::new(0, 1, 60_000).unwrap();
         assert!(lease.observe(100));
