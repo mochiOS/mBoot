@@ -377,6 +377,17 @@ impl Publication {
         epoch: NonZeroU64,
         verified: impl FnMut(EffectGuestRange) -> bool,
     ) -> bool {
+        // 試験時も復元を読み戻す。確認結果だけを失い、停止証拠を発行できない場合を再現する。
+        #[cfg(feature = "ea-stop-proof-loss-test")]
+        let mut check = verified;
+        #[cfg(feature = "ea-stop-proof-loss-test")]
+        let verified = |range| {
+            if check(range) {
+                crate::serial::print(format_args!("[mBoot] EA mapping confirmation lost\n"));
+            }
+            false
+        };
+
         self.scope.complete_mapping_flush(cpu, epoch, verified).is_ok() && self.stopped()
     }
 
@@ -637,7 +648,12 @@ impl<F: FnMut(EffectGuestRange) -> Handoff> ControlBackend for MappingBackend<'_
     }
 
     fn handoff_mapping(&mut self, _: &[u8], range: EffectGuestRange) -> Handoff {
-        self.map.as_mut().map_or(Handoff::NotIssued, |map| map(range))
+        let result = self.map.as_mut().map_or(Handoff::NotIssued, |map| map(range));
+        #[cfg(feature = "ea-boot-replay-test")]
+        if matches!(result, Handoff::HandedOff) {
+            crate::serial::print(format_args!("[mBoot] EA mapping issued\n"));
+        }
+        result
     }
 
     fn issue_timing(&mut self) -> Option<TimedBoundary> {

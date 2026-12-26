@@ -18,7 +18,9 @@ case $mode in
     shorten) fixture=service; default_log=ea-shorten.log ;;
     timed-cpu) fixture=service; default_log=ea-timed-cpu.log ;;
     handoff-fault) fixture=service; default_log=ea-$mode.log ;;
-    boot-source|boot-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
+    handoff-proof-loss) fixture=service; features=ea-stop-proof-loss-test; default_log=ea-$mode.log ;;
+    handoff-loss-source) fixture=service; features=ea-boot-replay-test,ea-reply-loss-test; default_log=ea-$mode.log ;;
+    boot-source|boot-replay|handoff-loss-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
     query-range) fixture=query; default_log=ea-$mode.log ;;
@@ -41,7 +43,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -83,8 +85,14 @@ fi
 mkdir -p "$(dirname "$result_log")"
 # 初回起動の実際の番号を、別の起動の制御応答にだけ使う。
 unset MBOOT_TEST_PRIOR_EPOCH
-if [[ $mode == boot-replay ]]; then
-    EA_STATUS_LOG="$work/first.log" bash "$0" boot-source
+replay_source=
+case $mode in
+    boot-replay) replay_source=boot-source ;;
+    handoff-loss-replay) replay_source=handoff-loss-source ;;
+esac
+if [[ -n $replay_source ]]; then
+    EA_STATUS_LOG="$work/first.log" bash "$0" "$replay_source"
+    if [[ -n $evidence ]]; then cp -- "$work/first.log" "$evidence/first.log"; fi
     prior=$(awk '/^\[mBoot\] EA current epoch / { sub(/\r$/, ""); print $NF }' "$work/first.log")
     [[ $prior =~ ^[1-9][0-9]*$ ]]
     export MBOOT_TEST_PRIOR_EPOCH="$prior"
@@ -116,7 +124,12 @@ if [[ $mode == recovery-replay ]]; then
     [[ $prior =~ ^[1-9][0-9]*$ ]]
     rule_args+=("-DIPM_TEST_PRIOR_RECOVERY=$prior")
 fi
-if [[ $mode == handoff-fault ]]; then
+handoff_terminal=
+case $mode in
+    handoff-fault|handoff-loss-source) handoff_terminal='stopped at IPM unavailable; protected dispatch stopped' ;;
+    handoff-proof-loss) handoff_terminal='EA revocation flush confirmation initialization failed: InvalidState' ;;
+esac
+if [[ -n $handoff_terminal ]]; then
     rule_args+=("-DIPM_TEST_HANDOFF_FAULT=ON")
 fi
 case $mode in
@@ -479,7 +492,7 @@ scenario_ids() {
         revision-stop-first|revision-publish-first) echo 'T38 T46 T58' ;;
         prepare-close|handoff-status) echo 'T07 T08 T46 T52' ;;
         publish-close) echo 'T08 T38 T46' ;;
-        boot-source|boot-replay|failure|handoff-fault) echo 'T46' ;;
+        boot-source|boot-replay|failure|handoff-fault|handoff-proof-loss|handoff-loss-source|handoff-loss-replay) echo 'T46' ;;
         modules-delegate) echo 'T03 T42' ;;
         modules-seal*) echo T01 ;;
         modules-query-import) echo 'T04 T17 T29 T32 T49' ;;
@@ -549,7 +562,7 @@ expected_page_fault() {
     local page=0x32000
     case $mode in
         clock-*) page=0x35000 ;;
-        handoff-fault) page=0x35000; access=write ;;
+        handoff-fault|handoff-proof-loss|handoff-loss-source) page=0x35000; access=write ;;
         text-write) page=0x10000 ;;
         data-execute) page=0x34000 ;;
     esac
@@ -880,16 +893,27 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ $mode == handoff-fault ]]; then
-        if grep -Fq 'stopped at IPM unavailable; protected dispatch stopped' "$log"; then
+    if [[ -n $handoff_terminal ]]; then
+        if grep -Fq "$handoff_terminal" "$log"; then
             fault=$(grep -F '[mBoot] Domain 4 crashed and was isolated:' "$log" | tr -d '\r') || break
             expected_page_fault "$fault" || break
-            awk '
+            if [[ $mode != handoff-fault ]]; then
+                # 応答を落としても照会で確定し、実際の共有は一度だけ成立する。
+                trace=$(awk '
+                    /^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }
+                    /^\[mBoot\] EA mapping issued/ { print "MAPPED" }
+                    /^\[Domain 4\] EA MAP: IPM fault after handoff/ { print "FAULT" }
+                ' "$log")
+                [[ $trace == $'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS\nPLAN_REGISTER\nSTATUS\nMAPPED\nEXECUTE\nSTATUS\nFAULT' ]] || break
+            fi
+            awk -v mode="$mode" '
                 /IPM ready; protected dispatch enabled/ { if (step != 0) exit 1; step = 1 }
                 /\[Domain 4\] EA MAP: IPM fault after handoff/ { if (step != 1) exit 1; step = 2 }
                 /Domain 4 crashed and was isolated:/ { if (step != 2) exit 1; step = 3 }
-                /IPM unavailable; gate closed and mapping revoked/ { if (step != 3) exit 1; step = 4 }
-                /stopped at IPM unavailable; protected dispatch stopped/ { if (step != 4) exit 1; step = 5 }
+                /EA mapping confirmation lost/ { if (mode != "handoff-proof-loss" || step != 3) exit 1; step = 4 }
+                /EA revocation flush confirmation initialization failed/ { if (mode != "handoff-proof-loss" || step != 4) exit 1; step = 5 }
+                /IPM unavailable; gate closed and mapping revoked/ { if (mode == "handoff-proof-loss" || step != 3) exit 1; step = 4 }
+                /stopped at IPM unavailable; protected dispatch stopped/ { if (mode == "handoff-proof-loss" || step != 4) exit 1; step = 5 }
                 step >= 3 && /\[Domain [0-9]+\]|restarted/ { exit 1 }
                 END { if (step != 5) exit 1 }
             ' "$log" || break
@@ -915,12 +939,13 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ $mode == boot-replay || $fixture == failure || $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
-        if [[ $mode == boot-replay ]] && grep -Fq 'IPM ready;' "$log"; then break; fi
+    if [[ -n $replay_source || $fixture == failure || $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
+        if [[ -n $replay_source ]] && grep -Eq 'IPM ready;|EA mapping issued' "$log"; then break; fi
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
             reason=41
             case $mode in
-                boot-replay)
+                boot-replay|handoff-loss-replay)
+                    if grep -Fq "EA mapping issued" "$log"; then break; fi
                     grep -Fqx "[mBoot] EA prior epoch $prior"$'\r' "$log" || break
                     current=$(awk '/^\[mBoot\] EA current epoch / { sub(/\r$/, ""); print $NF }' "$log")
                     [[ $current =~ ^[1-9][0-9]*$ && $current != "$prior" ]] || break
