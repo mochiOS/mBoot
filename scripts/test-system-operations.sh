@@ -39,6 +39,30 @@ boot() {
             return 1
         }
     grep -F '[Domain 1] IPM ' "$log"
+
+    # 実際に起動した ESP と配布用ツリーを照合してから、各回の構成を比較する。
+    local files="$work/output/pxe/EFI/MBOOT" file
+    cmp "$work/$role.bundle" "$files/IPM.EAM"
+    cmp "$work/output/launch.manifest" "$files/LAUNCH.MF"
+    for file in IPM.EAM IPM.ELF LAUNCH.MF MOCHIOS.ELF; do
+        mtype -i "$work/output/mochiOS.img@@1048576" "::/EFI/MBOOT/$file" | cmp - "$files/$file"
+    done
+
+    # 同じ設定で試験用 System を外したとき、IPM は同一で System と起動記録は変わる。
+    local baseline="$work/$role.test"
+    if (( query || effect )); then
+        mkdir "$baseline"
+        cp "$files"/{IPM.ELF,MOCHIOS.ELF,LAUNCH.MF} "$baseline/"
+    elif [[ $config == "config/qemu-system-$role.toml" ]]; then
+        cmp "$baseline/IPM.ELF" "$files/IPM.ELF"
+        for file in MOCHIOS.ELF LAUNCH.MF; do
+            if cmp -s "$baseline/$file" "$files/$file"; then
+                echo "$role: test and ordinary boot have identical $file" >&2
+                exit 1
+            fi
+        done
+        echo "System $role image separation: PASS"
+    fi
 }
 
 # 同じ出力先で通常起動に戻し、試験用の要求が残らないことも確認する。
@@ -53,8 +77,6 @@ check_binding() {
     local profile=$1 config=$2
     local files="$work/output/pxe/EFI/MBOOT"
     boot effect 0 0 "$config"
-    cmp "$work/effect.bundle" "$files/IPM.EAM"
-    cmp "$work/output/launch.manifest" "$files/LAUNCH.MF"
     (
         cd "$files"
         sha256sum IPM.ELF LAUNCH.MF MOCHIOS.ELF > "$work/$profile.sha256"
