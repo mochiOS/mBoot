@@ -377,6 +377,36 @@ mod tests {
     }
 
     #[test]
+    fn mediated_output_requires_private_writable_pages_until_the_last_byte() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
+        let page = 2 * PAGE_SIZE;
+        let excluded = crate::memory::CodeRanges::default();
+
+        unsafe {
+            memory.restore_owned_range(0, 4).unwrap();
+            assert_eq!(memory.output_address(page - 16, 17, &excluded), Some(host + page - 16));
+            assert!(memory.freeze_exec_pages(&[page]).unwrap());
+            assert_eq!(memory.output_address(page - 16, 16, &excluded), Some(host + page - 16));
+            assert_eq!(memory.output_address(page - 16, 17, &excluded), None);
+            assert_eq!(memory.output_address(page, 1, &excluded), None);
+
+            memory.cancel_exec_pages(&[page]).unwrap();
+            assert_eq!(memory.output_address(page, 1, &excluded), Some(host + page));
+            assert!(memory.freeze_exec_pages(&[page]).unwrap());
+            memory.publish_exec_pages(&[page]).unwrap();
+            assert_eq!(memory.output_address(page, 1, &excluded), None);
+
+            memory.map_shared_page(PAGE_SIZE, 0x8000_0000, true).unwrap();
+            assert_eq!(memory.output_address(PAGE_SIZE, 1, &excluded), None);
+        }
+    }
+
+    #[test]
     fn boot_pages_require_a_clean_frozen_batch() {
         let mut leaves = Page([0; ENTRY_COUNT]);
         let host = 0x4000_0000;

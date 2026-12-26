@@ -2637,9 +2637,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 );
             }
             let owner = &runtime_domains[index];
-            let destination = owner.domain.nested_pages().output_address(
-                vm_exit.arg1, size_of::<PciDeviceInfo>() as u64, &owner.excluded,
-            );
+            let destination = unsafe {
+                owner.domain.nested_pages().output_address(
+                    vm_exit.arg1, size_of::<PciDeviceInfo>() as u64, &owner.excluded,
+                )
+            };
             runtime_domains[index].pending_result =
                 if authorized && vm_exit.arg2 >= size_of::<PciDeviceInfo>() as u64 {
                     match (info, destination) {
@@ -2739,9 +2741,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let requester = u16::try_from(vm_exit.arg0).ok();
             let resource_index = usize::try_from(vm_exit.arg1).ok();
             let owner = &runtime_domains[index];
-            let destination = owner.domain.nested_pages().output_address(
-                vm_exit.arg2, size_of::<PciDeviceResource>() as u64, &owner.excluded,
-            );
+            let destination = unsafe {
+                owner.domain.nested_pages().output_address(
+                    vm_exit.arg2, size_of::<PciDeviceResource>() as u64, &owner.excluded,
+                )
+            };
             let resource = requester
                 .zip(resource_index)
                 .and_then(|(requester, resource_index)| {
@@ -2957,9 +2961,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     .and_then(|runtime| runtime.crash_info)
             });
             let owner = &runtime_domains[index];
-            let destination = owner.domain.nested_pages().output_address(
-                vm_exit.arg1, size_of::<DomainCrashInfo>() as u64, &owner.excluded,
-            );
+            let destination = unsafe {
+                owner.domain.nested_pages().output_address(
+                    vm_exit.arg1, size_of::<DomainCrashInfo>() as u64, &owner.excluded,
+                )
+            };
             runtime_domains[index].pending_result =
                 if requester_is_system && vm_exit.arg2 >= size_of::<DomainCrashInfo>() as u64 {
                     match (crash_info, destination) {

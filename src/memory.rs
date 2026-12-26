@@ -394,12 +394,31 @@ impl NestedPageTable {
     }
 
     /// ゲストが指定する結果の書き戻し先。端の1バイトでも保護領域なら拒否する。
-    pub fn output_address(&self, start: u64, size: u64, excluded: &CodeRanges) -> Option<u64> {
+    ///
+    /// # Safety
+    /// 書き戻し完了までゲストを停止し、変換表と割り当てを維持すること。
+    pub unsafe fn output_address(&self, start: u64, size: u64, excluded: &CodeRanges) -> Option<u64> {
         let host = self.guest_host_address(start, size)?;
         if size == 0 || excluded.overlaps(start, start + size) {
             return None;
         }
-        self.check_shared_range(start, host, size).ok()?;
+
+        if self.level1_pages == 0 {
+            self.check_shared_range(start, host, size).ok()?;
+            let first = start / LARGE_PAGE_SIZE;
+            let last = (start + size - 1) / LARGE_PAGE_SIZE;
+            for index in first..=last {
+                let leaf = unsafe { (self.level2 as *const u64).add(index as usize) };
+                let frame = self.guest_base + index * LARGE_PAGE_SIZE;
+                self.verify_leaf(leaf, frame, Some(NPT_PRESENT_WRITE_USER | NESTED_LARGE_PAGE)).ok()?;
+            }
+            return Some(host);
+        }
+
+        let first = start & !(PAGE_SIZE - 1);
+        let last = (start + size - 1) & !(PAGE_SIZE - 1);
+        let range = EffectGuestRange::new(first, last - first + PAGE_SIZE).ok()?;
+        unsafe { self.verified_private_range(range) }.ok()?;
         Some(host)
     }
 
@@ -1151,17 +1170,24 @@ mod tests {
 
     #[test]
     fn mediated_output_rejects_code_staging_and_straddling_writes() {
-        let mut table = NestedPageTable::test_new(BackendKind::AmdSvm, 0x1000, 0x20_0000, 64);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut table = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, 0x20_0000, 64,
+        );
         table.code = Some(EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap());
         let mut exclusions = CodeRanges::default();
         exclusions.insert(8 * PAGE_SIZE, CodeStaging::SIZE).unwrap();
-        for first in [PAGE_SIZE, 8 * PAGE_SIZE] {
-            assert!(table.output_address(first - 16, 16, &exclusions).is_some());
-            assert!(table.output_address(first - 16, 17, &exclusions).is_none());
-            assert!(table.output_address(first, 1, &exclusions).is_none());
+
+        unsafe {
+            table.restore_owned_range(0, 64).unwrap();
+            for first in [PAGE_SIZE, 8 * PAGE_SIZE] {
+                assert!(table.output_address(first - 16, 16, &exclusions).is_some());
+                assert!(table.output_address(first - 16, 17, &exclusions).is_none());
+                assert!(table.output_address(first, 1, &exclusions).is_none());
+            }
+            assert!(table.output_address(40 * PAGE_SIZE - 1, 2, &exclusions).is_none());
+            assert!(table.output_address(u64::MAX, 2, &exclusions).is_none());
         }
-        assert!(table.output_address(40 * PAGE_SIZE - 1, 2, &exclusions).is_none());
-        assert!(table.output_address(u64::MAX, 2, &exclusions).is_none());
     }
 
     #[test]
@@ -1487,6 +1513,15 @@ mod tests {
             let leaf = resources.guest_base | NPT_PRESENT_WRITE_USER | NESTED_LARGE_PAGE;
             assert_eq!(level2.0[0], leaf);
             assert_eq!(level2.0[1], 0);
+
+            let excluded = CodeRanges::default();
+            level2.0[0] = leaf | table.translation_bits();
+            assert_eq!(table.output_address(1, 8, &excluded), Some(resources.guest_base + 1));
+            level2.0[0] = leaf & !2;
+            assert_eq!(table.output_address(1, 8, &excluded), None);
+            level2.0[0] = leaf ^ LARGE_PAGE_SIZE;
+            assert_eq!(table.output_address(1, 8, &excluded), None);
+            level2.0[0] = leaf;
 
             let host = page.0.as_mut_ptr() as u64;
             assert_eq!(
