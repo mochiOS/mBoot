@@ -461,7 +461,8 @@ scenario_ids() {
         shorten) echo 'T18' ;;
         timed-cpu) echo 'T57' ;;
         service) echo 'T26 T52 T54' ;;
-        query|query-range) echo 'T04 T05 T17' ;;
+        query) echo 'T04 T05 T17 T23' ;;
+        query-range) echo 'T04 T05 T17' ;;
         modules-effect-timed|modules-query-timed) echo 'T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
         modules-effect) echo 'T07 T08 T19' ;;
@@ -682,6 +683,7 @@ passed() {
             if [[ $mode == query-range ]]; then
                 grep -Fq '[Domain 1] EA01 QUERY: separate authority returned only the middle unit once' "$log" || return 1
             else
+                grep -Fq '[Domain 1] EA01 QUERY: pending result survived full scope and prefix retirement' "$log" || return 1
                 grep -Fq '[Domain 1] EA01 QUERY: pending result materialized once' "$log" || return 1
                 grep -Fq '[Domain 1] EA01 QUERY: separate authority returned saved version once' "$log" || return 1
             fi
