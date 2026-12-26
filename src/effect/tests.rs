@@ -1309,14 +1309,19 @@ fn resumed_mapping_rejects_old_permits_and_control_ids() {
     assert_eq!(old.stop_phase(), Some(StopPhase::Stopped));
 }
 
-#[test]
-fn publication_and_stop_at_the_last_revision_never_reopen_the_gate() {
-    let binding = scope::<1, 64>().binding;
+fn final_publication(version: u64) -> (FrozenCandidate, Vec<u8>) {
     let mut candidate = measured();
-    candidate.expected_generation = n(u64::MAX - 1);
+    candidate.expected_generation = n(version);
     let mut payload = vec![0x86, 0x1b];
     payload.extend(candidate.expected_generation.get().to_be_bytes());
     payload.extend_from_slice(&publish(1, 1)[26..]);
+    (candidate, payload)
+}
+
+#[test]
+fn publication_and_stop_at_the_last_revision_never_reopen_the_gate() {
+    let binding = scope::<1, 64>().binding;
+    let (candidate, payload) = final_publication(u64::MAX - 1);
 
     for publish_first in [false, true] {
         let mut state = ControlScope::<1, 64>::new(binding, candidate.expected_generation);
@@ -1344,6 +1349,53 @@ fn publication_and_stop_at_the_last_revision_never_reopen_the_gate() {
         assert_eq!(state.published().generation, NonZeroU64::MAX);
         assert_eq!(state.activate_initialized(), Err(ControlError::Conflict));
     }
+}
+
+#[test]
+fn final_revision_drains_issued_pages_while_the_reader_keeps_its_view() {
+    let binding = scope::<2, 64>().binding;
+    let (candidate, payload) = final_publication(u64::MAX - 4);
+
+    let mut state = ControlScope::<2, 64>::new(binding, candidate.expected_generation);
+    state.activate_initialized().unwrap();
+    let mut channel = channel();
+    let data = frame(7, 1, &payload);
+    state.publish(&receive(&mut channel, &data), candidate, || None, None).unwrap();
+    for step in 1..=2 {
+        let data = register(step, 9, u64::from(step) + 1);
+        let range = crate::memory::EffectGuestRange::new(0x32000 + 4096 * u64::from(step), 4096).unwrap();
+        state.register(&receive(&mut channel, &data), |published, plan| {
+            assert_eq!(published, candidate);
+            assert_eq!(plan.contract, "memory.map_region.v1");
+            assert_eq!(plan.key, key(u32::from(step)));
+            Some(ValidatedPlan { mapping: Some(range), deadline: None })
+        }).unwrap();
+    }
+
+    let first = execute(1, 4);
+    state.execute(&receive(&mut channel, &first), || None, None, |_| Handoff::Unknown).unwrap();
+    let reader = state.acquire(NonZeroU64::MAX).unwrap();
+    let second = execute(2, 5);
+    let result = state.execute(&receive(&mut channel, &second), || None, None,
+        |_| panic!("世代枯渇後の引き渡し"));
+    assert_eq!(result, Err(ControlError::Limit));
+    assert!(state.permanent_closed());
+    assert_eq!(state.cutoff_sequence(), Some(NonZeroU64::MAX));
+    assert_eq!(state.status(key(2)), Some(PermitState::Cancelled));
+
+    let range = state.residual_mapping(key(1)).unwrap();
+    assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
+    state.record_mapping_revoked(r(2), n(5), key(1), range).unwrap();
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+    assert_eq!(state.residual_mapping(key(1)), None);
+
+    let old = state.view(endpoint(), reader).unwrap();
+    assert_eq!(old.plan(key(1)).unwrap().live_mapping, Some(range));
+    assert_eq!(old.plan(key(2)).unwrap().state, PermitState::Reserved);
+    state.release(reader).unwrap();
+    assert_eq!(state.acquire(NonZeroU64::MAX), Err(ControlError::Conflict));
+    assert!(state.prepare_mapping_successor(binding).is_err());
+    assert_eq!(state.published().generation, NonZeroU64::MAX);
 }
 
 #[test]
