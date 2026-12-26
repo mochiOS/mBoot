@@ -484,7 +484,7 @@ scenario_ids() {
         modules-import*) echo 'T29 T30 T49' ;;
         modules-budget-resource) echo 'T07 T08' ;;
         modules-budget) echo 'T07 T08' ;;
-        modules-budget-fault) echo 'T07 T08 T35' ;;
+        modules-budget-fault) echo 'T07 T08 T22 T35' ;;
         modules-budget-limit) echo "T07 T08 T33" ;;
         modules-state|modules-state-range) echo 'T10 T22 T34 T35' ;;
         modules-repair-load|modules-repair-missing) echo 'T29 T30 T55' ;;
