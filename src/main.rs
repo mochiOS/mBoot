@@ -1927,7 +1927,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let available = completed.is_none() && !runnable[ipm];
             if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
                 let sent = surface.as_ref().and_then(|display| ea_lease::request(
-                    &runtime_domains, ipm, display, input.as_ref(), &pci_assignments,
+                    &runtime_domains, ipm, display, input.as_ref(), dma_remapper.as_ref(),
+                    &pci_assignments,
                     &assignments, &windows, &measured, ticket,
                 ));
                 if sent.is_none() {
@@ -2257,7 +2258,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runnable[index] = false;
             let approved = vm_exit.arg1 == 1
                 && vm_exit.arg2 == 0
-                && ea_lease::devices_match(&pci_assignments, &assignments, &windows);
+                && ea_lease::devices_match(
+                    &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &assignments, &windows,
+                );
             if limit.decide(timer::now(), vm_exit.arg0, approved) && vm_exit.arg0 == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
             }

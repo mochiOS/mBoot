@@ -2,6 +2,7 @@
 
 use super::{ea_control_page, ea_display, ea_input, RuntimeDomain};
 use mboot::effect::{device_window::Window, isolated::{Assignment, Phase, OFFER_BYTES}};
+use mboot::iommu::DmaRemapper;
 use mboot::pci::AssignmentTable;
 
 pub const REVIEW: u64 = 0x4541_0128;
@@ -80,12 +81,30 @@ fn unchanged(table: &AssignmentTable, assignment: Assignment, window: &Window) -
 }
 
 // IPM の評価中も機器は動作する。許可を反映する直前にも設定を読み直す。
-pub fn devices_match(table: &AssignmentTable, assignments: &[Assignment], windows: &[Window]) -> bool {
-    !windows.is_empty()
-        && assignments.len() == windows.len()
-        && assignments.iter().zip(windows).all(|(assignment, window)| {
-            unchanged(table, *assignment, window)
-        })
+pub fn devices_match(
+    domains: &[RuntimeDomain],
+    remapper: Option<&DmaRemapper>,
+    table: &AssignmentTable,
+    assignments: &[Assignment],
+    windows: &[Window],
+) -> bool {
+    let Some(remapper) = remapper else { return false; };
+    if windows.is_empty() || assignments.len() != windows.len() {
+        return false;
+    }
+
+    for (&assignment, window) in assignments.iter().zip(windows) {
+        let Some(vm) = domains.iter().find(|vm| vm.domain.id().get() == assignment.owner())
+        else { return false; };
+        // VM は停止中。機器と同じ所有者の RAM とコード除外範囲を使う。
+        let intact = unsafe {
+            remapper.window_intact(assignment, vm.domain.nested_pages(), &vm.excluded)
+        };
+        if !intact || !unchanged(table, assignment, window) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn request(
@@ -93,6 +112,7 @@ pub fn request(
     ipm: usize,
     display: &ea_display::Surface,
     input: Option<&ea_input::Channel>,
+    remapper: Option<&DmaRemapper>,
     table: &AssignmentTable,
     assignments: &[Assignment],
     windows: &[Window],
@@ -100,7 +120,7 @@ pub fn request(
     (serial, elapsed): (u64, u64),
 ) -> Option<()> {
     if windows.len() != 1 + usize::from(input.is_some())
-        || !devices_match(table, assignments, windows)
+        || !devices_match(domains, remapper, table, assignments, windows)
     {
         return None;
     }

@@ -7,6 +7,8 @@ use core::{
     ptr::{read_volatile, write_bytes, write_volatile},
 };
 
+mod review;
+
 const ACPI_HEADER_SIZE: usize = 36;
 const IOMMU_TABLE_HEADER_SIZE: usize = 48;
 const MAX_ACPI_TABLE_SIZE: usize = 1024 * 1024;
@@ -509,6 +511,7 @@ impl IommuResources {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DomainMapping {
     restricted: bool,
+    end_page: usize,
     domain_id: u16,
     root: u64,
     host_base: u64,
@@ -517,6 +520,7 @@ struct DomainMapping {
 
 const EMPTY_DOMAIN_MAPPING: DomainMapping = DomainMapping {
     restricted: false,
+    end_page: 0,
     domain_id: 0,
     root: 0,
     host_base: 0,
@@ -563,8 +567,15 @@ const EMPTY_UNIT_RUNTIME: UnitRuntime = UnitRuntime {
     domains: [EMPTY_DOMAIN_MAPPING; MAX_DOMAIN_MAPPINGS],
 };
 
+#[derive(Clone, Copy, Default)]
+struct InterruptTable {
+    address: u64,
+    requester: u16,
+    entries: [u32; 2],
+}
+
 pub struct DmaRemapper {
-    interrupt_tables: [u64; crate::pci::MAX_ASSIGNMENTS],
+    interrupt_tables: [InterruptTable; crate::pci::MAX_ASSIGNMENTS],
     topology: IommuTopology,
     units: [UnitRuntime; MAX_IOMMU_UNITS],
 }
@@ -638,7 +649,7 @@ impl DmaRemapper {
             return Err(Error::InvalidResources);
         }
         let mut remapper = Self {
-            interrupt_tables: [0; crate::pci::MAX_ASSIGNMENTS],
+            interrupt_tables: [InterruptTable::default(); crate::pci::MAX_ASSIGNMENTS],
             topology,
             units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
         };
@@ -952,19 +963,22 @@ impl DmaRemapper {
         }
 
         let table = self.interrupt_tables.get_mut(slot).ok_or(Error::InvalidResources)?;
-        if *table == 0 {
+        if table.address == 0 {
             let mut arena = TableArena {
                 base: runtime.resources.domain_tables,
                 next_page: runtime.next_domain_page,
                 page_count: runtime.resources.domain_table_pages,
             };
-            *table = unsafe { arena.allocate()? };
+            table.address = unsafe { arena.allocate()? };
             runtime.next_domain_page = arena.next_page;
         }
         // Only detached slots are reused. The device cannot access this
         // host-only page until its interrupt descriptor is published.
-        let entries = unsafe { &mut *(*table as *mut [u32; 512]) };
-        let control = amd_interrupt_table(entries, *table, destination, vectors)?;
+        let entries = unsafe { &mut *(table.address as *mut [u32; 512]) };
+        let control = amd_interrupt_table(entries, table.address, destination, vectors)?;
+        // 転送先の照合には、機器が参照する表と独立した控えを使う。
+        table.requester = requester;
+        table.entries = [entries[0], entries[1]];
         unsafe {
             dma_table_fence();
             write_volatile(dte.add(2), control);
@@ -1697,6 +1711,7 @@ fn ensure_domain_mapping(
     runtime.next_domain_page = arena.next_page;
     runtime.domains[slot] = DomainMapping {
         restricted: !code.is_empty(),
+        end_page: arena.next_page,
         domain_id,
         root,
         host_base,
@@ -2045,6 +2060,13 @@ unsafe fn enable_amd_deny_all(unit: &IommuUnit, device_table: u64) -> Result<(),
     Ok(())
 }
 
+unsafe fn amd_bases_match(unit: &IommuUnit, resources: IommuResources) -> bool {
+    let devices = unsafe { mmio_read_u64(unit.register_base, AMD_DEVICE_TABLE_BASE) };
+    let commands = unsafe { mmio_read_u64(unit.register_base, AMD_COMMAND_BUFFER_BASE) };
+    devices & 0x000f_ffff_ffff_f1ff == resources.remapping_table | AMD_DEVICE_TABLE_SIZE
+        && commands & 0x0fff_ffff_ffff_f000 == resources.command_buffer | AMD_COMMAND_BUFFER_ENCODING
+}
+
 unsafe fn enable_amd_protection(unit: &IommuUnit, resources: IommuResources) -> Result<(), Error> {
     if resources.remapping_table >> 52 != 0
         || resources.domain_tables >> 52 != 0
@@ -2065,12 +2087,7 @@ unsafe fn enable_amd_protection(unit: &IommuUnit, resources: IommuResources) -> 
         mmio_write_u64(unit.register_base, AMD_COMMAND_BUFFER_BASE, command_buffer);
         dma_table_fence();
     }
-    if unsafe { mmio_read_u64(unit.register_base, AMD_DEVICE_TABLE_BASE) } & 0x000f_ffff_ffff_f1ff
-        != device_table
-        || unsafe { mmio_read_u64(unit.register_base, AMD_COMMAND_BUFFER_BASE) }
-            & 0x0fff_ffff_ffff_f000
-            != command_buffer
-    {
+    if !unsafe { amd_bases_match(unit, resources) } {
         return Err(Error::RegisterWriteFailed);
     }
     unsafe {
@@ -2678,7 +2695,7 @@ mod tests {
             let mut remapper = DmaRemapper {
                 topology,
                 units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
-                interrupt_tables: [0; crate::pci::MAX_ASSIGNMENTS],
+                interrupt_tables: [InterruptTable::default(); crate::pci::MAX_ASSIGNMENTS],
             };
             let runtime = &mut remapper.units[0];
             runtime.enabled = true;
