@@ -9,6 +9,7 @@ logo=${MBOOT_UI_LOGO:-"$root/../resources/system/icons/mochimochi-kun.png"}
 qemu=${QEMU:-qemu-system-x86_64}
 features=ea-protected
 measure=OFF
+check_retired=false
 mode=${1:-mapping}
 case $mode in
     mapping) fixture=submit; default_log=ea-status.log ;;
@@ -202,6 +203,11 @@ if $recovery; then
     { echo 'recovery = "mapping-result-unavailable@2"'; cat "$config"; } > "$work/recovery.toml"
     config="$work/recovery.toml"
     rule_args+=("-DIPM_RECOVERY=mapping-result-unavailable@2")
+    case $mode in
+        recovery-next|modules-recovery|recovery-batch|modules-recovery-batch)
+            rule_args+=("-DIPM_TEST_RETIRED_MAPPING=ON")
+            check_retired=true ;;
+    esac
     if [[ $mode == modules-recovery-issued || $mode == recovery-batch-issued ]]; then
         rule_args+=("-DIPM_TEST_HANDOFF_RECOVERY=ON")
     fi
@@ -805,6 +811,11 @@ passed() {
             return
         fi
         if $recovery; then
+            if $check_retired; then
+                local stages
+                stages=$(awk '/^\[Domain 4\] EA recovery: retired requests denied; new permit / { sub(/\r$/, ""); print $NF }' "$log")
+                [[ $stages == $'reserved\nspent' ]] || return 1
+            fi
             if [[ $mode == recovery-batch-unknown ]]; then
                 grep -Fq 'Domain 6 ready: role=Application capabilities=0x0 ' "$log" &&
                     [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 2 ]] &&
