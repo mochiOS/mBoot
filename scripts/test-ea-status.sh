@@ -241,7 +241,7 @@ if [[ $mode == multi* || $mode == modules-multi-reserve || $mode == recovery-bat
 fi
 if [[ $mode == modules-repair-* ]]; then
     case $mode in
-        modules-repair-load) operation=set@32+33 ;;
+        modules-repair-load) operation=set@32+33; rule_args+=("-DIPM_TEST_STAGED_REPAIR=ON") ;;
         modules-repair-missing) operation=missing@32+33 ;;
         modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay) operation=put@32+95 ;;
         modules-repair-issue) operation=put@32+95; rule_args+=("-DIPM_TEST_LOGICAL_PUBLICATION=issue") ;;
@@ -676,6 +676,7 @@ passed() {
         grep -Fq 'Domain 4 stopped: reason=0 ' "$log" || return 1
 
     if [[ $mode == modules-repair-load ]]; then
+        grep -Fq '[Domain 4] EA REPAIR: two failures, one failure, then full recertification' "$log" || return 1
         grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || return 1
     fi
     if [[ $fixture == status ]]; then
