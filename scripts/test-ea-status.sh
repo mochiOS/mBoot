@@ -36,11 +36,11 @@ case $mode in
     parent-cutoff) fixture=publish-close; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -123,6 +123,7 @@ case $mode in
     prepare-close) rule_args+=("-DIPM_TEST_PREPARE_CLOSE=ON") ;;
     revision-stop-first) rule_args+=("-DIPM_TEST_LAST_REVISION=0") ;;
     revision-publish-first) rule_args+=("-DIPM_TEST_LAST_REVISION=1") ;;
+    modules-delegate) rule_args+=("-DIPM_TEST_DELEGATE=ON") ;;
     modules-seal) rule_args+=("-DIPM_TEST_SEAL=ON") ;;
     shorten) rule_args+=("-DIPM_TEST_SHORTEN=ON") ;;
     timed-cpu) rule_args+=("-DIPM_TEST_TIMED_CPU=ON" "-DIPM_EXPECT_POLICY_REASON=10") ;;
@@ -282,6 +283,10 @@ if [[ $mode == modules* ]]; then
         fi
         [[ $mode != modules-budget-fault ]] || source=boot_budget_fault.c
         [[ $mode != modules-budget-limit ]] || source=boot_budget_limit.c
+    elif [[ $mode == modules-delegate ]]; then
+        module=::ipm
+        idl=boot_delegate.idl
+        source=boot_delegate.c
     elif [[ $mode == modules-seal* ]]; then
         module=::ipm
         idl=boot_seal.idl
@@ -471,6 +476,7 @@ scenario_ids() {
         prepare-close|handoff-status) echo 'T07 T08 T46 T52' ;;
         publish-close) echo 'T08 T38 T46' ;;
         boot-source|boot-replay|failure|handoff-fault) echo 'T46' ;;
+        modules-delegate) echo 'T03 T42' ;;
         modules-seal*) echo T01 ;;
         modules-query-import) echo 'T04 T17 T29 T32 T49' ;;
         modules-import*) echo 'T29 T30 T49' ;;
@@ -591,6 +597,11 @@ passed() {
         fi
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" || return 1
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
+        if [[ $mode == modules-delegate ]]; then
+            grep -Fq '[Domain 3] EA01 DELEGATE: unbounded clock denied creation' "$log" || return 1
+            grep -Fq '[Domain 1] EA01 DELEGATE: direct and unbound submissions denied' "$log" || return 1
+            grep -Fq '[Domain 4] IPM: delegation refused without time guarantee' "$log" || return 1
+        fi
         if [[ $mode == modules-effect-timed || $mode == modules-query-timed ]]; then
             grep -Fq '[Domain 4] IPM: clock and explicit stop retained at first cutoff' "$log" || return 1
         fi
