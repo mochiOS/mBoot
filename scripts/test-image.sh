@@ -153,7 +153,7 @@ mkdir -p "$(dirname "$SERIAL_LOG")"
     -cpu "$CPU" \
     -machine "$QEMU_MACHINE" \
     -boot menu=off,strict=on \
-    -smp 1 \
+    -smp "${HV_CPUS:-1}" \
     -m "$MEMORY_MIB" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,file=$WORK/OVMF_VARS.fd" \
@@ -195,7 +195,12 @@ check_group_stop() {
             sub(/\r$/, "")
             if ($0 !~ /^\[mBoot\] cutoff ticks\/ms=[1-9][0-9]* detection=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
         }
-        END { if (bad || samples != 1 || count < 2 || retired != count || !seen[display] || !seen[input]) exit 1 }
+        /review timer=/ {
+            if (samples != 1 || timers++) bad=1
+            sub(/\r$/, "")
+            if ($0 !~ /^\[mBoot\] review timer=(apic|tsc) period=[1-9][0-9]* dispatches=[1-9][0-9]* total=[1-9][0-9]* longest=[1-9][0-9]* last=[1-9][0-9]*$/) bad=1
+        }
+        END { if (bad || samples != 1 || timers != 1 || count < 2 || retired != count || !seen[display] || !seen[input]) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 

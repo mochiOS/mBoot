@@ -7,6 +7,36 @@ use mboot::pci::AssignmentTable;
 pub const REVIEW: u64 = 0x4541_0128;
 pub const DECIDE: u64 = 0x4541_0129;
 
+// 再検査中は IPM を単独で実行する。出力を遮断後まで遅らせて実行時間に含めない。
+#[derive(Default)]
+pub struct ReviewTime {
+    count: u64,
+    total: u64,
+    longest: u64,
+    last: u64,
+}
+
+impl ReviewTime {
+    pub fn record(&mut self, start: u64, end: u64) {
+        if let Some(elapsed) = end.checked_sub(start) {
+            self.count = self.count.saturating_add(1);
+            self.total = self.total.saturating_add(elapsed);
+            self.longest = self.longest.max(elapsed);
+            self.last = elapsed;
+        }
+    }
+
+    pub fn report(&self, (mode, period): (&str, u64)) {
+        if self.count == 0 {
+            return;
+        }
+        super::serial::print(format_args!(
+            "[mBoot] review timer={} period={} dispatches={} total={} longest={} last={}\n",
+            mode, period, self.count, self.total, self.longest, self.last
+        ));
+    }
+}
+
 pub fn report_stop(lease: mboot::effect::lease::Lease, detached: Option<u64>, revoked: u64) {
     if let Some(cause) = lease.failure() {
         report_failure(cause);

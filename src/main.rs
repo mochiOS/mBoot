@@ -1674,6 +1674,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut lease: Option<mboot::effect::lease::Lease> = None;
     #[cfg(feature = "ea-protected")]
+    let mut review_time = ea_lease::ReviewTime::default();
+    #[cfg(feature = "ea-protected")]
+    let review_period = ipm_index.filter(|_| window.is_some()).map(|index| {
+        // 全ゲストの初回入場前。IPM の所有 CPU の割り込み周期だけを調整する。
+        unsafe { runtime_domains[index].virtualization.review_period(device_ticks_per_ms) }
+            .unwrap_or_else(|error| halt_with_error("IPM review timer", error))
+    });
+    #[cfg(feature = "ea-protected")]
     let mut driver_exits: [DriverExits; mboot::manifest::MAX_DOMAIN_COUNT] =
         core::array::from_fn(|_| DriverExits::default());
     #[cfg(feature = "ea-protected")]
@@ -1855,6 +1863,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
                 if let Some(limit) = lease.take() {
                     ea_lease::report_stop(limit, detached, revoked);
+                    if let Some(period) = review_period {
+                        review_time.report(period);
+                    }
                 }
                 deadline = None;
                 let stopped_at = timer::now();
@@ -1924,6 +1935,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     limit.decide(timer::now(), ticket.0, false);
                     continue;
                 }
+                review_time = ea_lease::ReviewTime::default();
                 runtime_domains[ipm].pending_result = ea_lease::REVIEW;
                 runnable[ipm] = true;
             }
@@ -1991,6 +2003,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 unsafe { runtime_domains[index].virtualization.enter(entry) }
             }
         };
+        #[cfg(feature = "ea-protected")]
+        if review == Some(index) {
+            review_time.record(dispatch_time, timer::now());
+        }
         #[cfg(feature = "ea-protected")]
         if let Ok(smp::GuestExit { flush_epoch: Some(epoch), .. }) = &vm_exit {
             confirm_mapping_flush(&mut ea_publication, &runtime_domains, index, *epoch);

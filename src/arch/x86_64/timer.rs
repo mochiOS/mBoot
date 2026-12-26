@@ -16,6 +16,7 @@ const X2APIC_LVT_TIMER: u32 = 0x832;
 const X2APIC_LVT_LINT0: u32 = 0x835;
 const X2APIC_LVT_LINT1: u32 = 0x836;
 const X2APIC_INITIAL_COUNT: u32 = 0x838;
+const X2APIC_CURRENT_COUNT: u32 = 0x839;
 const X2APIC_DIVIDE: u32 = 0x83e;
 const SIVR_ENABLE: u32 = 1 << 8;
 const LVT_MASKED: u32 = 1 << 16;
@@ -153,6 +154,80 @@ fn initialize_tsc_deadline(x2apic: bool) -> bool {
     true
 }
 
+// 周期 APIC の初期値を超える設定は、従来より制御が戻るのを遅らせるため使わない。
+fn slice_count(first: u32, last: u32, elapsed: u64, ticks_per_ms: u64) -> Option<u32> {
+    if ticks_per_ms == 0 || elapsed < ticks_per_ms || elapsed / ticks_per_ms >= 2 {
+        return None;
+    }
+    let delta = first.checked_sub(last)?;
+    let count = u64::from(delta).checked_mul(ticks_per_ms)? / elapsed;
+    (1..=u64::from(INITIAL_COUNT)).contains(&count).then_some(count as u32)
+}
+
+// ホストでの休止などで外れた値を採用しない。中央値と近い測定値がもう一つ必要。
+fn stable_count(mut samples: [u32; 3]) -> Option<u32> {
+    samples.sort_unstable();
+    let [low, middle, high] = samples;
+    let gap = (middle - low).min(high - middle);
+    (middle != 0 && gap <= middle / 20).then_some(middle)
+}
+
+// 校正中だけカウンタを最大値から開始し、測定区間内の再装填を避ける。
+fn measure_slice(ticks_per_ms: u64, current: impl Fn() -> u32) -> Option<u32> {
+    let first = current();
+    if first < u32::MAX / 2 {
+        return None;
+    }
+    let start = now();
+    for _ in 0..1_000_000 {
+        let elapsed = now().checked_sub(start)?;
+        if elapsed >= ticks_per_ms {
+            return slice_count(first, current(), elapsed, ticks_per_ms);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// 機器の再検査を実行する CPU で、割り込み周期をスケジューラの 1 ms に合わせる。
+///
+/// # Safety
+/// mBoot がこの CPU の APIC を初期化した後、割り込み禁止かつゲスト停止中に一度だけ呼ぶ。
+pub unsafe fn review_period(ticks_per_ms: u64) -> Option<(&'static str, u64)> {
+    let interval = TSC_DEADLINE_INTERVAL.load(Ordering::Acquire);
+    if interval != 0 {
+        return Some(("tsc", interval));
+    }
+
+    let apic = unsafe { read_msr(IA32_APIC_BASE) };
+    if apic & APIC_ENABLE == 0 || ticks_per_ms == 0 {
+        return None;
+    }
+    let x2 = apic & X2APIC_ENABLE != 0;
+    let base = (apic & 0xffff_f000) as *mut u32;
+    let current = || unsafe {
+        if x2 {
+            read_msr(X2APIC_CURRENT_COUNT) as u32
+        } else {
+            base.byte_add(0x390).read_volatile()
+        }
+    };
+
+    let reload = |count: u32| unsafe {
+        if x2 {
+            write_msr(X2APIC_INITIAL_COUNT, u64::from(count));
+        } else {
+            write_mmio(base, 0x380, count);
+        }
+    };
+
+    reload(u32::MAX);
+    let samples = core::array::from_fn(|_| measure_slice(ticks_per_ms, current).unwrap_or(0));
+    let count = stable_count(samples);
+    reload(count.unwrap_or(INITIAL_COUNT));
+    count.map(|value| ("apic", u64::from(value)))
+}
+
 /// Arms a fresh deadline immediately before entering a guest. This prevents a
 /// slow host-side scheduling pass from consuming the next guest's whole slice.
 pub(crate) fn prepare_entry() {
@@ -212,6 +287,26 @@ unsafe fn write_mmio(base: *mut u32, offset: usize, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periodic_count_needs_two_consistent_samples() {
+        assert_eq!(stable_count([0, 0, 0]), None);
+        assert_eq!(stable_count([200, 0, 0]), None);
+        assert_eq!(stable_count([100, 120, 140]), None);
+        assert_eq!(stable_count([105, 0, 100]), Some(100));
+        assert_eq!(stable_count([999, 100, 99]), Some(100));
+    }
+
+    #[test]
+    fn periodic_count_scales_to_one_millisecond() {
+        assert_eq!(slice_count(400_000, 306_250, 5_400_000, 3_600_000), Some(62_500));
+        assert_eq!(slice_count(100, 200, 1000, 1000), None);
+        assert_eq!(slice_count(100, 100, 1000, 1000), None);
+        assert_eq!(slice_count(100, 10, 2000, 1000), None);
+        assert_eq!(slice_count(100, 10, 999, 1000), None);
+        assert_eq!(slice_count(100, 10, 1000, 0), None);
+        assert_eq!(slice_count(100, 10, u64::MAX, u64::MAX), None);
+    }
 
     #[test]
     fn only_read_an_advertised_kvm_clock() {

@@ -406,6 +406,14 @@ impl PinnedVirtualization {
         }
     }
 
+    // APIC は CPU ごとに独立しているため、再検査を担当する vCPU の所有先で設定する。
+    #[cfg(feature = "ea-protected")]
+    pub unsafe fn review_period(&self, ticks_per_ms: u64) -> Result<(&'static str, u64), mboot::Error> {
+        unsafe {
+            self.with_ref(|_| timer::review_period(ticks_per_ms).ok_or(mboot::Error::InvalidState))
+        }
+    }
+
     pub unsafe fn guest_instruction_pointer(&self) -> Result<u64, mboot::Error> {
         // SAFETY: Caller supplies a stopped vCPU.
         unsafe { self.with_ref(|backend| backend.guest_instruction_pointer()) }
