@@ -486,6 +486,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             .position(Option::is_none)
             .ok_or(ControlError::Limit)?;
         let row = validate_contract(candidate, plan).ok_or(ControlError::Denied)?;
+
+        // 発行時刻の検査だけでは、期限までの全 vCPU 停止と変換の無効化を保証できない。
+        if row.mapping.is_some() && row.deadline.is_some() {
+            return Err(ControlError::Denied);
+        }
+
         let mut bytes = [0; BYTES];
         bytes[..encoded.len()].copy_from_slice(encoded);
         self.advance()?;

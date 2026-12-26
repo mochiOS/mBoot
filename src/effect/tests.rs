@@ -71,14 +71,27 @@ fn receive<'a>(channel: &mut ControlEndpoint, data: &'a [u8]) -> AuthenticatedRe
 }
 
 fn register(step: u8, value: u8, sequence: u64) -> Vec<u8> {
-    let mut payload = vec![0x88, 0x82, 1, 1, step, 5, 0x74];
-    payload.extend(b"memory.map_region.v1");
+    register_contract(step, value, sequence, "memory.map_region.v1")
+}
+
+fn timed_register(step: u8, value: u8, sequence: u64) -> Vec<u8> {
+    register_contract(step, value, sequence, "test.mediated.v1")
+}
+
+fn register_contract(step: u8, value: u8, sequence: u64, contract: &str) -> Vec<u8> {
+    assert!(contract.len() < 24);
+    let mut payload = vec![0x88, 0x82, 1, 1, step, 5, 0x60 | contract.len() as u8];
+    payload.extend(contract.as_bytes());
     payload.extend([0x82, 2, 1, 0x81, value, 0x81, 1, 0x82, 4, 1]);
     frame(1, sequence, &payload)
 }
 
 fn execute(step: u8, sequence: u64) -> Vec<u8> {
-    // Earliest 10, expires 20, clock epoch 7.
+    frame(2, sequence, &[0x86, 0x82, 1, 1, step, 5, 0xf6, 0xf6, 0xf6])
+}
+
+fn timed_execute(step: u8, sequence: u64) -> Vec<u8> {
+    // 開始 10、期限 20、時計世代 7。
     frame(2, sequence, &[0x86, 0x82, 1, 1, step, 5, 10, 20, 7])
 }
 
@@ -99,6 +112,13 @@ fn publish_projection(generation: u8, sequence: u64, projection: u8) -> Vec<u8> 
     frame(7, sequence, &payload)
 }
 
+fn timed_publish(generation: u8, sequence: u64) -> Vec<u8> {
+    let data = publish(generation, sequence);
+    let mut payload = data[super::wire::HEADER_LEN..data.len() - 1].to_vec();
+    payload.extend([0x83, 7, 10, 20]);
+    frame(7, sequence, &payload)
+}
+
 fn measured() -> FrozenCandidate {
     FrozenCandidate {
         expected_generation: n(1),
@@ -112,6 +132,13 @@ fn measured() -> FrozenCandidate {
 fn validate(candidate: FrozenCandidate, plan: &Plan<'_>) -> Option<ValidatedPlan> {
     (candidate == measured() && plan.contract == "memory.map_region.v1").then_some(ValidatedPlan {
         mapping: Some(crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap()),
+        deadline: None,
+    })
+}
+
+fn validate_timed(candidate: FrozenCandidate, plan: &Plan<'_>) -> Option<ValidatedPlan> {
+    (candidate == measured() && plan.contract == "test.mediated.v1").then_some(ValidatedPlan {
+        mapping: None,
         deadline: Some(Deadline {
             clock_epoch: n(7),
             not_before: 10,
@@ -167,7 +194,7 @@ fn requires_the_authenticated_domain_and_channel_incarnation() {
 fn invalid_payload_does_not_consume_the_control_sequence() {
     let requests = [
         register(1, 1, 1),
-        execute(1, 1),
+        timed_execute(1, 1),
         close(1),
         frame(4, 1, &[0x82, 0x82, 1, 1, 0xf6]),
         publish(1, 1),
@@ -335,15 +362,43 @@ fn captures_the_exact_plan_and_consumes_the_permit_before_handoff() {
 }
 
 #[test]
+fn issue_clock_alone_cannot_authorize_a_timed_cpu_mapping() {
+    let mut channel = channel();
+    let mut state = scope::<1, 128>();
+    activate(&mut state, &mut channel);
+    let before = state.published();
+    let data = register(1, 1, 2);
+    let request = receive(&mut channel, &data);
+
+    let result = state.register(&request, |candidate, plan| {
+        let mut row = validate(candidate, plan)?;
+        row.deadline = Some(Deadline { clock_epoch: n(7), not_before: 10, expires_at: 20 });
+        Some(row)
+    });
+    assert_eq!(result, Err(ControlError::Denied));
+    assert_eq!(state.published(), before);
+    assert_eq!(state.status(key(1)), None);
+    assert_eq!(state.phase(), ScopePhase::Ready);
+
+    let data = register(2, 1, 3);
+    assert_eq!(state.register(&receive(&mut channel, &data), validate), Ok(PermitState::Reserved));
+    let data = timed_execute(2, 4);
+    let result = state.execute(&receive(&mut channel, &data), valid_clock, Some(1),
+        |_| panic!("登録後に期限を追加した計画を発行した"));
+    assert_eq!(result, Err(ControlError::Denied));
+    assert_eq!(state.status(key(2)), Some(PermitState::Reserved));
+}
+
+#[test]
 fn refuses_unproven_handoff_timing_without_consuming_the_plan() {
     let mut channel = channel();
     let mut state = scope::<1, 128>();
     activate(&mut state, &mut channel);
-    let register = register(1, 1, 2);
+    let register = timed_register(1, 1, 2);
     state
-        .register(&receive(&mut channel, &register), validate)
+        .register(&receive(&mut channel, &register), validate_timed)
         .unwrap();
-    let execute = execute(1, 3);
+    let execute = timed_execute(1, 3);
     let request = receive(&mut channel, &execute);
     assert_eq!(
         state.execute(&request, valid_clock, Some(3), |_| panic!(
@@ -371,16 +426,19 @@ fn clock_loss_or_expiry_stops_new_issues_but_keeps_the_old_mapping() {
     ] {
         let mut channel = channel();
         let mut state = scope::<2, 128>();
-        activate(&mut state, &mut channel);
-        for step in 1..=2 {
-            let data = register(step, 1, u64::from(step) + 1);
-            state.register(&receive(&mut channel, &data), validate).unwrap();
-        }
+        state.activate_initialized().unwrap();
+        let timed = timed_publish(1, 1);
+        state.publish(&receive(&mut channel, &timed), measured(), valid_clock, Some(1)).unwrap();
+
+        let first = register(1, 1, 2);
+        let second = timed_register(2, 1, 3);
+        state.register(&receive(&mut channel, &first), validate).unwrap();
+        state.register(&receive(&mut channel, &second), validate_timed).unwrap();
         state.execute(&receive(&mut channel, &execute(1, 4)), valid_clock, Some(1),
             |_| Handoff::HandedOff).unwrap();
         let issued = state.published().generation;
         let sample = ClockSample { epoch: n(epoch), earliest, latest };
-        let result = state.execute(&receive(&mut channel, &execute(2, 5)), || Some(sample), delay,
+        let result = state.execute(&receive(&mut channel, &timed_execute(2, 5)), || Some(sample), delay,
             |_| panic!("期限または時計の異常を見落とした"));
         let error = if latest == 20 { ControlError::OutsideWindow } else { ControlError::ClockUnavailable };
         assert_eq!(result, Err(error));
@@ -389,7 +447,7 @@ fn clock_loss_or_expiry_stops_new_issues_but_keeps_the_old_mapping() {
         assert_eq!(state.status(key(2)), Some(PermitState::Cancelled));
         assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
 
-        let retry = execute(2, 6);
+        let retry = timed_execute(2, 6);
         assert!(state.execute(&receive(&mut channel, &retry), valid_clock, Some(1),
             |_| panic!("旧許可が復活した")).is_err());
         let range = state.residual_mapping(key(1)).unwrap();
@@ -495,7 +553,7 @@ impl ControlBackend for DispatchBackend {
         candidate: FrozenCandidate,
         plan: &Plan<'_>,
     ) -> Option<ValidatedPlan> {
-        validate(candidate, plan)
+        validate_timed(candidate, plan)
     }
 
     fn issue_timing(&mut self) -> Option<TimedBoundary> {
@@ -507,7 +565,7 @@ impl ControlBackend for DispatchBackend {
     }
 
     fn handoff(&mut self, frozen_plan: &[u8]) -> Handoff {
-        assert_eq!(frozen_plan, &register(1, 9, 1)[super::wire::HEADER_LEN..]);
+        assert_eq!(frozen_plan, &timed_register(1, 9, 1)[super::wire::HEADER_LEN..]);
         self.permits += 1;
         self.handoff_result
     }
@@ -535,10 +593,7 @@ fn publication_expiry_and_clock_loss_keep_the_candidate_private() {
         let mut scope = scope::<1, 64>();
         scope.activate_initialized().unwrap();
         let mut channel = channel();
-        let data = publish(1, 1);
-        let mut payload = data[super::wire::HEADER_LEN..data.len() - 1].to_vec();
-        payload.extend([0x83, 7, 10, 20]);
-        let timed = frame(7, 1, &payload);
+        let timed = timed_publish(1, 1);
         let request = receive(&mut channel, &timed);
         assert_eq!(scope.publish(&request, measured(), || sample, delay), Err(error));
         assert_eq!(scope.phase(), ScopePhase::Blocked);
@@ -559,10 +614,7 @@ fn only_valid_candidates_reach_the_publication_clock() {
     };
 
     for (generation, sequence) in [(2, 1), (1, 2), (1, 3)] {
-        let data = publish(generation, sequence);
-        let mut payload = data[super::wire::HEADER_LEN..data.len() - 1].to_vec();
-        payload.extend([0x83, 7, 10, 20]);
-        let timed = frame(7, sequence, &payload);
+        let timed = timed_publish(generation, sequence);
         scope.dispatch(receive(&mut channel, &timed), &mut backend);
         assert_eq!(backend.samples, usize::from(sequence >= 2));
     }
@@ -588,16 +640,16 @@ fn dispatched_frames_correlate_and_do_not_reissue_uncertain_operations() {
     let mut published = vec![0x82, 0, 0x85, 2];
     published.extend_from_slice(&publish(1, 1)[26..100]);
     dispatch(&publish(1, 1), 1, &published);
-    dispatch(&register(1, 9, 2), 2, &[0x82, 0, 0]);
-    dispatch(&execute(1, 3), 3, &[0x82, 5, 0xf6]);
+    dispatch(&timed_register(1, 9, 2), 2, &[0x82, 0, 0]);
+    dispatch(&timed_execute(1, 3), 3, &[0x82, 5, 0xf6]);
     dispatch(
         &frame(4, 4, &[0x82, 0x82, 1, 1, 1]),
         4,
         &[0x82, 0, 0x86, 0x82, 1, 1, 1, 5, 3, 0xf5, 0xf6],
     );
-    dispatch(&execute(1, 5), 5, &[0x82, 3, 0xf6]);
+    dispatch(&timed_execute(1, 5), 5, &[0x82, 3, 0xf6]);
     dispatch(&close(6), 6, &[0x82, 0, 0xf6]);
-    dispatch(&execute(1, 7), 7, &[0x82, 1, 0xf6]);
+    dispatch(&timed_execute(1, 7), 7, &[0x82, 1, 0xf6]);
     assert_eq!(backend.samples, 1);
     assert_eq!(backend.permits, 1);
 }
@@ -692,13 +744,13 @@ fn lost_operation_replies_are_observed_without_repeating_the_handoff() {
         frame(6, 2, &descriptor)
     );
 
-    let _ = dispatch(register(1, 9, 3));
+    let _ = dispatch(timed_register(1, 9, 3));
     assert_eq!(
         dispatch(frame(4, 4, &status)).as_bytes(),
         frame(6, 4, &[0x82, 0, 0x86, 0x82, 1, 1, 1, 5, 0, 0xf4, 0xf6])
     );
 
-    let _ = dispatch(execute(1, 5));
+    let _ = dispatch(timed_execute(1, 5));
     for sequence in [6, 7] {
         assert_eq!(
             dispatch(frame(4, sequence, &status)).as_bytes(),
@@ -789,10 +841,10 @@ fn check_replaced_endpoint(previous: EndpointIdentity) {
 
     let requests = [
         publish(1, 1),
-        register(1, 9, 2),
+        timed_register(1, 9, 2),
         frame(9, 3, &[0x81, 3]),
         frame(10, 4, &[0x81, 0x82, 11, 1]),
-        execute(1, 5),
+        timed_execute(1, 5),
         frame(4, 6, &[0x82, 0x82, 1, 1, 1]),
         frame(8, 7, &[0x80]),
         close(8),
@@ -924,11 +976,11 @@ fn view_pins_the_first_version_of_a_permit_across_issue_and_completion() {
     let mut channel = channel();
     activate(&mut scope, &mut channel);
     scope
-        .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+        .register(&receive(&mut channel, &timed_register(1, 9, 2)), validate_timed)
         .unwrap();
     let slot = scope.acquire(n(3)).unwrap();
     scope
-        .register(&receive(&mut channel, &register(2, 9, 3)), validate)
+        .register(&receive(&mut channel, &timed_register(2, 9, 3)), validate_timed)
         .unwrap();
     let untimed = frame(2, 4, &[0x86, 0x82, 1, 1, 1, 5, 0xf6, 0xf6, 0xf6]);
     assert_eq!(
@@ -942,7 +994,7 @@ fn view_pins_the_first_version_of_a_permit_across_issue_and_completion() {
     );
     scope
         .execute(
-            &receive(&mut channel, &execute(1, 5)),
+            &receive(&mut channel, &timed_execute(1, 5)),
             valid_clock,
             Some(1),
             |_| Handoff::HandedOff,
@@ -1972,7 +2024,6 @@ fn expiry_at_capacity_preserves_each_issued_range_and_later_causes() {
     let ranges = [
         EffectGuestRange::new(0x33000, 8192).unwrap(),
         EffectGuestRange::new(0x37000, 4096).unwrap(),
-        EffectGuestRange::new(0x39000, 4096).unwrap(),
     ];
     for (index, &range) in ranges.iter().enumerate() {
         let data = register(index as u8 + 1, 9, index as u64 + 2);
@@ -1982,6 +2033,9 @@ fn expiry_at_capacity_preserves_each_issued_range_and_later_causes() {
             Some(row)
         }).unwrap();
     }
+    let last = timed_register(3, 9, 4);
+    state.register(&receive(&mut channel, &last), validate_timed).unwrap();
+
     for (step, result) in [(1, Handoff::Unknown), (2, Handoff::HandedOff)] {
         let data = execute(step, u64::from(step) + 4);
         state.execute(&receive(&mut channel, &data), valid_clock, Some(1), |_| result).unwrap();
@@ -1995,7 +2049,7 @@ fn expiry_at_capacity_preserves_each_issued_range_and_later_causes() {
     assert_eq!(state.published().generation, issued);
 
     let expired = || Some(ClockSample { epoch: n(7), earliest: 18, latest: 20 });
-    assert_eq!(state.execute(&receive(&mut channel, &execute(3, 8)), expired, Some(0),
+    assert_eq!(state.execute(&receive(&mut channel, &timed_execute(3, 8)), expired, Some(0),
         |_| panic!("期限後の引き渡し")), Err(ControlError::OutsideWindow));
     assert_eq!(state.stop_causes(), 1 << 2);
     assert_eq!(state.permit_status(key(3)), Some((PermitState::Cancelled, false)));

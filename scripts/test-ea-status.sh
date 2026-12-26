@@ -16,7 +16,7 @@ case $mode in
     latency) fixture=service; measure=ON; default_log=ea-latency.log ;;
     code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu) fixture=service; default_log=ea-$mode.log ;;
     shorten) fixture=service; default_log=ea-shorten.log ;;
-    timed-cpu) fixture=service; default_log=ea-timed-cpu.log ;;
+    timed-cpu|timed-cpu-child|timed-cpu-plan) fixture=service; default_log=ea-$mode.log ;;
     handoff-fault) fixture=service; default_log=ea-$mode.log ;;
     handoff-proof-loss) fixture=service; features=ea-stop-proof-loss-test; default_log=ea-$mode.log ;;
     handoff-loss-source) fixture=service; features=ea-boot-replay-test,ea-reply-loss-test; default_log=ea-$mode.log ;;
@@ -47,7 +47,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -146,7 +146,11 @@ case $mode in
     modules-seal) rule_args+=("-DIPM_TEST_SEAL=ON") ;;
     multi-capacity) rule_args+=("-DIPM_TEST_CAPACITY=ON") ;;
     shorten) rule_args+=("-DIPM_TEST_SHORTEN=ON") ;;
-    timed-cpu) rule_args+=("-DIPM_TEST_TIMED_CPU=ON" "-DIPM_EXPECT_POLICY_REASON=10") ;;
+    timed-cpu|timed-cpu-child|timed-cpu-plan)
+        deadline_source=ON
+        if [[ $mode != timed-cpu ]]; then deadline_source=${mode##*-}; fi
+        rule_args+=("-DIPM_TEST_TIMED_CPU=$deadline_source" "-DIPM_EXPECT_POLICY_REASON=10")
+        ;;
     modules-budget|modules-budget-resource|modules-multi-reserve) rule_args+=("-DIPM_EXPECT_POLICY_REASON=1") ;;
     modules-budget-fault) rule_args+=("-DIPM_EXPECT_POLICY_REASON=4") ;;
     modules-budget-stop) rule_args+=("-DIPM_EXPECT_POLICY_REASON=5" "-DIPM_TEST_BUDGET_STOP=ON") ;;
@@ -516,7 +520,7 @@ scenario_ids() {
         parent-cutoff) echo 'T50' ;;
         multi-parent-cutoff) echo 'T50 T53' ;;
         shorten) echo 'T18' ;;
-        timed-cpu) echo 'T57' ;;
+        timed-cpu*) echo 'T57' ;;
         service) echo 'T26 T52 T54' ;;
         query) echo 'T04 T05 T17 T23' ;;
         query-range) echo 'T04 T05 T17' ;;
@@ -788,7 +792,7 @@ passed() {
                 grep -Fq '[Domain 1] EA01 QUERY: two units delivered; last unit cancelled before handoff' "$log"
             return
         fi
-        if [[ $mode == modules-budget* || $mode == timed-cpu ]]; then
+        if [[ $mode == modules-budget* || $mode == timed-cpu* ]]; then
             if [[ $mode == modules-budget-stop ]]; then
                 awk '
                     /^\[Domain 4\] IPM: next frame queued during policy evaluation/ { if (++step != 1) bad=1 }
