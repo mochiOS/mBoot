@@ -625,6 +625,19 @@ read_fault_record() {
     done < "$log"
 }
 
+# 公開後に状態を、登録・実行後に各操作を照合する。追記前には現在の版も取得する。
+batch_reconciled() {
+    local trace expected row
+    trace=$(awk '/^\[mBoot\] EA recovery: / { sub(/\r$/, ""); print $NF }' "$log")
+    row=$'STATE_STATUS\nMEASURE\nSEAL\nPUBLISH\nSTATE_STATUS\nPLAN_REGISTER\nSTATUS\nEXECUTE\nSTATUS'
+    expected="$row"$'\nMEASURE\n'"$row"
+    if [[ $mode == multi-loss ]]; then
+        expected+=$'\nMEASURE\n'"$row"
+    fi
+    # 一括遮断後の停止記録を取得する前に版を確認する。
+    [[ $trace == "$expected"$'\nSTATE_STATUS' ]]
+}
+
 passed() {
     grep -Fq 'IPM ready; protected dispatch enabled' "$log" || return 1
     grep -Fq 'Domain 3 stopped: reason=0 ' "$log" &&
@@ -831,11 +844,7 @@ passed() {
         fi
         if [[ $mode == multi* || $mode == modules-multi-reserve ]]; then
             if [[ $mode == multi-loss || $mode == modules-multi-reserve ]]; then
-                local issued=3
-                if [[ $mode == modules-multi-reserve ]]; then issued=2; fi
-                for event in PUBLISH PLAN_REGISTER EXECUTE; do
-                    [[ $(grep -Fc "[mBoot] EA recovery: $event" "$log") == "$issued" ]] || return 1
-                done
+                batch_reconciled || return 1
             fi
             if [[ $mode == modules-multi-reserve ]]; then
                 grep -Fq '[Domain 1] EA MAP: signed reserve denied third mapping; first two restored' "$log"
