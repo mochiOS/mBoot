@@ -21,6 +21,7 @@ case $mode in
     boot-source|boot-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
+    query-range) fixture=query; default_log=ea-$mode.log ;;
     query|modules-query) fixture=$mode; default_log=ea-$mode.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
     modules-recovery-issued|recovery-batch-issued) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
@@ -40,7 +41,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -90,6 +91,7 @@ if [[ $mode == boot-replay ]]; then
 fi
 
 rule_args=()
+if [[ $mode == query-range ]]; then rule_args+=("-DIPM_TEST_QUERY_RANGE=ON"); fi
 remote_repair=false
 logical_notice=false
 case $mode in
@@ -459,7 +461,7 @@ scenario_ids() {
         shorten) echo 'T18' ;;
         timed-cpu) echo 'T57' ;;
         service) echo 'T26 T52 T54' ;;
-        query) echo 'T04 T05 T17' ;;
+        query|query-range) echo 'T04 T05 T17' ;;
         modules-effect-timed|modules-query-timed) echo 'T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
         modules-effect) echo 'T07 T08 T19' ;;
@@ -676,9 +678,13 @@ passed() {
                 grep -Fq '[Domain 1] EA01 QUERY: signed count once; authorization, threshold and type checked' "$log"
             return
         fi
-        if [[ $mode == query ]]; then
-            grep -Fq '[Domain 1] EA01 QUERY: pending result materialized once' "$log" &&
-            grep -Fq '[Domain 1] EA01 QUERY: separate authority returned saved version once' "$log" &&
+        if [[ $fixture == query ]]; then
+            if [[ $mode == query-range ]]; then
+                grep -Fq '[Domain 1] EA01 QUERY: separate authority returned only the middle unit once' "$log" || return 1
+            else
+                grep -Fq '[Domain 1] EA01 QUERY: pending result materialized once' "$log" || return 1
+                grep -Fq '[Domain 1] EA01 QUERY: separate authority returned saved version once' "$log" || return 1
+            fi
             grep -Fq '[Domain 1] EA01 QUERY: original version once; private replacement denied' "$log" &&
                 grep -Fq '[Domain 1] EA01 QUERY: two units delivered; last unit cancelled before handoff' "$log"
             return
