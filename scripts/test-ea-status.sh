@@ -39,11 +39,11 @@ case $mode in
     parent-cutoff) fixture=publish-close; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -400,6 +400,42 @@ if [[ $mode == modules* ]]; then
     fi
 
     eac catalog --output "$work/catalog" "${catalog[@]}"
+    # eac が拒否する組合せを、認証後の IPM でも独立に検査する。
+    # 正常な2件のカタログから ::boot の行を残し、署名済み EAM 自体は変更しない。
+    if [[ $mode == modules-import-missing || $mode == modules-import-version || $mode == modules-import-hash ]]; then
+        eac catalog --output "$work/old.catalog" --module "$work/provider.eam" "$work/key"
+        files=("$work/boot.eam")
+        if [[ $mode != modules-import-missing ]]; then
+            if [[ $mode == modules-import-version ]]; then
+                build_provider replacement 1.0.1 provider.c
+            else
+                build_provider replacement 1.0.0 provider_reject.c
+            fi
+            eac catalog --output "$work/new.catalog" --module "$work/replacement.eam" "$work/key"
+            files+=("$work/replacement.eam")
+        fi
+
+        python3 - "$work" <<'PYTHON'
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+catalog = work / "catalog"
+original = catalog.read_bytes()
+provider = (work / "old.catalog").read_bytes()
+if original[:1] != b"\x82" or provider[:1] != b"\x81" or not original.endswith(provider[1:]):
+    raise ValueError("unexpected catalog order")
+consumer = original[1:1 - len(provider)]
+replacement = work / "new.catalog"
+if replacement.exists():
+    other = replacement.read_bytes()
+    if other[:1] != b"\x81" or other == provider:
+        raise ValueError("expected a distinct provider")
+    catalog.write_bytes(b"\x82" + consumer + other[1:])
+else:
+    catalog.write_bytes(b"\x81" + consumer)
+PYTHON
+    fi
     if [[ $mode == modules-invalid-signature ]]; then
         # カタログと本体を維持し、起動設定を作る前に署名だけを無効にする。
         head -c -64 "$work/boot.eam" > "$work/invalid.eam"
@@ -939,7 +975,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ -n $replay_source || $fixture == failure || $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
+    if [[ -n $replay_source || $fixture == failure || $mode == modules-import-* || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
         if [[ -n $replay_source ]] && grep -Eq 'IPM ready;|EA mapping issued' "$log"; then break; fi
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
             reason=41
@@ -950,6 +986,10 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
                     current=$(awk '/^\[mBoot\] EA current epoch / { sub(/\r$/, ""); print $NF }' "$log")
                     [[ $current =~ ^[1-9][0-9]*$ && $current != "$prior" ]] || break
                     reason=17 ;;
+                modules-import-missing|modules-import-version|modules-import-hash)
+                    grep -Fqx "[mBoot] IPM boot modules verified: ${#files[@]}"$'\r' "$log" || break
+                    if grep -Fq 'EA mapping issued' "$log"; then break; fi
+                    reason=48 ;;
                 code-rule-wrong-key|code-rule-unpinned) reason=51 ;;
                 modules-repair-invalid-args)
                     grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || break
