@@ -1901,51 +1901,65 @@ fn check_single_mapping(profile: MappingProfile<'_>) {
 #[test]
 fn overlapping_stops_preserve_the_first_cutoff_and_the_pinned_causes() {
     for causes in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-        let mut state = scope::<1, 64>();
-        let mut channel = channel();
-        activate(&mut state, &mut channel);
-        state
-            .register(&receive(&mut channel, &register(1, 9, 2)), validate)
-            .unwrap();
-        state
-            .execute(
-                &receive(&mut channel, &execute(1, 3)),
-                valid_clock,
-                Some(1),
-                |_| Handoff::Unknown,
-            )
-            .unwrap();
-        let issued = state.published().generation;
-        let range = crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap();
-        let mut pinned = None;
-        for (i, cause) in causes.into_iter().enumerate() {
-            let mut data = close(i as u64 + 4);
-            *data.last_mut().unwrap() = cause;
-            let request = receive(&mut channel, &data);
-            state.close(&request).unwrap();
-            let revision = state.published().generation;
-            if i == 0 {
-                pinned = Some(state.acquire(revision).unwrap());
-            }
-            state.close(&request).unwrap();
-            assert_eq!(state.published().generation, revision);
-            assert_eq!(state.cutoff_sequence(), Some(issued));
-            assert_eq!(state.residual_mapping(key(1)), Some(range));
+        // 失効・結果不明・期限到来の各順列に、故障を全位置で挿入する。
+        for position in 0..=causes.len() {
+            let mut order = causes.to_vec();
+            order.insert(position, 0xf6);
+            check_stop_order(&order);
         }
-        assert_eq!(state.stop_causes(), 7);
-        let view = state.view(endpoint(), pinned.unwrap()).unwrap();
-        assert_eq!(view.stop_causes(), 1 << causes[0]);
-
-        let mut unknown = close(7);
-        *unknown.last_mut().unwrap() = 0xf6;
-        state.close(&receive(&mut channel, &unknown)).unwrap();
-        assert_eq!(state.stop_causes(), (1 << 63) | 7);
-        assert_eq!(state.record_stopped(r(2), n(6)), Err(ControlError::Denied));
-        assert_eq!(state.residual_mapping(key(1)), Some(range));
-        state.record_mapping_revoked(r(2), n(5), key(1), range).unwrap();
-        assert_eq!(state.residual_mapping(key(1)), None);
-        assert_eq!(state.cutoff_sequence(), Some(issued));
     }
+}
+
+fn check_stop_order(causes: &[u8]) {
+    let mut state = scope::<1, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    state
+        .register(&receive(&mut channel, &register(1, 9, 2)), validate)
+        .unwrap();
+    state
+        .execute(
+            &receive(&mut channel, &execute(1, 3)),
+            valid_clock,
+            Some(1),
+            |_| Handoff::Unknown,
+        )
+        .unwrap();
+    let issued = state.published().generation;
+    let range = crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap();
+    let mut pinned = None;
+    let bit = |cause: u8| 1u64 << if cause == 0xf6 { 63 } else { cause };
+    let mut expected = 0;
+    for (i, &cause) in causes.iter().enumerate() {
+        expected |= bit(cause);
+        let mut data = close(i as u64 + 4);
+        *data.last_mut().unwrap() = cause;
+        let request = receive(&mut channel, &data);
+        state.close(&request).unwrap();
+        let revision = state.published().generation;
+        if i == 0 {
+            pinned = Some(state.acquire(revision).unwrap());
+        }
+        state.close(&request).unwrap();
+        assert_eq!(state.stop_causes(), expected);
+        assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+        assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
+        assert_eq!(state.published().generation, revision);
+        assert_eq!(state.cutoff_sequence(), Some(issued));
+        assert_eq!(state.residual_mapping(key(1)), Some(range));
+    }
+    let view = state.view(endpoint(), pinned.unwrap()).unwrap();
+    assert_eq!(view.stop_causes(), bit(causes[0]));
+
+    let revision = state.published().generation;
+    state.block();
+    assert_eq!(state.published().generation, revision);
+    assert_eq!(state.stop_causes(), (1 << 63) | 7);
+    assert_eq!(state.record_stopped(r(2), n(6)), Err(ControlError::Denied));
+    assert_eq!(state.residual_mapping(key(1)), Some(range));
+    state.record_mapping_revoked(r(2), n(5), key(1), range).unwrap();
+    assert_eq!(state.residual_mapping(key(1)), None);
+    assert_eq!(state.cutoff_sequence(), Some(issued));
 }
 
 #[test]
@@ -2248,6 +2262,62 @@ fn draining_mappings_does_not_confirm_an_unrelated_handoff() {
 
     state.record_stopped(r(2), n(5)).unwrap();
     assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+}
+
+#[test]
+fn mapping_flush_finishes_before_unrelated_stop_evidence() {
+    use crate::memory::EffectGuestRange;
+
+    let mut state = scope::<3, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    let ranges = [0x33000, 0x35000].map(|start| EffectGuestRange::new(start, 4096).unwrap());
+
+    // 先頭二件だけがページを共有する。三件目は別の停止証拠を必要とする。
+    for step in 1..=3 {
+        let data = register(step, 9, u64::from(step) + 1);
+        state.register(&receive(&mut channel, &data), |candidate, plan| {
+            let mut row = validate(candidate, plan)?;
+            row.mapping = ranges.get(usize::from(step - 1)).copied();
+            Some(row)
+        }).unwrap();
+    }
+    for step in 1..=3 {
+        let data = execute(step, u64::from(step) + 4);
+        state.execute(&receive(&mut channel, &data), valid_clock, Some(1), |_| Handoff::Unknown).unwrap();
+    }
+
+    let cutoff = state.published().generation;
+    state.close(&receive(&mut channel, &close(8))).unwrap();
+    let cpu = Some(2);
+    let mut restored = Vec::new();
+    assert_eq!(state.defer_mapping_flush(r(2), n(5), cpu, |range| restored.push(range)), Ok(2));
+    assert_eq!(restored, ranges);
+
+    // 期限到来と故障が重なっても、確認済みの一件目は再び対象に含めない。
+    let mut expired = close(9);
+    *expired.last_mut().unwrap() = 2;
+    state.close(&receive(&mut channel, &expired)).unwrap();
+    assert_eq!(state.complete_mapping_flush(cpu, n(5), |range| range == ranges[0]), Ok(1));
+    assert_eq!(state.flush_epoch(cpu), Some(n(5)));
+    assert_eq!(state.residual_mapping(key(1)), None);
+    assert_eq!(state.residual_mapping(key(2)), Some(ranges[1]));
+    assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
+
+    state.block();
+    assert_eq!(state.complete_mapping_flush(cpu, n(5), |range| {
+        assert_eq!(range, ranges[1]);
+        true
+    }), Ok(1));
+    assert!(!state.flush_pending());
+    assert_eq!(state.complete_mapping_flush(cpu, n(5), |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+    assert_eq!(state.cutoff_sequence(), Some(cutoff));
+    assert_eq!(state.stop_causes(), (1 << 63) | (1 << 2) | 1);
+
+    state.record_stopped(r(2), n(5)).unwrap();
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+    assert!(!state.flush_pending());
 }
 
 #[test]

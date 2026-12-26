@@ -510,7 +510,8 @@ scenario_ids() {
         multi|multi-two) echo 'T18 T50 T52' ;;
         modules-multi-reserve) echo 'T07 T08 T50 T51' ;;
     multi-loss) echo 'T50 T51' ;;
-        parent-cutoff|multi-parent-cutoff) echo 'T50' ;;
+        parent-cutoff) echo 'T50' ;;
+        multi-parent-cutoff) echo 'T50 T53' ;;
         shorten) echo 'T18' ;;
         timed-cpu) echo 'T57' ;;
         service) echo 'T26 T52 T54' ;;
@@ -643,6 +644,27 @@ batch_reconciled() {
     esac
     # 一括遮断後の停止記録を取得する前に版を確認する。
     [[ $trace == "$expected"$'\nSTATE_STATUS' ]]
+}
+
+# 原因集合、遮断位置、版、先頭の残存、停止完了を通知順に照合する。
+parent_cutoff_preserved() {
+    awk '
+        /^\[mBoot\] EA cutoff: / {
+            sub(/\r$/, "")
+            if (NF != 8 || $5 !~ /^[1-9][0-9]*$/ || $6 !~ /^[1-9][0-9]*$/) exit 1
+            if (++seen == 1) {
+                if ($4 != 1 || $7 != "true" || $8 != "false") exit 1
+                cutoff = $5
+                revision = $6
+                next
+            }
+            if ($4 != 3 || $5 != cutoff || $7 != "false" || $8 != "true") exit 1
+            if (seen == 2 && $6 <= revision) exit 1
+            if (seen == 3 && $6 != revision) exit 1
+            revision = $6
+        }
+        END { if (seen != 3) exit 1 }
+    ' "$log"
 }
 
 passed() {
@@ -858,6 +880,7 @@ passed() {
             return
         fi
         if [[ $mode == multi-parent-cutoff ]]; then
+            parent_cutoff_preserved || return 1
             [[ $(grep -Fxc '[mBoot] EA mapping issued'$'\r' "$log") == 1 ]] &&
                 grep -Fq '[Domain 4] EA MAP: reserved child denied after parent restriction; unspent' "$log" &&
                 grep -Fq '[Domain 1] EA MAP: first mapping restored; reserved and fresh children denied' "$log"

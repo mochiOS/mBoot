@@ -845,8 +845,15 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         let target = self.binding.target;
         self.check_stop(target, epoch)?;
         let owner = self.pending_flush.take();
-        let result = self.revoke_residual_mappings(target, epoch, |_, range| verified(range));
-        if !self.stopped {
+
+        // 他の操作の停止待ちと、所有 CPU で再確認するページを区別する。
+        let mut retry = false;
+        let result = self.revoke_residual_mappings(target, epoch, |_, range| {
+            let confirmed = verified(range);
+            retry |= !confirmed;
+            confirmed
+        });
+        if retry || result.is_err() {
             self.pending_flush = owner;
         }
         result

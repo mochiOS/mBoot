@@ -447,6 +447,8 @@ impl Publication {
             sealed: self.sealed.as_ref(),
             map,
         };
+        #[cfg(feature = "ea-boot-replay-test")]
+        let closing = matches!(request.request(), ControlRequest::Close { .. });
         #[cfg(feature = "ea-prepare-close-test")]
         let prepared_key = match request.request() {
             ControlRequest::Execute(execute) => Some(execute.key),
@@ -501,6 +503,20 @@ impl Publication {
                 .record_stopped(self.binding.target, self.binding.issue_epoch)
                 .expect("cancelled plan has a live mapping");
         }
+        // 遮断を受理した時点の境界と、先頭の共有が停止待ちかどうかを記録する。
+        #[cfg(feature = "ea-boot-replay-test")]
+        if closing {
+            let first = mapping_key(self.binding.issue_epoch);
+            crate::serial::print(format_args!(
+                "[mBoot] EA cutoff: {} {} {} {} {}\n",
+                self.scope.stop_causes(),
+                self.scope.cutoff_sequence().map_or(0, NonZeroU64::get),
+                self.scope.published().generation,
+                self.scope.residual_mapping(first).is_some(),
+                self.stopped(),
+            ));
+        }
+
         // Suppress delivery only after dispatch and all host-side effects.
         #[cfg(feature = "ea-reply-loss-test")]
         if let Some((kind, discard)) = probe {
