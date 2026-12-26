@@ -2686,15 +2686,18 @@ mod tests {
             runtime.resources.command_buffer = commands.as_mut_ptr() as u64;
             runtime.resources.completion = (&mut completion as *mut u64) as u64;
 
-            let (entry, owner) = match kind {
+            let (entry, stride, shift) = match kind {
                 IommuKind::IntelVtd => {
                     tables.0[..8].copy_from_slice(&(base + 4096 + 1).to_le_bytes());
-                    (4096 + 16, 7_u64 << 8)
+                    (4096 + 16, 16, 8)
                 }
-                IommuKind::AmdVi => (32, 7_u64),
+                IommuKind::AmdVi => (32, 32, 0),
             };
-            tables.0[entry] = 1;
-            tables.0[entry + 8..entry + 16].copy_from_slice(&owner.to_le_bytes());
+            let peer = entry + stride;
+            for (offset, owner) in [(entry, 7_u64), (peer, 8_u64)] {
+                tables.0[offset] = 1;
+                tables.0[offset + 8..offset + 16].copy_from_slice(&(owner << shift).to_le_bytes());
+            }
 
             assert_eq!(unsafe { remapper.detach(0, 1, 8) }, Err(Error::InvalidResources));
             assert_eq!(remapper.check_revocation(), Ok(()));
@@ -2703,6 +2706,10 @@ mod tests {
             let timeout = Err(Error::CommandTimeout);
             assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
             assert_eq!(tables.0[entry], 0);
+
+            // 先の失効が未確認のまま、別の機器の割り当てを解除済みにしない。
+            assert_eq!(unsafe { remapper.detach(0, 2, 8) }, timeout);
+            assert_eq!(tables.0[peer], 1);
             assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
             assert_eq!(unsafe { remapper.assign(0, 1, 8, 4096, 4096) }, timeout);
             assert_eq!(unsafe { remapper.route_amd_interrupts(0, 1, 7, 0, &[64]) }, timeout);

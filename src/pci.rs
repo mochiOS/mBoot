@@ -52,6 +52,7 @@ const MAX_INVENTORY_FUNCTIONS: usize = 256;
 mod config;
 mod groups;
 mod firmware;
+pub mod revocation;
 
 pub use firmware::{
     intel_graphics_opregion_address, intel_graphics_stolen_range, intel_opregion_version,

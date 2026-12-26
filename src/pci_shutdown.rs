@@ -4,50 +4,20 @@ use super::{halt_with_error, iommu, pci, restore_pci_mapping, serial, DeviceTabl
 
 use alloc::vec::Vec;
 
-struct Detached {
-    index: usize,
-    descriptor: pci::PciDescriptor,
-}
+use pci::revocation::{self, Failure, Request};
 
-fn detach(
-    index: usize,
-    domain_id: u32,
-    requester: u16,
-    assignments: &mut pci::AssignmentTable,
-    dma_remapper: &mut Option<iommu::DmaRemapper>,
-) -> Detached {
-    // 所有権の確認後は、停止に失敗した機器をゲストに戻さない。
-    let Some(remapper) = dma_remapper.as_mut() else {
-        halt_with_error("PCI DMA remapper missing", mboot::Error::InvalidState)
-    };
-    let descriptor =
-        unsafe { assignments.deactivate(domain_id, requester) }.unwrap_or_else(|error| {
-            log!(
-                "PCI requester {:04x} shutdown failed: {:?}",
-                requester,
-                error
-            );
-            halt_with_error("PCI device shutdown", mboot::Error::InvalidState)
-        });
-
-    if let Err(error) = unsafe { remapper.detach(0, requester, domain_id) } {
-        log!(
-            "PCI requester {:04x} DMA revocation failed: {:?}",
-            requester,
-            error
-        );
-        halt_with_error("PCI DMA revocation incomplete", mboot::Error::InvalidState)
-    }
-    Detached { index, descriptor }
+fn failed(error: Failure) -> ! {
+    serial::print(format_args!("[mBoot] PCI revocation failed: {:?}\n", error));
+    halt_with_error("PCI DMA revocation incomplete", mboot::Error::InvalidState)
 }
 
 fn finish(
-    stopped: Detached,
+    index: usize,
+    descriptor: pci::PciDescriptor,
     runtime_domains: &mut [RuntimeDomain],
     devices: &mut DeviceTable,
     assignments: &mut pci::AssignmentTable,
 ) {
-    let Detached { index, descriptor } = stopped;
     let domain_id = runtime_domains[index].domain.id().get();
     let requester = descriptor.requester;
     if !restore_pci_mapping(index, runtime_domains, descriptor.guest_bars()) {
@@ -85,14 +55,20 @@ pub(super) fn release_pci_device(
     if devices.can_release(domain_id, requester).is_err() {
         return false;
     }
-    let stopped = detach(index, domain_id, requester, assignments, dma_remapper);
-    finish(stopped, runtime_domains, devices, assignments);
+    let mut one = [Request::new(index, domain_id, requester)];
+    // 所有者を確認済み。停止が完了するまでゲストへ戻らない。
+    let stopped =
+        unsafe { revocation::revoke(&mut one, devices, assignments, dma_remapper.as_mut()) }
+            .unwrap_or_else(|error| failed(error));
+    for (index, descriptor) in stopped {
+        finish(index, descriptor, runtime_domains, devices, assignments);
+    }
     true
 }
 
 pub(super) struct Shutdown {
     joint: bool,
-    pending: Vec<Detached>,
+    pending: Vec<Request>,
 }
 
 impl Shutdown {
@@ -122,24 +98,28 @@ impl Shutdown {
                 .map(move |id| (index, owner, id))
         });
         for (index, owner, requester) in claimed {
-            if self.pending.len() == self.pending.capacity()
-                || devices.can_release(owner, requester).is_err()
-            {
+            if self.pending.len() == self.pending.capacity() {
                 halt_with_error("PCI shutdown inventory", mboot::Error::InvalidState);
             }
-            self.pending
-                .push(detach(index, owner, requester, assignments, remapper));
+            self.pending.push(Request::new(index, owner, requester));
         }
 
         if self.pending.is_empty() {
             return;
         }
+        let count = self.pending.len();
+        // 専用 VM の実行はすべて停止済み。失敗時はリセットにも隔離完了通知にも進まない。
+        let stopped = unsafe {
+            revocation::revoke(&mut self.pending, devices, assignments, remapper.as_mut())
+        }
+        .unwrap_or_else(|error| failed(error));
         serial::print(format_args!(
             "[mBoot] PCI DMA detached before reset: {}\n",
-            self.pending.len()
+            count
         ));
-        for stopped in self.pending.drain(..) {
-            finish(stopped, domains, devices, assignments);
+        for (index, descriptor) in stopped {
+            finish(index, descriptor, domains, devices, assignments);
         }
+        self.pending.clear();
     }
 }
