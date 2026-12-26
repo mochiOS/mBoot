@@ -34,6 +34,7 @@ case $mode in
     revision-stop-first) fixture=publish-close; features=ea-last-revision-test; default_log=ea-$mode.log ;;
     revision-publish-first) fixture=publish-close; features=ea-last-revision-test,ea-publish-close-test; default_log=ea-$mode.log ;;
     handoff-status) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
+    multi-capacity) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     multi|multi-two) fixture=service; default_log=ea-$mode.log ;;
     multi-loss|modules-multi-reserve) fixture=service; features=ea-reply-loss-test; default_log=ea-$mode.log ;;
     multi-parent-cutoff) fixture=publish-close; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
@@ -46,7 +47,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -143,6 +144,7 @@ case $mode in
     revision-publish-first) rule_args+=("-DIPM_TEST_LAST_REVISION=1") ;;
     modules-delegate) rule_args+=("-DIPM_TEST_DELEGATE=ON") ;;
     modules-seal) rule_args+=("-DIPM_TEST_SEAL=ON") ;;
+    multi-capacity) rule_args+=("-DIPM_TEST_CAPACITY=ON") ;;
     shorten) rule_args+=("-DIPM_TEST_SHORTEN=ON") ;;
     timed-cpu) rule_args+=("-DIPM_TEST_TIMED_CPU=ON" "-DIPM_EXPECT_POLICY_REASON=10") ;;
     modules-budget|modules-budget-resource|modules-multi-reserve) rule_args+=("-DIPM_EXPECT_POLICY_REASON=1") ;;
@@ -507,9 +509,10 @@ scenario_ids() {
         clock-write|clock-execute) echo 'T16 T26' ;;
         write|execute) echo 'T26' ;;
         revoke) echo 'T14 T50 T52' ;;
-        multi|multi-two) echo 'T18 T50 T52' ;;
-        modules-multi-reserve) echo 'T07 T08 T50 T51' ;;
-    multi-loss) echo 'T50 T51' ;;
+        multi-capacity) echo 'T54' ;;
+        multi|multi-two) echo 'T18 T50 T52 T54' ;;
+        modules-multi-reserve) echo 'T07 T08 T50 T51 T54' ;;
+        multi-loss) echo 'T50 T51 T54' ;;
         parent-cutoff) echo 'T50' ;;
         multi-parent-cutoff) echo 'T50 T53' ;;
         shorten) echo 'T18' ;;
@@ -887,6 +890,11 @@ passed() {
             return
         fi
         if [[ $mode == multi* || $mode == modules-multi-reserve ]]; then
+            grep -Fq '[Domain 1] EA CONTROL: full ledger refused admission; stop survived retirement' "$log" || return 1
+            if [[ $mode == multi-capacity ]]; then
+                [[ $(grep -Fxc '[mBoot] EA mapping issued'$'\r' "$log") == 3 ]] || return 1
+                grep -Fq '[Domain 4] EA CONTROL: full plan and view slots; pre-stop ranges preserved' "$log" || return 1
+            fi
             if [[ $mode == multi-loss || $mode == modules-multi-reserve ]]; then
                 batch_reconciled || return 1
             fi
