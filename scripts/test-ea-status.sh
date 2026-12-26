@@ -678,6 +678,7 @@ passed() {
         fi
         if [[ $mode == query ]]; then
             grep -Fq '[Domain 1] EA01 QUERY: pending result materialized once' "$log" &&
+            grep -Fq '[Domain 1] EA01 QUERY: separate authority returned saved version once' "$log" &&
             grep -Fq '[Domain 1] EA01 QUERY: original version once; private replacement denied' "$log" &&
                 grep -Fq '[Domain 1] EA01 QUERY: two units delivered; last unit cancelled before handoff' "$log"
             return
