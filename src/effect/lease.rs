@@ -10,6 +10,15 @@ pub enum Failure {
     Denied,
 }
 
+// 期限から検出、全機器の DMA 遮断、共有の失効までの各区間。単位は TSC tick。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cutoff {
+    pub ticks_per_ms: u64,
+    pub detection: u64,
+    pub dma: u64,
+    pub shared: u64,
+}
+
 pub struct Lease {
     start: u64,
     last: u64,
@@ -67,6 +76,18 @@ impl Lease {
 
     pub fn failure(&self) -> Option<Failure> {
         self.failure
+    }
+
+    pub fn cutoff(&self, detached: u64, revoked: u64) -> Option<Cutoff> {
+        if !matches!(self.failure, Some(Failure::SignedLimit | Failure::ReviewTimeout(_))) {
+            return None;
+        }
+        Some(Cutoff {
+            ticks_per_ms: self.ticks_per_ms,
+            detection: self.last.checked_sub(self.until)?,
+            dma: detached.checked_sub(self.last)?,
+            shared: revoked.checked_sub(detached)?,
+        })
     }
 
     pub fn checking(&self) -> bool {
@@ -192,6 +213,31 @@ mod tests {
         assert!(lease.observe(100));
         assert!(!lease.observe(99));
         assert!(!lease.observe(101));
+    }
+
+    #[test]
+    fn cutoff_uses_the_first_observation_and_the_actual_deadline() {
+        for ms in [8_000, 60_000] {
+            let mut lease = Lease::new(100, 3, ms).unwrap();
+            let deadline = 100 + 3 * u64::from(ms.min(10_000));
+            assert_eq!(lease.begin(15_100), Some((1, 5000)));
+            assert_eq!(lease.cutoff(deadline, deadline), None);
+            assert!(!lease.observe(deadline + 7));
+            assert!(!lease.observe(deadline + 9));
+            assert_eq!(lease.cutoff(deadline + 6, deadline + 13), None);
+            assert_eq!(lease.cutoff(deadline + 11, deadline + 10), None);
+            assert_eq!(lease.cutoff(deadline + 11, deadline + 13), Some(Cutoff {
+                ticks_per_ms: 3, detection: 7, dma: 4, shared: 2,
+            }));
+        }
+    }
+
+    #[test]
+    fn a_rejected_lease_has_no_expiry_sample() {
+        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        assert_eq!(lease.begin(5000), Some((1, 5000)));
+        assert!(!lease.decide(5001, 1, false));
+        assert_eq!(lease.cutoff(10_001, 10_002), None);
     }
 
     #[test]

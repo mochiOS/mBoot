@@ -1578,6 +1578,7 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
 }
 
 static RESET_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+const SAMPLE_MS: u64 = 10;
 
 /// CPUID で周波数が得られない場合だけ、UEFI のタイマーを使う。
 /// 1 ms の換算値と、機器リセット後に待つ時間を別々に求める。
@@ -1587,8 +1588,8 @@ pub fn prepare_device_clock(mut stall: impl FnMut(usize)) -> u64 {
         None => {
             let samples = core::array::from_fn(|_| {
                 let start = timer::now();
-                stall(1_000);
-                timer::now().wrapping_sub(start)
+                stall((SAMPLE_MS * 1_000) as usize);
+                timer::now().checked_sub(start).unwrap_or(0)
             });
             device_clock_samples(samples).unwrap_or((0, 0))
         }
@@ -1600,10 +1601,16 @@ pub fn prepare_device_clock(mut stall: impl FnMut(usize)) -> u64 {
 // ホストの割り込みで一度だけ長く待たされた値を、機器の利用期限に使わない。
 // 5% 以内に収まる3点がなければ、期限の設定とリセット完了の判定を拒否する。
 fn device_clock_samples(mut samples: [u64; 5]) -> Option<(u64, u64)> {
+    // 校正中に停止・逆行した時計は、その後に安定しても使用しない。
+    if samples.contains(&0) {
+        return None;
+    }
     samples.sort_unstable();
-    let group = samples.windows(3).find(|s| s[0] != 0 && s[2] - s[0] <= s[0] / 20)?;
-    // 利用期限には短い側、FLR の最小待ち時間には長い側を用いる。
-    Some((group[0], group[2].checked_mul(100)?))
+    let group = samples.windows(3).find(|s| s[2] - s[0] <= s[0] / 20)?;
+    // 利用期限は切り捨て、FLR の最小待ち時間は切り上げる。
+    let lease = group[0] / SAMPLE_MS;
+    let reset = group[2].checked_mul(100)?.div_ceil(SAMPLE_MS);
+    (lease != 0).then_some((lease, reset))
 }
 
 unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
@@ -1882,15 +1889,17 @@ mod tests {
     #[test]
     fn device_clock_separates_expiry_from_reset_wait() {
         assert_eq!(
-            device_clock_samples([6_933_948, 3_600_000, 3_595_000, 3_610_000, 3_620_000]),
+            device_clock_samples([69_339_480, 36_000_000, 35_950_000, 36_100_000, 36_200_000]),
             Some((3_595_000, 361_000_000)),
         );
-        assert_eq!(device_clock_samples([0, 1, 100, 102, 105]), Some((100, 10500)));
+        assert_eq!(device_clock_samples([1, 2, 1001, 1020, 1051]), Some((100, 10510)));
     }
 
     #[test]
     fn device_clock_rejects_unstable_or_unrepresentable_samples() {
         assert_eq!(device_clock_samples([0; 5]), None);
+        assert_eq!(device_clock_samples([0, 1000, 1001, 1000, 1000]), None);
+        assert_eq!(device_clock_samples([1; 5]), None);
         assert_eq!(device_clock_samples([10, 20, 30, 40, 50]), None);
         assert_eq!(device_clock_samples([u64::MAX; 5]), None);
     }

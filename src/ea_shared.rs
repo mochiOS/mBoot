@@ -127,7 +127,7 @@ impl Region {
 }
 
 // 停止後は物理ページを再使用しない。全共有を外してから VM ごとに一度だけ失効させる。
-pub fn revoke(regions: [Option<Region>; 2], domains: &mut [RuntimeDomain], scratch: u64) -> Result<(), Error> {
+pub fn revoke(regions: [Option<Region>; 2], domains: &mut [RuntimeDomain], scratch: u64) -> Result<u64, Error> {
     let mut pending = 0u64;
     for region in regions.iter().flatten().filter(|r| r.published) {
         for (index, writable) in region.endpoints() {
@@ -147,9 +147,10 @@ pub fn revoke(regions: [Option<Region>; 2], domains: &mut [RuntimeDomain], scrat
         }
         pending &= pending - 1;
     }
+    let revoked = super::timer::now();
     for region in regions.iter().flatten().filter(|r| r.published) {
         let name = if region.writer == Writer::Driver { "input" } else { "display" };
         super::serial::print(format_args!("[mBoot] {} mappings revoked: System and Driver\n", name));
     }
-    Ok(())
+    Ok(revoked)
 }

@@ -26,14 +26,16 @@ const INITIAL_COUNT: u32 = 1_000_000;
 
 static TSC_DEADLINE_INTERVAL: AtomicU64 = AtomicU64::new(0);
 
+const HYPERVISOR: u32 = 1 << 31;
+const KVM: [u32; 3] = [
+    u32::from_le_bytes(*b"KVMK"),
+    u32::from_le_bytes(*b"VMKV"),
+    u32::from_le_bytes(*b"M\0\0\0"),
+];
+const KVM_FREQUENCY: u32 = 0x4000_0010;
+
 fn kvm_x2apic(base: u64, features: u32, vendor: [u32; 3]) -> bool {
     const X2APIC: u32 = 1 << 21;
-    const HYPERVISOR: u32 = 1 << 31;
-    const KVM: [u32; 3] = [
-        u32::from_le_bytes(*b"KVMK"),
-        u32::from_le_bytes(*b"VMKV"),
-        u32::from_le_bytes(*b"M\0\0\0"),
-    ];
 
     base & (APIC_ENABLE | X2APIC_ENABLE) == APIC_ENABLE
         && features & (X2APIC | HYPERVISOR) == X2APIC | HYPERVISOR
@@ -165,7 +167,23 @@ pub fn now() -> u64 {
     unsafe { _rdtsc() }
 }
 
+// QEMU が仮想 TSC の周波数を公開するときだけ kHz から Hz に換算する。
+fn kvm_tsc_hz(vendor: [u32; 3], maximum: u32, read_khz: impl FnOnce() -> u32) -> Option<u64> {
+    if vendor != KVM || maximum < KVM_FREQUENCY {
+        return None;
+    }
+    let khz = read_khz();
+    (khz != 0).then_some(u64::from(khz) * 1_000)
+}
+
 pub fn tsc_frequency_hz() -> Option<u64> {
+    if __cpuid(1).ecx & HYPERVISOR != 0 {
+        let id = __cpuid(0x4000_0000);
+        let hz = kvm_tsc_hz([id.ebx, id.ecx, id.edx], id.eax, || __cpuid(KVM_FREQUENCY).eax);
+        if hz.is_some() {
+            return hz;
+        }
+    }
     let maximum_leaf = __cpuid(0).eax;
     if maximum_leaf >= 0x15 {
         let ratio = __cpuid(0x15);
@@ -194,6 +212,14 @@ unsafe fn write_mmio(base: *mut u32, offset: usize, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_read_an_advertised_kvm_clock() {
+        assert_eq!(kvm_tsc_hz([0; 3], KVM_FREQUENCY, || unreachable!()), None);
+        assert_eq!(kvm_tsc_hz(KVM, KVM_FREQUENCY - 1, || unreachable!()), None);
+        assert_eq!(kvm_tsc_hz(KVM, KVM_FREQUENCY, || 0), None);
+        assert_eq!(kvm_tsc_hz(KVM, KVM_FREQUENCY, || 3_800_125), Some(3_800_125_000));
+    }
 
     #[test]
     fn only_switch_enabled_legacy_apics_on_capable_kvm_hosts() {

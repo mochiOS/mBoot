@@ -7,7 +7,19 @@ use mboot::pci::AssignmentTable;
 pub const REVIEW: u64 = 0x4541_0128;
 pub const DECIDE: u64 = 0x4541_0129;
 
-pub fn report_failure(failure: mboot::effect::lease::Failure) {
+pub fn report_stop(lease: mboot::effect::lease::Lease, detached: Option<u64>, revoked: u64) {
+    if let Some(cause) = lease.failure() {
+        report_failure(cause);
+    }
+    if let Some(sample) = detached.and_then(|time| lease.cutoff(time, revoked)) {
+        super::serial::print(format_args!(
+            "[mBoot] cutoff ticks/ms={} detection={} dma={} shared={}\n",
+            sample.ticks_per_ms, sample.detection, sample.dma, sample.shared
+        ));
+    }
+}
+
+fn report_failure(failure: mboot::effect::lease::Failure) {
     use mboot::effect::lease::Failure;
     use super::serial;
 

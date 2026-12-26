@@ -87,8 +87,20 @@ impl Shutdown {
         assignments: &mut pci::AssignmentTable,
         remapper: &mut Option<iommu::DmaRemapper>,
     ) {
+        self.stop_with(domains, devices, assignments, remapper, |_| ());
+    }
+
+    // 全 vCPU が停止中。機器が未使用でも、公開した共有領域は必ず解除する。
+    pub fn stop_with<T>(
+        &mut self,
+        domains: &mut [RuntimeDomain],
+        devices: &mut DeviceTable,
+        assignments: &mut pci::AssignmentTable,
+        remapper: &mut Option<iommu::DmaRemapper>,
+        before_reset: impl FnOnce(&mut [RuntimeDomain]) -> T,
+    ) -> (Option<u64>, T) {
         if !self.joint {
-            return;
+            return (None, before_reset(domains));
         }
         let inventory = &*devices;
         let claimed = domains.iter().enumerate().flat_map(|(index, runtime)| {
@@ -105,7 +117,7 @@ impl Shutdown {
         }
 
         if self.pending.is_empty() {
-            return;
+            return (None, before_reset(domains));
         }
         let count = self.pending.len();
         // 専用 VM の実行はすべて停止済み。失敗時はリセットにも隔離完了通知にも進まない。
@@ -113,6 +125,8 @@ impl Shutdown {
             revocation::revoke(&mut self.pending, devices, assignments, remapper.as_mut())
         }
         .unwrap_or_else(|error| failed(error));
+        let detached = super::timer::now();
+        let result = before_reset(domains);
         serial::print(format_args!(
             "[mBoot] PCI DMA detached before reset: {}\n",
             count
@@ -121,5 +135,6 @@ impl Shutdown {
             finish(index, descriptor, domains, devices, assignments);
         }
         self.pending.clear();
+        (Some(detached), result)
     }
 }

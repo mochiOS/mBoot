@@ -183,13 +183,19 @@ check_group_stop() {
     printf -v display '%04x' "$((slot << 3))"
     printf -v input '%04x' "$((input_slot << 3))"
     awk -v display="$display" -v input="$input" '
-        /PCI DMA detached before reset:/ { if (count || retired) bad=1; count=$NF }
+        /input mappings revoked:/ { if (count || retired || shared) bad=1; shared++ }
+        /display mappings revoked:/ { if (count || retired || shared != 1) bad=1; shared++ }
+        /PCI DMA detached before reset:/ { if (count || retired || shared != 2) bad=1; count=$NF + 0 }
         /PCI requester .* retired until reboot;/ {
             if (!count || seen[$4]++) bad=1
             retired++
         }
-        /input mappings revoked:/ { if (retired != count) bad=1 }
-        END { if (bad || count < 2 || retired != count || !seen[display] || !seen[input]) exit 1 }
+        /cutoff ticks/ {
+            if (retired != count || !count || samples++) bad=1
+            sub(/\r$/, "")
+            if ($0 !~ /^\[mBoot\] cutoff ticks\/ms=[1-9][0-9]* detection=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
+        }
+        END { if (bad || samples != 1 || count < 2 || retired != count || !seen[display] || !seen[input]) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 

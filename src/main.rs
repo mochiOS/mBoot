@@ -1811,12 +1811,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
                 serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
             }
-            // 全 vCPU が停止中。先行機器のリセット待ちを後続機器の DMA 遮断に持ち込まない。
-            pci_shutdown.stop(
+            // DMA を止めたら、機器のリセットやログ出力より先に両端の共有を外す。
+            let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
+            let (detached, revoked) = pci_shutdown.stop_with(
                 &mut runtime_domains,
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
+                |domains| ea_shared::revoke(regions, domains, flush_pages)
+                    .unwrap_or_else(|error| halt_with_error("shared mapping revocation", error)),
             );
             for adapter in adapter_index.into_iter().chain(direct_indices.iter().copied()) {
                 if runtime_domains[adapter].domain.state() != DomainState::Running {
@@ -1835,10 +1838,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 );
             }
             runnable.fill(false);
-            let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
-            if let Err(error) = ea_shared::revoke(regions, &mut runtime_domains, flush_pages) {
-                halt_with_error("shared mapping revocation", error);
-            }
             // System や Data の停止でも、予約済みの全機器を IPM に記録させる。
             let quarantine = match stop {
                 Some((reason, _)) if window.is_none() => Some(("isolated NVMe", reason)),
@@ -1854,8 +1853,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 // Do not dispatch a queued exit after revocation. Only IPM
                 // may run, to record quarantine before the protected stop.
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
-                if let Some(cause) = lease.take().and_then(|limit| limit.failure()) {
-                    ea_lease::report_failure(cause);
+                if let Some(limit) = lease.take() {
+                    ea_lease::report_stop(limit, detached, revoked);
                 }
                 deadline = None;
                 let stopped_at = timer::now();
