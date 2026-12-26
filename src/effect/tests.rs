@@ -164,6 +164,48 @@ fn requires_the_authenticated_domain_and_channel_incarnation() {
 }
 
 #[test]
+fn invalid_payload_does_not_consume_the_control_sequence() {
+    let requests = [
+        register(1, 1, 1),
+        execute(1, 1),
+        close(1),
+        frame(4, 1, &[0x82, 0x82, 1, 1, 0xf6]),
+        publish(1, 1),
+        frame(8, 1, &[0x80]),
+        frame(9, 1, &[0x81, 3]),
+        frame(10, 1, &[0x81, 0x82, 11, 1]),
+    ];
+
+    for request in requests {
+        let mut link = channel();
+        let kind = u16::from_le_bytes([request[8], request[9]]);
+        let body = &request[24..];
+        let mut long = vec![0x98, body[0] - 0x80];
+        long.extend_from_slice(&body[1..]);
+        let mut extra = body.to_vec();
+        extra.push(0xf6);
+
+        // フレーム長は正しく保ち、配列の表現・長さ・末尾・型だけを変える。
+        let excessive = [0x9a, 0xff, 0xff, 0xff, 0xff];
+        for payload in [long.as_slice(), &excessive, &extra, &[0xf4]] {
+            let data = frame(kind, 1, payload);
+            assert_eq!(
+                link.receive(endpoint().ipm, endpoint().channel, &data),
+                Err(WireError::Malformed),
+                "種別 {kind}"
+            );
+        }
+
+        // 正しい要求だけが同じ番号で一度だけ通る。
+        receive(&mut link, &request);
+        assert_eq!(
+            link.receive(endpoint().ipm, endpoint().channel, &request),
+            Err(WireError::ReplayedSequence)
+        );
+    }
+}
+
+#[test]
 fn rejects_wrong_direction_and_noncanonical_or_overlong_fields() {
     let mut channel = channel();
     let bad = [
