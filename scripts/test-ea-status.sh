@@ -597,7 +597,7 @@ record_hash() {
 scenario_ids() {
     case $mode in
         mapping|ea01-submit) echo 'T08 T36 T37' ;;
-        range) echo 'T24 T39 T40 T45' ;;
+        range) echo 'T20 T24 T39 T40 T45' ;;
         code-rule*|text-write|data-execute) echo 'T56' ;;
         clock-write|clock-execute) echo 'T16 T26' ;;
         write|execute) echo 'T26' ;;
@@ -1176,6 +1176,7 @@ passed() {
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
 
     if [[ $fixture == range ]]; then
+        grep -Fq '[Domain 4] EA MAP: moved alias denied; original reservation stopped' "$log" || return 1
         grep -Fq '[Domain 4] EA MAP: pending DMA reservation blocked publication' "$log" || return 1
         grep -Fq '[Domain 4] EA MAP: mediated alias blocked publication after DMA stop' "$log" || return 1
         grep -Fq '[Domain 4] EA MAP: residual byte blocked before publication' "$log" || return 1
