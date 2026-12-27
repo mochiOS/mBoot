@@ -1,12 +1,12 @@
 //! One read of sector zero on the disposable virtio disk. The measured
 //! adapter owns the queue. mBoot owns the device and disclosure transitions.
 
+use super::data::REQUESTER;
 use crate::domain::DomainState;
 
 const ADAPTER: u32 = 2;
 const IPM: u32 = 4;
 const CLIENT: u32 = 5;
-const REQUESTER: u16 = 0x18;
 const READ: u8 = 1;
 const COMPLETED: u8 = 2;
 const ACK: u8 = 4;

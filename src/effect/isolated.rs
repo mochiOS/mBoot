@@ -110,14 +110,16 @@ pub fn idle_wakeup(
     lease: Option<&super::lease::Lease>,
     deadline: Option<Deadline>,
     now: u64,
+    data_inspection: Option<u64>,
 ) -> Option<u64> {
+    // Data の専用 VM は直接割り当ての一覧に含まれない。
     if !assignments.iter().any(|assignment| assignment.live()) {
-        return None;
+        return data_inspection;
     }
 
     let review = lease.map(|limit| limit.wake_at());
     let expiry = deadline.map(|limit| limit.wake_at(now));
-    review.into_iter().chain(expiry).min()
+    review.into_iter().chain(expiry).chain(data_inspection).min()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +147,7 @@ pub enum StopReason {
     DriverCrashed,
     PeerStopped,
     IommuFault,
+    DataDeviceChanged,
 }
 
 impl StopReason {
@@ -154,6 +157,7 @@ impl StopReason {
             Self::DriverStopped => "driver stopped",
             Self::DriverCrashed => "driver crashed",
             Self::PeerStopped => "peer stopped",
+            Self::DataDeviceChanged => "Data PCI slot changed or unreadable",
             Self::IommuFault => "IOMMU event or monitoring failure",
         }
     }
@@ -478,6 +482,20 @@ mod tests {
     }
 
     #[test]
+    fn idle_tracks_data_without_postponing_a_window_review() {
+        let lease = crate::effect::lease::Lease::new(1, 2, 60_000).unwrap();
+        assert_eq!(idle_wakeup(&[], None, None, 10, Some(80)), Some(80));
+        assert_eq!(idle_wakeup(&[], None, None, 10, None), None);
+
+        let mut owner = Assignment::new(5, 0x28).unwrap();
+        owner.phase = Phase::Active;
+        let wake = |at| idle_wakeup(&[owner], Some(&lease), None, 10, Some(at));
+        assert_eq!(wake(10), Some(10));
+        assert_eq!(wake(90), Some(90));
+        assert_eq!(wake(12_000), Some(10_001));
+    }
+
+    #[test]
     fn idle_tracks_reservations_until_the_last_owner_retires() {
         let lease = crate::effect::lease::Lease::new(1, 2, 60_000).unwrap();
         let deadline = Deadline::new(2, 2).unwrap();
@@ -488,13 +506,13 @@ mod tests {
         owners[0].phase = Phase::Retired;
         for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
             owners[1].phase = phase;
-            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10), Some(10_001));
-            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10), Some(20_002));
+            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10, None), Some(10_001));
+            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10, None), Some(20_002));
         }
         for phase in [Phase::Pending, Phase::Offered, Phase::Retired, Phase::Quarantined] {
             owners[1].phase = phase;
-            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10), None);
-            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10), None);
+            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10, None), None);
+            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10, None), None);
         }
     }
 

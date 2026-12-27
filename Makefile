@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+.PHONY: system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -123,6 +123,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
+data_slot := $(if $(and $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1,$(TEST_DATA_SLOT))),1,0)
 window_event := $(if $(and $(findstring command line,$(origin TEST_WINDOW_EVENT)),$(filter 1,$(TEST_WINDOW_EVENT))),1,0)
 window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
 nvme_stall := $(if $(and $(findstring command line,$(origin TEST_NVME_STALL)),$(filter 1,$(TEST_NVME_STALL))),1,0)
@@ -161,7 +162,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -245,6 +246,7 @@ help:
 	@echo '  make system-desktop-test  Check signed startup through Binder.app'
 	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'
 	@echo '  make system-input-failure-test  Verify both device groups are quarantined'
+	@echo '  make system-data-slot-test     Verify isolation on a simulated Data PCI read failure'
 	@echo '  make system-window-event-test  Verify isolation after a simulated AMD-Vi event'
 	@echo '  make system-window-idle-test   Wait for renewal before starting device owners'
 	@echo '  make system-window-stall-test  Check revocation when IPM stops responding'

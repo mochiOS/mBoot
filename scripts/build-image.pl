@@ -206,11 +206,14 @@ if ($protected) {
     my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
-    if (($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1') {
+    my $slot_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
+    my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
+    if ($slot_fault || $event_fault) {
+        die "select a single device fault\n" if $slot_fault && $event_fault;
         die "event injection requires the signed input fixture without other faults\n"
             if $stall || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1'
             || $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '');
-        $features .= ',ea-window-event-test';
+        $features .= $slot_fault ? ',ea-data-slot-test' : ',ea-window-event-test';
     }
     if (($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1') {
         die "idle review requires the signed input fixture without a stall\n"

@@ -1,5 +1,7 @@
 //! Data 専用 VM の同期入出力。要求元、機器、完了報告を同じ発行番号に結び付ける。
 
+// 専用媒体の割り当てと再検査には、起動構成で固定した同じ PCI 機能を使う。
+pub const REQUESTER: u16 = 0x18;
 pub const SECTORS: u64 = 262144;
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;

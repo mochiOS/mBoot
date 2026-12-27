@@ -1,7 +1,7 @@
 //! 専用 Data 媒体の仲介。System を止めている間だけ、私有ページを転送に使う。
 
 use super::{ea_control_page, RuntimeDomain, HYPERCALL_INVALID_ARGUMENT};
-use mboot::effect::data::{Channel, Request, FLUSH, READ, WRITE};
+use mboot::effect::data::{Channel, Request, FLUSH, READ, REQUESTER, WRITE};
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 
@@ -83,7 +83,7 @@ impl Volume {
             || self.claimed
             || self.active.is_none()
             || index != self.adapter
-            || requester != 0x18
+            || requester != REQUESTER
         {
             return false;
         }
@@ -215,7 +215,7 @@ impl Volume {
         Some(())
     }
 
-    #[cfg(feature = "ea-window-event-test")]
+    #[cfg(any(feature = "ea-window-event-test", feature = "ea-data-slot-test"))]
     pub fn approved_report(&self, caller: usize, exit: VmExit) -> Option<Request> {
         if caller != self.monitor || exit.hypercall_number != DECIDE || !self.checking_report
             || exit.arg0 != 1 || exit.arg1 | exit.arg2 != 0 || self.observed & READ == 0

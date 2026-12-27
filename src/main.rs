@@ -1783,6 +1783,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut inspect_at = 0;
     #[cfg(feature = "ea-protected")]
     let mut data_fault = false;
+    #[cfg(feature = "ea-protected")]
+    let mut data_changed = false;
+    // VM の実行を止めた境界でのみ呼ぶ。ゲストの申告から検査先を選ばない。
+    #[cfg(feature = "ea-protected")]
+    let data_slot_matches = || unsafe {
+        quarantine.isolated_slot_unchanged(mboot::effect::data::REQUESTER)
+    };
     loop {
         #[cfg(feature = "ea-protected")]
         let monitor_running = ipm_index.is_some_and(|ipm| {
@@ -1805,13 +1812,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 let inspect = now >= inspect_at;
                 if inspect {
                     inspect_at = now.saturating_add(device_ticks_per_ms.saturating_mul(1000));
+                    if data.as_ref().is_some_and(|volume| volume.accepted) {
+                        data_changed |= !data_slot_matches();
+                    }
                 }
                 unsafe { dma.device_fault(inspect) }
             }));
         #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
         let interrupted = iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
-            && (data_failed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
+            && (data_failed || data_changed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
             || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
                 runtime_domains.iter().any(|runtime| {
@@ -1854,6 +1864,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if iommu_fault {
                 serial::print(format_args!("[mBoot] AMD-Vi event or monitoring failure; devices stopped\n"));
             }
+            if data_changed {
+                serial::print(format_args!("[mBoot] Data PCI slot changed or unreadable; devices stopped\n"));
+            }
             if data_failed {
                 serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
             }
@@ -1883,6 +1896,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 _ if iommu_fault && (data.as_ref().is_some_and(|volume| volume.accepted)
                     || assignments.iter().any(|a| a.phase() == Phase::Active)) => {
                     Some(("protected", isolated::StopReason::IommuFault))
+                }
+                _ if data_changed && data.as_ref().is_some_and(|volume| volume.accepted) => {
+                    Some(("protected", isolated::StopReason::DataDeviceChanged))
                 }
                 Some((reason, _)) if window.is_none() => Some(("isolated NVMe", reason)),
                 Some((reason, isolated::DRIVER)) => Some(("display", reason)),
@@ -2005,7 +2021,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
 
             #[cfg(feature = "ea-protected")]
-            let wake_at = isolated::idle_wakeup(&assignments, lease.as_ref(), deadline, dispatch_time);
+            let wake_at = isolated::idle_wakeup(
+                &assignments, lease.as_ref(), deadline, dispatch_time,
+                data.as_ref().filter(|volume| volume.accepted).map(|_| inspect_at),
+            );
             #[cfg(not(feature = "ea-protected"))]
             let wake_at = None;
             if wake_at.is_none() && !pci_assignments.has_active() {
@@ -2425,6 +2444,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_UNSUPPORTED;
                 continue;
             };
+            #[cfg(feature = "ea-data-slot-test")]
+            if let Some(request) = volume.approved_report(index, vm_exit) {
+                if direct_indices.len() == 2 && direct_indices.iter().all(|&i| runtime_domains[i].ready) {
+                    serial::print(format_args!(
+                        "[mBoot] simulated Data PCI read failure before Data delivery serial={} operation={}\n",
+                        request.serial, request.operation
+                    ));
+                    quarantine.simulate_data_read_failure();
+                    inspect_at = 0;
+                }
+            }
             #[cfg(feature = "ea-window-event-test")]
             if let Some(request) = volume.approved_report(index, vm_exit) {
                 if direct_indices.len() == 2 && direct_indices.iter().all(|&i| runtime_domains[i].ready)
@@ -2438,6 +2468,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
 
             // VM の実行中に届いた異常と期限到達を、発行・報告・System への転送の前に確認する。
+            // ゲストの実行中に定期検査の時刻を過ぎた場合は、転送前にスロットも照合する。
+            let now = timer::now();
+            if now >= inspect_at && !data_slot_matches() {
+                data_changed = true;
+                continue;
+            }
             data_fault = dma_remapper.as_ref().is_none_or(|dma| unsafe { dma.device_fault(false) });
             if data_fault || isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), timer::now()) {
                 continue;
@@ -2649,6 +2685,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             {
                 HYPERCALL_INVALID_ARGUMENT
             } else if let Some(volume) = data.as_mut() {
+                if !data_slot_matches() {
+                    data_changed = true;
+                    continue;
+                }
                 volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
                     .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
             } else if block_access.is_some() || direct_pci {
@@ -2730,6 +2770,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_UNSUPPORTED;
                 continue;
             }
+        }
+        #[cfg(feature = "ea-protected")]
+        if data_disk && adapter_index == Some(index)
+            && (vm_exit.hypercall_number == HypercallNumber::DeviceClaim as u64
+                || vm_exit.hypercall_number == HypercallNumber::DeviceActivate as u64)
+            && !data_slot_matches()
+        {
+            data_changed = true;
+            continue;
         }
         #[cfg(feature = "ea-protected")]
         if direct_owner && (vm_exit.hypercall_number == HypercallNumber::DeviceClaim as u64
@@ -3663,6 +3712,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         }
                         if let Some(volume) = data.as_mut() {
                             volume.accepted = true;
+                            if !data_slot_matches() {
+                                data_changed = true;
+                                continue;
+                            }
                             serial::print(format_args!("[mBoot] IPM accepted dedicated Data volume\n"));
                         }
                         if let Some(access) = block_access.as_mut() {

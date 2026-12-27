@@ -12,13 +12,30 @@ pub struct RequesterGroups<'a> {
     count: usize,
 }
 
+#[cfg(feature = "ea-data-slot-test")]
+static DATA_READ_FAILURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 impl QuarantineReport {
+    #[cfg(feature = "ea-data-slot-test")]
+    pub fn simulate_data_read_failure(&self) {
+        DATA_READ_FAILURE.store(true, core::sync::atomic::Ordering::Release);
+    }
+
     /// ルートバスの単独機能として承認した機器を再確認する。
     ///
     /// # Safety
     /// 全 VM を停止し、設定空間へのアクセスを直列化すること。
     pub unsafe fn isolated_slot_unchanged(&self, requester: u16) -> bool {
-        self.check_slot(requester, |id, offset| unsafe { super::config_read(id, offset).ok() })
+        self.check_slot(requester, |id, offset| {
+            // 試験時だけ、同じスロットの最後の機能を読み取れない状態にする。
+            #[cfg(feature = "ea-data-slot-test")]
+            if id == (crate::effect::data::REQUESTER | 7)
+                && DATA_READ_FAILURE.load(core::sync::atomic::Ordering::Acquire)
+            {
+                return None;
+            }
+            unsafe { super::config_read(id, offset).ok() }
+        })
     }
 
     fn check_slot(&self, requester: u16, read: impl Fn(u16, u16) -> Option<u32>) -> bool {
@@ -184,6 +201,32 @@ mod tests {
             function.requester = *id;
         }
         report
+    }
+
+    #[test]
+    fn data_slot_requires_the_boot_device_and_all_peer_reads() {
+        use crate::effect::data::REQUESTER;
+        let mut report = inventory(&[0x10, REQUESTER]);
+        let device = &mut report.inventory[1];
+        device.vendor = 0x1af4;
+        device.device = 0x1042;
+        device.class = 1;
+        device.revision = 1;
+
+        let read = |id, offset| match (id, offset) {
+            (0x18, 0) => Some(0x1042_1af4),
+            (0x18, 8) => Some(0x0100_0001),
+            (0x18, 12) => Some(0),
+            (0x19..=0x1f, 0) => Some(u32::MAX),
+            _ => None,
+        };
+        assert!(report.check_slot(REQUESTER, read));
+        for (id, offset, changed) in [(0x18, 0, Some(0x1001_1af4)), (0x18, 8, Some(0x0100_0002)),
+                                      (0x1f, 0, Some(0x1042_1af4)), (0x19, 0, None)] {
+            assert!(!report.check_slot(REQUESTER, |r, address| {
+                if (r, address) == (id, offset) { changed } else { read(r, address) }
+            }));
+        }
     }
 
     #[test]

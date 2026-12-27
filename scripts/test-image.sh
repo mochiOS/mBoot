@@ -209,7 +209,7 @@ check_group_stop() {
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 
-if [[ ${1:-} == --window-event ]]; then
+if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
     [[ $VERSION == 9 ]] || exit 2
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
@@ -218,12 +218,19 @@ if [[ ${1:-} == --window-event ]]; then
     done
     printf -v display '%04x' "$((slot << 3))"
     printf -v input '%04x' "$((input_slot << 3))"
-    awk -v display="$display" -v input="$input" '
+    fault='AMD-Vi event'
+    reason='IOMMU event or monitoring failure'
+    if [[ $1 == --data-slot ]]; then
+        fault='Data PCI read failure'
+        reason='Data PCI slot changed or unreadable'
+    fi
+    awk -v fault="$fault" -v reason="$reason" -v display="$display" -v input="$input" '
         function step(n) { if (++order != n) bad=1 }
         /Driver 5 reported framebuffer ready/ { if (order || gpu++) bad=1 }
         /Driver 6 reported input ready/ { if (order || keyboard++) bad=1 }
         /IPM confirmed Data operation 1\r?$/ { data=1 }
-        /simulated AMD-Vi event before Data delivery/ {
+        /simulated .* before Data delivery/ {
+            if (!index($0, "simulated " fault " before Data delivery")) bad=1
             if (!gpu || !keyboard || !data || $(NF-1) !~ /^serial=[1-9][0-9]*$/) bad=1
             serial=$(NF-1)
             op=$NF
@@ -239,22 +246,23 @@ if [[ ${1:-} == --window-event ]]; then
             if (order != 4 || seen[$4]++) bad=1
             retired++
         }
-        /AMD-Vi event or monitoring failure; devices stopped/ {
+        /AMD-Vi event or monitoring failure; devices stopped|Data PCI slot changed or unreadable; devices stopped/ {
+            if ((fault == "AMD-Vi event") != (index($0, "AMD-Vi event") > 0)) bad=1
             if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
             step(5)
         }
-        /protected IOMMU event or monitoring failure; DMA revoked/ { step(6) }
+        index($0, "protected " reason "; DMA revoked") { step(6) }
         /IPM quarantined group/ { if (order != 6) bad=1; groups = groups ($NF + 0) }
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(7) }
         /IPM confirmed device quarantine/ { step(8) }
-        /stopped at IOMMU event or monitoring failure/ { step(9) }
+        index($0, "stopped at " reason) { step(9) }
         /IPM renewed device lease|IPM confirmed Data operation|device active for Driver/ {
             if (order) bad=1
         }
         /reported panic|signed device limit reached|device review timed out|unconfirmed/ { bad=1 }
         END { if (bad || order != 9 || withheld != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
-    echo 'simulated AMD-Vi event: PASS (display, input and Data quarantined)'
+    echo "simulated $fault: PASS (display, input and Data quarantined)"
     exit 0
 fi
 
