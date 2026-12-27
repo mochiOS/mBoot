@@ -68,7 +68,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     elif [[ ${1:-} == --write-failure ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
-    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
+    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-metadata || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
         if [[ $1 == --file-* ]]; then
             [[ $VERSION == 6 ]] || exit 2
         else
@@ -435,6 +435,27 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM confirmed Data operation|IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
         END { if (bad || order != 11) exit 1 }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
+if [[ ${1:-} == --file-metadata ]]; then
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] IPM denied Data request before issue' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    awk '
+        /IPM accepted dedicated Data volume/ { accepted++ }
+        /IPM published Data test file version 2 and verified readback/ { published++ }
+        /measured Data metadata bytes=/ { measured=1; next }
+        /IPM confirmed Data operation/ { measured=0 }
+        /IPM denied Data request before issue/ {
+            if (accepted != 1 || published != 1 || !measured) bad=1
+            rejected=1
+            exit
+        }
+        END { if (bad || !rejected) exit 1 }
+    ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi
 

@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+.PHONY: system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -258,6 +258,7 @@ help:
 	@echo '  make system-window-replay-test Reject a previous boot display and input renewal'
 	@echo '  make system-data-replay-test   Reject a previous boot Data decision before delivery'
 	@echo '  make system-late-event-test    Verify a second fault during device quarantine'
+	@echo '  make system-data-file-metadata-test  Reject a write with changed inode bytes'
 	@echo '  make system-data-file-renamed-test  Check quarantine after a rename at the same sector'
 	@echo '  make system-data-file-moved-test  Check quarantine after a Data file changes location'
 	@echo '  make system-data-file-failure-test  Check quarantine after a protected file flush failure'

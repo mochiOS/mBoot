@@ -213,6 +213,12 @@ if ($protected) {
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
     my $sector = $ENV{MBOOT_TEST_FILE_SECTOR} // '';
+    my $metadata = '';
+    if ($sector =~ s/\@([0-9a-f.,]+)\z//) {
+        $metadata = $1;
+        die "invalid Data metadata\n"
+            unless $metadata =~ /\A[0-9]{1,9}\.[0-9]{1,4}\.[0-9a-f]{64}(?:,[0-9]{1,9}\.[0-9]{1,4}\.[0-9a-f]{64})*\z/;
+    }
     my ($name, $links) = ('', '');
     if ($sector =~ s/:(ipm-write-(?:test|old)):([1-9][0-9]{0,4})\z//) {
         ($name, $links) = ($1, $2);
@@ -302,6 +308,7 @@ if ($protected) {
         "-DIPM_TEST_OBSERVED_SECTOR=$observed",
         "-DIPM_TEST_OBSERVED_NAME=$name",
         "-DIPM_TEST_OBSERVED_LINKS=$links",
+        "-DIPM_TEST_FILE_METADATA=$metadata",
         '-DIPM_TEST_WINDOW_MOVED=' . ($moved ? 'ON' : 'OFF'),
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',

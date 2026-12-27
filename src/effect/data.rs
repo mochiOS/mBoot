@@ -1,5 +1,7 @@
 //! Data 専用 VM の同期入出力。要求元、機器、完了報告を同じ発行番号に結び付ける。
 
+use sha2::{Digest, Sha256};
+
 // 専用媒体の割り当てと再検査には、起動構成で固定した同じ PCI 機能を使う。
 pub const REQUESTER: u16 = 0x18;
 pub const SECTORS: u64 = 262144;
@@ -101,6 +103,7 @@ pub struct Channel {
     issued: u64,
     file: bool,
     file_read_delivered: bool,
+    checked_write: Option<[u8; 32]>,
 }
 
 impl Channel {
@@ -198,11 +201,50 @@ impl Channel {
         Some(request.frame(None))
     }
 
+    /// System の書き込みが判定待ちの間だけ、指定部分の照合値を IPM に返す。
+    /// 一回の要求で複数箇所を検査しても、同じ書き込み全体に結び付ける。
+    pub fn measure_write(
+        &mut self,
+        decisions: &Decisions,
+        epoch: u64,
+        sequence: u64,
+        span: u64,
+        page: &[u8],
+    ) -> Option<[u8; 32]> {
+        let Phase::Checking(request) = self.phase else { return None };
+        if request.operation != WRITE || self.file || !decisions.matches(epoch, sequence) {
+            return None;
+        }
+        let offset = (span as u32) as usize;
+        let length = (span >> 32) as usize;
+        let bytes = page.get(..request.bytes())?;
+        let part = bytes.get(offset..offset.checked_add(length)?)?;
+        if part.is_empty() {
+            return None;
+        }
+
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if self.checked_write.is_some_and(|saved| saved != digest) {
+            return None;
+        }
+        self.checked_write = Some(digest);
+        Some(if length == bytes.len() { digest } else { Sha256::digest(part).into() })
+    }
+
+    /// 停止中のアダプターにコピーした後、機器を再開する前に最終照合する。
+    pub fn matches_write(&self, bytes: &[u8]) -> bool {
+        let Some(expected) = self.checked_write else { return true };
+        let Phase::Running(request) = self.phase else { return false };
+        request.operation == WRITE && bytes.len() == request.bytes()
+            && <[u8; 32]>::from(Sha256::digest(bytes)) == expected
+    }
+
     pub fn authorize(&mut self, approved: bool) -> Option<Request> {
         let Phase::Checking(request) = self.phase else {
             return None;
         };
         if !approved {
+            self.checked_write = None;
             self.phase = Phase::Idle;
             return None;
         }
@@ -217,6 +259,7 @@ impl Channel {
             return None;
         };
         let valid = success && serial == request.serial;
+        self.checked_write = None;
         self.phase = if valid {
             Phase::Confirming(request)
         } else {
@@ -276,6 +319,49 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_writes_bind_the_checked_bytes_to_the_transfer() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let mut page = [0u8; 4096];
+        page[255] = 9;
+        let span = (256 << 32) | 128;
+        let frame = channel.submit(10, 2, WRITE).unwrap();
+        decisions.begin(frame).unwrap();
+        for (epoch, seq, range) in [(2, 1, span), (1, 2, span), (1, 1, 1), (1, 1, (2 << 32) | 1023)] {
+            assert_eq!(channel.measure_write(&decisions, epoch, seq, range, &page), None);
+        }
+        let expected = Sha256::digest(&page[128..384]).into();
+        assert_eq!(channel.measure_write(&decisions, 1, 1, span, &page), Some(expected));
+        page[1023] = 1;
+        assert_eq!(channel.measure_write(&decisions, 1, 1, span, &page), None);
+        assert!(decisions.consume(1, 1));
+        channel.authorize(true).unwrap();
+        assert!(!channel.matches_write(&page[..1024]));
+        page[1023] = 0;
+        assert!(channel.matches_write(&page[..1024]));
+        assert!(!channel.matches_write(&page));
+        assert_eq!(channel.measure_write(&decisions, 1, 1, span, &page), None);
+    }
+
+    #[test]
+    fn rejecting_a_measured_write_does_not_restrict_the_next_request() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let page = [0u8; 512];
+        decisions.begin(channel.submit(10, 1, READ).unwrap()).unwrap();
+        assert!(channel.measure_write(&decisions, 1, 1, 512 << 32, &page).is_none());
+        assert!(decisions.consume(1, 1));
+        assert!(channel.authorize(false).is_none());
+        decisions.begin(channel.submit(10, 1, WRITE).unwrap()).unwrap();
+        assert!(channel.measure_write(&decisions, 1, 2, 512 << 32, &page).is_some());
+        assert!(decisions.consume(1, 2));
+        assert!(channel.authorize(false).is_none());
+        channel.submit(12, 1, WRITE).unwrap();
+        channel.authorize(true).unwrap();
+        assert!(channel.matches_write(&[1; 512]));
+    }
 
     #[test]
     fn file_write_and_flush_occupy_one_slot_until_both_reports_are_confirmed() {

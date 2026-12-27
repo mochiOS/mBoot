@@ -9,12 +9,13 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+const MEASURE_WRITE: u64 = 0x4541_0139;
 const FILE_REJECTED: u64 = 0x4541_0138;
 const FILE_READ: u64 = 0x4541_0137;
 const TEST_FILE: u64 = 0x4541_0136;
 
 pub fn handles(number: u64) -> bool {
-    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED)
+    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
 
@@ -127,6 +128,10 @@ impl Volume {
         if !self.accepted || run[self.monitor] || run[self.adapter] || self.channel.running() {
             return None;
         }
+        #[cfg(feature = "ea-data-file-test")]
+        if (exit.arg2 >> 32) as u32 == WRITE {
+            super::serial::print(format_args!("[mBoot] System write lba={} sectors={}\n", exit.arg0, exit.arg2 as u32));
+        }
         if !self.decisions.can_submit() {
             return None;
         }
@@ -180,6 +185,18 @@ impl Volume {
         ea_control_page(&guests[self.monitor], 4096)
     }
 
+    fn measure_write(&mut self, guests: &[RuntimeDomain], run: &[bool], exit: VmExit) -> Option<()> {
+        let source = Self::transfer_page(guests, run, self.system, self.adapter, self.buffer)?;
+        let destination = ea_control_page(&guests[self.monitor], 32)?;
+        // System と機器は停止中。IPM には照合値だけを返す。
+        let page = unsafe { core::slice::from_raw_parts(source as *const u8, 4096) };
+        let digest = self.channel.measure_write(&self.decisions, exit.arg1, exit.arg2, exit.arg0, page)?;
+        unsafe { (destination as *mut [u8; 32]).write(digest) };
+        #[cfg(feature = "ea-data-file-test")]
+        super::serial::print(format_args!("[mBoot] measured Data metadata bytes={}\n", exit.arg0 >> 32));
+        Some(())
+    }
+
     fn start(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -188,6 +205,10 @@ impl Volume {
     ) -> Option<()> {
         let page = Self::adapter_page(guests, self.adapter, 0x31000)?;
         let data = Self::adapter_page(guests, self.adapter, 0x30000)?;
+        #[cfg(feature = "ea-data-file-test")]
+        if request.operation == WRITE {
+            super::serial::print(format_args!("[mBoot] Data write lba={} sectors={}\n", request.lba, request.sectors));
+        }
         let info = [
             request.serial,
             request.lba,
@@ -207,6 +228,11 @@ impl Volume {
                     data as *mut u8,
                     request.bytes(),
                 );
+                let bytes = core::slice::from_raw_parts(data as *const u8, request.bytes());
+                if !self.channel.matches_write(bytes) {
+                    core::ptr::write_bytes(data as *mut u8, 0, 4096);
+                    return None;
+                }
             }
         }
         guests[self.adapter].pending_result = 0;
@@ -401,6 +427,13 @@ impl Volume {
                 run[self.monitor] = false;
                 Some(())
             }
+            MEASURE_WRITE if caller == self.monitor => {
+                if self.measure_write(guests, run, exit).is_none() {
+                    self.stop();
+                    return Some(Outcome::InvalidDecision);
+                }
+                Some(())
+            }
             FILE_REJECTED if caller == self.monitor => {
                 if self.accepted && !run[self.system] && !run[self.adapter]
                     && self.decisions.current(exit.arg1, exit.arg2)
@@ -459,6 +492,8 @@ impl Volume {
         } else if let Some(request) = self.channel.authorize(approved) {
             self.start(guests, run, request)
         } else if !approved {
+            #[cfg(feature = "ea-data-file-test")]
+            super::serial::print(format_args!("[mBoot] IPM denied Data request before issue\n"));
             self.buffer = None;
             guests[self.system].pending_result = HYPERCALL_INVALID_ARGUMENT;
             run[self.system] = true;
