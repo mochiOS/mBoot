@@ -61,6 +61,7 @@ fn report_failure(failure: mboot::effect::lease::Failure) {
             serial::print(format_args!("[mBoot] device review timed out: {}\n", ticket))
         }
         Failure::ReviewTimeout(None) => serial::print(format_args!("[mBoot] device review not dispatched in time\n")),
+        Failure::InspectionFailed => serial::print(format_args!("[mBoot] device inspection failed\n")),
         Failure::Denied => serial::print(format_args!("[mBoot] device review denied\n")),
     }
 }

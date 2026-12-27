@@ -1774,7 +1774,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     loop {
-        display::loading_tick();
         #[cfg(feature = "ea-protected")]
         let monitor_running = ipm_index.is_some_and(|ipm| {
             runtime_domains[ipm].domain.state() == DomainState::Running
@@ -1820,9 +1819,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if interrupted {
-            for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
-                serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
-            }
             // DMA を止めたら、機器のリセットやログ出力より先に両端の共有を外す。
             let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
             let (detached, revoked) = pci_shutdown.stop_with(
@@ -1833,6 +1829,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 |domains| ea_shared::revoke(regions, domains, flush_pages)
                     .unwrap_or_else(|error| halt_with_error("shared mapping revocation", error)),
             );
+
+            // 通信相手の診断は共有解除後、後続の後片付けで状態が変わる前に出力する。
+            if data_failed {
+                serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
+            }
+            for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
+                serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
+            }
+
             for adapter in adapter_index.into_iter().chain(direct_indices.iter().copied()) {
                 if runtime_domains[adapter].domain.state() != DomainState::Running {
                     continue;
@@ -1910,6 +1915,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 break;
             }
         }
+        // 遮断が必要な場合は画面更新を待たず、先に機器と共有を停止する。
+        display::loading_tick();
         let pending_devices = pci::take_pending_device_interrupts();
         #[cfg(feature = "ea-protected")]
         if let Some(limit) = lease.as_mut().filter(|_| pending_devices != 0) {
@@ -1944,8 +1951,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &assignments, &windows, &measured, ticket,
                 ));
                 if sent.is_none() {
-                    serial::print(format_args!("[mBoot] device inspection failed\n"));
-                    limit.decide(timer::now(), ticket.0, false);
+                    limit.reject_device(timer::now());
                     continue;
                 }
                 review_time = ea_lease::ReviewTime::default();
@@ -2279,15 +2285,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             };
             runnable[index] = false;
-            let approved = vm_exit.arg1 == 1
-                && vm_exit.arg2 == 0
-                && ea_lease::checked_plans(
-                    &runtime_domains, surface.as_ref(), input.as_ref(), &windows,
-                ).is_some()
-                && ea_lease::devices_match(
+            let approved = vm_exit.arg1 == 1 && vm_exit.arg2 == 0;
+            if !approved || limit.pending_serial() != Some(vm_exit.arg0) {
+                limit.decide(timer::now(), vm_exit.arg0, false);
+                continue;
+            }
+
+            // IPM の許可後も、mBoot が共有先と機器を再確認するまで延長しない。
+            if ea_lease::checked_plans(&runtime_domains, surface.as_ref(), input.as_ref(), &windows).is_none()
+                || !ea_lease::devices_match(
                     &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &quarantine, &assignments, &windows,
-                );
-            if limit.decide(timer::now(), vm_exit.arg0, approved) && vm_exit.arg0 == 1 {
+                )
+            {
+                limit.reject_device(timer::now());
+                continue;
+            }
+            if limit.decide(timer::now(), vm_exit.arg0, true) && vm_exit.arg0 == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
             }
             continue;
@@ -2367,7 +2380,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runtime_domains, &mut runnable, index, vm_exit,
             )).flatten();
             if matches!(outcome, Some(ea_data::Outcome::CompletionDenied)) {
-                serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
                 data_failed = true;
                 continue;
             }

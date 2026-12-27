@@ -7,6 +7,7 @@ pub enum Failure {
     ClockRollback,
     SignedLimit,
     ReviewTimeout(Option<u64>),
+    InspectionFailed,
     Denied,
 }
 
@@ -77,7 +78,8 @@ impl Lease {
     /// 取得・有効化時の不一致も次の定期検査を待たずに遮断する。
     pub fn reject_device(&mut self, now: u64) {
         if self.observe(now) {
-            self.failure = Some(Failure::Denied);
+            self.review_started = None;
+            self.failure = Some(Failure::InspectionFailed);
         }
     }
 
@@ -245,13 +247,14 @@ mod tests {
         lease.reject_device(1);
         assert!(lease.expired(1));
         assert_eq!(lease.begin(5000), None);
-        assert_eq!(lease.failure(), Some(Failure::Denied));
+        assert_eq!(lease.failure(), Some(Failure::InspectionFailed));
 
         let mut pending = Lease::new(0, 1, 60_000).unwrap();
         let (serial, _) = pending.begin(5000).unwrap();
         pending.reject_device(5001);
+        assert_eq!(pending.pending_serial(), None);
         assert!(!pending.decide(5002, serial, true));
-        assert_eq!(pending.failure(), Some(Failure::Denied));
+        assert_eq!(pending.failure(), Some(Failure::InspectionFailed));
 
         let mut expired = Lease::new(0, 1, 12_000).unwrap();
         expired.reject_device(10_000);

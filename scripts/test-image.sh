@@ -260,10 +260,11 @@ if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
     awk -v mode="$1" '
         function step(n) { if (++order != n) bad=1 }
         /IPM accepted dedicated Data volume/ { step(1) }
-        /protected peer 2 Stopped/ { if (mode != "--peer-failure") bad=1; step(2) }
-        /IPM rejected Data completion/ { if (mode != "--write-failure" || !read_ok) bad=1; step(2) }
-        /input mappings revoked: System and Driver/ { step(3) }
-        /display mappings revoked: System and Driver/ { step(4) }
+        /input mappings revoked: System and Driver/ { step(2) }
+        /display mappings revoked: System and Driver/ { step(3) }
+        /PCI DMA detached before reset:/ { if (detached++ || $NF + 0 < 1) bad=1 }
+        /protected peer 2 Stopped/ { if (mode != "--peer-failure" || !detached) bad=1; step(4) }
+        /IPM rejected Data completion/ { if (mode != "--write-failure" || !read_ok || !detached) bad=1; step(4) }
         /protected peer stopped; DMA revoked/ { step(5) }
         /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
