@@ -643,6 +643,29 @@ impl NestedPageTable {
         Ok(host)
     }
 
+    /// 検査窓の各リーフ表が、初期化時と同じ上位表から参照されていることを確認する。
+    ///
+    /// # Safety
+    /// 窓の検査と変更が終わるまで全 vCPU とページテーブルの更新を停止すること。
+    pub unsafe fn verify_window_links(&self, range: EffectGuestRange) -> Result<(), Error> {
+        if range.end > self.guest_memory_size() || self.code.is_none() {
+            return Err(Error::InvalidPage);
+        }
+
+        let first = range.start / LARGE_PAGE_SIZE;
+        let last = (range.end - 1) / LARGE_PAGE_SIZE;
+        for index in first..=last {
+            let guest = index * LARGE_PAGE_SIZE;
+            let (table, _) = self.page_entry(guest)?;
+            let parent = self.directory_entry(guest, false)?;
+            let link = unsafe { read_volatile(parent) };
+            if link & !self.translation_bits() != self.table_link(table) {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     /// 指定した全ページが発行時と同一の読み取り専用・実行不可の割当か照合する。
     ///
     /// # Safety
@@ -926,7 +949,7 @@ impl NestedPageTable {
         while offset < len {
             let address = guest.checked_add(offset).ok_or(Error::InvalidPage)?;
             let frame = host.checked_add(offset).ok_or(Error::InvalidPage)?;
-            let parent = self.device_directory(address, false)?;
+            let parent = self.directory_entry(address, false)?;
             let large = (address | frame) & (LARGE_PAGE_SIZE - 1) == 0 && len - offset >= LARGE_PAGE_SIZE;
             if large {
                 self.verify_leaf(parent, frame | NESTED_LARGE_PAGE, flags)?;
@@ -1054,7 +1077,7 @@ impl NestedPageTable {
         let mut offset = 0;
         while offset < len {
             let guest = guest_start + offset;
-            let level2_entry = self.device_directory(guest, false)?;
+            let level2_entry = self.directory_entry(guest, false)?;
             let value = unsafe { read_volatile(level2_entry) };
             if value & NESTED_LARGE_PAGE != 0 {
                 if guest & (LARGE_PAGE_SIZE - 1) != 0 || len - offset < LARGE_PAGE_SIZE {
@@ -1109,10 +1132,10 @@ impl NestedPageTable {
     }
 
     fn sparse_level2_entry(&self, guest: u64) -> Result<*mut u64, Error> {
-        self.device_directory(guest, true)
+        self.directory_entry(guest, true)
     }
 
-    fn device_directory(&self, guest: u64, create: bool) -> Result<*mut u64, Error> {
+    fn directory_entry(&self, guest: u64, create: bool) -> Result<*mut u64, Error> {
         let level2_index = usize::try_from(guest >> 30).map_err(|_| Error::InvalidPage)?;
         if level2_index >= self.level2_pages {
             return Err(Error::InvalidPage);
@@ -1800,6 +1823,58 @@ mod tests {
         );
         unsafe { table.map_device_page(2 * 1024 * 1024, 0x40_0000).unwrap() };
         assert_eq!(leaves.0[ENTRY_COUNT], 0x40_0000 | EPT_DEVICE_READ_WRITE);
+    }
+
+    #[test]
+    fn inspection_window_requires_both_leaf_tables_and_private_restoration() {
+        extern crate std;
+
+        let mut ram = std::boxed::Box::<[Page; ENTRY_COUNT + 1]>::new_uninit();
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = TwoPages([0; ENTRY_COUNT * 2]);
+        let mut spare = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut guest = Page([0; ENTRY_COUNT]);
+        let layout = NestedPageResources {
+            level1: leaves.0.as_mut_ptr() as u64,
+            level1_pages: 2,
+            guest_base: ram.as_mut_ptr() as u64,
+            guest_pages: ENTRY_COUNT + 1,
+            ..resources(&mut root, &mut level3, &mut level2, &mut spare, &mut devices, &mut state, &mut guest)
+        };
+        let code = EffectGuestRange::new(0, PAGE_SIZE).unwrap();
+        let range = EffectGuestRange::new(LARGE_PAGE_SIZE - PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        let mut shared = TwoPages([0; ENTRY_COUNT * 2]);
+        let host = shared.0.as_mut_ptr() as u64;
+
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let table = unsafe { NestedPageTable::initialize_with_code(backend, layout, Some(code)) }.unwrap();
+            let check = || unsafe { table.verify_window_links(range) };
+            assert_eq!(check(), Ok(()));
+            let accessed = if backend == BackendKind::IntelVmx { 1 << 8 } else { 1 << 5 };
+            for link in [&raw mut root.0[0], &raw mut level3.0[0], &raw mut level2.0[0], &raw mut level2.0[1]] {
+                let original = unsafe { read_volatile(link) } | accessed;
+                for mask in [PAGE_SIZE, 2, NESTED_LARGE_PAGE] {
+                    unsafe { write_volatile(link, original ^ mask) };
+                    assert!(check().is_err());
+                }
+                unsafe { write_volatile(link, original) };
+                assert_eq!(check(), Ok(()));
+            }
+
+            unsafe {
+                table.map_shared_range(range.start, host, 2, false).unwrap();
+                table.verify_readonly_range(range, host).unwrap();
+                assert!(table.verified_private_range(range).is_err());
+                table.restore_owned_range(range.start, 2).unwrap();
+                assert_eq!(table.verified_private_range(range), Ok(layout.guest_base + range.start));
+                table.map_shared_page(LARGE_PAGE_SIZE, host + PAGE_SIZE, false).unwrap();
+                assert!(table.verified_private_range(range).is_err());
+            }
+        }
     }
 
     #[test]

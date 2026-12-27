@@ -1,6 +1,7 @@
 //! 起動中に公開する System と専用 VM の一方向共有。検査窓は IPM だけが読む。
 
 use super::{external_device_window_start, grant_window_size, RuntimeDomain};
+use mboot::memory::EffectGuestRange;
 use mboot::Error;
 
 // BAR と共有領域が同じ大ページを使わないように分ける。
@@ -44,24 +45,48 @@ impl Region {
         external_device_window_start(vm.domain.nested_pages()).checked_add(offset)
     }
 
-    fn inspect(&self, vm: &mut RuntimeDomain, attach: bool) -> Result<(), Error> {
+    fn inspection_range(&self, vm: &RuntimeDomain) -> Result<EffectGuestRange, Error> {
         let memory = vm.domain.nested_pages();
         let span = self.offset.checked_add(self.bytes).ok_or(Error::InvalidPage)?;
-        if self.bytes == 0 || span > grant_window_size(memory) || (self.bytes | span) & 4095 != 0 {
+        if span > grant_window_size(memory) {
             return Err(Error::InvalidPage);
         }
+        let start = memory.guest_memory_size().checked_sub(span).ok_or(Error::InvalidPage)?;
+        EffectGuestRange::new(start, self.bytes)
+    }
 
-        let start = memory.guest_memory_size() - span;
-        let pages = u32::try_from(self.bytes / 4096).map_err(|_| Error::InvalidPage)?;
+    // 読取り窓を外した後は、IPM の私有領域と元の権限が全ページで復元されていること。
+    fn check_private(&self, vm: &RuntimeDomain) -> Result<(), Error> {
+        let range = self.inspection_range(vm)?;
+        let memory = vm.domain.nested_pages();
+        // IPM を含む全 vCPU の停止中に上位表とリーフを続けて照合する。
         unsafe {
-            if attach {
-                memory.map_shared_range(start, self.host, pages, false)?;
-            } else {
-                memory.restore_owned_range(start, pages)?;
-                vm.virtualization.flush_nested(memory.hardware_root())?;
+            memory.verify_window_links(range)?;
+            let private = memory.verified_private_range(range)?;
+            if private.abs_diff(self.host) < self.bytes {
+                return Err(Error::InvalidState);
             }
         }
         Ok(())
+    }
+
+    fn inspect(&self, vm: &mut RuntimeDomain, attach: bool) -> Result<(), Error> {
+        let range = self.inspection_range(vm)?;
+        let pages = u32::try_from(range.length() / 4096).map_err(|_| Error::InvalidPage)?;
+        let memory = vm.domain.nested_pages();
+        // 初回入場前に取り付け、IPM の承認で停止した時点で解除する。
+        if attach {
+            self.check_private(vm)?;
+            return unsafe { memory.map_shared_range(range.start(), self.host, pages, false) };
+        }
+
+        unsafe {
+            memory.verify_window_links(range)?;
+            memory.verify_readonly_range(range, self.host)?;
+            memory.restore_owned_range(range.start(), pages)?;
+            vm.virtualization.flush_nested(memory.hardware_root())?;
+        }
+        self.check_private(vm)
     }
 
     pub fn prepare(&self, domains: &mut [RuntimeDomain]) -> Result<(), Error> {
@@ -92,6 +117,7 @@ impl Region {
         if !self.published {
             return None;
         }
+        self.check_private(domains.get(self.monitor)?).ok()?;
         for (index, writable) in self.endpoints() {
             let vm = domains.get(index)?;
             let guest = self.address(index, vm)?;
