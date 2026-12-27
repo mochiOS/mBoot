@@ -44,11 +44,11 @@ case $mode in
     multi-handoff-status) fixture=publish-close; features=ea-execute-recovery-test,ea-boot-replay-test; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-authority|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-authority|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -153,7 +153,7 @@ case $mode in
         rule_args+=("-DIPM_TEST_TIMED_CPU=$deadline_source" "-DIPM_EXPECT_POLICY_REASON=10")
         ;;
     modules-budget|modules-budget-resource|modules-multi-reserve) rule_args+=("-DIPM_EXPECT_POLICY_REASON=1") ;;
-    modules-budget-fault) rule_args+=("-DIPM_EXPECT_POLICY_REASON=4") ;;
+    modules-budget-fault|modules-overlap-fault) rule_args+=("-DIPM_EXPECT_POLICY_REASON=4") ;;
     modules-budget-stop) rule_args+=("-DIPM_EXPECT_POLICY_REASON=5" "-DIPM_TEST_BUDGET_STOP=ON") ;;
     modules-budget-limit) rule_args+=("-DIPM_EXPECT_POLICY_REASON=5") ;;
 esac
@@ -315,10 +315,11 @@ if [[ $mode == modules* ]]; then
         fi
         [[ $mode != modules-budget-fault ]] || source=boot_budget_fault.c
         [[ $mode != modules-budget-limit && $mode != modules-budget-stop ]] || source=boot_budget_limit.c
-    elif [[ $mode == modules-authority ]]; then
+    elif [[ $mode == modules-authority || $mode == modules-overlap-fault ]]; then
         module=::ipm
         idl=boot_mapping.idl
         source=boot_mapping.c
+        [[ $mode != modules-overlap-fault ]] || source=boot_mapping_fault.c
     elif [[ $mode == modules-delegate ]]; then
         module=::ipm
         idl=boot_delegate.idl
@@ -562,7 +563,7 @@ scenario_ids() {
         modules-authority) echo 'T07 T08 T34 T35' ;;
         modules-budget-resource) echo 'T07 T08' ;;
         modules-budget) echo 'T07 T08' ;;
-        modules-budget-fault) echo 'T07 T08 T22 T35' ;;
+        modules-budget-fault|modules-overlap-fault) echo 'T07 T08 T22 T35' ;;
         modules-budget-limit|modules-budget-stop) echo "T07 T08 T33" ;;
         modules-state|modules-state-range) echo 'T10 T22 T34 T35' ;;
         modules-repair-load|modules-repair-missing) echo 'T29 T30 T55' ;;
@@ -811,7 +812,7 @@ passed() {
                 grep -Fq '[Domain 1] EA01 QUERY: two units delivered; last unit cancelled before handoff' "$log"
             return
         fi
-        if [[ $mode == modules-budget* || $mode == timed-cpu* ]]; then
+        if [[ $mode == modules-budget* || $mode == modules-overlap-fault || $mode == timed-cpu* ]]; then
             if [[ $mode == modules-budget-stop ]]; then
                 awk '
                     /^\[Domain 4\] IPM: next frame queued during policy evaluation/ { if (++step != 1) bad=1 }
