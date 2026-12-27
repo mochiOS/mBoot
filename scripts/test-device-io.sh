@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -90,6 +90,9 @@ target=image
 confirmation='[mBoot] IPM confirmed device quarantine'
 if [[ ${1:-} == nvme-release ]]; then
     DRIVER_ARGS+=("TEST_QUARANTINE_EPOCH=1")
+fi
+if [[ ${1:-} == nvme-stop ]]; then
+    DRIVER_ARGS+=("TEST_NVME_STOP=1")
 fi
 if [[ ${1:-} == nvme-pending ]]; then
     DRIVER_ARGS+=("TEST_NVME_PENDING=1")
@@ -241,6 +244,11 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if ((ISOLATED)); then
         if [[ $1 == nvme-pages-reject ]]; then
             if grep -Fq '[mBoot] stopped at init admission' "$SERIAL" 2>/dev/null; then
+                verified=1
+                break
+            fi
+        elif [[ $1 == nvme-stop ]]; then
+            if grep -Fq '[mBoot] stopped at PCI DMA revocation incomplete' "$SERIAL" 2>/dev/null; then
                 verified=1
                 break
             fi
@@ -415,6 +423,20 @@ if ((PAIR)); then
     fi
     grep -Eq 'amdvi_ir_remap_msi_req .*data 0x1 devid 0x28$' "$TRACE" || verified=0
     grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?53\)' "$TRACE" || verified=0
+elif [[ ${1:-} == nvme-stop ]]; then
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        /DMA remapping: AmdVi/ { step(1) }
+        /IPM reserved isolated NVMe for Driver 5/ { step(2) }
+        /isolated NVMe 0018 active for Driver 5/ { step(3) }
+        /terminal DMA containment: entries=1 invalidations=1/ { step(4) }
+        /PCI revocation failed: Device\(24, RegisterWriteFailed\)/ { step(5) }
+        /stopped at PCI DMA revocation incomplete/ { step(6) }
+        /retired until reboot|DMA revoked|IPM confirmed device quarantine|IPM quarantined group/ { bad=1 }
+        END { exit (bad || order != 6) }
+    ' "$SERIAL" || verified=0
+    grep -Fq 'pci_nvme_read ' "$TRACE" || verified=0
+    grep -Fq '[Domain 1] [BOOT] Kernel initialization complete' "$SERIAL" || verified=0
 elif ((ISOLATED)); then
     # Require a single ordered handoff. A later timeout must not mask a
     # failed crash notification, and quarantine must follow host teardown.
@@ -514,7 +536,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|rejected unreviewed quarantine|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|rejected unreviewed quarantine|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|terminal DMA containment|PCI revocation failed|PCI DMA revocation incomplete|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

@@ -3154,7 +3154,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                 if window.is_some() {
                                     let kind = if domain_id == isolated::DRIVER { "display" } else { "input" };
                                     serial::print(format_args!("[mBoot] {} device active for Driver {}\n", kind, domain_id));
-                                } else if manifest.device_count() > 1 {
+                                } else {
                                     serial::print(format_args!(
                                         "[mBoot] isolated NVMe {:04x} active for Driver {} queue IRQ {:#x}\n",
                                         requester, domain_id, activation.physical_vectors[1]

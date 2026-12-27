@@ -5,6 +5,7 @@ use crate::{device::DeviceTable, iommu};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
+    Inventory,
     Device(u16, PciError),
     MissingRemapper,
     Dma(u16, iommu::Error),
@@ -350,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_device_is_never_detached_and_peers_are_still_processed() {
+    fn unconfirmed_device_skips_normal_detach_without_blocking_peers() {
         for blocked in [24, 40, 56] {
             let mut group = requests();
             let mut count = 0;

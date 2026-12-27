@@ -7,6 +7,7 @@ use core::{
     ptr::{read_volatile, write_bytes, write_volatile},
 };
 
+mod containment;
 mod events;
 mod review;
 
@@ -2687,6 +2688,56 @@ mod tests {
         table[9] = 0_u8.wrapping_sub(table.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte)));
     }
 
+    // 呼び出し側は検査が終わるまで表とレジスタを保持し、無効化の完了を通知しない。
+    fn unresponsive_remapper(
+        kind: IommuKind,
+        tables: &mut TablesForTest,
+        registers: &mut TablesForTest,
+        commands: &mut [u32; AMD_COMMAND_BUFFER_SIZE / 4],
+        completion: &mut u64,
+    ) -> DmaRemapper {
+        let mut topology = IommuTopology::new(kind);
+        topology.push(IommuUnit {
+            register_base: registers.0.as_mut_ptr() as u64,
+            include_all: true,
+            ..EMPTY_UNIT
+        }).unwrap();
+        let mut remapper = DmaRemapper {
+            topology,
+            units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
+            interrupt_tables: [InterruptTable::default(); crate::pci::MAX_ASSIGNMENTS],
+        };
+        let runtime = &mut remapper.units[0];
+        runtime.enabled = true;
+        runtime.resources.remapping_table = tables.0.as_mut_ptr() as u64;
+        runtime.resources.command_buffer = commands.as_mut_ptr() as u64;
+        runtime.resources.completion = (completion as *mut u64) as u64;
+        remapper
+    }
+
+    #[test]
+    fn terminal_stop_closes_all_matching_entries_before_a_timeout() {
+        let mut tables = intel_test_tables();
+        let mut registers = intel_test_tables();
+        let mut commands = [0_u32; AMD_COMMAND_BUFFER_SIZE / 4];
+        let mut completion = 0_u64;
+        let mut remapper = unresponsive_remapper(
+            IommuKind::AmdVi, &mut tables, &mut registers, &mut commands, &mut completion,
+        );
+        for (id, owner) in [(1, 7), (2, 8), (3, 9)] {
+            tables.0[id * 32] = 1;
+            tables.0[id * 32 + 8] = owner;
+        }
+
+        // 最初の無効化が応答しなくても、別の所有者を指定した 2 番だけが残る。
+        let targets = [(1, 7), (2, 7), (3, 9)];
+        assert_eq!(unsafe { remapper.contain_before_halt(targets.into_iter()) }, (2, 0));
+        assert_eq!([tables.0[32], tables.0[64], tables.0[96]], [0, 1, 0]);
+        assert_eq!([tables.0[40], tables.0[72], tables.0[104]], [7, 8, 9]);
+        assert_eq!(remapper.units[0].completion_value, 1);
+        assert_eq!(remapper.check_revocation(), Err(Error::CommandTimeout));
+    }
+
     #[test]
     fn cleared_entry_is_not_proof_of_completed_dma_revocation() {
         for kind in [IommuKind::IntelVtd, IommuKind::AmdVi] {
@@ -2696,23 +2747,9 @@ mod tests {
             let mut commands = [0_u32; AMD_COMMAND_BUFFER_SIZE / 4];
             let mut completion = 0_u64;
 
-            // レジスタは書き込みを保持し、無効化完了を通知しない。
-            let mut topology = IommuTopology::new(kind);
-            topology.push(IommuUnit {
-                register_base: registers.0.as_mut_ptr() as u64,
-                include_all: true,
-                ..EMPTY_UNIT
-            }).unwrap();
-            let mut remapper = DmaRemapper {
-                topology,
-                units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
-                interrupt_tables: [InterruptTable::default(); crate::pci::MAX_ASSIGNMENTS],
-            };
-            let runtime = &mut remapper.units[0];
-            runtime.enabled = true;
-            runtime.resources.remapping_table = base;
-            runtime.resources.command_buffer = commands.as_mut_ptr() as u64;
-            runtime.resources.completion = (&mut completion as *mut u64) as u64;
+            let mut remapper = unresponsive_remapper(
+                kind, &mut tables, &mut registers, &mut commands, &mut completion,
+            );
 
             let (entry, stride, shift) = match kind {
                 IommuKind::IntelVtd => {
@@ -2741,6 +2778,16 @@ mod tests {
             assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
             assert_eq!(unsafe { remapper.assign(0, 1, 8, 4096, 4096) }, timeout);
             assert_eq!(unsafe { remapper.route_amd_interrupts(0, 1, 7, 0, &[64]) }, timeout);
+
+            // 終了専用の遮断は別所有者に触れず、失効失敗後も残る表を閉じる。
+            let tail = remapper.units[0].command_tail;
+            assert_eq!(unsafe { remapper.contain_before_halt([(2, 7)].into_iter()) }, (0, 0));
+            assert_eq!(tables.0[peer], 1);
+            assert_eq!(unsafe { remapper.contain_before_halt([(2, 8)].into_iter()) }, (1, 0));
+            assert_eq!(tables.0[peer], 0);
+            assert_eq!(remapper.units[0].command_tail, tail);
+            assert_eq!(remapper.check_revocation(), timeout);
+            assert_eq!(unsafe { remapper.assign(0, 2, 8, 4096, 4096) }, timeout);
         }
     }
 

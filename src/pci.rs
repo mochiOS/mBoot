@@ -533,6 +533,12 @@ impl AssignmentTable {
         })
     }
 
+    // 有効化前や停止に失敗した機器にも変換が残り得る。
+    pub fn assigned_devices(&self) -> impl Iterator<Item = (u16, u32)> + Clone + '_ {
+        self.assignments.iter().filter(|entry| entry.valid)
+            .map(|entry| (entry.descriptor.requester, entry.domain_id))
+    }
+
     pub unsafe fn deactivate(
         &mut self,
         domain_id: u32,
@@ -1377,7 +1383,11 @@ unsafe fn disable_descriptor(descriptor: &PciDescriptor) -> Result<(), PciError>
     let (bus, device, function) = requester_parts(descriptor.requester)?;
     let command = unsafe { read_u16(bus, device, function, 4) };
     unsafe { write_u16(bus, device, function, 4, command & !COMMAND_BUS_MASTER) };
-    if unsafe { read_u16(bus, device, function, 4) } & COMMAND_BUS_MASTER != 0 {
+    let observed = unsafe { read_u16(bus, device, function, 4) };
+    // 試験でも実際のバスマスターは停止し、読み戻し結果だけを変更する。
+    #[cfg(feature = "ea-nvme-stop-test")]
+    let observed = observed | COMMAND_BUS_MASTER;
+    if observed & COMMAND_BUS_MASTER != 0 {
         return Err(PciError::RegisterWriteFailed);
     }
     unsafe { disable_interrupt(descriptor) };

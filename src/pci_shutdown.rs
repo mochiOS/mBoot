@@ -6,7 +6,22 @@ use alloc::vec::Vec;
 
 use pci::revocation::{self, Failure, Request};
 
-fn failed(error: Failure) -> ! {
+fn failed(
+    error: Failure,
+    devices: &DeviceTable,
+    assignments: &pci::AssignmentTable,
+    remapper: Option<&mut iommu::DmaRemapper>,
+) -> ! {
+    // 通常の解除に失敗したら、他の所有者も含めて全 VM を停止したままにする。
+    if let Some(unit) = remapper {
+        let targets = assignments.assigned_devices()
+            .filter(|&(id, owner)| devices.can_release(owner, id).is_ok());
+        let (changed, confirmed) = unsafe { unit.contain_before_halt(targets) };
+        serial::print(format_args!(
+            "[mBoot] terminal DMA containment: entries={} invalidations={}\n", changed, confirmed
+        ));
+    }
+
     serial::print(format_args!("[mBoot] PCI revocation failed: {:?}\n", error));
     halt_with_error("PCI DMA revocation incomplete", mboot::Error::InvalidState)
 }
@@ -62,7 +77,7 @@ pub(super) fn release_pci_device(
     // 所有者を確認済み。停止が完了するまでゲストへ戻らない。
     let stopped =
         unsafe { revocation::revoke(&mut one, devices, assignments, dma_remapper.as_mut()) }
-            .unwrap_or_else(|error| failed(error));
+            .unwrap_or_else(|error| failed(error, devices, assignments, dma_remapper.as_mut()));
     let (index, descriptor) = stopped.into_iter().next()?;
     Some(finish(index, descriptor, runtime_domains, devices, assignments))
 }
@@ -127,9 +142,7 @@ impl Shutdown {
             .pending(devices, &mut self.slots, |index| {
                 domains.get(index).map(|runtime| runtime.domain.id().get())
             })
-            .unwrap_or_else(|_| {
-                halt_with_error("PCI shutdown inventory", mboot::Error::InvalidState)
-            });
+            .unwrap_or_else(|_| failed(Failure::Inventory, devices, assignments, remapper.as_mut()));
         if pending.is_empty() {
             return (None, before_reset(domains));
         }
@@ -137,7 +150,7 @@ impl Shutdown {
         // 専用 VM の実行はすべて停止済み。失敗時はリセットにも隔離完了通知にも進まない。
         let stopped =
             unsafe { revocation::revoke(pending, devices, assignments, remapper.as_mut()) }
-                .unwrap_or_else(|error| failed(error));
+                .unwrap_or_else(|error| failed(error, devices, assignments, remapper.as_mut()));
         let detached = super::timer::now();
         let result = before_reset(domains);
         serial::print(format_args!(
