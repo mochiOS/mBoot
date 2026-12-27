@@ -1781,6 +1781,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     #[cfg(feature = "ea-protected")]
     let mut inspect_at = 0;
+    #[cfg(feature = "ea-protected")]
+    let mut data_fault = false;
     loop {
         #[cfg(feature = "ea-protected")]
         let monitor_running = ipm_index.is_some_and(|ipm| {
@@ -1795,18 +1797,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             access.stop_reason(runtime_domains[driver].domain.state(), expired)
                 .map(|reason| (reason, access.owner()))
         });
-        // 表示・入力の準備と Data の読み取り確認後に異常を模擬する。
-        #[cfg(feature = "ea-window-event-test")]
-        if pending_quarantine.is_none() && direct_indices.len() == 2
-            && direct_indices.iter().all(|&index| runtime_domains[index].ready)
-            && data.as_ref().is_some_and(|volume| volume.read_confirmed())
-            && dma_remapper.as_ref().is_some_and(|dma| dma.simulate_event())
-        {
-            serial::print(format_args!("[mBoot] simulated AMD-Vi event after device readiness\n"));
-        }
         #[cfg(feature = "ea-protected")]
-        let iommu_fault = device_ticks_per_ms != 0 && pending_quarantine.is_none()
-            && dma_remapper.as_ref().is_some_and(|dma| {
+        let iommu_fault = pending_quarantine.is_none() && (data_fault ||
+            device_ticks_per_ms != 0 && dma_remapper.as_ref().is_some_and(|dma| {
                 // 毎回は先頭の記録だけを見る。レジスタは最初の実行前と定期検査時に読む。
                 let now = if window_time != 0 { window_time } else { timer::now() };
                 let inspect = now >= inspect_at;
@@ -1814,7 +1807,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     inspect_at = now.saturating_add(device_ticks_per_ms.saturating_mul(1000));
                 }
                 unsafe { dma.device_fault(inspect) }
-            });
+            }));
         #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
         let interrupted = iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
@@ -1916,7 +1909,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     driver_exits[driver].report(runtime_domains[driver].domain.id().get(), window_time);
                 }
                 if let Some(volume) = data.as_mut() {
-                    volume.stop();
+                    volume.quarantine();
                 }
                 // 解除前に保留した退出は処理せず、隔離を記録する IPM だけを実行する。
                 completed = None;
@@ -2432,6 +2425,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_UNSUPPORTED;
                 continue;
             };
+            #[cfg(feature = "ea-window-event-test")]
+            if let Some(request) = volume.approved_report(index, vm_exit) {
+                if direct_indices.len() == 2 && direct_indices.iter().all(|&i| runtime_domains[i].ready)
+                    && dma_remapper.as_ref().is_some_and(|dma| dma.simulate_event())
+                {
+                    serial::print(format_args!(
+                        "[mBoot] simulated AMD-Vi event before Data delivery serial={} operation={}\n",
+                        request.serial, request.operation
+                    ));
+                }
+            }
+
+            // VM の実行中に届いた異常と期限到達を、発行・報告・System への転送の前に確認する。
+            data_fault = dma_remapper.as_ref().is_none_or(|dma| unsafe { dma.device_fault(false) });
+            if data_fault || isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), timer::now()) {
+                continue;
+            }
             let allowed = exec.published_for(volume.system);
             let outcome = allowed.then(|| volume.dispatch(
                 &mut runtime_domains, &mut runnable, index, vm_exit,

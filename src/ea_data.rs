@@ -216,13 +216,27 @@ impl Volume {
     }
 
     #[cfg(feature = "ea-window-event-test")]
-    pub fn read_confirmed(&self) -> bool {
-        self.observed & READ != 0
+    pub fn approved_report(&self, caller: usize, exit: VmExit) -> Option<Request> {
+        if caller != self.monitor || exit.hypercall_number != DECIDE || !self.checking_report
+            || exit.arg0 != 1 || exit.arg1 | exit.arg2 != 0 || self.observed & READ == 0
+        {
+            return None;
+        }
+        self.active
     }
 
-    pub fn stop(&mut self) {
+    fn stop(&mut self) -> Option<Request> {
         self.buffer = None;
-        self.channel.stop();
+        self.channel.stop()
+    }
+
+    pub fn quarantine(&mut self) {
+        if let Some(request) = self.stop() {
+            super::serial::print(format_args!(
+                "[mBoot] Data delivery withheld serial={} operation={}\n",
+                request.serial, request.operation
+            ));
+        }
     }
 
     pub fn confirms_quarantine(&self, exit: VmExit) -> bool {

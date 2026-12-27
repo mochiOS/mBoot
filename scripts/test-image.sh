@@ -223,9 +223,14 @@ if [[ ${1:-} == --window-event ]]; then
         /Driver 5 reported framebuffer ready/ { if (order || gpu++) bad=1 }
         /Driver 6 reported input ready/ { if (order || keyboard++) bad=1 }
         /IPM confirmed Data operation 1\r?$/ { data=1 }
-        /simulated AMD-Vi event after device readiness/ {
-            if (!gpu || !keyboard || !data) bad=1
+        /simulated AMD-Vi event before Data delivery/ {
+            if (!gpu || !keyboard || !data || $(NF-1) !~ /^serial=[1-9][0-9]*$/) bad=1
+            serial=$(NF-1)
+            op=$NF
             step(1)
+        }
+        /Data delivery withheld/ {
+            if (order != 6 || withheld++ || $(NF-1) != serial || $NF != op) bad=1
         }
         /input mappings revoked: System and Driver/ { step(2) }
         /display mappings revoked: System and Driver/ { step(3) }
@@ -247,7 +252,7 @@ if [[ ${1:-} == --window-event ]]; then
             if (order) bad=1
         }
         /reported panic|signed device limit reached|device review timed out|unconfirmed/ { bad=1 }
-        END { if (bad || order != 9) exit 1 }
+        END { if (bad || order != 9 || withheld != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
     echo 'simulated AMD-Vi event: PASS (display, input and Data quarantined)'
     exit 0
@@ -330,7 +335,16 @@ if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
         /IPM confirmed device quarantine/ { step(7) }
         /IPM confirmed Data operation/ { if (mode != "--write-failure" || $NF + 0 != 1) bad=1; read_ok=1 }
-        END { if (bad || order != 7 || groups != "35") exit 1 }
+        /Data delivery withheld/ {
+            if (order != 5 || $(NF-1) !~ /^serial=[1-9][0-9]*$/) bad=1
+            if (mode == "--peer-failure" && ($(NF-1) != "serial=1" || $NF !~ /^operation=1\r?$/)) bad=1
+            if (mode == "--write-failure" && $NF !~ /^operation=2\r?$/) bad=1
+            withheld++
+        }
+        END {
+            if (bad || order != 7 || groups != "35") exit 1
+            if (withheld != 1) exit 1
+        }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi

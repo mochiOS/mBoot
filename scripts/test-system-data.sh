@@ -154,8 +154,13 @@ if [[ ${2:-} == window-stall ]]; then
     finish_boot PASS
     exit 0
 fi
-if [[ $suite == window-timeout || $suite == window-idle || $suite == window-event ]]; then
-    if [[ $suite == window-event ]]; then build+=(TEST_WINDOW_EVENT=1); fi
+if [[ $suite == window-event ]]; then
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_EVENT=1
+    run_boot window-event --window-event
+    finish_boot PASS
+    exit 0
+fi
+if [[ $suite == window-timeout || $suite == window-idle ]]; then
     if [[ $suite == window-idle ]]; then build+=(TEST_WINDOW_IDLE=1); fi
     MBOOT_DEVELOPMENT_WINDOW_MS=30000 bash scripts/development-image.sh system-disk-input "${build[@]}"
     run_boot "$suite" "--$suite"

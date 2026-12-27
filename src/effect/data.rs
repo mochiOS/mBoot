@@ -41,7 +41,7 @@ enum Phase {
     Checking(Request),
     Running(Request),
     Confirming(Request),
-    Stopped,
+    Stopped(Option<Request>),
 }
 
 #[derive(Default)]
@@ -92,7 +92,7 @@ impl Channel {
         self.phase = if valid {
             Phase::Confirming(request)
         } else {
-            Phase::Stopped
+            Phase::Stopped(Some(request))
         };
         Some(request.frame(Some(valid)))
     }
@@ -102,7 +102,7 @@ impl Channel {
             return None;
         };
         if !confirmed {
-            self.phase = Phase::Stopped;
+            self.phase = Phase::Stopped(Some(request));
             return None;
         }
 
@@ -111,7 +111,7 @@ impl Channel {
     }
 
     pub fn stopped(&self) -> bool {
-        self.phase == Phase::Stopped
+        matches!(self.phase, Phase::Stopped(_))
     }
 
     // Data は起動中に一度だけ発行するグループ 1、第 1 世代。
@@ -119,8 +119,15 @@ impl Channel {
         self.stopped() && (group, generation, sequence) == (1, 1, 1)
     }
 
-    pub fn stop(&mut self) {
-        self.phase = Phase::Stopped;
+    /// 申請中の要求と発行済みの要求を区別し、重複した停止でも後者の範囲を残す。
+    pub fn stop(&mut self) -> Option<Request> {
+        let issued = match self.phase {
+            Phase::Running(request) | Phase::Confirming(request) => Some(request),
+            Phase::Stopped(previous) => previous,
+            Phase::Idle | Phase::Checking(_) => None,
+        };
+        self.phase = Phase::Stopped(issued);
+        issued
     }
 }
 
@@ -163,6 +170,35 @@ mod tests {
         assert!(!channel.confirms_quarantine(1, 2, 1));
         assert!(!channel.confirms_quarantine(1, 1, 2));
         assert!(channel.submit(0, 1, WRITE).is_none());
+    }
+
+    #[test]
+    fn stopping_before_delivery_retains_only_issued_io() {
+        for operation in [READ, WRITE, FLUSH] {
+            for stage in 0..=4 {
+                check_interrupted_request(operation, stage);
+            }
+        }
+    }
+
+    fn check_interrupted_request(operation: u32, stage: u8) {
+        let mut channel = Channel::default();
+        let (lba, sectors) = if operation == FLUSH { (0, 0) } else { (SECTORS - 8, 8) };
+        channel.submit(lba, sectors, operation).unwrap();
+        let expected = (stage != 0).then(|| channel.authorize(true).unwrap());
+
+        if stage >= 2 {
+            channel.report(1, stage != 3).unwrap();
+        }
+        if stage == 4 {
+            assert_eq!(channel.complete(false), None);
+        }
+        assert_eq!(channel.stop(), expected);
+        assert!(channel.authorize(true).is_none());
+        assert!(channel.report(1, true).is_none());
+        assert!(channel.complete(true).is_none());
+        assert!(channel.submit(0, 1, READ).is_none());
+        assert_eq!(channel.stop(), expected);
     }
 
     #[test]
