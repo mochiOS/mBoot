@@ -110,6 +110,25 @@ pub fn devices_match(
     true
 }
 
+// 申請時と更新直前に、公開中の全端点の物理ページとアクセス権を照合する。
+pub fn checked_plans(
+    domains: &[RuntimeDomain],
+    display: Option<&ea_display::Surface>,
+    input: Option<&ea_input::Channel>,
+    windows: &[Window],
+) -> Option<[[u8; 24]; 2]> {
+    if windows.len() != 1 + usize::from(input.is_some()) {
+        return None;
+    }
+
+    let mut plans = [[0; 24]; 2];
+    plans[0] = display?.region.checked_plan(domains)?;
+    if let Some(channel) = input {
+        plans[1] = channel.region.checked_plan(domains)?;
+    }
+    Some(plans)
+}
+
 pub fn request(
     domains: &[RuntimeDomain],
     ipm: usize,
@@ -123,23 +142,16 @@ pub fn request(
     measured: &[[u8; OFFER_BYTES]; 2],
     (serial, elapsed): (u64, u64),
 ) -> Option<()> {
-    if windows.len() != 1 + usize::from(input.is_some())
-        || !devices_match(domains, remapper, table, quarantine, assignments, windows)
-    {
+    let plans = checked_plans(domains, Some(display), input, windows)?;
+    if !devices_match(domains, remapper, table, quarantine, assignments, windows) {
         return None;
     }
 
     let mut frame = [0u8; 256];
     frame[..8].copy_from_slice(&serial.to_le_bytes());
     frame[8..16].copy_from_slice(&elapsed.to_le_bytes());
-    let pixels = display.region.checked_plan(domains)?;
-    let plans: &[[u8; 24]] = match input {
-        Some(channel) => &[pixels, channel.region.checked_plan(domains)?],
-        None => &[pixels],
-    };
-
     mboot::effect::device_window::encode_windows(
-        &mut frame[16..], windows, &measured[..windows.len()], plans,
+        &mut frame[16..], windows, &measured[..windows.len()], &plans[..windows.len()],
     )?;
     let address = ea_control_page(&domains[ipm], frame.len() as u64)?;
     // IPM の停止中に専用ページの検証済み範囲だけを更新する。

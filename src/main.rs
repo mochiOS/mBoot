@@ -2281,6 +2281,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runnable[index] = false;
             let approved = vm_exit.arg1 == 1
                 && vm_exit.arg2 == 0
+                && ea_lease::checked_plans(
+                    &runtime_domains, surface.as_ref(), input.as_ref(), &windows,
+                ).is_some()
                 && ea_lease::devices_match(
                     &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &quarantine, &assignments, &windows,
                 );
