@@ -35,7 +35,7 @@ impl DmaRemapper {
 }
 
 // 応答が止まった機器を待つ前に、同じユニットの全対象から許可を外す。
-unsafe fn contain_unit(
+pub(super) unsafe fn contain_unit(
     kind: IommuKind,
     unit: &IommuUnit,
     runtime: &mut UnitRuntime,

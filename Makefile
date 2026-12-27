@@ -37,7 +37,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF) $(MBOOT_DATA_ADAPTER))
 
-.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-release-test isolated-nvme-pair-timeout-test isolated-nvme-pair-timeout-reverse-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-release-test isolated-nvme-pending-test isolated-nvme-stop-test isolated-nvme-quarantine-stall-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-release-test isolated-nvme-pair-timeout-test isolated-nvme-pair-timeout-reverse-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-release-test isolated-nvme-pending-test isolated-nvme-stop-test isolated-nvme-route-test isolated-nvme-quarantine-stall-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -138,7 +138,7 @@ data_slot := $(if $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1
 window_event := $(if $(and $(findstring command line,$(origin TEST_WINDOW_EVENT)),$(filter 1,$(TEST_WINDOW_EVENT))),1,0)
 window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
 quarantine_epoch := $(if $(and $(findstring command line,$(origin TEST_QUARANTINE_EPOCH)),$(filter 1,$(TEST_QUARANTINE_EPOCH))),1,0)
-nvme_stop := $(if $(and $(findstring command line,$(origin TEST_NVME_STOP)),$(filter 1,$(TEST_NVME_STOP))),1,0)
+nvme_stop := $(if $(findstring command line,$(origin TEST_NVME_STOP)),$(filter 1 route,$(TEST_NVME_STOP)),0)
 nvme_pending := $(if $(and $(findstring command line,$(origin TEST_NVME_PENDING)),$(filter 1,$(TEST_NVME_PENDING))),1,0)
 nvme_stall := $(if $(and $(findstring command line,$(origin TEST_NVME_STALL)),$(filter 1,$(TEST_NVME_STALL))),1,0)
 window_stall := $(if $(and $(findstring command line,$(origin TEST_WINDOW_STALL)),$(filter 1,$(TEST_WINDOW_STALL))),1,0)
@@ -213,7 +213,7 @@ protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
-isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-release-test isolated-nvme-pair-timeout-test isolated-nvme-pair-timeout-reverse-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-release-test isolated-nvme-pending-test isolated-nvme-stop-test isolated-nvme-quarantine-stall-test:
+isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-release-test isolated-nvme-pair-timeout-test isolated-nvme-pair-timeout-reverse-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-release-test isolated-nvme-pending-test isolated-nvme-stop-test isolated-nvme-route-test isolated-nvme-quarantine-stall-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
 		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \
@@ -307,6 +307,7 @@ help:
 	@echo '  make isolated-nvme-reads-test   Check 256 uncached reads and report driver exits'
 	@echo '  make isolated-nvme-mismatch-test   Reject a controller in a different slot'
 	@echo '  make isolated-nvme-release-test  Check explicit release and quarantine after a Linux NVMe read'
+	@echo '  make isolated-nvme-route-test  Check unconfirmed interrupt routing before DMA start'
 	@echo '  make isolated-nvme-stop-test   Check containment after an unconfirmed device stop'
 	@echo '  make isolated-nvme-pending-test  Keep a pending NVMe requester quarantined'
 	@echo '  make isolated-nvme-quarantine-stall-test  Check missing quarantine confirmation after return'

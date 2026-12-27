@@ -7,6 +7,7 @@ use core::{
     ptr::{read_volatile, write_bytes, write_volatile},
 };
 
+mod assignment;
 mod containment;
 mod events;
 mod review;
@@ -741,124 +742,10 @@ impl DmaRemapper {
         {
             return Err(Error::InvalidResources);
         }
-        let mut matched = false;
-        for index in 0..self.topology.unit_count {
-            if !self.unit_handles(index, segment, requester) {
-                continue;
-            }
-            matched = true;
-            let intel_capabilities = if self.topology.kind == IommuKind::IntelVtd {
-                let capabilities = unsafe {
-                    read_intel_capabilities(
-                        &self.topology.units[index],
-                        self.topology.intel_host_address_width,
-                    )?
-                };
-                if domain_id > capabilities.maximum_domain_id
-                    || !capabilities.accepts_host_range(host_base, size)
-                    || !capabilities.accepts_guest_range(0, size)
-                {
-                    return Err(Error::InvalidResources);
-                }
-                Some(capabilities)
-            } else {
-                None
-            };
-            let root = match ensure_domain_mapping(
-                self.topology.kind,
-                &mut self.units[index],
-                domain_id,
-                host_base,
-                size,
-                code,
-            ) {
-                Ok(root) => root,
-                Err(error) => {
-                    // A requester can be covered by more than one AMD unit.
-                    // Undo any earlier attachment before reporting failure.
-                    let _ = unsafe { self.detach(segment, requester, u32::from(domain_id)) };
-                    return Err(error);
-                }
-            };
-            // Intel firmware can reserve a small identity-mapped DMA range for
-            // an integrated display controller. Preserve only the ranges that
-            // DMAR associates with this exact requester. They must not overlap
-            // the Domain's normal IOVA space, which starts at zero.
-            if self.topology.kind == IommuKind::IntelVtd {
-                let mut has_reserved_mapping = false;
-                for mapping in self.topology.reserved_mappings().iter().copied() {
-                    if mapping.segment != segment || mapping.requester != requester {
-                        continue;
-                    }
-                    has_reserved_mapping = true;
-                    if mapping.base < size {
-                        let _ = unsafe {
-                            self.detach(segment, requester, u32::from(domain_id))
-                        };
-                        return Err(Error::ReservedDevice);
-                    }
-                    if let Err(error) = unsafe {
-                        map_domain_reserved_identity(
-                            &mut self.units[index],
-                            root,
-                            mapping.base,
-                            mapping.limit,
-                            intel_capabilities
-                                .is_some_and(|capabilities| capabilities.supports_2m_pages),
-                        )
-                    } {
-                        let _ = unsafe {
-                            self.detach(segment, requester, u32::from(domain_id))
-                        };
-                        return Err(error);
-                    }
-                }
-                if has_reserved_mapping {
-                    // The deny-by-default table initially keeps this requester
-                    // in reserved Domain 1 so firmware DMA remains valid. Bus
-                    // mastering is disabled here, so it is safe to remove that
-                    // temporary context before installing the Hardware Domain
-                    // context below.
-                    if let Err(error) = unsafe {
-                        detach_intel_requester(
-                            &self.topology.units[index],
-                            &mut self.units[index],
-                            requester,
-                            1,
-                        )
-                    } {
-                        return Err(error);
-                    }
-                }
-            }
-            let result = unsafe {
-                match self.topology.kind {
-                    IommuKind::IntelVtd => attach_intel_requester(
-                        &self.topology.units[index],
-                        &mut self.units[index],
-                        requester,
-                        domain_id,
-                        root,
-                    ),
-                    IommuKind::AmdVi => attach_amd_requester(
-                        &self.topology.units[index],
-                        &mut self.units[index],
-                        requester,
-                        domain_id,
-                        root,
-                    ),
-                }
-            };
-            if let Err(error) = result {
-                let _ = unsafe { self.detach(segment, requester, u32::from(domain_id)) };
-                return Err(error);
-            }
-        }
-        if matched {
-            Ok(())
-        } else {
-            Err(Error::DeviceNotCovered)
-        }
+        let request = assignment::Assignment {
+            segment, requester, domain: domain_id, base: host_base, size, code,
+        };
+        unsafe { self.attach_units(request) }
     }
 
     /// Replaces the firmware VT-d state kept for the boot display with mBoot's
@@ -985,7 +872,8 @@ impl DmaRemapper {
             dma_table_fence();
             write_volatile(dte.add(2), control);
             dma_table_fence();
-            invalidate_amd_requester(&self.topology.units[0], runtime, requester, None)
+            let result = invalidate_amd_requester(&self.topology.units[0], runtime, requester, None);
+            runtime.confirm_revocation(result)
         }
     }
 
@@ -1010,27 +898,21 @@ impl DmaRemapper {
                 continue;
             }
             matched = true;
-            unsafe {
-                match self.topology.kind {
-                    IommuKind::IntelVtd => detach_intel_requester(
-                        &self.topology.units[index],
-                        &mut self.units[index],
-                        requester,
-                        domain_id,
-                    )?,
-                    IommuKind::AmdVi => detach_amd_requester(
-                        &self.topology.units[index],
-                        &mut self.units[index],
-                        requester,
-                        domain_id,
-                    )?,
-                }
-            }
+            unsafe { self.detach_unit(index, requester, domain_id)? };
         }
         if matched {
             Ok(())
         } else {
             Err(Error::DeviceNotCovered)
+        }
+    }
+
+    unsafe fn detach_unit(&mut self, index: usize, requester: u16, domain: u16) -> Result<(), Error> {
+        let unit = &self.topology.units[index];
+        let runtime = &mut self.units[index];
+        match self.topology.kind {
+            IommuKind::IntelVtd => unsafe { detach_intel_requester(unit, runtime, requester, domain) },
+            IommuKind::AmdVi => unsafe { detach_amd_requester(unit, runtime, requester, domain) },
         }
     }
 
@@ -1901,9 +1783,8 @@ unsafe fn attach_intel_requester(
             runtime.resources.remapping_table,
             runtime.next_domain_page,
         );
-        invalidate_intel_caches(unit)?;
+        runtime.confirm_revocation(invalidate_intel_caches(unit))
     }
-    Ok(())
 }
 
 unsafe fn detach_intel_requester(
@@ -1959,7 +1840,8 @@ unsafe fn attach_amd_requester(
         dma_table_fence();
         write_volatile(dte, entry[0]);
         dma_table_fence();
-        invalidate_amd_requester(unit, runtime, requester, Some(domain_id))?;
+        let result = invalidate_amd_requester(unit, runtime, requester, Some(domain_id));
+        runtime.confirm_revocation(result)?;
     }
     Ok(())
 }
@@ -2134,6 +2016,11 @@ unsafe fn invalidate_amd_requester(
 
     for _ in 0..REGISTER_WAIT_LIMIT {
         if unsafe { read_volatile(runtime.resources.completion as *const u64) } == completion {
+            // 試験は割り込み経路の更新だけ完了を観測できない状態にする。
+            #[cfg(feature = "ea-nvme-route-test")]
+            if dma_domain.is_none() {
+                continue;
+            }
             return Ok(());
         }
         spin_loop();
@@ -2713,6 +2600,108 @@ mod tests {
         runtime.resources.command_buffer = commands.as_mut_ptr() as u64;
         runtime.resources.completion = (completion as *mut u64) as u64;
         remapper
+    }
+
+    #[test]
+    fn failed_assignment_does_not_detach_a_preexisting_entry() {
+        let mut tables = intel_test_tables();
+        let mut registers = intel_test_tables();
+        let mut commands = [0; AMD_COMMAND_BUFFER_SIZE / 4];
+        let mut completion = 0;
+        let mut remapper = unresponsive_remapper(
+            IommuKind::AmdVi, &mut tables, &mut registers, &mut commands, &mut completion,
+        );
+
+        // 変換表の確保に失敗しても、同じ所有者の既存の設定を巻き戻さない。
+        tables.0[32] = 1;
+        tables.0[40] = 7;
+        assert!(unsafe { remapper.assign(0, 1, 7, 4096, 4096) }.is_err());
+        assert_eq!(tables.0[32], 1);
+        assert_eq!(remapper.units[0].command_tail, 0);
+        assert_eq!(remapper.check_revocation(), Ok(()));
+    }
+
+    #[test]
+    fn timed_out_assignment_closes_the_published_entry_without_reusing_the_queue() {
+        let mut tables = intel_test_tables();
+        let mut registers = intel_test_tables();
+        let mut commands = [0; AMD_COMMAND_BUFFER_SIZE / 4];
+        let mut completion = 0;
+        let mut remapper = unresponsive_remapper(
+            IommuKind::AmdVi, &mut tables, &mut registers, &mut commands, &mut completion,
+        );
+        let mut pages = domain_test_tables();
+        let runtime = &mut remapper.units[0];
+        runtime.resources.domain_tables = pages.0.as_mut_ptr() as u64;
+        runtime.resources.domain_table_pages = DOMAIN_TABLE_PAGES;
+
+        let timeout = Err(Error::CommandTimeout);
+        assert_eq!(unsafe { remapper.assign(0, 1, 7, 4096, 4096) }, timeout);
+        assert_eq!(tables.0[32], 0);
+        assert_eq!(tables.0[40], 7);
+        assert_eq!(remapper.check_revocation(), timeout);
+        assert_eq!(unsafe { remapper.assign(0, 1, 8, 4096, 4096) }, timeout);
+        assert_eq!(remapper.units[0].completion_value, 1);
+    }
+
+    #[test]
+    fn rollback_visits_every_published_unit_and_preserves_the_failed_slot() {
+        let mut tables = [intel_test_tables(), intel_test_tables(), intel_test_tables()];
+        let mut registers = [intel_test_tables(), intel_test_tables(), intel_test_tables()];
+        let mut commands = [[0; AMD_COMMAND_BUFFER_SIZE / 4]; 3];
+        let mut completion = [0; 3];
+        let mut remapper = DmaRemapper {
+            topology: IommuTopology::new(IommuKind::AmdVi),
+            units: [EMPTY_UNIT_RUNTIME; MAX_IOMMU_UNITS],
+            interrupt_tables: [InterruptTable::default(); crate::pci::MAX_ASSIGNMENTS],
+        };
+        for index in 0..3 {
+            let unit = unresponsive_remapper(
+                IommuKind::AmdVi, &mut tables[index], &mut registers[index],
+                &mut commands[index], &mut completion[index],
+            );
+            remapper.topology.push(unit.topology.units[0]).unwrap();
+            remapper.units[index] = unit.units[0];
+            tables[index].0[32] = 1;
+            tables[index].0[40] = 7;
+        }
+
+        // 前の二台は公開済み。三台目には、申請前から同じ所有者の設定がある。
+        let request = assignment::Assignment {
+            segment: 0, requester: 1, domain: 7, base: 4096, size: 4096, code: &CodeRanges::default(),
+        };
+        unsafe { remapper.rollback_units(2, &request) };
+        assert_eq!([tables[0].0[32], tables[1].0[32], tables[2].0[32]], [0, 0, 1]);
+        assert_eq!(remapper.units[0].revocation_error, Some(Error::CommandTimeout));
+        assert_eq!(remapper.units[1].revocation_error, Some(Error::CommandTimeout));
+        assert_eq!(remapper.units[2].completion_value, 0);
+    }
+
+    #[test]
+    fn timed_out_interrupt_publication_blocks_further_commands() {
+        let mut tables = intel_test_tables();
+        let mut registers = intel_test_tables();
+        let mut commands = [0; AMD_COMMAND_BUFFER_SIZE / 4];
+        let mut completion = 0;
+        let mut remapper = unresponsive_remapper(
+            IommuKind::AmdVi, &mut tables, &mut registers, &mut commands, &mut completion,
+        );
+        let mut interrupts = domain_test_tables();
+        let runtime = &mut remapper.units[0];
+        runtime.resources.domain_tables = interrupts.0.as_mut_ptr() as u64;
+        runtime.resources.domain_table_pages = DOMAIN_TABLE_PAGES;
+        tables.0[32] = 1;
+        tables.0[40] = 7;
+        tables.0[48] = AMD_INTERRUPT_VALID as u8;
+
+        let timeout = Err(Error::CommandTimeout);
+        assert_eq!(unsafe { remapper.route_amd_interrupts(0, 1, 7, 0, &[0x51]) }, timeout);
+        assert_eq!(remapper.check_revocation(), timeout);
+        assert_eq!(unsafe { remapper.detach(0, 1, 7) }, timeout);
+        assert_eq!(remapper.units[0].completion_value, 1);
+        assert_eq!(unsafe { remapper.contain_before_halt([(1, 7)].into_iter()) }, (1, 0));
+        assert_eq!(tables.0[32], 0);
+        assert_eq!(remapper.units[0].completion_value, 1);
     }
 
     #[test]

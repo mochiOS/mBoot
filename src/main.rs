@@ -4881,8 +4881,9 @@ fn claim_pci_device(
         (start, DATA_DMA_BYTES)
     };
     if let Err(error) = unsafe { remapper.assign_excluding(0, requester, domain_id, guest_base, guest_size, &code) } {
-        if remapper.check_revocation().is_err() {
-            halt_with_error("PCI DMA rollback incomplete", mboot::Error::InvalidState)
+        if let Err(cause) = remapper.check_revocation() {
+            let failure = pci::revocation::Failure::Dma(requester, cause);
+            pci_shutdown::failed(failure, devices, assignments, Some(remapper));
         }
         log!(
             "PCI requester {:04x} DMA mapping failed for Domain {}: {:?}",
@@ -4913,8 +4914,9 @@ fn claim_pci_device(
         );
     }
     if devices.claim(domain_id, requester).is_err() {
-        if unsafe { remapper.detach(0, requester, domain_id) }.is_err() {
-            halt_with_error("PCI DMA rollback", mboot::Error::InvalidState)
+        if let Err(cause) = unsafe { remapper.detach(0, requester, domain_id) } {
+            let failure = pci::revocation::Failure::Dma(requester, cause);
+            pci_shutdown::failed(failure, devices, assignments, Some(remapper));
         }
         if !rollback_pci_mapping(index, runtime_domains, assignments, requester, bars) {
             halt_with_error("PCI mapping rollback", mboot::Error::InvalidState)

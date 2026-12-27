@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use pci::revocation::{self, Failure, Request};
 
-fn failed(
+pub(super) fn failed(
     error: Failure,
     devices: &DeviceTable,
     assignments: &pci::AssignmentTable,

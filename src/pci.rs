@@ -515,14 +515,14 @@ impl AssignmentTable {
                     &physical_vectors[..interrupt_count],
                 )
             }
-            .map_err(|_| PciError::InterruptUnavailable)?;
+            .map_err(|_| PciError::QuarantineLost)?;
             [0, 1]
         } else {
             physical_vectors
         };
-        unsafe {
-            activate_descriptor(&self.assignments[slot].descriptor, destination, messages, mode, may_start_dma)?
-        };
+        // 割り込み経路を公開した後は、一部だけ設定した機器をゲストに戻さない。
+        let result = unsafe { activate_descriptor(descriptor, destination, messages, mode, may_start_dma) };
+        result.map_err(|error| if cfg!(feature = "ea-protected") { PciError::QuarantineLost } else { error })?;
         self.assignments[slot].active = true;
         self.assignments[slot].guest_vectors = guest_vectors;
         self.assignments[slot].interrupt_count = interrupt_count as u8;
