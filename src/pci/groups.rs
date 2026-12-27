@@ -32,10 +32,13 @@ impl QuarantineReport {
         }
 
         let identity = u32::from(device.vendor) | (u32::from(device.device) << 16);
-        let class = u32::from(device.class) << 24 | u32::from(device.subclass) << 16;
+        let class_revision = u32::from_le_bytes([
+            device.revision, device.programming_interface, device.subclass, device.class,
+        ]);
+
         // 多機能ビットに依存せず、列挙後に出現した機能も拒否する。
         read(requester, 0) == Some(identity)
-            && read(requester, 8).is_some_and(|value| value & 0xffff_0000 == class)
+            && read(requester, 8) == Some(class_revision)
             && read(requester, 12).is_some_and(|value| value & 0x007f_0000 == 0)
             && (1..8).all(|function| read(requester | function, 0) == Some(u32::MAX))
             && read(requester, 0) == Some(identity)
@@ -191,9 +194,12 @@ mod tests {
         device.device = 0x5678;
         device.class = 3;
         device.subclass = 2;
+        device.programming_interface = 1;
+        device.revision = 7;
+
         let read = |id, offset| match (id, offset) {
             (0x28, 0) => Some(0x5678_1234),
-            (0x28, 8) => Some(0x0302_0100),
+            (0x28, 8) => Some(0x0302_0107),
             (0x28, 12) => Some(0),
             (0x29..=0x2f, 0) => Some(u32::MAX),
             _ => None,
@@ -203,9 +209,17 @@ mod tests {
             assert!(!report.check_slot(0x28, |r, offset| if id == r { Some(0x5678_1234) } else { read(r, offset) }));
             assert!(!report.check_slot(0x28, |r, offset| if id == r { None } else { read(r, offset) }));
         }
-        for (offset, changed) in [(0, u32::MAX), (0, 0x5679_1234), (8, 0x0303_0100), (12, 1 << 16)] {
+        for (offset, changed) in [(0, u32::MAX), (0, 0x5679_1234), (12, 1 << 16)] {
             assert!(!report.check_slot(0x28, |r, address| {
                 if r == 0x28 && offset == address { Some(changed) } else { read(r, address) }
+            }));
+        }
+
+        // クラス、サブクラス、プログラミングインターフェース、リビジョンを個別に照合する。
+        for bit in 0..32 {
+            assert!(!report.check_slot(0x28, |id, offset| {
+                let value = read(id, offset)?;
+                Some(if offset == 8 { value ^ (1 << bit) } else { value })
             }));
         }
 

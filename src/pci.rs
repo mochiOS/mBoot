@@ -743,6 +743,8 @@ pub struct PciFunction {
     pub device: u16,
     pub class: u8,
     pub subclass: u8,
+    pub programming_interface: u8,
+    pub revision: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1748,18 +1750,20 @@ unsafe fn quarantine_function(
     report: &mut QuarantineReport,
 ) -> Option<u8> {
     report.functions = report.functions.saturating_add(1);
-    // SAFETY: The caller established exclusive configuration-space access and
-    // verified this function exists.
-    let class = unsafe { read_u8(bus, device, function, 0x0b) };
-    // SAFETY: The same serialized, existing function is being read.
-    let subclass = unsafe { read_u8(bus, device, function, 0x0a) };
+    // 列挙中は設定空間を排他している。再検査と同じ単位で識別情報を読む。
+    let [revision, programming_interface, subclass, class] =
+        unsafe { read_u32(bus, device, function, 0x08) }.to_le_bytes();
+
     if report.inventory_count < report.inventory.len() {
+        let identity = unsafe { read_u32(bus, device, function, 0) };
         report.inventory[report.inventory_count] = PciFunction {
             requester: requester_id(bus, device, function),
-            vendor: unsafe { read_u16(bus, device, function, 0) },
-            device: unsafe { read_u16(bus, device, function, 2) },
+            vendor: identity as u16,
+            device: (identity >> 16) as u16,
             class,
             subclass,
+            programming_interface,
+            revision,
         };
         report.inventory_count += 1;
     }

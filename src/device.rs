@@ -560,6 +560,7 @@ mod tests {
                 device: 0xa808,
                 class: 0x01,
                 subclass: 0x08,
+                ..PciFunction::default()
             },
             PciFunction {
                 requester: 0x0200,
@@ -567,6 +568,7 @@ mod tests {
                 device: 0xf1a8,
                 class: 0x01,
                 subclass: 0x08,
+                ..PciFunction::default()
             },
         ];
         let mut nvme = policy(AUTO_REQUESTER, ManifestDeviceKind::Nvme);
@@ -662,6 +664,7 @@ mod tests {
                 device: 0x9a0b,
                 class: 0x01,
                 subclass: 0x04,
+                ..PciFunction::default()
             },
             PciFunction {
                 requester: 0x0080,
@@ -669,6 +672,7 @@ mod tests {
                 device: 0xa0d3,
                 class: 0x01,
                 subclass: 0x06,
+                ..PciFunction::default()
             },
         ];
         let mut vmd = policy(AUTO_REQUESTER, ManifestDeviceKind::Vmd);
