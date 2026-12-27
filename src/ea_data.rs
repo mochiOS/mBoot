@@ -329,7 +329,7 @@ impl Volume {
         match exit.hypercall_number {
             SUBMIT if caller == self.system => self.submit(guests, run, exit),
             FETCH if caller == self.adapter && self.channel.running() => Some(()),
-            REPORT if caller == self.adapter && self.claimed && exit.arg2 == 0 => {
+            REPORT if caller == self.adapter && self.claimed && exit.arg1 <= 1 && exit.arg2 == 0 => {
                 let frame = self.channel.report(exit.arg0, exit.arg1 == 1)?;
                 self.checking_report = true;
                 self.send(guests, run, frame)

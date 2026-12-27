@@ -141,7 +141,8 @@ impl Channel {
         } else {
             Phase::Stopped(Some(request))
         };
-        Some(request.frame(Some(valid)))
+        // 発行番号が違う報告を、処理中の要求に対する失敗報告に置き換えない。
+        Some(Request { serial, ..request }.frame(Some(valid)))
     }
 
     pub fn running(&self) -> bool {
@@ -342,7 +343,10 @@ mod tests {
             let mut channel = Channel::default();
             channel.submit(0, 1, READ).unwrap();
             channel.authorize(true).unwrap();
-            assert_eq!(channel.report(serial, success).unwrap()[2], 0);
+            let report = channel.report(serial, success).unwrap();
+            assert_eq!(report[2], 0);
+            assert_eq!(u64::from_le_bytes(report[16..24].try_into().unwrap()), serial);
+            assert_eq!(channel.stop().unwrap().serial, 1);
             assert!(channel.deliver(|_| Some(())).is_none());
             assert!(channel.submit(0, 1, WRITE).is_none());
         }
