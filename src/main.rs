@@ -1697,7 +1697,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut pending_quarantine: Option<isolated::PendingQuarantine> = None;
     #[cfg(feature = "ea-protected")]
-    let mut data_failed = false;
+    let mut data_failure: Option<&str> = None;
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
@@ -1823,7 +1823,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
         let interrupted = iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
-            && (data_failed || data_changed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
+            && (data_failure.is_some() || data_changed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
             || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
                 runtime_domains.iter().any(|runtime| {
@@ -1869,8 +1869,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if data_changed {
                 serial::print(format_args!("[mBoot] Data PCI slot changed or unreadable; devices stopped\n"));
             }
-            if data_failed {
-                serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
+            if let Some(reason) = data_failure {
+                serial::print(format_args!("[mBoot] {}\n", reason));
             }
             for peer in runtime_domains.iter().filter(|vm| vm.domain.state() != DomainState::Running) {
                 serial::print(format_args!("[mBoot] protected peer {} {:?}\n", peer.domain.id().get(), peer.domain.state()));
@@ -2484,8 +2484,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let outcome = allowed.then(|| volume.dispatch(
                 &mut runtime_domains, &mut runnable, index, vm_exit,
             )).flatten();
-            if matches!(outcome, Some(ea_data::Outcome::CompletionDenied)) {
-                data_failed = true;
+            data_failure = match outcome {
+                Some(ea_data::Outcome::CompletionDenied) => Some("IPM rejected Data completion"),
+                Some(ea_data::Outcome::InvalidDecision) => Some("Data decision identity mismatch"),
+                _ => None,
+            };
+            if data_failure.is_some() {
                 continue;
             }
             let dispatched = outcome.is_some();

@@ -13,6 +13,7 @@ pub const REPORT: u64 = 0x4541_0123;
 pub enum Outcome {
     Handled,
     CompletionDenied,
+    InvalidDecision,
 }
 
 pub struct Volume {
@@ -246,6 +247,29 @@ impl Volume {
         self.accepted && self.channel.confirms_quarantine(exit.arg0, exit.arg1, exit.arg2)
     }
 
+    // 最初の読み取りの成功応答だけを記録し、次の起動の同じ位置で再提示する。
+    #[cfg(feature = "ea-data-replay-test")]
+    fn replay_decision(&self, mut exit: VmExit) -> VmExit {
+        let Some(request) = self.active else { return exit };
+        if !self.checking_report || request.serial != 1 || request.operation != READ
+            || exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2)
+        {
+            return exit;
+        }
+
+        super::serial::print(format_args!(
+            "[mBoot] Data read approval {}:{} lba={} sectors={}\n",
+            exit.arg1, exit.arg2, request.lba, request.sectors
+        ));
+        if let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") {
+            let (epoch, sequence) = saved.split_once(':').expect("missing Data decision");
+            exit.arg1 = epoch.parse().expect("invalid Data epoch");
+            exit.arg2 = sequence.parse().expect("invalid Data exchange");
+            super::serial::print(format_args!("[mBoot] replaying Data approval {}\n", saved));
+        }
+        exit
+    }
+
     pub fn dispatch(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -262,9 +286,11 @@ impl Volume {
                 self.send(guests, run, frame)
             }
             DECIDE if caller == self.monitor => {
+                #[cfg(feature = "ea-data-replay-test")]
+                let exit = self.replay_decision(exit);
                 if exit.arg0 > 1 || !self.decisions.consume(exit.arg1, exit.arg2) {
                     self.stop();
-                    return Some(Outcome::CompletionDenied);
+                    return Some(Outcome::InvalidDecision);
                 }
                 return self.decide(guests, run, exit.arg0 == 1);
             }

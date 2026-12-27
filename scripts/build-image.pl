@@ -208,6 +208,18 @@ if ($protected) {
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
     my $slot_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
+    my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
+    if (length $data_replay) {
+        die "Data replay requires a signed input fixture without other faults\n"
+            if $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '') || $stall
+            || $slot_fault || $event_fault || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1';
+        if ($data_replay eq 'source') {
+            delete $ENV{MBOOT_PRIOR_DATA_DECISION};
+        } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:2\z/) {
+            die "expected first Data read approval from the previous boot\n";
+        }
+        $features .= ',ea-data-replay-test';
+    }
     if ($slot_fault || $event_fault) {
         die "select a single device fault\n" if $slot_fault && $event_fault;
         die "event injection requires the signed input fixture without other faults\n"

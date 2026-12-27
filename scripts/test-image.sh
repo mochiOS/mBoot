@@ -328,6 +328,36 @@ if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
     exit 0
 fi
 
+if [[ ${1:-} == --data-replay ]]; then
+    [[ $VERSION == 9 && -n ${MBOOT_PRIOR_DATA_DECISION:-} ]] || exit 2
+    wait_for_quarantine
+    printf -v display '%04x' "$((slot << 3))"
+    printf -v input '%04x' "$((input_slot << 3))"
+    awk -v display="$display" -v input="$input" -v prior="$MBOOT_PRIOR_DATA_DECISION" '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /Data read approval/ { if ($5 == prior) bad=1; step(2) }
+        /replaying Data approval/ { if ($NF != prior) bad=1; step(3) }
+        /input mappings revoked: System and Driver/ { step(4) }
+        /display mappings revoked: System and Driver/ { step(5) }
+        /PCI DMA detached before reset:/ { if ($NF != 3) bad=1; step(6) }
+        /PCI requester .* retired until reboot;/ { if (order != 6 || seen[$4]++) bad=1; retired++ }
+        /Data decision identity mismatch/ {
+            if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
+            step(7)
+        }
+        /protected peer stopped; DMA revoked/ { step(8) }
+        /Data delivery withheld/ { if ($(NF-1) != "serial=1" || $NF != "operation=1") bad=1; step(9) }
+        /IPM quarantined group/ { if (order != 9) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(10) }
+        /IPM confirmed device quarantine/ { step(11) }
+        /IPM confirmed Data operation|IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
+        END { if (bad || order != 11) exit 1 }
+    ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
 if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
     wait_for_quarantine
     awk -v mode="$1" '

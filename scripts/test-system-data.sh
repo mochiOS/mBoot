@@ -56,6 +56,7 @@ run_boot() {
         printf 'EA evidence: %s\n' "$evidence"
         case $suite in
             profile-reject|input-profile-reject) related=T48 ;;
+            data-replay) related='T41 T46' ;;
             window-event|data-slot) related='T28 T41' ;;
             window-stall) related='T41 T46' ;;
             window-timeout|window-idle|peer-failure|input-failure|display-failure) related=T41 ;;
@@ -87,7 +88,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event|data-slot) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event|data-slot|data-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -152,6 +153,28 @@ if [[ ${2:-} == window-stall ]]; then
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_STALL=1
     run_boot window-stall --window-stall
     finish_boot PASS
+    exit 0
+fi
+if [[ $suite == data-replay ]]; then
+    # 同じ媒体で 2 回起動し、最初の読み取りの承認を次回の同じ完了位置に戻す。
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=source
+    run_boot source
+    first_read=$(awk '/^\[mBoot\] Data read approval / {sub(/\r$/, ""); print $5, $6, $7}' "$HV_SERIAL_LOG")
+    [[ $first_read =~ ^([1-9][0-9]*:2)\ lba=[0-9]+\ sectors=[1-8]$ ]]
+    export MBOOT_PRIOR_DATA_DECISION=${BASH_REMATCH[1]}
+    grep -Fq '[mBoot] IPM confirmed Data operation 1' "$HV_SERIAL_LOG"
+    e2fsck -fn "$HV_DATA_VOLUME"
+    finish_boot PASS
+
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=replay
+    run_boot replay --data-replay
+    next_read=$(awk '/^\[mBoot\] Data read approval / {sub(/\r$/, ""); print $5, $6, $7}' "$HV_SERIAL_LOG")
+    [[ $next_read =~ ^([1-9][0-9]*:2)\ lba=[0-9]+\ sectors=[1-8]$ ]]
+    [[ ${BASH_REMATCH[1]} != "$MBOOT_PRIOR_DATA_DECISION" && ${first_read#* } == "${next_read#* }" ]]
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo 'Data replay: PASS (prior approval rejected, Data unchanged)'
     exit 0
 fi
 if [[ $suite == window-event || $suite == data-slot ]]; then
