@@ -1723,19 +1723,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let control_epoch = ea_publication::Publication::boot_epoch(&runtime_domains[0].entropy_root);
     #[cfg(feature = "ea-protected")]
-    if query_only {
-        let Some(system) = runtime_domains.iter().find(|vm| vm.domain.role() == DomainRole::System) else {
-            return Status::SECURITY_VIOLATION;
-        };
-        let memory = system.domain.nested_pages();
-        let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
-            return Status::SECURITY_VIOLATION;
-        };
-        let session = ea_mailbox.bind_system(control_epoch);
-        // 専用ページはイメージとの重複を検査済み。初回実行前、停止中の System に渡す。
-        unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
-    }
-    #[cfg(feature = "ea-protected")]
     let mut data = data_disk.then(|| {
         let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
         let monitor = ipm_index.unwrap();
@@ -1775,6 +1762,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
+    #[cfg(feature = "ea-protected")]
+    if ipm_index.is_some() && event_channels.peer(DomainId::new(1), 17) == Some((DomainId::new(4), 17)) {
+        let Some(system) = runtime_domains.iter().find(|vm| vm.domain.id().get() == 1 && vm.domain.role() == DomainRole::System) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let memory = system.domain.nested_pages();
+        let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let session = ea_mailbox.bind_system(control_epoch);
+        // 通信ページは実行領域との重複を検査済み。初回実行前、停止中の System に渡す。
+        unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
+    }
     #[cfg(feature = "ea-protected")]
     if block_adapter && !mboot::effect::BlockAccess::channels_connected(&event_channels) {
         halt_with_error("Protected block channels", mboot::Error::InvalidManifest)
@@ -4439,6 +4439,12 @@ fn handle_console_write(
             && bytes == b"IPM query channel verified\n"
         {
             serial::print(format_args!("[Domain {}] IPM query channel verified\n", domain_id.get()));
+        }
+        #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM stale references rejected\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM stale references rejected\n", domain_id.get()));
         }
         #[cfg(feature = "ea-system-effect-test")]
         if allow_display && !allow_device_status && detail == 0

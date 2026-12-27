@@ -39,6 +39,9 @@ boot() {
             return 1
         }
     grep -F '[Domain 1] IPM ' "$log"
+    local rejected
+    rejected=$(grep -Fc '[Domain 1] IPM stale references rejected' "$log" || :)
+    (( rejected == query + effect )) || return 1
 
     # 実際に起動した ESP と配布用ツリーを照合してから、各回の構成を比較する。
     local files="$work/output/pxe/EFI/MBOOT" file
