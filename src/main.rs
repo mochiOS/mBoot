@@ -1693,7 +1693,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut driver_exits: [DriverExits; mboot::manifest::MAX_DOMAIN_COUNT] =
         core::array::from_fn(|_| DriverExits::default());
     #[cfg(feature = "ea-protected")]
-    let mut pending_stop: Option<isolated::PendingStop> = None;
+    let mut pending_quarantine: Option<isolated::PendingQuarantine> = None;
     #[cfg(feature = "ea-protected")]
     let mut data_failed = false;
     let mut event_channels = EventChannelTable::new();
@@ -1793,7 +1793,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         });
         #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
-        let interrupted = (data_disk && (pending_stop.is_none() || !monitor_running)
+        let interrupted = (data_disk && (pending_quarantine.is_none() || !monitor_running)
             && (data_failed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
             || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
@@ -1871,7 +1871,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if let Some((device, reason)) = quarantine.filter(|_| monitor_running) {
                 serial::print(format_args!("[mBoot] {} {}; DMA revoked\n", device, reason.label()));
                 // 解除済みの時点からリセットと後処理の時間も隔離確認の待ち時間に含める。
-                pending_stop = Some(isolated::PendingStop::new(reason, revoked, device_ticks_per_ms)
+                pending_quarantine = Some(isolated::PendingQuarantine::new(reason, revoked, device_ticks_per_ms)
                     .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState)));
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
                 if let Some(limit) = lease.take() {
@@ -1974,12 +1974,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        check_quarantine_deadline(&mut pending_stop, dispatch_time);
+        check_quarantine_deadline(&mut pending_quarantine, dispatch_time);
         let queued = completed.take();
         let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
             .or_else(|| scheduler.next_in_slice(&runnable, dispatch_time, slice_ticks)) else {
             #[cfg(feature = "ea-protected")]
-            if pending_stop.is_some() {
+            if pending_quarantine.is_some() {
                 halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
             }
 
@@ -2064,8 +2064,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         // 解除後に IPM が応答しなくても再割り当てしない。期限後の応答は完了と扱わない。
         #[cfg(feature = "ea-protected")]
-        if pending_stop.is_some() {
-            check_quarantine_deadline(&mut pending_stop, timer::now());
+        if pending_quarantine.is_some() {
+            check_quarantine_deadline(&mut pending_quarantine, timer::now());
         }
         let runtime = &mut runtime_domains[index];
         let smp::GuestExit { exit: vm_exit, kernel_hypercall, .. } = match vm_exit {
@@ -2299,7 +2299,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
-            if pending_stop.is_some() {
+            if pending_quarantine.is_some() {
                 notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
                 continue;
             }
@@ -2396,7 +2396,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if (ea_data::SUBMIT..=ea_data::REPORT).contains(&vm_exit.hypercall_number) {
             // 撤回中は進行中の承認を破棄し、停止済みの Data VM を再開しない。
-            if pending_stop.is_some() {
+            if pending_quarantine.is_some() {
                 notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
                 continue;
             }
@@ -2425,7 +2425,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if ea_exec::handles(vm_exit.hypercall_number) {
-            if pending_stop.is_some() && ipm_index == Some(index) && exec.cancel_at_decision(vm_exit) {
+            if pending_quarantine.as_ref().is_some_and(|wait| wait.stop_reason.is_some())
+                && ipm_index == Some(index) && exec.cancel_at_decision(vm_exit)
+            {
                 notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
                 continue;
             }
@@ -2566,12 +2568,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::DEVICE_QUARANTINED {
-            if ipm_index != Some(index) || !runtime.ready {
+            if ipm_index != Some(index) || !runtime.ready || pending_quarantine.is_none() {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
 
-            check_quarantine_deadline(&mut pending_stop, timer::now());
+            check_quarantine_deadline(&mut pending_quarantine, timer::now());
             let direct_pending = assignments.iter().any(|access| access.phase() == Phase::Retired);
             if direct_pending {
                 if !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) {
@@ -2585,17 +2587,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     runtime.pending_result = isolated::SEQUENCE;
                     continue;
                 }
-            } else if pending_stop.is_some() && data.as_ref().is_some_and(|v| v.confirms_quarantine(vm_exit)) {
+            } else if data.as_ref().is_some_and(|v| v.confirms_quarantine(vm_exit)) {
                 serial::print(format_args!("[mBoot] IPM quarantined Data volume\n"));
             } else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
-            check_quarantine_deadline(&mut pending_stop, timer::now());
+            check_quarantine_deadline(&mut pending_quarantine, timer::now());
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
-            if let Some(stop) = &pending_stop {
-                halt_with_error(stop.reason.label(), mboot::Error::InvalidState);
+            if let Some(reason) = pending_quarantine.take().and_then(|wait| wait.stop_reason) {
+                halt_with_error(reason.label(), mboot::Error::InvalidState);
             }
             continue;
         }
@@ -2964,22 +2966,24 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             #[cfg(feature = "ea-protected")]
             let ready_ticks = timer::now();
             runnable[index] = false;
-            if !release_pci_device(
+            let Some(revoked) = release_pci_device(
                 index,
                 &mut runtime_domains,
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
                 access.requester(),
-            ) {
+            ) else {
                 halt_with_error("Isolated device revocation", mboot::Error::InvalidState);
-            }
+            };
             #[cfg(feature = "ea-protected")]
             {
                 if !access.advance(Phase::Retired) {
                     halt_with_error("Unexpected device retirement", mboot::Error::InvalidState);
                 }
-                notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
+                pending_quarantine = confirm_return(
+                    &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
+                );
                 driver_exits[index].report(ready_ticks);
             }
             runtime_domains[index].ready = true;
@@ -2992,57 +2996,50 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && runtime_domains[index].domain.capabilities() & DOMAIN_CAPABILITY_DEVICE_CLAIM
                     != 0;
             let requester = u16::try_from(vm_exit.arg0).ok().filter(|value| *value != 0);
-            let released = authorized
-                && vm_exit.arg1 == 0
-                && vm_exit.arg2 == 0
-                && requester.is_some_and(|requester| {
-                    #[cfg(feature = "ea-protected")]
-                    if window.is_some() && direct.is_some() {
-                        // 表示・入力の片側を終了すると、両方の共有が終了する。
-                        if devices.can_release(domain_id, requester).is_err() {
-                            return false;
-                        }
-                        pci_shutdown.stop(
-                            &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper,
-                        );
-                        return true;
-                    }
-                    release_pci_device(
-                        index,
-                        &mut runtime_domains,
-                        &mut devices,
-                        &mut pci_assignments,
-                        &mut dma_remapper,
-                        requester,
-                    )
-                });
-            runtime_domains[index].pending_result = if released {
-                #[cfg(feature = "ea-protected")]
-                if window.is_some() && direct.is_some() {
-                    runtime_domains[index].domain.stop()
-                        .unwrap_or_else(|error| halt_with_error("Display domain stop", error));
-                    runnable[index] = false;
+            let Some(requester) = requester.filter(|_| authorized && vm_exit.arg1 == 0 && vm_exit.arg2 == 0) else {
+                runtime_domains[index].pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+
+            #[cfg(feature = "ea-protected")]
+            if window.is_some() && direct.is_some() {
+                // 表示・入力の片側を終了すると、両方の共有が終了する。
+                if devices.can_release(domain_id, requester).is_err() {
+                    runtime_domains[index].pending_result = HYPERCALL_INVALID_ARGUMENT;
                     continue;
                 }
-                #[cfg(feature = "ea-protected")]
-                if let Some(access) = direct {
-                    if !access.advance(Phase::Retired) {
-                        halt_with_error("Unexpected device release", mboot::Error::InvalidState);
-                    }
-                    runnable[index] = false;
-                    notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
-                } else if !block_access.as_mut().is_some_and(|access| access.released()) {
+                pci_shutdown.stop(
+                    &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper,
+                );
+                runtime_domains[index].domain.stop()
+                    .unwrap_or_else(|error| halt_with_error("Display domain stop", error));
+                runnable[index] = false;
+                continue;
+            }
+
+            let Some(revoked) = release_pci_device(
+                index, &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper, requester,
+            ) else {
+                runtime_domains[index].pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+            #[cfg(feature = "ea-protected")]
+            if let Some(access) = direct {
+                if !access.advance(Phase::Retired) {
                     halt_with_error("Unexpected device release", mboot::Error::InvalidState);
                 }
-                serial::print(format_args!(
-                    "[mBoot] PCI requester {:04x} returned to IOMMU deny-all by Hardware Domain {}\n",
-                    requester.unwrap_or(0),
-                    domain_id
-                ));
-                HYPERCALL_SUCCESS
-            } else {
-                HYPERCALL_INVALID_ARGUMENT
-            };
+                runnable[index] = false;
+                pending_quarantine = confirm_return(
+                    &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
+                );
+            } else if !block_access.as_mut().is_some_and(|access| access.released()) {
+                halt_with_error("Unexpected device release", mboot::Error::InvalidState);
+            }
+            serial::print(format_args!(
+                "[mBoot] PCI requester {:04x} returned to IOMMU deny-all by Hardware Domain {}\n",
+                requester, domain_id
+            ));
+            runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::DomainCrashQuery as u64 {
@@ -3855,10 +3852,26 @@ fn isolate_crashed_domain(
 }
 
 #[cfg(feature = "ea-protected")]
-fn check_quarantine_deadline(pending: &mut Option<isolated::PendingStop>, now: u64) {
+fn check_quarantine_deadline(pending: &mut Option<isolated::PendingQuarantine>, now: u64) {
     if pending.as_mut().is_some_and(|stop| stop.expired(now)) {
+        serial::print(format_args!("[mBoot] quarantine confirmation deadline expired\n"));
         halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
     }
+}
+
+#[cfg(feature = "ea-protected")]
+fn confirm_return(
+    assignments: &[Assignment],
+    revoked: u64,
+    ticks_per_ms: u64,
+    ipm_index: Option<usize>,
+    domains: &mut [RuntimeDomain],
+    runnable: &mut [bool],
+) -> Option<isolated::PendingQuarantine> {
+    let pending = isolated::PendingQuarantine::after_return(assignments, revoked, ticks_per_ms)
+        .unwrap_or_else(|error| halt_with_error("Device return confirmation", error))?;
+    notify_revocation(assignments, ipm_index, domains, runnable);
+    Some(pending)
 }
 
 #[cfg(feature = "ea-protected")]
@@ -3912,14 +3925,14 @@ fn cleanup_domain_resources(
         let Some(requester) = requester else {
             break;
         };
-        if !release_pci_device(
+        if release_pci_device(
             index,
             runtime_domains,
             devices,
             pci_assignments,
             dma_remapper,
             requester,
-        ) {
+        ).is_none() {
             halt_with_error("PCI device cleanup", mboot::Error::InvalidState)
         }
         released_devices += 1;

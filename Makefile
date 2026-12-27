@@ -37,7 +37,7 @@ endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF) $(MBOOT_DATA_ADAPTER))
 
-.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test mdriver-test help image image-test qemu-test setup test
+.PHONY: all build clean device-io-test protected-device-io-test system-device-io-test isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-quarantine-stall-test mdriver-test help image image-test qemu-test setup test
 .PHONY: hv-build hv-device-io-test hv-mdriver-test hv-image hv-image-test hv-qemu-test hv-test
 
 all: image
@@ -124,6 +124,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
 window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
+nvme_stall := $(if $(and $(findstring command line,$(origin TEST_NVME_STALL)),$(filter 1,$(TEST_NVME_STALL))),1,0)
 window_stall := $(if $(and $(findstring command line,$(origin TEST_WINDOW_STALL)),$(filter 1,$(TEST_WINDOW_STALL))),1,0)
 
 $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
@@ -148,7 +149,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	signature="v7 $(effect_test) $(query_test) $(window_stall) $(window_idle) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
+	signature="v7 $(effect_test) $(query_test) $(window_stall) $(window_idle) $(nvme_stall) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
 	if test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -159,7 +160,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -191,7 +192,7 @@ protected-device-io-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" scripts/test-device-io.sh protected
 
-isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test:
+isolated-nvme-test isolated-nvme-code-test isolated-nvme-code-reject-test isolated-nvme-code-batch-test isolated-nvme-code-batch-reject-test isolated-nvme-pair-test isolated-nvme-pair-failure-test isolated-nvme-reads-test isolated-nvme-mismatch-test isolated-nvme-timeout-test isolated-nvme-failure-test isolated-nvme-quarantine-stall-test:
 	$(MAKE) -C mdriver build
 	MBOOT_HOST_CARGO="$(CARGO)" MNU_DIR="$(MNU_DIR)" \
 		MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MOCHIOS_SYSTEM_ELF="$(MOCHIOS_SYSTEM_ELF)" \
@@ -258,6 +259,7 @@ help:
 	@echo '  make isolated-nvme-pair-failure-test   Revoke both devices after one driver fails'
 	@echo '  make isolated-nvme-reads-test   Check 256 uncached reads and report driver exits'
 	@echo '  make isolated-nvme-mismatch-test   Reject a controller in a different slot'
+	@echo '  make isolated-nvme-quarantine-stall-test  Check missing quarantine confirmation after return'
 	@echo '  make isolated-nvme-timeout-test   Revoke NVMe when Linux does not acknowledge'
 	@echo '  make isolated-nvme-failure-test   Revoke NVMe after a driver failure'
 	@echo '  make mdriver-test Boot externally supplied mDriver artifacts'

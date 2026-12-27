@@ -158,17 +158,36 @@ impl StopReason {
 }
 
 /// DMA と共有の解除後、IPM が隔離を記録するまでの待機。機器の利用期間は延長しない。
-pub struct PendingStop {
-    pub reason: StopReason,
+pub struct PendingQuarantine {
+    pub stop_reason: Option<StopReason>,
     last: u64,
     until: u64,
 }
 
-impl PendingStop {
+impl PendingQuarantine {
     pub fn new(reason: StopReason, revoked: u64, ticks_per_ms: u64) -> Option<Self> {
+        Self::begin(Some(reason), revoked, ticks_per_ms)
+    }
+
+    /// 正常返却時は最後の割り当てを回収してから全件をまとめて確認する。
+    pub fn after_return(
+        assignments: &[Assignment],
+        revoked: u64,
+        ticks_per_ms: u64,
+    ) -> Result<Option<Self>, crate::Error> {
+        if assignments.is_empty() || assignments.iter().any(|a| !a.live() && a.phase != Phase::Retired) {
+            return Err(crate::Error::InvalidState);
+        }
+        if assignments.iter().any(|a| a.live()) {
+            return Ok(None);
+        }
+        Self::begin(None, revoked, ticks_per_ms).map(Some).ok_or(crate::Error::InvalidState)
+    }
+
+    fn begin(stop_reason: Option<StopReason>, revoked: u64, ticks_per_ms: u64) -> Option<Self> {
         const CONFIRM_MS: u64 = 5_000;
         let until = revoked.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
-        (until > revoked).then_some(Self { reason, last: revoked, until })
+        (until > revoked).then_some(Self { stop_reason, last: revoked, until })
     }
 
     pub fn expired(&mut self, now: u64) -> bool {
@@ -380,15 +399,15 @@ mod tests {
     #[test]
     fn quarantine_wait_uses_a_single_deadline_and_rejects_clock_rollback() {
         let reason = StopReason::Expired;
-        assert!(PendingStop::new(reason, 0, 0).is_none());
-        assert!(PendingStop::new(reason, 0, u64::MAX).is_none());
-        assert!(PendingStop::new(reason, u64::MAX, 1).is_none());
+        assert!(PendingQuarantine::new(reason, 0, 0).is_none());
+        assert!(PendingQuarantine::new(reason, 0, u64::MAX).is_none());
+        assert!(PendingQuarantine::new(reason, u64::MAX, 1).is_none());
 
-        let mut pending = PendingStop::new(reason, 99, 2).unwrap();
+        let mut pending = PendingQuarantine::new(reason, 99, 2).unwrap();
         assert!(!pending.expired(10_098));
         assert!(pending.expired(10_099));
 
-        let mut pending = PendingStop::new(reason, 99, 2).unwrap();
+        let mut pending = PendingQuarantine::new(reason, 99, 2).unwrap();
         assert!(!pending.expired(200));
         assert!(pending.expired(199));
         assert!(pending.expired(201));
@@ -397,14 +416,46 @@ mod tests {
     #[test]
     fn quarantine_cleanup_and_group_replies_share_the_original_budget() {
         let revoked = 1_000;
-        let mut stop = PendingStop::new(StopReason::PeerStopped, revoked, 2).unwrap();
+        let mut stop = PendingQuarantine::new(StopReason::PeerStopped, revoked, 2).unwrap();
         assert!(!stop.expired(revoked + 9_998));
         assert!(!stop.expired(revoked + 9_999));
         assert!(stop.expired(revoked + 10_000));
 
         // 最初の再入場までに後処理だけで期限に達した場合も待機を延長しない。
-        let mut delayed = PendingStop::new(StopReason::Expired, revoked, 2).unwrap();
+        let mut delayed = PendingQuarantine::new(StopReason::Expired, revoked, 2).unwrap();
         assert!(delayed.expired(revoked + 10_000));
+    }
+
+    #[test]
+    fn normal_return_waits_for_all_owners_without_restarting_the_clock() {
+        let mut owners = [Assignment::new(5, 0x18).unwrap(), Assignment::new(6, 0x28).unwrap()];
+        owners[0].phase = Phase::Active;
+        owners[1].phase = Phase::Retired;
+        assert!(PendingQuarantine::after_return(&owners, 10, 2).unwrap().is_none());
+        assert!(owners[0].advance(Phase::Retired));
+
+        let mut pending = PendingQuarantine::after_return(&owners, 100, 2).unwrap().unwrap();
+        assert_eq!(pending.stop_reason, None);
+        assert!(!pending.expired(10_098));
+        assert!(acknowledge_next(&mut owners, 1, 1, SEQUENCE));
+        assert!(PendingQuarantine::after_return(&owners, 10_098, 2).is_err());
+        assert!(!pending.expired(10_099));
+        assert!(pending.expired(10_100));
+    }
+
+    #[test]
+    fn normal_return_needs_a_clock_and_a_retired_owner() {
+        let mut owner = Assignment::new(5, 0x18).unwrap();
+        assert!(PendingQuarantine::after_return(&[], 1, 1).is_err());
+        assert!(PendingQuarantine::after_return(&[owner], 1, 1).is_err());
+        owner.phase = Phase::Retired;
+        assert!(PendingQuarantine::after_return(&[owner], 1, 0).is_err());
+        assert!(PendingQuarantine::after_return(&[owner], u64::MAX, 1).is_err());
+        let mut pending = PendingQuarantine::after_return(&[owner], 30, 1).unwrap().unwrap();
+        assert!(pending.expired(29));
+        assert!(pending.expired(31));
+        let stop = PendingQuarantine::new(StopReason::Expired, 30, 1).unwrap();
+        assert_eq!(stop.stop_reason, Some(StopReason::Expired));
     }
 
     #[test]

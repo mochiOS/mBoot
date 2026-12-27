@@ -17,13 +17,15 @@ fn finish(
     runtime_domains: &mut [RuntimeDomain],
     devices: &mut DeviceTable,
     assignments: &mut pci::AssignmentTable,
-) {
+) -> u64 {
     let domain_id = runtime_domains[index].domain.id().get();
     let requester = descriptor.requester;
     if !restore_pci_mapping(index, runtime_domains, descriptor.guest_bars()) {
         halt_with_error("PCI mapping restore", mboot::Error::InvalidState)
     }
 
+    // 返却後の隔離確認にはリセットの時間も含める。
+    let revoked = super::timer::now();
     // DMA とゲストのレジスタ割り当てを解除した後でのみリセットする。
     let reset = unsafe { pci::function_level_reset(&descriptor) };
     let reusable = !cfg!(feature = "ea-protected")
@@ -41,6 +43,7 @@ fn finish(
     if assignments.remove(domain_id, requester).is_err() || release.is_err() {
         halt_with_error("PCI release state", mboot::Error::InvalidState)
     }
+    revoked
 }
 
 pub(super) fn release_pci_device(
@@ -50,20 +53,18 @@ pub(super) fn release_pci_device(
     assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
     requester: u16,
-) -> bool {
+) -> Option<u64> {
     let domain_id = runtime_domains[index].domain.id().get();
     if devices.can_release(domain_id, requester).is_err() {
-        return false;
+        return None;
     }
     let mut one = [Request::new(index, domain_id, requester)];
     // 所有者を確認済み。停止が完了するまでゲストへ戻らない。
     let stopped =
         unsafe { revocation::revoke(&mut one, devices, assignments, dma_remapper.as_mut()) }
             .unwrap_or_else(|error| failed(error));
-    for (index, descriptor) in stopped {
-        finish(index, descriptor, runtime_domains, devices, assignments);
-    }
-    true
+    let (index, descriptor) = stopped.into_iter().next()?;
+    Some(finish(index, descriptor, runtime_domains, devices, assignments))
 }
 
 pub(super) struct Shutdown {

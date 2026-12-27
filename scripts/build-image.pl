@@ -203,6 +203,8 @@ for my $name (keys %required_initramfs) {
 }
 if ($protected) {
     my $ipm = $ENV{IPM_DIR} // "$mboot_dir/../ipm";
+    my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
+    die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
     if (($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1') {
         die "idle review requires the signed input fixture without a stall\n"
@@ -212,6 +214,7 @@ if ($protected) {
     die "IPM review stall requires the signed input fixture\n"
         if $stall && ($config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // ''));
     run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
