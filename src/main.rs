@@ -2580,7 +2580,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                     continue;
                 }
-                if input_device.is_some() {
+                if assignments.len() > 1 {
                     serial::print(format_args!("[mBoot] IPM quarantined group {}\n", vm_exit.arg0));
                 }
                 if data.is_some() || assignments.iter().any(|access| access.phase() == Phase::Retired) {
@@ -3032,7 +3032,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 pending_quarantine = confirm_return(
                     &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
-                serial::print(format_args!("[mBoot] isolated NVMe driver released; DMA revoked\n"));
+                serial::print(format_args!(
+                    "[mBoot] isolated NVMe driver released; DMA revoked for {:04x} Driver {}\n",
+                    requester, domain_id
+                ));
                 runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
                 continue;
             } else if !block_access.as_mut().is_some_and(|access| access.released()) {

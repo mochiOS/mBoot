@@ -74,7 +74,7 @@ out:
 /* The read test stores a three-digit block number at the end of every page.
  * Bypass the page cache, including the sector read during namespace discovery.
  */
-static int read_isolated_blocks(void)
+static int read_isolated_blocks(unsigned char disk)
 {
     static unsigned char page[4096] __attribute__((aligned(4096)));
     const long direct = 040000;
@@ -88,6 +88,7 @@ static int read_isolated_blocks(void)
         long length = syscall5(SYS_READ, source, (long)page, sizeof(page), 0, 0);
 
         if (length != sizeof(page)
+            || (disk && page[4092] != disk)
             || page[4093] != '0' + block / 100
             || page[4094] != '0' + block / 10 % 10
             || page[4095] != '0' + block % 10)
@@ -97,6 +98,21 @@ static int read_isolated_blocks(void)
 out:
     syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
     return result;
+}
+
+/* 先頭セクターで指定された読み取りを終えてから、通知方法を決める。 */
+static int isolated_completion(const unsigned char *command)
+{
+    if (command[0] != 'R')
+        return command[0] == 'L';
+
+    if (command[1] != 'L')
+        return read_isolated_blocks(0);
+
+    /* 2 台の試験では各ブロックにディスク識別子と連番を記録する。 */
+    if (!command[2] || read_isolated_blocks(command[2]) < 0)
+        return -1;
+    return 1;
 }
 
 /* The isolated QEMU namespace is disposable and contains a known first sector. */
@@ -135,21 +151,16 @@ static int prepare_isolated_nvme(void)
                 for (;;)
                     syscall5(SYS_PAUSE, 0, 0, 0, 0, 0);
             }
-            if (sector[sizeof(signature) - 1] == 'R' && read_isolated_blocks() < 0) {
-                syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+            int release = isolated_completion(sector + sizeof(signature) - 1);
+            syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+            if (release < 0)
                 break;
-            }
-            /* 試験ディスクの指示に応じ、読み取り後に機器を明示的に返却する。 */
-            if (sector[sizeof(signature) - 1] == 'L') {
-                static const char release[] = "release";
 
-                syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
-                if (syscall5(SYS_WRITE, ready, (long)release, sizeof(release) - 1, 0, 0) == sizeof(release) - 1)
-                    result = 1;
-                break;
-            }
-            if (syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
+            const char *command = release ? "release" : "1";
+            long length = release ? sizeof("release") - 1 : 1;
+            if (syscall5(SYS_WRITE, ready, (long)command, length, 0, 0) == length)
                 result = 1;
+            break;
         }
         syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
         break;
