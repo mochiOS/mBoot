@@ -76,7 +76,7 @@ impl MappingBacking {
     ///
     /// # Safety
     /// 退避から復元の確認まで、両ドメインの全 vCPU とページテーブルの更新を止める。
-    #[cfg(any(test, feature = "ea-recovery-backing-test"))]
+    #[cfg(any(test, feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test"))]
     pub unsafe fn inspect_moved_tail(
         source: &NestedPageTable,
         target: &NestedPageTable,

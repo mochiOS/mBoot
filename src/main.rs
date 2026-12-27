@@ -4804,9 +4804,12 @@ fn handle_ea_publication(
         }
 
         // 初回と再開では全ページが私有状態。複数要求の追加時は既存の共有を維持する。
-        if (resume || publication.backing().is_none())
-            && !publication.check_backing(mapping_backing(domains, index), !resume)
-        {
+        let valid = if resume {
+            check_resume_backing(publication, domains, index, ResumeStage::Seal)
+        } else {
+            publication.backing().is_some() || publication.check_backing(mapping_backing(domains, index), true)
+        };
+        if !valid {
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let size = exit.arg0 as usize;
@@ -4836,6 +4839,9 @@ fn handle_ea_publication(
 
     let mut message = [0; FRAME_LIMIT];
     if exit.hypercall_number == ea_publication::RECOVERY_CHECK {
+        if publication.recovery_backing_lost(owner, exit.arg0, exit.arg1) {
+            return 0;
+        }
         let Some((epoch, digest)) = publication.recovery_evidence(owner, exit.arg0, exit.arg1) else {
             return HYPERCALL_INVALID_ARGUMENT;
         };
@@ -4902,7 +4908,7 @@ fn handle_ea_publication(
             Some(32)
         } else {
             if publication.successor_pending() {
-                publication.check_backing(mapping_backing(domains, index), false);
+                check_resume_backing(publication, domains, index, ResumeStage::Publish);
             }
             let backing = publication.backing();
             let map = |range| handle_ea_mapping(domains, index, range, backing);
@@ -4960,7 +4966,35 @@ fn handle_ea_status_exchange(
     (STATUS_PREFIX + length) as u64
 }
 
-#[cfg(feature = "ea-recovery-backing-test")]
+#[cfg(feature = "ea-protected")]
+enum ResumeStage {
+    Seal,
+    Publish,
+}
+
+#[cfg(feature = "ea-protected")]
+fn check_resume_backing(
+    publication: &mut ea_publication::Publication,
+    domains: &[RuntimeDomain],
+    index: usize,
+    _stage: ResumeStage,
+) -> bool {
+    #[cfg(any(feature = "ea-seal-backing-test", feature = "ea-publication-backing-test"))]
+    if publication.backing().is_some() {
+        let stage = match _stage {
+            ResumeStage::Seal if cfg!(feature = "ea-seal-backing-test") => Some("seal"),
+            ResumeStage::Publish if cfg!(feature = "ea-publication-backing-test") => Some("publication"),
+            _ => None,
+        };
+        if let Some(name) = stage {
+            serial::print(format_args!("[mBoot] EA recovery: moved backing before {}\n", name));
+            return publication.check_backing(inspect_recovery_move(domains, index), false);
+        }
+    }
+    publication.check_backing(mapping_backing(domains, index), false)
+}
+
+#[cfg(any(feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test"))]
 fn inspect_recovery_move(domains: &[RuntimeDomain], index: usize) -> Option<mboot::memory::MappingBacking> {
     use ea_publication::{MAPPING_PAGE, MAPPING_WINDOW};
     use mboot::memory::{EffectGuestRange, MappingBacking};

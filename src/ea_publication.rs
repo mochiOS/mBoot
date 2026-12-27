@@ -239,18 +239,26 @@ impl Publication {
         }
 
         self.backing_lost = true;
-        self.recovery = false;
         self.close();
         false
+    }
+
+    fn recovery_target(&self, owner: DomainGeneration, target: u64, generation: u64) -> bool {
+        self.recovery && owner == self.binding.endpoint.ipm
+            && target == self.binding.target.id.get()
+            && generation == self.binding.target.generation.get()
+    }
+
+    // 再照会でも元の照会者と対象だけに実体不明を返す。停止証拠は再発行しない。
+    pub fn recovery_backing_lost(&self, owner: DomainGeneration, target: u64, generation: u64) -> bool {
+        self.backing_lost && self.backing.is_some() && self.stopped()
+            && self.recovery_target(owner, target, generation)
     }
 
     fn recovery_stop(&mut self, owner: DomainGeneration, target: u64, generation: u64)
         -> Option<(ScopeBinding, MappingStop)>
     {
-        if !self.recovery || owner != self.binding.endpoint.ipm
-            || target != self.binding.target.id.get()
-            || generation != self.binding.target.generation.get()
-        {
+        if self.backing_lost || !self.recovery_target(owner, target, generation) {
             return None;
         }
 
