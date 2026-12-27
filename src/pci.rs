@@ -596,7 +596,7 @@ impl AssignmentTable {
         Ok(())
     }
 
-    pub fn route_pending(&self, mut pending: u64) -> impl Iterator<Item = (u32, u8)> + '_ {
+    fn pending_vectors(&self, mut pending: u64) -> impl Iterator<Item = (&Assignment, usize)> + '_ {
         core::iter::from_fn(move || {
             while pending != 0 {
                 let bit = pending.trailing_zeros() as usize;
@@ -607,11 +607,40 @@ impl AssignmentTable {
                 if assignment.valid && assignment.active
                     && index < usize::from(assignment.interrupt_count)
                 {
-                    return Some((assignment.domain_id, assignment.guest_vectors[index]));
+                    return Some((assignment, index));
                 }
             }
             None
         })
+    }
+
+    pub fn route_pending(&self, pending: u64) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.pending_vectors(pending)
+            .map(|(assignment, index)| (assignment.domain_id, assignment.guest_vectors[index]))
+    }
+
+    /// ゲストへ転送する前に、割り込みを受けた直接割り当て機器だけを照合する。
+    ///
+    /// # Safety
+    /// 全 VM を停止し、PCI 設定空間を排他的に保持すること。
+    pub unsafe fn pending_windows_intact(&self, pending: u64, report: &QuarantineReport) -> bool {
+        self.check_pending_windows(pending, |requester| unsafe { report.isolated_slot_unchanged(requester) })
+    }
+
+    fn check_pending_windows(&self, pending: u64, mut check: impl FnMut(u16) -> bool) -> bool {
+        // ビットの昇順で同じ機器のベクターが連続する。複数本でも設定は一度だけ読む。
+        let mut previous = None;
+        for (assignment, _) in self.pending_vectors(pending) {
+            if assignment.descriptor.approved.is_none() || previous == Some(assignment.descriptor.requester) {
+                continue;
+            }
+            let requester = assignment.descriptor.requester;
+            if !check(requester) {
+                return false;
+            }
+            previous = Some(requester);
+        }
+        true
     }
 
     pub fn has_active(&self) -> bool {
@@ -2221,6 +2250,36 @@ mod tests {
             assignments.insert(2, descriptor(0x10, &[0x8_0000]), 0x1b_0000, 0x4_0000),
             Err(PciError::DeviceWindowExhausted)
         );
+    }
+
+    #[test]
+    fn pending_window_review_is_once_per_active_source_before_delivery() {
+        let mut table = AssignmentTable::new();
+        for (slot, requester) in [(0, 0x18), (1, 0x28), (2, 0x30), (MAX_ASSIGNMENTS - 1, 0x38)] {
+            let entry = &mut table.assignments[slot];
+            entry.valid = true;
+            entry.active = slot != 2;
+            entry.interrupt_count = if slot == 1 { 1 } else { 2 };
+            entry.descriptor.requester = requester;
+            entry.descriptor.approved = (slot != 0).then_some(ApprovedWindow {
+                policy: [0; crate::effect::isolated::OFFER_BYTES], entries: 2, table: 0, pending: 0,
+            });
+        }
+
+        // 未使用、停止中、未登録ベクター、通常のストレージ割り込みは検査対象外。
+        assert!(table.check_pending_windows(0, |_| panic!()));
+        assert!(table.check_pending_windows(0xfb, |_| panic!()));
+        let mut seen = [0; 2];
+        let mut count = 0;
+        assert!(table.check_pending_windows(u64::MAX, |id| {
+            seen[count] = id;
+            count += 1;
+            true
+        }));
+        assert_eq!(seen, [0x28, 0x38]);
+        assert!(!table.check_pending_windows(1 << 63, |id| id != 0x38));
+        assert!(!table.check_pending_windows(u64::MAX, |id| id != 0x28));
+        assert!(!table.check_pending_windows(u64::MAX, |id| id != 0x38));
     }
 
     #[test]

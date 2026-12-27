@@ -1911,6 +1911,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         }
         let pending_devices = pci::take_pending_device_interrupts();
+        #[cfg(feature = "ea-protected")]
+        if let Some(limit) = lease.as_mut().filter(|_| pending_devices != 0) {
+            // 両 CPU の退出後に確認する。割り込みの配送より先にグループ全体を遮断する。
+            if !unsafe { pci_assignments.pending_windows_intact(pending_devices, &quarantine) } {
+                limit.reject_device(timer::now());
+                continue;
+            }
+        }
         for (domain_id, vector) in pci_assignments.route_pending(pending_devices) {
             let Some(target) = runtime_domains
                 .iter()
