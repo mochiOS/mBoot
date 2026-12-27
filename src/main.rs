@@ -1779,6 +1779,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         serial::print(format_args!("[mBoot] isolated NVMe TSC kHz={}\n", guest_tsc_khz));
     }
 
+    #[cfg(feature = "ea-protected")]
+    let mut inspect_at = 0;
     loop {
         #[cfg(feature = "ea-protected")]
         let monitor_running = ipm_index.is_some_and(|ipm| {
@@ -1794,8 +1796,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 .map(|reason| (reason, access.owner()))
         });
         #[cfg(feature = "ea-protected")]
+        let iommu_fault = device_ticks_per_ms != 0 && pending_quarantine.is_none()
+            && dma_remapper.as_ref().is_some_and(|dma| {
+                // 毎回は先頭の記録だけを見る。レジスタは最初の実行前と定期検査時に読む。
+                let now = if window_time != 0 { window_time } else { timer::now() };
+                let inspect = now >= inspect_at;
+                if inspect {
+                    inspect_at = now.saturating_add(device_ticks_per_ms.saturating_mul(1000));
+                }
+                unsafe { dma.device_fault(inspect) }
+            });
+        #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
-        let interrupted = (data_disk && (pending_quarantine.is_none() || !monitor_running)
+        let interrupted = iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
             && (data_failed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
             || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
@@ -1836,6 +1849,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             );
 
             // 通信相手の診断は共有解除後、後続の後片付けで状態が変わる前に出力する。
+            if iommu_fault {
+                serial::print(format_args!("[mBoot] AMD-Vi event or monitoring failure; devices stopped\n"));
+            }
             if data_failed {
                 serial::print(format_args!("[mBoot] IPM rejected Data completion\n"));
             }
@@ -1862,6 +1878,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runnable.fill(false);
             // System や Data の停止でも、予約済みの全機器を IPM に記録させる。
             let quarantine = match stop {
+                _ if iommu_fault && (data.as_ref().is_some_and(|volume| volume.accepted)
+                    || assignments.iter().any(|a| a.phase() == Phase::Active)) => {
+                    Some(("protected", isolated::StopReason::IommuFault))
+                }
                 Some((reason, _)) if window.is_none() => Some(("isolated NVMe", reason)),
                 Some((reason, isolated::DRIVER)) => Some(("display", reason)),
                 Some((reason, _)) => Some(("input", reason)),
@@ -2595,7 +2615,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             check_quarantine_deadline(&mut pending_quarantine, timer::now());
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
-            if let Some(reason) = pending_quarantine.take().and_then(|wait| wait.stop_reason) {
+            // 隔離を記録する間に届いた異常は、返却の成功を通知する前に検査する。
+            let fault = dma_remapper.as_ref().is_none_or(|dma| unsafe { dma.device_fault(true) });
+            if let Some(reason) = pending_quarantine.take().and_then(|wait| wait.confirmed_reason(fault)) {
                 halt_with_error(reason.label(), mboot::Error::InvalidState);
             }
             continue;

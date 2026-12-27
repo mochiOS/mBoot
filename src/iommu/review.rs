@@ -23,6 +23,7 @@ impl DmaRemapper {
         let required = AMD_IOMMU_ENABLE | AMD_COMMAND_BUFFER_ENABLE;
         if control & (required | AMD_DEVICE_TABLE_SEGMENT_ENABLE) != required
             || !unsafe { amd_bases_match(unit, runtime.resources) }
+            || !unsafe { events::clean(unit, runtime.resources) }
         {
             return false;
         }
@@ -115,16 +116,20 @@ mod tests {
 
     #[test]
     fn renewal_checks_live_registers_dma_exclusions_and_interrupt_routes() {
-        let mut registers = Page([0; 512]);
+        #[repr(align(4096))]
+        struct Registers([u64; 0x2028 / 8]);
+        let mut mmio = Registers([0; 0x2028 / 8]);
+        let registers = &mut mmio.0;
+        let mut queues = [const { Page([0; 512]) }; 4];
         let mut devices = Page([0; 512]);
         let mut tables = [const { Page([0; 512]) }; 8];
         let mut interrupts = Page([0; 512]);
-        let unit = IommuUnit { register_base: registers.0.as_mut_ptr() as u64, ..EMPTY_UNIT };
+        let unit = IommuUnit { register_base: registers.as_mut_ptr() as u64, ..EMPTY_UNIT };
         let resources = IommuResources {
             remapping_table: devices.0.as_mut_ptr() as u64,
             domain_tables: tables.as_mut_ptr() as u64,
             domain_table_pages: tables.len(),
-            command_buffer: 0x2000,
+            command_buffer: queues.as_mut_ptr() as u64,
             ..EMPTY_RESOURCES
         };
         let mut topology = IommuTopology::new(IommuKind::AmdVi);
@@ -152,6 +157,14 @@ mod tests {
         let slot = usize::from(assignment.requester()) * 4;
         // 模擬レジスタと変換表は試験中だけ有効。実機への DMA は発行しない。
         unsafe { enable_amd_protection(&unit, resources).unwrap() };
+        registers[0x2020 / 8] = 8; // 記録開始を模擬する。
+        assert!(!unsafe { remapper.device_fault(true) });
+        for word in 0..2 {
+            queues[2].0[word] = 1;
+            assert!(unsafe { remapper.device_fault(false) });
+            assert!(unsafe { remapper.device_fault(true) });
+            queues[2].0[word] = 0;
+        }
         let intact = |dma: &DmaRemapper, access| unsafe { dma.window_intact(access, &memory, &code) };
         assert!(intact(&remapper, assignment));
         devices.0[slot..slot + 4].copy_from_slice(&amd_dte(root, DRIVER as u16));
@@ -162,11 +175,12 @@ mod tests {
         for (offset, bit) in [
             (AMD_CONTROL, AMD_IOMMU_ENABLE), (AMD_CONTROL, AMD_COMMAND_BUFFER_ENABLE),
             (AMD_CONTROL, AMD_DEVICE_TABLE_SEGMENT_ENABLE), (AMD_DEVICE_TABLE_BASE, 4096),
-            (AMD_COMMAND_BUFFER_BASE, 4096),
+            (AMD_COMMAND_BUFFER_BASE, 4096), (AMD_CONTROL, 4), (0x10, 4096),
+            (0x2010, 16), (0x2018, 16), (0x2020, 1), (0x2020, 2), (0x2020, 8),
         ] {
-            registers.0[offset as usize / 8] ^= bit;
+            registers[offset as usize / 8] ^= bit;
             assert!(!intact(&remapper, assignment));
-            registers.0[offset as usize / 8] ^= bit;
+            registers[offset as usize / 8] ^= bit;
         }
         for i in 0..4 {
             devices.0[slot + i] ^= 1;

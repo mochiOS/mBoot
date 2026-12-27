@@ -7,6 +7,7 @@ use core::{
     ptr::{read_volatile, write_bytes, write_volatile},
 };
 
+mod events;
 mod review;
 
 const ACPI_HEADER_SIZE: usize = 36;
@@ -501,7 +502,7 @@ impl IommuResources {
             IommuKind::AmdVi => (
                 AMD_DEVICE_TABLE_PAGES,
                 DOMAIN_TABLE_PAGES,
-                AMD_COMMAND_BUFFER_PAGES,
+                AMD_COMMAND_BUFFER_PAGES + events::PAGES,
                 1,
             ),
         }
@@ -2081,6 +2082,7 @@ unsafe fn enable_amd_protection(unit: &IommuUnit, resources: IommuResources) -> 
         return Err(Error::RegisterWriteFailed);
     }
     let device_table = resources.remapping_table | AMD_DEVICE_TABLE_SIZE;
+    unsafe { events::prepare(unit, resources)? };
     let command_buffer = resources.command_buffer | AMD_COMMAND_BUFFER_ENCODING;
     unsafe {
         mmio_write_u64(unit.register_base, AMD_DEVICE_TABLE_BASE, device_table);
@@ -2094,7 +2096,7 @@ unsafe fn enable_amd_protection(unit: &IommuUnit, resources: IommuResources) -> 
         mmio_write_u64(
             unit.register_base,
             AMD_CONTROL,
-            AMD_IOMMU_ENABLE | AMD_COMMAND_BUFFER_ENABLE,
+            AMD_IOMMU_ENABLE | AMD_COMMAND_BUFFER_ENABLE | events::CONTROL,
         )
     };
     let enabled = unsafe { mmio_read_u64(unit.register_base, AMD_CONTROL) };
@@ -2945,7 +2947,7 @@ mod tests {
         );
         assert_eq!(
             IommuResources::required_pages(IommuKind::AmdVi),
-            (512, DOMAIN_TABLE_PAGES, 2, 1)
+            (512, DOMAIN_TABLE_PAGES, 4, 1)
         );
     }
 

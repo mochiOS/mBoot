@@ -144,6 +144,7 @@ pub enum StopReason {
     DriverStopped,
     DriverCrashed,
     PeerStopped,
+    IommuFault,
 }
 
 impl StopReason {
@@ -153,6 +154,7 @@ impl StopReason {
             Self::DriverStopped => "driver stopped",
             Self::DriverCrashed => "driver crashed",
             Self::PeerStopped => "peer stopped",
+            Self::IommuFault => "IOMMU event or monitoring failure",
         }
     }
 }
@@ -188,6 +190,11 @@ impl PendingQuarantine {
         const CONFIRM_MS: u64 = 5_000;
         let until = revoked.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
         (until > revoked).then_some(Self { stop_reason, last: revoked, until })
+    }
+
+    /// 返却後の異常は正常完了だけを取り消す。既に決まった停止原因は変更しない。
+    pub fn confirmed_reason(self, iommu_fault: bool) -> Option<StopReason> {
+        self.stop_reason.or(iommu_fault.then_some(StopReason::IommuFault))
     }
 
     pub fn expired(&mut self, now: u64) -> bool {
@@ -441,6 +448,18 @@ mod tests {
         assert!(PendingQuarantine::after_return(&owners, 10_098, 2).is_err());
         assert!(!pending.expired(10_099));
         assert!(pending.expired(10_100));
+    }
+
+    #[test]
+    fn late_dma_fault_cancels_success_but_preserves_the_first_stop_reason() {
+        let mut owner = Assignment::new(5, 0x18).unwrap();
+        owner.phase = Phase::Retired;
+        let returned = || PendingQuarantine::after_return(&[owner], 30, 1).unwrap().unwrap();
+        assert_eq!(returned().confirmed_reason(false), None);
+        assert_eq!(returned().confirmed_reason(true), Some(StopReason::IommuFault));
+
+        let stop = PendingQuarantine::new(StopReason::Expired, 30, 1).unwrap();
+        assert_eq!(stop.confirmed_reason(true), Some(StopReason::Expired));
     }
 
     #[test]
