@@ -1195,6 +1195,14 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         [[ $mode == write || $mode == execute || $mode == text-write || $mode == data-execute ]] && expected_page_fault "$fault" || break
     fi
     if passed; then
+        if [[ $mode == modules-query-busy ]]; then
+            for sample in '1 send' '1 fence' '4 dispatch'; do
+                key="[Domain ${sample% *}] EA stop ${sample#* } ticks: "
+                mapfile -t times < <(awk -v key="$key" 'index($0, key) { print $NF + 0 }' "$log")
+                [[ ${#times[@]} == 1 && ${times[0]} -gt 0 ]] || break 2
+                printf 'EA stop %s %s TSC ticks\n' "${sample#* }" "${times[0]}"
+            done
+        fi
         if [[ $mode == latency ]]; then
             mapfile -t samples < <(awk '/EA01 STATUS ticks:/ { print $NF + 0 }' "$log" | sort -n)
             [[ ${#samples[@]} == 9 && ${samples[0]} -gt 0 ]] || break
