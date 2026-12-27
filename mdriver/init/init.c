@@ -139,6 +139,15 @@ static int prepare_isolated_nvme(void)
                 syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
                 break;
             }
+            /* 試験ディスクの指示に応じ、読み取り後に機器を明示的に返却する。 */
+            if (sector[sizeof(signature) - 1] == 'L') {
+                static const char release[] = "release";
+
+                syscall5(SYS_CLOSE, source, 0, 0, 0, 0);
+                if (syscall5(SYS_WRITE, ready, (long)release, sizeof(release) - 1, 0, 0) == sizeof(release) - 1)
+                    result = 1;
+                break;
+            }
             if (syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0) == 1)
                 result = 1;
         }

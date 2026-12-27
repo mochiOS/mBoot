@@ -3032,6 +3032,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 pending_quarantine = confirm_return(
                     &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
+                serial::print(format_args!("[mBoot] isolated NVMe driver released; DMA revoked\n"));
+                runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
+                continue;
             } else if !block_access.as_mut().is_some_and(|access| access.released()) {
                 halt_with_error("Unexpected device release", mboot::Error::InvalidState);
             }

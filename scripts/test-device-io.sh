@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -113,6 +113,9 @@ if ((ISOLATED)); then
         # Number the last three bytes of every 4 KiB block, including block zero.
         awk 'BEGIN { for (i = 0; i < 256; i++) printf "%4093s%03d", "", i }' >"$TEST_DISK"
         signature+=$'\nR'
+    elif [[ $1 == nvme-release ]]; then
+        signature+=$'\nL'
+        expected='driver released'
     elif [[ $1 == nvme-timeout ]]; then
         # A mismatched sector suppresses the Linux readiness acknowledgement.
         signature='unexpected sector'

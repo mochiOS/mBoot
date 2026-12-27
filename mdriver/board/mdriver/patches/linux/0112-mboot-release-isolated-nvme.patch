@@ -1,0 +1,29 @@
+Subject: [PATCH] mboot: allow explicit return of the isolated NVMe endpoint
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -51,6 +51,7 @@
+ #define MBOOT_HYPERCALL_GRANT_UNMAP 9
+ #define MBOOT_HYPERCALL_DEVICE_QUERY 16
+ #define MBOOT_HYPERCALL_DEVICE_CLAIM 17
++#define MBOOT_HYPERCALL_DEVICE_RELEASE 18
+ #define MBOOT_HYPERCALL_DEVICE_CONFIG_READ 19
+ #define MBOOT_HYPERCALL_DEVICE_RESOURCE_QUERY 20
+ #define MBOOT_HYPERCALL_DEVICE_ACTIVATE 21
+@@ -4205,6 +4206,16 @@
+ 				      struct kobj_attribute *attr,
+ 				      const char *buf, size_t count)
+ {
++	/* 専用 VM に割り当てられた機器だけを返却する。 */
++	if (sysfs_streq(buf, "release")) {
++		if (!mboot_isolated_pci || mboot_pci_device_count != 1)
++			return -ENODEV;
++		if (mboot_hypercall(MBOOT_HYPERCALL_DEVICE_RELEASE,
++				    mboot_pci_devices[0].info.requester, 0, 0))
++			return -EIO;
++		return count;
++	}
++
+ 	if (!sysfs_streq(buf, "1"))
+ 		return -EINVAL;
+ 	if (mboot_hypercall(MBOOT_HYPERCALL_READY, 0, 0, 0))
