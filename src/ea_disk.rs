@@ -81,7 +81,7 @@ pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
     }
 
     let size = layout.sectors as usize * 512;
-    let mut chunks = Vec::with_capacity(size.div_ceil(CHUNK));
+    let mut chunks = super::reserve_vec(size.div_ceil(CHUNK))?;
     for offset in (0..size).step_by(CHUNK) {
         let len = (size - offset).min(CHUNK);
         let address = bt

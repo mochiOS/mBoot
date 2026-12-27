@@ -1247,9 +1247,18 @@ case $mode in
     modules-invalid-signature|modules-import-file-signature) module_error=ModuleSignature ;;
 esac
 
+case $module_error in
+    CatalogDigest|ModuleDigest) module_class=HASH ;;
+    MissingOrExtraModule|Format) module_class=FORMAT ;;
+    Version) module_class=VERSION ;;
+    UntrustedKey) module_class=TRUST ;;
+    ModuleSignature) module_class=SIGNATURE ;;
+esac
+
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if [[ -n $module_error ]]; then
         if grep -Fqx "[mBoot] IPM boot module verification failed: $module_error"$'\r' "$log"; then
+            grep -Fqx "[mBoot] EA loader error: $module_class"$'\r' "$log" || break
             if grep -Eq 'IPM boot modules verified:|IPM ready;|EA mapping issued|\[Domain [134]\]|bootstrap complete;' "$log"; then
                 break
             fi

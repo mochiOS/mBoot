@@ -571,12 +571,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let exec_pages = if BOOT_EXEC_PAGES.is_empty() {
         Vec::new()
     } else {
-        alloc::vec![0; mboot::effect::MAX_EXEC_PAGES]
+        let Ok(mut pages) = reserve_vec(mboot::effect::MAX_EXEC_PAGES) else {
+            return Status::OUT_OF_RESOURCES;
+        };
+        pages.resize(mboot::effect::MAX_EXEC_PAGES, 0);
+        pages
     };
-    let mut prepared_domains: Vec<PreparedDomain> = Vec::with_capacity(manifest.domain_count());
+    let Ok(mut prepared_domains) = reserve_vec::<PreparedDomain>(manifest.domain_count()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     let mut driver_source: Option<usize> = None;
-    let mut runtime_domains: Vec<RuntimeDomain> = Vec::with_capacity(manifest.domain_count());
-    let mut runnable = Vec::with_capacity(manifest.domain_count());
+    let Ok(mut runtime_domains) = reserve_vec::<RuntimeDomain>(manifest.domain_count()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
+    let Ok(mut runnable) = reserve_vec(manifest.domain_count()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     let Ok(ipm_index) = manifest.ipm_index(cfg!(feature = "ea-protected")) else {
         serial::print(format_args!(
             "[mBoot] IPM role does not match the boot profile\n"
@@ -588,7 +598,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let query_only = ipm_index.is_some() && manifest.system_query_only();
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
-    let mut windows = Vec::with_capacity(2);
+    let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
+    let Ok(mut windows) = reserve_vec(window_count) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     if let Some(device) = display_device {
         use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
         let Some(key) = CODE_RULE_KEY else {
@@ -617,7 +630,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     let window = windows.first();
     let mut system_domains = 0;
-    let mut assignments = Vec::with_capacity(manifest.device_count());
+    let Ok(mut assignments) = reserve_vec(manifest.device_count()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     for index in 0..manifest.device_count() {
         let Ok(device) = manifest.device(index) else {
             return Status::SECURITY_VIOLATION;
@@ -796,13 +811,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let mut code_reservation = if private_driver || system_code {
             match ea_code::reserve(config.id, &images.image, images.image_digest) {
                 Ok(value) => value,
-                Err(_) => return Status::SECURITY_VIOLATION,
+                Err(status) => return status,
             }
         } else {
             None
         };
         #[cfg(feature = "ea-protected")]
         if let Some(reservation) = code_reservation.as_mut().filter(|_| stage_table != 0) {
+            // 各ページが別の 2 MiB 領域に属する場合にも途中で拡張しない。
+            if reservation.tables.try_reserve_exact(reservation.pages.len()).is_err() {
+                return Status::OUT_OF_RESOURCES;
+            }
             let mut previous = None;
             for &page in &reservation.pages {
                 if previous == Some(page >> 21) {
@@ -879,7 +898,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Ok(slots) => slots,
         Err(_) => return Status::OUT_OF_RESOURCES,
     };
-    let mut direct_indices = Vec::with_capacity(assignments.len());
+    let Ok(mut direct_indices) = reserve_vec(assignments.len()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     // 直接割り当てと併用する場合も、Data の変換表と割り込み表を別に確保する。
     let mut isolated_pages = if direct_pci && data_disk {
         iommu::IommuResources::single_amd_domain_pages(DATA_DMA_OFFSET, DATA_DMA_BYTES)
@@ -957,7 +978,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         None => Vec::new(),
     };
 
-    let mut device_policies = Vec::with_capacity(manifest.device_count());
+    let Ok(mut device_policies) = reserve_vec(manifest.device_count()) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     for index in 0..manifest.device_count() {
         match manifest.device(index) {
             Ok(device) => device_policies.push(device),
@@ -5729,6 +5752,13 @@ fn grant_window_contains_range(
             .is_some_and(|end| end <= memory.guest_memory_size())
 }
 
+// 起動用の一覧は要素を追加する前に確保し、容量超過も UEFI に返す。
+fn reserve_vec<T>(count: usize) -> Result<Vec<T>, Status> {
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|_| Status::OUT_OF_RESOURCES)?;
+    Ok(entries)
+}
+
 fn allocate_iommu_resources(
     boot_services: &BootServices,
     topology: iommu::IommuTopology,
@@ -5741,7 +5771,7 @@ fn allocate_iommu_resources(
     } else {
         domain_pages
     };
-    let mut resources = Vec::with_capacity(topology.unit_count());
+    let mut resources = reserve_vec(topology.unit_count())?;
     for _ in topology.units() {
         let remapping_table = allocate_zeroed_pages(boot_services, remapping_pages)?;
         let domain_tables = allocate_optional_zeroed_pages(boot_services, domain_pages)?;
@@ -6044,8 +6074,10 @@ fn verify_ipm_modules(image: &[u8], digest: [u8; 32]) -> Result<usize, Status> {
     });
 
     result.map_err(|error| {
-        serial::print(format_args!("[mBoot] IPM boot module verification failed: {:?}
-", error));
+        serial::print(format_args!(
+            "[mBoot] EA loader error: {}\n[mBoot] IPM boot module verification failed: {:?}\n",
+            error.loader_class(), error
+        ));
         match error {
             BootAuthorizationError::ScratchTooSmall => Status::OUT_OF_RESOURCES,
             _ => Status::SECURITY_VIOLATION,
@@ -6132,10 +6164,12 @@ fn load_file(
     path: &str,
 ) -> Result<Vec<u8>, Status> {
     if let Some(bytes) = network_bundle {
-        return NetworkBundle::parse(bytes)
+        let file = NetworkBundle::parse(bytes)
             .and_then(|bundle| bundle.file(path))
-            .map(Vec::from)
-            .map_err(|_| Status::LOAD_ERROR);
+            .map_err(|_| Status::LOAD_ERROR)?;
+        let mut image = reserve_vec(file.len())?;
+        image.extend_from_slice(file);
+        return Ok(image);
     }
     let filesystem = boot_services
         .get_image_file_system(image)
@@ -6181,10 +6215,7 @@ fn load_network_bundle(
     if !(32..=MAX_NETWORK_BUNDLE_SIZE).contains(&size) {
         return Err(Status::BAD_BUFFER_SIZE);
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| Status::OUT_OF_RESOURCES)?;
+    let mut bytes = reserve_vec(size)?;
     bytes.resize(size, 0);
     let received = pxe
         .tftp_read_file(&server, filename, Some(&mut bytes))

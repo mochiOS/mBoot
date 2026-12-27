@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
+use uefi::Status;
 use mboot::memory::{CodeStaging, PublishedCode};
 
 use super::{
@@ -49,28 +50,28 @@ pub struct Reservation {
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
-pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reservation>, Error> {
+pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reservation>, Status> {
     if BOOT_CODE_RULE.is_empty() {
         return Ok(None);
     }
-    let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
-    let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Error::InvalidImage)?;
+    let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
+    let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Status::SECURITY_VIOLATION)?;
     let batch = body.starts_with(b"mBoot-CodeList-1");
     let mut rest = body;
     let count = if batch {
         rest = &body[20..];
         let count = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
         if !(2..=CodeStaging::CAPACITY).contains(&count) {
-            return Err(Error::InvalidImage);
+            return Err(Status::SECURITY_VIOLATION);
         }
         count
     } else {
         1
     };
 
-    let mut pages = Vec::with_capacity(count);
+    let mut pages = super::reserve_vec(count)?;
     for _ in 0..count {
-        let rule = take_rule(&mut rest, batch)?;
+        let rule = take_rule(&mut rest, batch).map_err(|_| Status::SECURITY_VIOLATION)?;
         if u32::from_le_bytes(rule[88..92].try_into().unwrap()) != id {
             return Ok(None);
         }
@@ -78,15 +79,19 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
         if page >> 21 >= STAGING_START >> 21 || rule[16..48] != digest
             || pages.last().is_some_and(|last| page <= *last)
         {
-            return Err(Error::InvalidImage);
+            return Err(Status::SECURITY_VIOLATION);
         }
-        image::original_code_page(image, page)?;
+        image::original_code_page(image, page).map_err(|_| Status::SECURITY_VIOLATION)?;
         pages.push(page);
     }
     if !rest.is_empty() {
-        return Err(Error::InvalidImage);
+        return Err(Status::SECURITY_VIOLATION);
     }
-    Ok(Some(Reservation { pages, tables: Vec::new(), targets: Vec::with_capacity(count) }))
+    Ok(Some(Reservation {
+        pages,
+        tables: Vec::new(),
+        targets: super::reserve_vec(count)?,
+    }))
 }
 
 fn take_rule<'a>(rest: &mut &'a [u8], batch: bool) -> Result<&'a [u8], Error> {

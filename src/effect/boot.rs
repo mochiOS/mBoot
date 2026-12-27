@@ -26,6 +26,21 @@ pub enum BootAuthorizationError {
     UntrustedKey,
 }
 
+impl BootAuthorizationError {
+    /// 第28.6節。起動元に伝える分類にはモジュール名や内部の値を含めない。
+    pub const fn loader_class(self) -> &'static str {
+        match self {
+            Self::Format | Self::CatalogOrder | Self::MissingOrExtraModule => "FORMAT",
+            Self::Version => "VERSION",
+            Self::Limit => "LIMIT",
+            Self::CatalogDigest | Self::ModuleDigest => "HASH",
+            Self::ModuleSignature => "SIGNATURE",
+            Self::UntrustedKey | Self::ModuleIdentity => "TRUST",
+            Self::ScratchTooSmall => "PLATFORM",
+        }
+    }
+}
+
 impl From<WireError> for BootAuthorizationError {
     fn from(_: WireError) -> Self {
         Self::Format
@@ -282,11 +297,12 @@ fn valid_module_name(name: &str) -> bool {
 }
 
 pub(super) fn verify_signature(public_key: [u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
-    let invalid = BootAuthorizationError::ModuleSignature;
-    let key = VerifyingKey::from_bytes(&public_key).map_err(|_| invalid)?;
+    let key = VerifyingKey::from_bytes(&public_key).map_err(|_| BootAuthorizationError::UntrustedKey)?;
     if key.is_weak() || key.to_edwards().compress().to_bytes() != public_key {
-        return Err(invalid);
+        return Err(BootAuthorizationError::UntrustedKey);
     }
+
+    let invalid = BootAuthorizationError::ModuleSignature;
     let signature = Signature::from_slice(signature).map_err(|_| invalid)?;
     key.verify_strict(message, &signature).map_err(|_| invalid)
 }
@@ -731,6 +747,41 @@ mod tests {
         entry.extend([0x58, 32]);
         entry.extend(key.verifying_key().as_bytes());
         entry
+    }
+
+    #[test]
+    fn loader_reports_only_the_error_class_and_static_reason() {
+        use BootAuthorizationError::*;
+
+        for (error, class) in [
+            (CatalogOrder, "FORMAT"),
+            (MissingOrExtraModule, "FORMAT"),
+            (Format, "FORMAT"),
+            (Version, "VERSION"),
+            (Limit, "LIMIT"),
+            (ModuleDigest, "HASH"),
+            (CatalogDigest, "HASH"),
+            (ModuleSignature, "SIGNATURE"),
+            (ModuleIdentity, "TRUST"),
+            (UntrustedKey, "TRUST"),
+            (ScratchTooSmall, "PLATFORM"),
+        ] {
+            assert_eq!(error.loader_class(), class);
+        }
+    }
+
+    #[test]
+    fn loader_distinguishes_an_unusable_key_from_a_rejected_signature() {
+        let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let signature = [0; SIGNATURE_LEN];
+        assert_eq!(
+            verify_signature([0; 32], DOMAIN, &signature),
+            Err(BootAuthorizationError::UntrustedKey)
+        );
+        assert_eq!(
+            verify_signature(key, DOMAIN, &signature),
+            Err(BootAuthorizationError::ModuleSignature)
+        );
     }
 
     #[test]
