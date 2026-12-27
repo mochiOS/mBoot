@@ -83,9 +83,9 @@ data-file-policy-test:
 	@bash scripts/test-data-file-policy.sh
 
 .PHONY: system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test
-.PHONY: system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+.PHONY: system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-pci-start-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
 system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test \
-system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-pci-start-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -134,7 +134,7 @@ window_replay := $(if $(findstring command line,$(origin TEST_WINDOW_REPLAY)),$(
 data_replay := $(if $(findstring command line,$(origin TEST_DATA_REPLAY)),$(filter source replay,$(TEST_DATA_REPLAY)))
 file_sector := $(if $(findstring command line,$(origin TEST_FILE_SECTOR)),$(TEST_FILE_SECTOR))
 data_readonly := $(if $(and $(findstring command line,$(origin TEST_DATA_READONLY)),$(filter 1,$(TEST_DATA_READONLY))),1,0)
-data_slot := $(if $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1 late-event,$(TEST_DATA_SLOT)),0)
+data_slot := $(if $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1 late-event pci-start,$(TEST_DATA_SLOT)),0)
 window_event := $(if $(and $(findstring command line,$(origin TEST_WINDOW_EVENT)),$(filter 1,$(TEST_WINDOW_EVENT))),1,0)
 window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
 quarantine_epoch := $(if $(and $(findstring command line,$(origin TEST_QUARANTINE_EPOCH)),$(filter 1,$(TEST_QUARANTINE_EPOCH))),1,0)
@@ -280,6 +280,7 @@ help:
 	@echo '  make system-data-file-failure-test  Check quarantine after a protected file flush failure'
 	@echo '  make system-data-file-test   Verify a protected file write and flush on a disposable Data copy'
 	@echo '  make system-data-readonly-test Verify isolation after a Data destination loses write access'
+	@echo '  make system-pci-start-test     Verify quarantine before enabling Data DMA'
 	@echo '  make system-data-slot-test     Verify isolation on a simulated Data PCI read failure'
 	@echo '  make system-window-event-test  Verify isolation after a simulated AMD-Vi event'
 	@echo '  make system-window-idle-test   Wait for renewal before starting device owners'

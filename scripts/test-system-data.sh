@@ -59,7 +59,7 @@ run_boot() {
             data-flush|data-flush-failure) related=T43 ;;
             data-replay|data-frame-replay|window-replay) related='T41 T46' ;;
             late-event) related='T28 T41 T53' ;;
-            window-event|data-slot) related='T28 T41' ;;
+            window-event|data-slot|pci-start) related='T28 T41' ;;
             window-moved) related='T20 T41' ;;
             window-stall) related='T41 T46' ;;
             window-timeout|window-idle|peer-failure|input-failure|display-failure) related=T41 ;;
@@ -174,7 +174,7 @@ unset HV_ACCOUNT_SLOT
 case $profile in
     data-policy|data-policy-stale|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|data-flush|data-flush-failure|desktop|input-desktop|objects-desktop|data-replay)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -365,10 +365,11 @@ if [[ $suite == data-replay || $suite == data-frame-replay ]]; then
     done
     exit 0
 fi
-if [[ $suite == window-event || $suite == window-moved || $suite == data-slot || $suite == late-event ]]; then
+if [[ $suite == window-event || $suite == window-moved || $suite == data-slot || $suite == pci-start || $suite == late-event ]]; then
     fault=TEST_WINDOW_EVENT=1
     if [[ $suite == window-moved ]]; then fault=TEST_WINDOW_MOVED=1; fi
     if [[ $suite == data-slot ]]; then fault=TEST_DATA_SLOT=1; fi
+    if [[ $suite == pci-start ]]; then fault=TEST_DATA_SLOT=pci-start; fi
     if [[ $suite == late-event ]]; then fault=TEST_DATA_SLOT=late-event; fi
     bash scripts/development-image.sh system-disk-input "${build[@]}" "$fault"
     run_boot "$suite" "--$suite"

@@ -223,7 +223,7 @@ check_group_stop() {
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 
-if [[ ${1:-} == --window-event || ${1:-} == --data-slot || ${1:-} == --late-event ]]; then
+if [[ ${1:-} == --pci-start || ${1:-} == --window-event || ${1:-} == --data-slot || ${1:-} == --late-event ]]; then
     [[ $VERSION == 9 ]] || exit 2
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
@@ -232,6 +232,36 @@ if [[ ${1:-} == --window-event || ${1:-} == --data-slot || ${1:-} == --late-even
     done
     printf -v display '%04x' "$((slot << 3))"
     printf -v input '%04x' "$((input_slot << 3))"
+fi
+
+if [[ ${1:-} == --pci-start ]]; then
+    awk -v display="$display" -v input="$input" '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /input device active for Driver 6/ { if (order != 1 || keyboard++) bad=1 }
+        /display device active for Driver 5/ { if (order != 1 || gpu++) bad=1 }
+        /input mappings revoked: System and Driver/ { if (!gpu || !keyboard) bad=1; step(2) }
+        /display mappings revoked: System and Driver/ { step(3) }
+        /PCI DMA detached before reset:/ { if ($NF + 0 != 3) bad=1; step(4) }
+        /PCI requester .* retired until reboot;/ { if (order != 4 || seen[$4]++) bad=1; retired++ }
+        /simulated Data bus master before DMA start/ { step(5) }
+        /protected PCI quarantine lost before activation; DMA revoked/ {
+            if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
+            step(6)
+        }
+        /Data delivery withheld serial=1 operation=1/ { if (order != 6 || groups || withheld++) bad=1 }
+        /IPM quarantined group/ { if (order != 6) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(7) }
+        /IPM confirmed device quarantine/ { step(8) }
+        /PCI requester 0018 active|IPM confirmed Data operation|unconfirmed|reported panic/ { bad=1 }
+        /stopped at PCI quarantine lost before activation/ { step(9) }
+        END { if (bad || order != 9 || withheld != 1) exit 1 }
+    ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
+    echo 'PCI activation: PASS (Data DMA refused and all devices quarantined)'
+    exit 0
+fi
+
+if [[ ${1:-} == --window-event || ${1:-} == --data-slot || ${1:-} == --late-event ]]; then
     fault='AMD-Vi event'
     reason='IOMMU event or monitoring failure'
     if [[ $1 == --data-slot || $1 == --late-event ]]; then

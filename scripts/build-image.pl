@@ -239,7 +239,8 @@ if ($protected) {
     }
     my $moved = ($ENV{MBOOT_TEST_WINDOW_MOVED} // '0') eq '1';
     my $late_event = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq 'late-event';
-    my $slot_fault = $late_event || ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
+    my $start_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq 'pci-start';
+    my $slot_fault = $late_event || $start_fault || ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
     my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
     my $window_replay = $ENV{MBOOT_TEST_WINDOW_REPLAY} // '';
@@ -294,7 +295,8 @@ if ($protected) {
         die "event injection requires the signed input fixture without other faults\n"
             if $stall || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1'
             || $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '');
-        $features .= $slot_fault ? ',ea-data-slot-test' : ',ea-window-event-test';
+        $features .= $start_fault ? ',ea-pci-start-test'
+                   : $slot_fault ? ',ea-data-slot-test' : ',ea-window-event-test';
         $features .= ',ea-late-event-test' if $late_event;
     }
     if (($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1') {

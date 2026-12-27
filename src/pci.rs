@@ -11,6 +11,10 @@ use mnu_abi::hypervisor::{
 
 use crate::arch::x86_64::{read_msr, timer};
 
+#[cfg(feature = "ea-pci-start-test")]
+pub static SIMULATED_BUS_MASTER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 const CONFIG_ADDRESS: u16 = 0x0cf8;
 const CONFIG_DATA: u16 = 0x0cfc;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
@@ -258,6 +262,7 @@ pub enum PciError {
     DeviceWindowExhausted,
     InterruptUnavailable,
     RegisterWriteFailed,
+    QuarantineLost,
 }
 
 /// A successful configuration read after FLR is not evidence of data erasure.
@@ -481,7 +486,12 @@ impl AssignmentTable {
                     && assignment.descriptor.requester == requester
             })
             .ok_or(PciError::InvalidState)?;
-        let mode = unsafe { interrupt_mode(&self.assignments[slot].descriptor)? };
+        let descriptor = &self.assignments[slot].descriptor;
+        if cfg!(feature = "ea-protected") {
+            // 設定を書き戻す前に、取得時から停止状態が続いているか再確認する。
+            unsafe { descriptor.check_activation(false)? };
+        }
+        let mode = unsafe { interrupt_mode(descriptor)? };
         let interrupt_count = mode.interrupt_count();
         if !valid_guest_vectors(&guest_vectors, interrupt_count) {
             return Err(PciError::InvalidState);
@@ -923,6 +933,38 @@ impl PciDescriptor {
         Ok(())
     }
 
+    // 全 VM を停止し、PCI 設定空間を排他している間に呼ぶ。
+    unsafe fn check_activation(&self, configured: bool) -> Result<(), PciError> {
+        let (bus, device, function) = requester_parts(self.requester)?;
+        let identity = unsafe { read_u32(bus, device, function, 0) };
+        let capability = unsafe { find_capability(self.requester, CAPABILITY_PCIE) };
+        if identity != self.identity || capability != Ok(self.pcie_capability) {
+            return Err(PciError::QuarantineLost);
+        }
+
+        let read = |offset| unsafe { read_u16(bus, device, function, offset) };
+        let command = read(4);
+        #[cfg(feature = "ea-pci-start-test")]
+        let command = if configured && self.requester == crate::effect::data::REQUESTER {
+            // 試験では観測値だけを変え、実際の機器には書き込まない。
+            SIMULATED_BUS_MASTER.store(true, Ordering::Release);
+            command | COMMAND_BUS_MASTER
+        } else {
+            command
+        };
+
+        self.check_quarantine(|offset| if offset == 4 { command } else { read(offset) })
+            .map_err(|_| PciError::QuarantineLost)?;
+        if configured && command != self.activation_command() {
+            return Err(PciError::QuarantineLost);
+        }
+        Ok(())
+    }
+
+    fn activation_command(&self) -> u16 {
+        without_bus_master(self.original_command | COMMAND_MEMORY | COMMAND_INTERRUPT_DISABLE)
+    }
+
     fn matches_registers(
         &self,
         approved: ApprovedWindow,
@@ -1246,8 +1288,7 @@ unsafe fn activate_descriptor(
     } else {
         0xfee0_0000 | (u64::from(apic_id) << 12)
     };
-    let memory_command = (descriptor.original_command | COMMAND_MEMORY | COMMAND_INTERRUPT_DISABLE)
-        & !COMMAND_BUS_MASTER;
+    let memory_command = descriptor.activation_command();
     unsafe { write_u16(bus, device, function, 4, memory_command) };
     if let Some(original) = descriptor.original_vmd_config {
         let remapping = original & !VMD_VMCONFIG_MSI_REMAP;
@@ -1274,7 +1315,11 @@ unsafe fn activate_descriptor(
         },
     }
     asm_fence();
-    // 割り込み経路の設定中に期限を越えた場合は、バスマスターを有効にしない。
+    // 設定後も停止を確認し、最後に時刻を読む。失敗時は既存の一括遮断へ戻す。
+    if cfg!(feature = "ea-protected") && unsafe { descriptor.check_activation(true) }.is_err() {
+        unsafe { disable_interrupt(descriptor) };
+        return Err(PciError::QuarantineLost);
+    }
     if !may_start_dma() {
         unsafe { disable_interrupt(descriptor) };
         return Err(PciError::InvalidState);
@@ -1288,7 +1333,11 @@ unsafe fn activate_descriptor(
             memory_command | COMMAND_BUS_MASTER,
         )
     };
-    if unsafe { read_u16(bus, device, function, 4) } & COMMAND_BUS_MASTER == 0 {
+    let actual = unsafe { read_u16(bus, device, function, 4) };
+    if cfg!(feature = "ea-protected") && actual != (memory_command | COMMAND_BUS_MASTER) {
+        return Err(PciError::QuarantineLost);
+    }
+    if actual & COMMAND_BUS_MASTER == 0 {
         unsafe { disable_interrupt(descriptor) };
         return Err(PciError::RegisterWriteFailed);
     }

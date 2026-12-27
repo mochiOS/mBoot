@@ -1885,6 +1885,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut data_fault = false;
     #[cfg(feature = "ea-protected")]
     let mut data_changed = false;
+    #[cfg(feature = "ea-protected")]
+    let mut activation_failed = false;
     // VM の実行を止めた境界でのみ呼ぶ。ゲストの申告から検査先を選ばない。
     #[cfg(feature = "ea-protected")]
     let data_slot_matches = || unsafe {
@@ -1920,7 +1922,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }));
         #[cfg(feature = "ea-protected")]
         // 撤回後に動作できるのは隔離を記録する IPM だけ。
-        let interrupted = iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
+        let lost_quarantine = activation_failed && pending_quarantine.is_none();
+        #[cfg(feature = "ea-protected")]
+        let interrupted = lost_quarantine || iommu_fault || (data_disk && (pending_quarantine.is_none() || !monitor_running)
             && (data_failure.is_some() || data_changed || runtime_domains.iter().any(|vm| vm.domain.state() != DomainState::Running)))
             || stop.is_some() || (direct_pci && !monitor_running)
             || block_access.is_some_and(|access| {
@@ -1963,6 +1967,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             );
 
             // 通信相手の診断は共有解除後、後続の後片付けで状態が変わる前に出力する。
+            #[cfg(feature = "ea-pci-start-test")]
+            if pci::SIMULATED_BUS_MASTER.load(core::sync::atomic::Ordering::Acquire) {
+                serial::print(format_args!("[mBoot] simulated Data bus master before DMA start\n"));
+            }
             if iommu_fault {
                 serial::print(format_args!("[mBoot] AMD-Vi event or monitoring failure; devices stopped\n"));
             }
@@ -1995,6 +2003,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runnable.fill(false);
             // System や Data の停止でも、予約済みの全機器を IPM に記録させる。
             let quarantine = match stop {
+                _ if lost_quarantine => Some(("protected", isolated::StopReason::ActivationFailed)),
                 _ if iommu_fault && (data.as_ref().is_some_and(|volume| volume.accepted)
                     || assignments.iter().any(|a| a.phase() == Phase::Active)) => {
                     Some(("protected", isolated::StopReason::IommuFault))
@@ -3181,6 +3190,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                 ),
                             }
                             true
+                        }
+                        #[cfg(feature = "ea-protected")]
+                        Err(pci::PciError::QuarantineLost) => {
+                            activation_failed = true;
+                            false
                         }
                         Err(_) => false,
                     }
@@ -4638,6 +4652,7 @@ fn claim_pci_device(
                 pci::PciError::DeviceWindowExhausted => b"WINDOW ERROR",
                 pci::PciError::InterruptUnavailable => b"IRQ ERROR",
                 pci::PciError::RegisterWriteFailed => b"PCI WRITE ERROR",
+                pci::PciError::QuarantineLost => b"PCI QUARANTINE ERROR",
             };
             if error == pci::PciError::InvalidBar {
                 if let Some(failure) = pci::last_bar_probe_failure() {

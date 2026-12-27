@@ -149,11 +149,13 @@ pub enum StopReason {
     PeerStopped,
     IommuFault,
     DataDeviceChanged,
+    ActivationFailed,
 }
 
 impl StopReason {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ActivationFailed => "PCI quarantine lost before activation",
             Self::Expired => "lease expired",
             Self::DriverStopped => "driver stopped",
             Self::DriverCrashed => "driver crashed",
@@ -236,7 +238,7 @@ impl PendingQuarantine {
 
     pub fn additional_reasons(&self) -> impl Iterator<Item = StopReason> + '_ {
         use StopReason::*;
-        [Expired, DriverStopped, DriverCrashed, PeerStopped, IommuFault, DataDeviceChanged]
+        [Expired, DriverStopped, DriverCrashed, PeerStopped, IommuFault, DataDeviceChanged, ActivationFailed]
             .into_iter()
             .filter(|cause| self.additional & (1u8 << *cause as u8) != 0)
     }
