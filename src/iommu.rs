@@ -2121,16 +2121,14 @@ unsafe fn invalidate_amd_requester(
         runtime.resources.completion,
         completion,
     );
-    unsafe {
-        let [device, pages, interrupts, wait] = commands;
-        queue_amd_command(unit, runtime, device)?;
-        // Changing an interrupt route leaves the domain's DMA mappings intact.
-        if dma_domain.is_some() {
-            queue_amd_command(unit, runtime, pages)?;
-        }
-        queue_amd_command(unit, runtime, interrupts)?;
-        queue_amd_command(unit, runtime, wait)?;
+    // 割り込み経路だけを変更する場合は DMA の変換を維持する。
+    if dma_domain.is_some() {
+        unsafe { queue_amd_commands(unit, runtime, &commands)? };
+    } else {
+        let [device, _, interrupts, wait] = commands;
+        unsafe { queue_amd_commands(unit, runtime, &[device, interrupts, wait])? };
     }
+
     for _ in 0..REGISTER_WAIT_LIMIT {
         if unsafe { read_volatile(runtime.resources.completion as *const u64) } == completion {
             return Ok(());
@@ -2164,29 +2162,40 @@ fn amd_invalidation_commands(
     ]
 }
 
-unsafe fn queue_amd_command(
+// 空と満杯を区別するため、読み取り位置の手前に必ず一枠残す。
+fn amd_command_space(head: usize, tail: usize) -> Result<usize, Error> {
+    if head >= AMD_COMMAND_BUFFER_SIZE || tail >= AMD_COMMAND_BUFFER_SIZE || (head | tail) & 15 != 0 {
+        return Err(Error::InvalidResources);
+    }
+    let distance = if head > tail { head - tail } else { AMD_COMMAND_BUFFER_SIZE - tail + head };
+    Ok(distance / 16 - 1)
+}
+
+unsafe fn queue_amd_commands(
     unit: &IommuUnit,
     runtime: &mut UnitRuntime,
-    command: [u32; 4],
+    commands: &[[u32; 4]],
 ) -> Result<(), Error> {
-    let next = (runtime.command_tail + 16) % AMD_COMMAND_BUFFER_SIZE;
+    let mut tail = runtime.command_tail;
     for _ in 0..REGISTER_WAIT_LIMIT {
-        let head = unsafe { mmio_read_u64(unit.register_base, AMD_COMMAND_BUFFER_HEAD) } as usize
-            & (AMD_COMMAND_BUFFER_SIZE - 1);
-        if next != head {
-            let destination =
-                (runtime.resources.command_buffer + runtime.command_tail as u64) as *mut u32;
-            unsafe {
-                for (index, value) in command.into_iter().enumerate() {
-                    write_volatile(destination.add(index), value);
-                }
-                dma_table_fence();
-                mmio_write_u64(unit.register_base, AMD_COMMAND_BUFFER_TAIL, next as u64);
-            }
-            runtime.command_tail = next;
-            return Ok(());
+        let head = unsafe { mmio_read_u64(unit.register_base, AMD_COMMAND_BUFFER_HEAD) } as usize;
+        if amd_command_space(head, tail)? < commands.len() {
+            spin_loop();
+            continue;
         }
-        spin_loop();
+
+        // 発行元は mBoot のみ。全命令を書き終えてから末尾を一度だけ公開する。
+        for &command in commands {
+            let destination = (runtime.resources.command_buffer + tail as u64) as *mut [u32; 4];
+            unsafe { write_volatile(destination, command) };
+            tail = (tail + 16) % AMD_COMMAND_BUFFER_SIZE;
+        }
+        unsafe {
+            dma_table_fence();
+            mmio_write_u64(unit.register_base, AMD_COMMAND_BUFFER_TAIL, tail as u64);
+        }
+        runtime.command_tail = tail;
+        return Ok(());
     }
     Err(Error::CommandTimeout)
 }
@@ -3479,6 +3488,73 @@ mod tests {
         assert!(amd_interrupt_table(&mut entries, 0x1000, 1, &[0x10]).is_err());
         assert!(amd_interrupt_table(&mut entries, 0x1000, 1, &[0x50, 0x50]).is_err());
         assert!(amd_interrupt_table(&mut entries, 0x1001, 1, &[0x50]).is_err());
+    }
+
+    #[test]
+    fn amd_command_space_keeps_one_slot_free_across_wrap() {
+        let size = AMD_COMMAND_BUFFER_SIZE;
+        for tail in (0..size).step_by(16) {
+            assert_eq!(amd_command_space(tail, tail), Ok(size / 16 - 1));
+            for available in 0..=4 {
+                let head = (tail + (available + 1) * 16) % size;
+                assert_eq!(amd_command_space(head, tail), Ok(available));
+            }
+        }
+        for invalid in [1, 15, size, usize::MAX] {
+            assert_eq!(amd_command_space(invalid, 0), Err(Error::InvalidResources));
+            assert_eq!(amd_command_space(0, invalid), Err(Error::InvalidResources));
+        }
+    }
+
+    #[test]
+    fn amd_invalidation_publishes_only_complete_batches() {
+        let mut registers = [0u64; AMD_COMMAND_BUFFER_TAIL as usize / 8 + 1];
+        let unit = IommuUnit { register_base: registers.as_mut_ptr() as u64, ..EMPTY_UNIT };
+        let mut ring = [[0u32; 4]; AMD_COMMAND_BUFFER_SIZE / 16];
+        let mut runtime = EMPTY_UNIT_RUNTIME;
+        runtime.resources.command_buffer = ring.as_mut_ptr() as u64;
+        runtime.command_tail = AMD_COMMAND_BUFFER_SIZE - 32;
+
+        let head = AMD_COMMAND_BUFFER_HEAD as usize / 8;
+        let tail = AMD_COMMAND_BUFFER_TAIL as usize / 8;
+        registers[tail] = runtime.command_tail as u64;
+        let commands = amd_invalidation_commands(0x28, 7, 0x1000, 9);
+
+        // 空きが三枠しかないときに四命令の一部だけを発行してはならない。
+        registers[head] = 32;
+        let result = unsafe { queue_amd_commands(&unit, &mut runtime, &commands) };
+        assert_eq!(result, Err(Error::CommandTimeout));
+        assert_eq!(runtime.command_tail, AMD_COMMAND_BUFFER_SIZE - 32);
+        assert_eq!(registers[tail], runtime.command_tail as u64);
+        assert!(ring.iter().all(|entry| *entry == [0; 4]));
+
+        registers[head] = 48;
+        unsafe { queue_amd_commands(&unit, &mut runtime, &commands) }.unwrap();
+        assert_eq!(runtime.command_tail, 32);
+        assert_eq!(registers[tail], 32);
+        assert_eq!(&ring[ring.len() - 2..], &commands[..2]);
+        assert_eq!(&ring[..2], &commands[2..]);
+        assert_eq!(ring[2], [0; 4]);
+    }
+
+    #[test]
+    fn amd_interrupt_update_requires_a_fresh_completion() {
+        let mut registers = [0u64; AMD_COMMAND_BUFFER_TAIL as usize / 8 + 1];
+        let unit = IommuUnit { register_base: registers.as_mut_ptr() as u64, ..EMPTY_UNIT };
+        let mut ring = [[0u32; 4]; AMD_COMMAND_BUFFER_SIZE / 16];
+        let mut completion = 1u64;
+        let mut runtime = EMPTY_UNIT_RUNTIME;
+        runtime.resources.command_buffer = ring.as_mut_ptr() as u64;
+        runtime.resources.completion = core::ptr::addr_of_mut!(completion) as u64;
+
+        // 発行予定と同じ値が残っていても、機器が書き戻さない限り成功しない。
+        let result = unsafe { invalidate_amd_requester(&unit, &mut runtime, 0x28, None) };
+        assert_eq!(result, Err(Error::CommandTimeout));
+        assert_eq!(completion, 0);
+        assert_eq!(registers[AMD_COMMAND_BUFFER_TAIL as usize / 8], 48);
+        let [device, _, interrupts, wait] = amd_invalidation_commands(0x28, 0, runtime.resources.completion, 1);
+        assert_eq!(ring[..3], [device, interrupts, wait]);
+        assert_eq!(ring[3], [0; 4]);
     }
 
     #[test]
