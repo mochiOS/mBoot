@@ -213,6 +213,10 @@ if ($protected) {
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
     my $sector = $ENV{MBOOT_TEST_FILE_SECTOR} // '';
+    my ($name, $links) = ('', '');
+    if ($sector =~ s/:(ipm-write-(?:test|old)):([1-9][0-9]{0,4})\z//) {
+        ($name, $links) = ($1, $2);
+    }
     my $observed = '';
     if ($sector =~ s/:([1-9][0-9]{0,5})\z//) {
         $observed = $1;
@@ -296,6 +300,8 @@ if ($protected) {
         '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
         "-DIPM_TEST_FILE_SECTOR=$sector",
         "-DIPM_TEST_OBSERVED_SECTOR=$observed",
+        "-DIPM_TEST_OBSERVED_NAME=$name",
+        "-DIPM_TEST_OBSERVED_LINKS=$links",
         '-DIPM_TEST_WINDOW_MOVED=' . ($moved ? 'ON' : 'OFF'),
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
