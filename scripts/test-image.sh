@@ -211,7 +211,7 @@ check_group_stop() {
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 
-if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
+if [[ ${1:-} == --window-event || ${1:-} == --data-slot || ${1:-} == --late-event ]]; then
     [[ $VERSION == 9 ]] || exit 2
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
@@ -222,11 +222,11 @@ if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
     printf -v input '%04x' "$((input_slot << 3))"
     fault='AMD-Vi event'
     reason='IOMMU event or monitoring failure'
-    if [[ $1 == --data-slot ]]; then
+    if [[ $1 == --data-slot || $1 == --late-event ]]; then
         fault='Data PCI read failure'
         reason='Data PCI slot changed or unreadable'
     fi
-    awk -v fault="$fault" -v reason="$reason" -v display="$display" -v input="$input" '
+    awk -v suite="$1" -v fault="$fault" -v reason="$reason" -v display="$display" -v input="$input" '
         function step(n) { if (++order != n) bad=1 }
         /Driver 5 reported framebuffer ready/ { if (order || gpu++) bad=1 }
         /Driver 6 reported input ready/ { if (order || keyboard++) bad=1 }
@@ -255,6 +255,12 @@ if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
         }
         index($0, "protected " reason "; DMA revoked") { step(6) }
         /IPM quarantined group/ { if (order != 6) bad=1; groups = groups ($NF + 0) }
+        /simulated AMD-Vi event during quarantine/ {
+            if (suite != "--late-event" || order != 6 || groups != "3" || late++) bad=1
+        }
+        /additional quarantine cause:/ {
+            if (!late || order != 8 || !index($0, "IOMMU event or monitoring failure") || extra++) bad=1
+        }
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(7) }
         /IPM confirmed device quarantine/ { step(8) }
         index($0, "stopped at " reason) { step(9) }
@@ -262,7 +268,10 @@ if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
             if (order) bad=1
         }
         /reported panic|signed device limit reached|device review timed out|unconfirmed/ { bad=1 }
-        END { if (bad || order != 9 || withheld != 1) exit 1 }
+        END {
+            if (suite == "--late-event" && (late != 1 || extra != 1)) bad=1
+            if (bad || order != 9 || withheld != 1) exit 1
+        }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
     echo "simulated $fault: PASS (display, input and Data quarantined)"
     exit 0

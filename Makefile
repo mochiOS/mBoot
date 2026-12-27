@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+.PHONY: system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -126,7 +126,7 @@ query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),
 exec_replay := $(if $(findstring command line,$(origin TEST_EXEC_REPLAY)),$(filter source replay,$(TEST_EXEC_REPLAY)))
 window_replay := $(if $(findstring command line,$(origin TEST_WINDOW_REPLAY)),$(filter source replay,$(TEST_WINDOW_REPLAY)))
 data_replay := $(if $(findstring command line,$(origin TEST_DATA_REPLAY)),$(filter source replay,$(TEST_DATA_REPLAY)))
-data_slot := $(if $(and $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1,$(TEST_DATA_SLOT))),1,0)
+data_slot := $(if $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1 late-event,$(TEST_DATA_SLOT)),0)
 window_event := $(if $(and $(findstring command line,$(origin TEST_WINDOW_EVENT)),$(filter 1,$(TEST_WINDOW_EVENT))),1,0)
 window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
 quarantine_epoch := $(if $(and $(findstring command line,$(origin TEST_QUARANTINE_EPOCH)),$(filter 1,$(TEST_QUARANTINE_EPOCH))),1,0)
@@ -253,6 +253,7 @@ help:
 	@echo '  make system-input-failure-test  Verify both device groups are quarantined'
 	@echo '  make system-window-replay-test Reject a previous boot display and input renewal'
 	@echo '  make system-data-replay-test   Reject a previous boot Data decision before delivery'
+	@echo '  make system-late-event-test    Verify a second fault during device quarantine'
 	@echo '  make system-data-slot-test     Verify isolation on a simulated Data PCI read failure'
 	@echo '  make system-window-event-test  Verify isolation after a simulated AMD-Vi event'
 	@echo '  make system-window-idle-test   Wait for renewal before starting device owners'

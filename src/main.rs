@@ -1916,8 +1916,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if let Some((device, reason)) = quarantine.filter(|_| monitor_running) {
                 serial::print(format_args!("[mBoot] {} {}; DMA revoked\n", device, reason.label()));
                 // 解除済みの時点からリセットと後処理の時間も隔離確認の待ち時間に含める。
-                pending_quarantine = Some(isolated::PendingQuarantine::new(reason, revoked, device_ticks_per_ms)
-                    .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState)));
+                let mut wait = isolated::PendingQuarantine::new(reason, revoked, device_ticks_per_ms)
+                    .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState));
+                record_stop_causes(&mut wait, &assignments, &direct_indices, &runtime_domains,
+                                   expired, data_changed, iommu_fault);
+                pending_quarantine = Some(wait);
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
                 if let Some(limit) = lease.take() {
                     ea_lease::report_stop(limit, detached, revoked);
@@ -2699,6 +2702,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 if assignments.len() > 1 {
                     serial::print(format_args!("[mBoot] IPM quarantined group {}\n", group));
                 }
+                // 最初の確認後にだけ異常を加え、残りの機器の確認を引き続き要求する。
+                #[cfg(feature = "ea-late-event-test")]
+                if assignments.iter().any(|access| access.phase() == Phase::Retired)
+                    && dma_remapper.as_ref().is_some_and(|dma| dma.simulate_event())
+                {
+                    serial::print(format_args!("[mBoot] simulated AMD-Vi event during quarantine\n"));
+                }
                 if data.is_some() || assignments.iter().any(|access| access.phase() == Phase::Retired) {
                     runtime.pending_result = isolated::SEQUENCE;
                     continue;
@@ -2714,7 +2724,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
             // 隔離を記録する間に届いた異常は、返却の成功を通知する前に検査する。
             let fault = dma_remapper.as_ref().is_none_or(|dma| unsafe { dma.device_fault(true) });
-            if let Some(reason) = pending_quarantine.take().and_then(|wait| wait.confirmed_reason(fault)) {
+            let mut wait = pending_quarantine.take().unwrap();
+            if let Some(reason) = wait.confirmed_reason(fault) {
+                for cause in wait.additional_reasons() {
+                    serial::print(format_args!("[mBoot] additional quarantine cause: {}\n", cause.label()));
+                }
                 halt_with_error(reason.label(), mboot::Error::InvalidState);
             }
             continue;
@@ -3993,6 +4007,30 @@ fn isolate_crashed_domain(
         reconnect_domain_channels(index, runtime_domains, event_channels, manifest);
     }
     notify_system_domain(runtime_domains);
+}
+
+#[cfg(feature = "ea-protected")]
+fn record_stop_causes(
+    wait: &mut isolated::PendingQuarantine, assignments: &[Assignment], drivers: &[usize],
+    domains: &[RuntimeDomain], expired: bool, data_changed: bool, iommu_fault: bool,
+) {
+    use isolated::StopReason;
+
+    // 同じ停止対象の異常をまとめる。後処理に掛かった時間で新たな期限切れを作らない。
+    if expired {
+        wait.record(StopReason::Expired);
+    }
+    if data_changed {
+        wait.record(StopReason::DataDeviceChanged);
+    }
+    if iommu_fault {
+        wait.record(StopReason::IommuFault);
+    }
+    for (access, &driver) in assignments.iter().zip(drivers) {
+        if let Some(cause) = access.stop_reason(domains[driver].domain.state(), false) {
+            wait.record(cause);
+        }
+    }
 }
 
 #[cfg(feature = "ea-protected")]

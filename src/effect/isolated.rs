@@ -141,6 +141,7 @@ pub enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum StopReason {
     Expired,
     DriverStopped,
@@ -167,6 +168,7 @@ impl StopReason {
 pub struct PendingQuarantine {
     reviewed: Option<(u64, u64, u64)>,
     pub stop_reason: Option<StopReason>,
+    additional: u8,
     last: u64,
     until: u64,
 }
@@ -194,7 +196,7 @@ impl PendingQuarantine {
     fn begin(stop_reason: Option<StopReason>, revoked: u64, ticks_per_ms: u64) -> Option<Self> {
         const CONFIRM_MS: u64 = 5_000;
         let until = revoked.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
-        (until > revoked).then_some(Self { reviewed: None, stop_reason, last: revoked, until })
+        (until > revoked).then_some(Self { reviewed: None, stop_reason, additional: 0, last: revoked, until })
     }
 
     /// 全機器の停止後、登録順の先頭だけを照合する。Data は直接割り当ての後に扱う。
@@ -221,9 +223,30 @@ impl PendingQuarantine {
         true
     }
 
-    /// 返却後の異常は正常完了だけを取り消す。既に決まった停止原因は変更しない。
-    pub fn confirmed_reason(self, iommu_fault: bool) -> Option<StopReason> {
-        self.stop_reason.or(iommu_fault.then_some(StopReason::IommuFault))
+    /// 同じ一括停止の原因だけを追加する。先行する遮断と確認期限は動かさない。
+    pub fn record(&mut self, reason: StopReason) -> bool {
+        let first = *self.stop_reason.get_or_insert(reason);
+        let bit = 1u8 << reason as u8;
+        if first == reason || self.additional & bit != 0 {
+            return false;
+        }
+        self.additional |= bit;
+        true
+    }
+
+    pub fn additional_reasons(&self) -> impl Iterator<Item = StopReason> + '_ {
+        use StopReason::*;
+        [Expired, DriverStopped, DriverCrashed, PeerStopped, IommuFault, DataDeviceChanged]
+            .into_iter()
+            .filter(|cause| self.additional & (1u8 << *cause as u8) != 0)
+    }
+
+    /// 正常返却後でも、隔離確認中に検出した異常があれば成功を通知しない。
+    pub fn confirmed_reason(&mut self, iommu_fault: bool) -> Option<StopReason> {
+        if iommu_fault {
+            self.record(StopReason::IommuFault);
+        }
+        self.stop_reason
     }
 
     pub fn expired(&mut self, now: u64) -> bool {
@@ -543,8 +566,35 @@ mod tests {
         assert_eq!(returned().confirmed_reason(false), None);
         assert_eq!(returned().confirmed_reason(true), Some(StopReason::IommuFault));
 
-        let stop = PendingQuarantine::new(StopReason::Expired, 30, 1).unwrap();
+        let mut stop = PendingQuarantine::new(StopReason::Expired, 30, 1).unwrap();
         assert_eq!(stop.confirmed_reason(true), Some(StopReason::Expired));
+        assert!(stop.additional_reasons().eq([StopReason::IommuFault]));
+        assert_eq!(stop.confirmed_reason(false), Some(StopReason::Expired));
+    }
+
+    #[test]
+    fn overlapping_stops_retain_one_receipt_and_the_original_deadline() {
+        let mut owner = Assignment::new(5, 0x18).unwrap();
+        owner.phase = Phase::Retired;
+        let receipt = (owner.group(), 1, SEQUENCE);
+        let mut wait = PendingQuarantine::new(StopReason::DriverCrashed, 100, 2).unwrap();
+        assert!(wait.review(&[owner], receipt, false));
+
+        assert!(wait.record(StopReason::Expired));
+        assert!(wait.record(StopReason::DataDeviceChanged));
+        assert!(wait.record(StopReason::IommuFault));
+        assert!(!wait.record(StopReason::Expired));
+        assert!(!wait.record(StopReason::DriverCrashed));
+        assert!(!wait.record(StopReason::IommuFault));
+        assert!(wait.additional_reasons().eq([
+            StopReason::Expired, StopReason::IommuFault, StopReason::DataDeviceChanged,
+        ]));
+        assert!(!wait.review(&[owner], receipt, false));
+        assert!(wait.consume_review(receipt));
+        assert!(!wait.consume_review(receipt));
+        assert!(!wait.expired(10_099));
+        assert!(wait.expired(10_100));
+        assert_eq!(wait.confirmed_reason(true), Some(StopReason::DriverCrashed));
     }
 
     #[test]

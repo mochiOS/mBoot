@@ -46,7 +46,7 @@ pub(super) unsafe fn prepare(unit: &IommuUnit, resources: IommuResources) -> Res
 unsafe fn recorded(resources: IommuResources) -> bool {
     let first = buffer(resources) as *const u64;
     let low = unsafe { read_volatile(first) };
-    #[cfg(feature = "ea-window-event-test")]
+    #[cfg(any(feature = "ea-window-event-test", feature = "ea-late-event-test"))]
     let low = low | TEST_EVENT.load(core::sync::atomic::Ordering::Acquire);
     low != 0 || unsafe { read_volatile(first.add(1)) != 0 }
 }
@@ -74,11 +74,11 @@ pub(super) unsafe fn clean(unit: &IommuUnit, resources: IommuResources) -> bool 
 }
 
 // 試験では読み取った記録に 1 ビットだけ加える。機器が書き込む領域は変更しない。
-#[cfg(feature = "ea-window-event-test")]
+#[cfg(any(feature = "ea-window-event-test", feature = "ea-late-event-test"))]
 static TEST_EVENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl DmaRemapper {
-    #[cfg(feature = "ea-window-event-test")]
+    #[cfg(any(feature = "ea-window-event-test", feature = "ea-late-event-test"))]
     pub fn simulate_event(&self) -> bool {
         self.topology.kind == IommuKind::AmdVi
             && TEST_EVENT.swap(1, core::sync::atomic::Ordering::AcqRel) == 0

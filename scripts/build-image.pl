@@ -213,7 +213,8 @@ if ($protected) {
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
     my $moved = ($ENV{MBOOT_TEST_WINDOW_MOVED} // '0') eq '1';
-    my $slot_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
+    my $late_event = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq 'late-event';
+    my $slot_fault = $late_event || ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
     my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
     my $window_replay = $ENV{MBOOT_TEST_WINDOW_REPLAY} // '';
@@ -257,6 +258,7 @@ if ($protected) {
             if $stall || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1'
             || $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '');
         $features .= $slot_fault ? ',ea-data-slot-test' : ',ea-window-event-test';
+        $features .= ',ea-late-event-test' if $late_event;
     }
     if (($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1') {
         die "idle review requires the signed input fixture without a stall\n"
