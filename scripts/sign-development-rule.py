@@ -78,6 +78,9 @@ def sign(directory, pages_only=False, config=None, unregistered=False):
     public.write_bytes(openssl("pkey", "-pubout", "-outform", "DER", data=key))
     pages = directory / "pages.body"
     names = ["pages"] if pages.exists() else []
+    data = directory / "data.body"
+    if data.exists() and data.stat().st_size:
+        names.append("data")
     if config is not None:
         for name, contents in window_bodies(config, unregistered).items():
             (directory / (name + ".body")).write_bytes(contents)

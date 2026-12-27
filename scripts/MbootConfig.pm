@@ -4,7 +4,27 @@ use strict;
 use warnings;
 use Exporter 'import';
 
-our @EXPORT_OK = qw(read_mboot_config role_id);
+our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
+
+# 同じ設定を開発署名とイメージ生成の両方で使う。管理領域はバイト単位で指定する。
+sub data_policy_body {
+    my ($config) = @_;
+    return '' unless exists $config->{data_metadata};
+    my @ranges = split /,/, $config->{data_metadata}, -1;
+    @ranges && @ranges <= 95 or die "invalid Data metadata count\n";
+
+    my $device = $config->{devices}[0];
+    my $body = "mBoot-Data-Metadata-1\0" . pack("V3", $device->{requester}, $device->{domain}, 262144);
+    my $end = 0;
+    for my $range (@ranges) {
+        my ($start, $length, $digest) = $range =~ /\A(0|[1-9][0-9]{0,8}):([1-9][0-9]{0,3}):([0-9a-f]{64})\z/;
+        defined $digest && $start >= $end && $start % 512 + $length <= 4096
+            && $start + $length <= 262144 * 512 or die "invalid Data metadata range\n";
+        $body .= pack("V2H*", $start, $length, $digest);
+        $end = $start + $length;
+    }
+    return $body;
+}
 
 sub validate_window {
     my ($path, $adapter, $window) = @_;
@@ -55,6 +75,10 @@ sub read_mboot_config {
         my ($key, $raw) = ($1, $2);
         if (($key eq 'repair_effect' || $key eq 'repair_arguments') && $current != \%root) {
             die "$path:$line_number: $key must be a root setting\n";
+        }
+        if ($key eq 'data_metadata') {
+            $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
+                or die "$path:$line_number: data_metadata must be a root string\n";
         }
         if ($key eq 'mapping_limit') {
             $current == \%root && $raw =~ /^[123]$/
@@ -477,6 +501,10 @@ sub read_mboot_config {
     $root{domains} = \@domains;
     $root{channels} = \@channels;
     $root{devices} = \@devices;
+    if (exists $root{data_metadata}) {
+        $data_volume or die "$path: data_metadata requires a protected Data volume\n";
+        data_policy_body(\%root);
+    }
     return \%root;
 }
 

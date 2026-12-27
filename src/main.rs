@@ -639,6 +639,21 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             && d.kind == ManifestDeviceKind::Block && d.is_required()
     });
     #[cfg(feature = "ea-protected")]
+    let data_metadata = if BOOT_DATA_POLICY.is_empty() {
+        mboot::effect::data::Metadata::default()
+    } else {
+        if !data_disk || cfg!(feature = "ea-data-file-test") {
+            return Status::SECURITY_VIOLATION;
+        }
+        let Some(policy) = CODE_RULE_KEY.and_then(|key| {
+            mboot::effect::data::Metadata::authenticate(BOOT_DATA_POLICY, key)
+        }) else {
+            serial::print(format_args!("[mBoot] Data metadata policy rejected\n"));
+            return Status::SECURITY_VIOLATION;
+        };
+        policy
+    };
+    #[cfg(feature = "ea-protected")]
     let block_adapter = match manifest.device_count() {
         _ if data_disk => false,
         0 => false,
@@ -1711,7 +1726,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut data = data_disk.then(|| {
         let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
         let monitor = ipm_index.unwrap();
-        ea_data::Volume::new(system, adapter_index.unwrap(), monitor, control_epoch)
+        ea_data::Volume::new(system, adapter_index.unwrap(), monitor, control_epoch, data_metadata)
     });
     #[cfg(feature = "ea-protected")]
     let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();

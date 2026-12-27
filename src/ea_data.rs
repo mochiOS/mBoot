@@ -1,7 +1,7 @@
 //! 専用 Data 媒体の仲介。System を止めている間だけ、私有ページを転送に使う。
 
 use super::{ea_control_page, RuntimeDomain, HYPERCALL_INVALID_ARGUMENT};
-use mboot::effect::data::{Channel, Decisions, Request, FLUSH, FRAME_SIZE, READ, REQUESTER, WRITE};
+use mboot::effect::data::{Channel, Decisions, Metadata, Request, FLUSH, FRAME_SIZE, READ, REQUESTER, WRITE};
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 
@@ -41,6 +41,7 @@ pub struct Volume {
     monitor: usize,
     channel: Channel,
     decisions: Decisions,
+    pending_metadata: Metadata<'static>,
     buffer: Option<EffectGuestRange>,
     checking_report: bool,
     pub accepted: bool,
@@ -52,13 +53,20 @@ pub struct Volume {
 }
 
 impl Volume {
-    pub fn new(system: usize, adapter: usize, monitor: usize, epoch: core::num::NonZeroU64) -> Self {
+    pub fn new(
+        system: usize,
+        adapter: usize,
+        monitor: usize,
+        epoch: core::num::NonZeroU64,
+        pending_metadata: Metadata<'static>,
+    ) -> Self {
         Self {
             system,
             adapter,
             monitor,
             channel: Channel::default(),
             decisions: Decisions::new(epoch),
+            pending_metadata,
             buffer: None,
             checking_report: false,
             accepted: false,
@@ -96,10 +104,20 @@ impl Volume {
         let size = 48 + mboot::effect::device_window::encode_windows(
             &mut bytes[48..], windows, measured, plans,
         )?;
-        let address = ea_control_page(monitor, size as u64)?;
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, size) };
+        // 機器一覧の直後に署名済みの範囲を置く。未指定なら従来の応答を保つ。
+        let rows = self.pending_metadata.rows();
+        let total = size.checked_add(rows.len())?;
+        if total > 4096 {
+            return None;
+        }
+
+        let address = ea_control_page(monitor, total as u64)?;
+        // 停止中の IPM 専用ページに、確認済みの長さだけ書き込む。
+        let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, total) };
+        page[..size].copy_from_slice(&bytes[..size]);
+        page[size..].copy_from_slice(rows);
         self.offered = true;
-        Some(size as u64)
+        Some((self.pending_metadata.count() << 32) | size as u64)
     }
 
     pub fn claim(&mut self, index: usize, requester: u16) -> bool {
@@ -432,6 +450,10 @@ impl Volume {
         }
         match exit.hypercall_number {
             DEFER => {
+                let count = self.pending_metadata.count();
+                if count != 0 && count != exit.arg0 {
+                    return None;
+                }
                 if !self.channel.defer(&mut self.decisions, exit.arg0, exit.arg1, exit.arg2) {
                     return None;
                 }
@@ -439,12 +461,16 @@ impl Volume {
                 { self.metadata_reads = exit.arg0; }
             }
             METADATA_READ => {
+                if self.pending_metadata.count() != 0 && !self.pending_metadata.matches(exit.arg0, exit.arg1) {
+                    return None;
+                }
                 let request = self.channel.begin_metadata(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
                 run[self.monitor] = false;
                 self.start(guests, run, request)?;
             }
             RESUME => {
                 let frame = self.channel.resume(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
+                self.pending_metadata = Metadata::default();
                 self.send(guests, run, frame)?;
                 super::serial::print(format_args!("[mBoot] IPM verified Data metadata ranges={}\n", exit.arg0));
                 return Some(Outcome::Monitor(SUBMIT));
@@ -517,7 +543,9 @@ impl Volume {
             DECIDE if caller == self.monitor => {
                 #[cfg(feature = "ea-data-replay-test")]
                 let exit = self.replay_decision(exit);
-                if exit.arg0 > 1 || !self.decisions.consume(exit.arg1, exit.arg2) {
+                // 照合中に許可できるのは、管理情報の読み出し完了だけ。
+                let premature = self.pending_metadata.count() != 0 && !self.checking_report && exit.arg0 == 1;
+                if premature || exit.arg0 > 1 || !self.decisions.consume(exit.arg1, exit.arg2) {
                     self.stop();
                     return Some(Outcome::InvalidDecision);
                 }

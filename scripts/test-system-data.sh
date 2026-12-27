@@ -85,12 +85,18 @@ access_time() {
         awk '$1 == "atime:" {print $2; found=1} END {if (!found) exit 1}'
 }
 
+metadata_range() {
+    local digest
+    digest=$(dd if="$HV_DATA_VOLUME" bs=1 skip="$1" count="$2" status=none | sha256sum)
+    echo "$1${3:-.}$2${3:-.}${digest%% *}"
+}
+
 previous=$(access_time)
 profile=${2:-data}
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -287,11 +293,6 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     [[ $inode_bytes =~ ^[1-9][0-9]*$ ]]
     ((offset + inode_bytes <= bytes))
 
-    metadata_range() {
-        local digest
-        digest=$(dd if="$HV_DATA_VOLUME" bs=1 skip="$1" count="$2" status=none | sha256sum)
-        echo "$1.$2.${digest%% *}"
-    }
     if [[ $suite == data-file-metadata ]]; then
         # 起動後にアクセス日時を更新するディレクトリのセクターも固定する。
         read -r other position < <(debugfs -R 'imap /var/lib/packages' "$HV_DATA_VOLUME" 2>/dev/null |
@@ -306,6 +307,19 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
+if [[ $suite == data-policy || $suite == data-policy-stale ]]; then
+    # 起動設定だけでルートディレクトリの先頭ブロックを保護する。
+    root=$(debugfs -R 'bmap / 0' "$HV_DATA_VOLUME" 2>/dev/null)
+    bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
+    [[ $root =~ ^[1-9][0-9]*$ && $bytes =~ ^(1024|2048|4096)$ ]]
+    range=$(metadata_range "$((root * bytes))" "$bytes" :)
+    {
+        printf 'data_metadata = "%s"\n' "$range"
+        cat "$HV_CONFIG"
+    } > "$work/policy.toml"
+    export HV_CONFIG="$work/policy.toml"
+    build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
+fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
 if [[ $suite == data-file-stale ]]; then
@@ -313,6 +327,11 @@ if [[ $suite == data-file-stale ]]; then
     start=$((table * bytes + offset))
     debugfs -w -R "set_inode_field $sample atime 1000000000" "$HV_DATA_VOLUME"
     [[ $metadata != *"$(metadata_range "$start" "$inode_bytes")"* ]]
+elif [[ $suite == data-policy-stale ]]; then
+    debugfs -w -R 'mkdir /ipm-policy-test' "$HV_DATA_VOLUME"
+    [[ $(metadata_range "$((root * bytes))" "$bytes" :) != "$range" ]]
+fi
+if [[ $suite == data-file-stale || $suite == data-policy-stale ]]; then
     e2fsck -fn "$HV_DATA_VOLUME"
     before=$(sha256sum "$HV_DATA_VOLUME")
     run_boot "$suite" --file-stale
@@ -450,6 +469,15 @@ for boot in 1 2; do
         finish_boot PASS
         echo 'Data file restart: PASS (unexpected contents quarantined, Data unchanged)'
         exit 0
+    fi
+    if [[ $suite == data-policy ]]; then
+        awk '
+            /IPM verified Data metadata ranges=1[[:space:]]*$/ { verified++ }
+            /IPM confirmed Data operation/ { if (verified != 1) bad=1 }
+            /IPM denied Data request|IPM published Data test file/ { bad=1 }
+            END { if (bad || verified != 1) exit 1 }
+        ' "$HV_SERIAL_LOG"
+        [[ $(metadata_range "$((root * bytes))" "$bytes" :) == "$range" ]]
     fi
     current=$(access_time)
     [[ $current != "$previous" ]]

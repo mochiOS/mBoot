@@ -96,6 +96,27 @@ fn main() {
         assert_eq!(actual, expected, "executable page list changed");
     }
 
+    println!("cargo:rerun-if-env-changed=MBOOT_DATA_POLICY");
+    println!("cargo:rerun-if-env-changed=MBOOT_DATA_DIGEST");
+    let data = env::var_os("MBOOT_DATA_POLICY").filter(|path| !path.is_empty()).map(|path| {
+        assert!(env::var_os("CARGO_FEATURE_EA_PROTECTED").is_some(), "Data policy requires EA");
+        assert!(key.is_some() && !pages.is_empty(), "Data policy requires signed pages");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_DATA_POLICY");
+        let fixed = b"mBoot-Data-Metadata-1\0".len() + 12 + 64;
+        assert!((fixed + 40..=fixed + 95 * 40).contains(&bytes.len()) && (bytes.len() - fixed) % 40 == 0,
+            "invalid signed Data policy size");
+        bytes
+    }).unwrap_or_default();
+
+    if let Ok(expected) = env::var("MBOOT_DATA_DIGEST") {
+        let actual = if data.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&data))
+        };
+        assert_eq!(actual, expected, "Data policy changed");
+    }
+
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     fs::write(
@@ -104,6 +125,7 @@ fn main() {
             "pub const EMBEDDED_LAUNCH_MANIFEST_SHA256: [u8; 32] = {digest:?};\n\
              pub const CODE_RULE_KEY: Option<[u8; 32]> = {key:?};\n\
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
+             pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
              pub const BOOT_CODE_RULE: &[u8] = &{rule:?};\n"
         ),

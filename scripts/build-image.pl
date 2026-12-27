@@ -11,7 +11,8 @@ use File::Path qw(make_path remove_tree);
 use File::Spec;
 use FindBin;
 use lib $FindBin::Bin;
-use MbootConfig qw(read_mboot_config);
+use MbootConfig qw(read_mboot_config data_policy_body);
+use Digest::SHA qw(sha256_hex);
 
 my ($config_file, $mnu_dir, $system_dir, $output_file, $pxe_output, $uefi_net_output);
 while (@ARGV) {
@@ -53,6 +54,8 @@ defined $pxe_output && $pxe_output eq '/'
 defined $uefi_net_output && $uefi_net_output eq '/'
     and die "UEFI network output directory must not be the filesystem root\n";
 my $config = read_mboot_config($config_file);
+check_data_policy($config);
+
 my $cargo = $ENV{MBOOT_HOST_CARGO} // 'cargo';
 for my $command ($cargo, qw(truncate mkfs.vfat mmd mcopy sgdisk dd)) {
     command_path($command) or die "required command was not found: $command\n";
@@ -579,6 +582,28 @@ sub publish_pxe_file {
     make_path(dirname($destination));
     copy($source, $destination) or die "cannot copy $source to $destination: $!\n";
     chmod 0644, $destination or die "cannot chmod $destination: $!\n";
+}
+
+sub check_data_policy {
+    my ($config) = @_;
+    my $path = $ENV{MBOOT_DATA_POLICY} // '';
+    my $body = data_policy_body($config);
+    return if !length($body) && !length($path);
+    length($body) && length($path) or die "data_metadata and MBOOT_DATA_POLICY must be supplied together\n";
+    die "data_metadata conflicts with the file fixture\n" if length($ENV{MBOOT_TEST_FILE_SECTOR} // '');
+    die "data_metadata requires signed executable pages\n" unless length($ENV{MBOOT_EXEC_PAGES} // '');
+
+    $ENV{MBOOT_DATA_POLICY} = absolute_existing($path);
+    open my $file, '<:raw', $path or die "cannot read $path: $!\n";
+    my $size = length($body) + 64;
+    my $record;
+    read($file, $record, $size + 1) == $size && substr($record, 0, -64) eq $body
+        or die "signed Data policy does not match data_metadata\n";
+    close $file or die "cannot close $path: $!\n";
+
+    my $digest = sha256_hex($record);
+    $ENV{MBOOT_DATA_DIGEST} //= $digest;
+    $ENV{MBOOT_DATA_DIGEST} eq $digest or die "Data policy changed\n";
 }
 
 sub absolute_existing {

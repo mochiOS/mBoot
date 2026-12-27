@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE ]]; then
+if [[ -v MBOOT_DATA_POLICY || -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE ]]; then
     echo 'development-image: external keys and rules are not accepted' >&2
     exit 1
 fi
@@ -36,6 +36,14 @@ prepare_rule() {
                 options+=(--window "${HV_CONFIG:-$ROOT/config/qemu-system-display.toml}")
                 export MBOOT_PCI_WINDOW="$WORK/window"
             fi
+            case "$mode" in
+                system-disk-data|system-disk-display|system-disk-input)
+                    local config=${HV_CONFIG:-$ROOT/config/qemu-${mode/disk-/}.toml}
+                    perl -I"$ROOT/scripts" -MMbootConfig=read_mboot_config,data_policy_body \
+                        -e 'print data_policy_body(read_mboot_config(shift))' "$config" > "$WORK/data.body"
+                    if [[ -s "$WORK/data.body" ]]; then export MBOOT_DATA_POLICY="$WORK/data"; fi
+                    ;;
+            esac
             python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" "${options[@]}"
             return
         fi

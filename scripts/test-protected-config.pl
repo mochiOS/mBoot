@@ -5,7 +5,7 @@ use warnings;
 use File::Temp;
 use FindBin;
 use lib $FindBin::Bin;
-use MbootConfig qw(read_mboot_config);
+use MbootConfig qw(read_mboot_config data_policy_body);
 use Test::More;
 
 my $config = "$FindBin::Bin/../config/qemu-protected.toml";
@@ -203,6 +203,31 @@ is($volume->{devices}[0]{writable}, 1, 'dedicated writable Data disk');
 open my $data_input, '<', $data_path or die "$data_path: $!\n";
 my $data_config = do { local $/; <$data_input> };
 close $data_input;
+
+{
+    my $hash = 'ab' x 32;
+    my $regions = "0:512:$hash,512:4096:$hash,134217727:1:$hash";
+    my $setting = qq{data_metadata = "$regions"\n};
+    my $file = File::Temp->new();
+    print {$file} $setting, $data_config;
+    close $file;
+    my $body = data_policy_body(read_mboot_config($file->filename));
+    is($body, "mBoot-Data-Metadata-1\0" . pack("V3", 0x18, 2, 262144) .
+       pack("V2H*", 0, 512, $hash) . pack("V2H*", 512, 4096, $hash) .
+       pack("V2H*", 134217727, 1, $hash), 'Data metadata signature body');
+    is(data_policy_body($volume), '', 'no implicit metadata ranges');
+
+    rejects($setting . $source, qr/requires a protected Data volume/);
+    rejects($data_config . "\n$setting", qr/data_metadata must be/);
+    rejects($setting . $setting . $data_config, qr/duplicate key/);
+    rejects("data_metadata = true\n$data_config", qr/data_metadata must be/);
+    for my $bad ('', "0:0:$hash", "01:1:$hash", "1:4096:$hash", "134217727:2:$hash",
+                 "0:1:$hash,", "0:1:$hash$hash", "1:4:$hash,4:1:$hash", "2:1:$hash,0:1:$hash",
+                 join(',', map { "$_:1:$hash" } 0 .. 95)) {
+        rejects(qq{data_metadata = "$bad"\n$data_config}, qr/invalid Data metadata/);
+    }
+}
+
 rejects($data_config =~ s/requester = 0x18/requester = 0x20/r, qr/direct device assignment/);
 rejects($data_config =~ s/profile = "mediated"\n//r, qr/direct device assignment/);
 rejects($data_config =~ s/writable = true/read_only = true/r, qr/direct device assignment/);

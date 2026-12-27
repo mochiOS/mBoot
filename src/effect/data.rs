@@ -10,6 +10,49 @@ pub const WRITE: u32 = 2;
 pub const FLUSH: u32 = 4;
 pub const FRAME_SIZE: usize = 56;
 
+const METADATA_DOMAIN: &[u8] = b"mBoot-Data-Metadata-1\0";
+const METADATA_RECORD: usize = 40;
+const MAX_RECORDS: usize = (4096 - 288) / METADATA_RECORD;
+
+/// 起動時に署名と媒体を照合する。範囲の妥当性と内容の判定は IPM が行う。
+#[derive(Clone, Copy, Default)]
+pub struct Metadata<'a>(&'a [u8]);
+
+impl<'a> Metadata<'a> {
+    pub fn authenticate(file: &'a [u8], key: [u8; 32]) -> Option<Self> {
+        let (body, signature) = file.split_at(file.len().checked_sub(64)?);
+        let header = body.strip_prefix(METADATA_DOMAIN)?;
+        let fields = [u32::from(REQUESTER), 2, SECTORS as u32];
+        let mut rows = header;
+        for value in fields {
+            rows = rows.strip_prefix(&value.to_le_bytes())?;
+        }
+
+        if rows.is_empty() || rows.len() > MAX_RECORDS * METADATA_RECORD || rows.len() % METADATA_RECORD != 0 {
+            return None;
+        }
+
+        super::boot::verify_signature(key, body, signature).ok()?;
+        Some(Self(rows))
+    }
+
+    pub fn rows(self) -> &'a [u8] {
+        self.0
+    }
+
+    pub fn count(self) -> u64 {
+        (self.0.len() / METADATA_RECORD) as u64
+    }
+
+    pub fn matches(self, serial: u64, span: u64) -> bool {
+        if serial == 0 || serial > self.count() {
+            return false;
+        }
+        let start = (serial as usize - 1) * METADATA_RECORD;
+        self.0[start..start + 8] == span.to_le_bytes()
+    }
+}
+
 /// 媒体の発行番号とは別に、拒否された申請と完了報告にも一度限りの通番を割り当てる。
 pub struct Decisions {
     epoch: core::num::NonZeroU64,
@@ -390,7 +433,63 @@ impl Channel {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::vec::Vec;
+
+    fn signed_metadata(count: usize, change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut file = b"mBoot-Data-Metadata-1\0".to_vec();
+        for value in [0x18u32, 2, 262144] {
+            file.extend(value.to_le_bytes());
+        }
+        for index in 0..count {
+            file.extend((index as u32 * 512).to_le_bytes());
+            file.extend(256u32.to_le_bytes());
+            file.extend([0xab; 32]);
+        }
+        change(&mut file);
+        file.extend(SigningKey::from_bytes(&[8; 32]).sign(&file).to_bytes());
+        file
+    }
+
+    #[test]
+    fn signed_metadata_binds_the_adapter_and_each_read() {
+        let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let file = signed_metadata(95, |_| {});
+        let metadata = Metadata::authenticate(&file, key).unwrap();
+        assert_eq!(metadata.count(), 95);
+        assert_eq!(metadata.rows().len(), 3800);
+        assert!(metadata.matches(1, 256 << 32));
+        assert!(metadata.matches(95, (256 << 32) | (94 * 512)));
+        assert!(!metadata.matches(2, 256 << 32));
+        assert!(!metadata.matches(1, 257 << 32));
+        assert!(!metadata.matches(0, 0));
+        assert!(!metadata.matches(u64::MAX, 0));
+        assert_eq!(Metadata::default().count(), 0);
+    }
+
+    #[test]
+    fn metadata_rejects_wrong_target_size_or_signature() {
+        let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        for index in [0, METADATA_DOMAIN.len(), METADATA_DOMAIN.len() + 4, METADATA_DOMAIN.len() + 8] {
+            let wrong = signed_metadata(1, |body| body[index] ^= 1);
+            assert!(Metadata::authenticate(&wrong, key).is_none());
+        }
+        for count in [0, 96] {
+            assert!(Metadata::authenticate(&signed_metadata(count, |_| {}), key).is_none());
+        }
+        let partial = signed_metadata(1, |body| body.push(0));
+        assert!(Metadata::authenticate(&partial, key).is_none());
+        assert!(Metadata::authenticate(&[], key).is_none());
+
+        let mut file = signed_metadata(1, |_| {});
+        let other = SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        assert!(Metadata::authenticate(&file, other).is_none());
+        file[METADATA_DOMAIN.len() + 20] ^= 1;
+        assert!(Metadata::authenticate(&file, key).is_none());
+    }
 
     #[test]
     fn first_request_waits_for_all_metadata_and_a_new_decision() {
