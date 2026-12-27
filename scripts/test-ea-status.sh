@@ -211,7 +211,7 @@ if $recovery; then
     config="$work/recovery.toml"
     rule_args+=("-DIPM_RECOVERY=mapping-result-unavailable@2")
     case $mode in
-        recovery-next|modules-recovery|recovery-batch|modules-recovery-batch)
+        recovery-next|modules-recovery|recovery-batch|modules-recovery-batch|modules-recovery-issued|recovery-batch-issued)
             rule_args+=("-DIPM_TEST_RETIRED_MAPPING=ON")
             check_retired=true ;;
     esac
@@ -896,6 +896,18 @@ passed() {
                 stages=$(awk '/^\[Domain 4\] EA recovery: retired requests denied; new permit / { sub(/\r$/, ""); print $NF }' "$log")
                 [[ $stages == $'reserved\nspent' ]] || return 1
             fi
+            if [[ $mode == modules-recovery-issued || $mode == recovery-batch-issued ]]; then
+                local expected=5
+                if [[ $mode == recovery-batch-issued ]]; then expected=7; fi
+                awk -v expected="$expected" '
+                    /^\[mBoot\] EA recovery: retired handoff retained/ { count++ }
+                    /^\[Domain 4\] EA recovery: retired requests denied; new permit / {
+                        if (count != expected) bad=1
+                        count=0
+                    }
+                    END { if (bad || count) exit 1 }
+                ' "$log" || return 1
+            fi
             if [[ $mode == recovery-batch-unknown ]]; then
                 grep -Fq 'Domain 6 ready: role=Application capabilities=0x0 ' "$log" &&
                     [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 2 ]] &&
@@ -909,7 +921,7 @@ passed() {
                 if [[ $mode == recovery-batch-issued ]]; then
                     [[ $(grep -Fc '[mBoot] EA recovery: EXECUTE' "$log") == 3 ]] &&
                         [[ $(grep -Fc 'EA recovery: LOST_HANDOFF_STATUS' "$log") == 1 ]] &&
-                        [[ $(grep -Fc 'EA recovery: HANDOFF_STATUS_RESTORED' "$log") == 2 ]] || return 1
+                        [[ $(grep -Fc 'EA recovery: HANDOFF_STATUS_RESTORED' "$log") == 3 ]] || return 1
                 fi
                 if [[ $mode == modules-recovery-batch-reserve ]]; then
                     grep -Fq 'EA recovery: request verified; access denied; mapping remains blocked' "$log" &&

@@ -495,8 +495,22 @@ impl Publication {
             ControlRequest::Execute(execute) => Some(execute.key),
             _ => None,
         };
+        // 旧世代への拒否応答は喪失させず、IPM が拒否理由を検査できるようにする。
+        #[cfg(feature = "ea-execute-recovery-test")]
+        let replay = self.retired.as_ref().filter(|old| {
+            let generation = match request.request() {
+                ControlRequest::Register(plan) => plan.key.operation.generation,
+                ControlRequest::Execute(execute) => execute.key.operation.generation,
+                ControlRequest::Close { control, .. } => control.generation,
+                _ => return false,
+            };
+            generation == old.current_binding().issue_epoch
+        }).map(|old| old.cutoff_sequence().expect("旧世代の停止境界がない"));
+
         #[cfg(feature = "ea-reply-loss-test")]
         let probe = match request.request() {
+            #[cfg(feature = "ea-execute-recovery-test")]
+            _ if replay.is_some() => None,
             ControlRequest::Publish(_) => Some(("PUBLISH", true)),
             ControlRequest::Register(_) => Some(("PLAN_REGISTER", true)),
             ControlRequest::Execute(_) => Some(("EXECUTE", true)),
@@ -559,6 +573,20 @@ impl Publication {
                 self.scope.residual_mapping(first).is_some(),
                 self.stopped(),
             ));
+        }
+
+        #[cfg(feature = "ea-execute-recovery-test")]
+        if let Some(cutoff) = replay {
+            let old = self.retired.as_ref().unwrap();
+            let mut key = mapping_key(old.current_binding().issue_epoch);
+            assert_eq!(old.cutoff_sequence(), Some(cutoff));
+            for _ in 0..self.mapping_limit.min(2) {
+                assert_eq!(old.status(key), Some(PermitState::HandedOff));
+                assert!(old.residual_mapping(key).is_none());
+                key.operation.id = key.operation.id.checked_add(1).unwrap();
+            }
+            crate::serial::print(format_args!("[mBoot] EA recovery: retired handoff retained
+"));
         }
 
         // Suppress delivery only after dispatch and all host-side effects.
