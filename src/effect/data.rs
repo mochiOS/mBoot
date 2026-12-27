@@ -20,8 +20,13 @@ impl Decisions {
         Self { epoch, sequence: 0, pending: false }
     }
 
+    /// 同時発行は一件だけ。最後の通番を発行済み要求の完了報告に残す。
+    pub fn can_submit(&self) -> bool {
+        !self.pending && self.sequence <= u64::MAX - 2
+    }
+
     pub fn begin(&mut self, body: [u8; 40]) -> Option<[u8; FRAME_SIZE]> {
-        if self.pending {
+        if self.pending || (body[1] != 2 && !self.can_submit()) {
             return None;
         }
 
@@ -206,6 +211,30 @@ mod tests {
         decisions.sequence = u64::MAX;
         assert!(decisions.begin(body).is_none());
         assert!(!decisions.consume(43, 0));
+    }
+
+    #[test]
+    fn final_exchange_is_reserved_for_the_adapter_report() {
+        for operation in [READ, WRITE, FLUSH] {
+            let mut channel = Channel::default();
+            let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+            decisions.sequence = u64::MAX - 2;
+            let sectors = u32::from(operation != FLUSH);
+            assert!(decisions.can_submit());
+            let body = channel.submit(0, sectors, operation).unwrap();
+            decisions.begin(body).unwrap();
+            assert!(decisions.consume(1, u64::MAX - 1));
+            let request = channel.authorize(true).unwrap();
+
+            assert!(!decisions.can_submit());
+            assert!(decisions.begin(body).is_none());
+            let report = channel.report(request.serial, true).unwrap();
+            decisions.begin(report).unwrap();
+            assert!(decisions.consume(1, u64::MAX));
+            assert_eq!(channel.complete(true), Some(request));
+            assert!(!decisions.can_submit());
+            assert!(decisions.begin(report).is_none());
+        }
     }
 
     #[test]

@@ -115,6 +115,9 @@ impl Volume {
         if !self.accepted || run[self.monitor] || run[self.adapter] || self.active.is_some() {
             return None;
         }
+        if !self.decisions.can_submit() {
+            return None;
+        }
         let operation = (exit.arg2 >> 32) as u32;
         let sectors = exit.arg2 as u32;
         let system = &guests[self.system];
