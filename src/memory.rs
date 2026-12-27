@@ -293,20 +293,38 @@ pub struct NestedPageResources {
     pub guest_pages: usize,
 }
 
-impl NestedPageResources {
-    pub fn validate(self) -> Result<(), Error> {
-        for page in [
-            self.root,
-            self.level3,
-            self.level2,
-            self.device_level1,
-            self.device_state,
-            self.guest_base,
-        ] {
-            if page == 0 || page & (PAGE_SIZE - 1) != 0 {
-                return Err(Error::InvalidPage);
-            }
+/// 起動時に確保したホスト物理範囲を開始位置順に照合する。
+/// 未使用の表だけは開始位置とページ数をともにゼロとする。
+pub fn validate_page_allocations(runs: &mut [(u64, usize)]) -> Result<(), Error> {
+    runs.sort_unstable_by_key(|&(start, _)| start);
+    let mut end = 0;
+    for &(start, pages) in runs.iter() {
+        if (start, pages) == (0, 0) {
+            continue;
         }
+        if start == 0 || start < end || start % PAGE_SIZE != 0 || pages == 0 {
+            return Err(Error::InvalidPage);
+        }
+        let bytes = (pages as u64).checked_mul(PAGE_SIZE).ok_or(Error::InvalidPage)?;
+        end = start.checked_add(bytes).ok_or(Error::InvalidPage)?;
+    }
+    Ok(())
+}
+
+impl NestedPageResources {
+    pub fn allocations(&self) -> [(u64, usize); 7] {
+        [
+            (self.root, 1),
+            (self.level3, self.level3_pages),
+            (self.level2, self.level2_pages),
+            (self.level1, self.level1_pages),
+            (self.device_level1, self.device_level1_pages),
+            (self.device_state, 1),
+            (self.guest_base, self.guest_pages),
+        ]
+    }
+
+    pub fn validate(self) -> Result<(), Error> {
         let required_level1_pages = self.guest_pages.div_ceil(ENTRY_COUNT);
         let required_level3_pages = self.level2_pages.div_ceil(ENTRY_COUNT);
         if self.guest_pages == 0
@@ -320,25 +338,15 @@ impl NestedPageResources {
         {
             return Err(Error::InvalidPage);
         }
-        if self
-            .guest_base
-            .checked_add(self.guest_pages as u64 * PAGE_SIZE)
-            .is_none()
-        {
-            return Err(Error::InvalidPage);
-        }
 
         if self.level1_pages == 0 {
             if self.level1 != 0 || !Self::supports_large_ram(self.guest_base, self.guest_pages) {
                 return Err(Error::InvalidPage);
             }
-        } else if self.level1 == 0
-            || self.level1 & (PAGE_SIZE - 1) != 0
-            || self.level1_pages != required_level1_pages
-        {
+        } else if self.level1_pages != required_level1_pages {
             return Err(Error::InvalidPage);
         }
-        Ok(())
+        validate_page_allocations(&mut self.allocations())
     }
 
     /// Table pages covering RAM from GPA zero and one compact external BAR window.
@@ -662,7 +670,11 @@ impl NestedPageTable {
     unsafe fn private_leaves(&self, range: EffectGuestRange) -> Result<u64, Error> {
         let host = self.guest_host_address(range.start, range.length()).ok_or(Error::InvalidPage)?;
         self.check_shared_range(range.start, host, range.length())?;
+        unsafe { self.verify_owned_leaves(range, host)? };
+        Ok(host)
+    }
 
+    unsafe fn verify_owned_leaves(&self, range: EffectGuestRange, host: u64) -> Result<(), Error> {
         // 私有期間の読み書きでハードウェアが設定する参照・更新ビットだけを除く。
         let history = match self.backend {
             BackendKind::IntelVmx => (1 << 8) | (1 << 9),
@@ -676,7 +688,7 @@ impl NestedPageTable {
                 return Err(Error::InvalidState);
             }
         }
-        Ok(host)
+        Ok(())
     }
 
     /// IPM の検査窓は、実行領域を分離した私有メモリに限る。
@@ -1254,6 +1266,43 @@ impl NestedPageTable {
         Ok(0)
     }
 
+    /// 固定イメージの初回起動時に、ゲストの恒等写像と全私有ページを照合する。
+    ///
+    /// # Safety
+    /// ゲストの実行と表の更新を停止し、初期の物理領域を保持すること。
+    pub unsafe fn verify_boot_identity(&self) -> Result<(), Error> {
+        if self.guest_pages < 3 || self.code.is_none() || self.staging.is_some() {
+            return Err(Error::InvalidPage);
+        }
+        let ram = EffectGuestRange::new(0, self.guest_memory_size())?;
+        self.verify_ram_links(ram)?;
+        unsafe { self.verify_owned_leaves(ram, self.guest_base)? };
+
+        // 表内のアドレスを辿らず、初期化時に固定した先頭3ページだけを読み取る。
+        let entries = self.guest_pages.div_ceil(ENTRY_COUNT);
+        for index in 0..ENTRY_COUNT {
+            let root = if index == 0 { PAGE_SIZE | GUEST_PAGE_TABLE_FLAGS } else { 0 };
+            let next = if index == 0 { 2 * PAGE_SIZE | GUEST_PAGE_TABLE_FLAGS } else { 0 };
+            let leaf = if index < entries {
+                index as u64 * LARGE_PAGE_SIZE | GUEST_LARGE_PAGE_FLAGS
+            } else {
+                0
+            };
+            let base = self.guest_base as *const u64;
+            let actual = unsafe {
+                [
+                    read_volatile(base.add(index)),
+                    read_volatile(base.add(ENTRY_COUNT + index)),
+                    read_volatile(base.add(2 * ENTRY_COUNT + index)),
+                ]
+            };
+            if actual != [root, next, leaf] {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     /// Extends a Native Domain's initial identity map over a sparse device range.
     /// Nested translation must separately map every page in the range.
     ///
@@ -1379,6 +1428,63 @@ mod tests {
 
     #[repr(align(4096))]
     struct TwoPages([u64; ENTRY_COUNT * 2]);
+
+    #[test]
+    fn boot_allocations_allow_adjacent_pages_but_not_shared_ownership() {
+        let page = PAGE_SIZE;
+        let mut runs = [(6 * page, 1), (page, 3), (0, 0), (4 * page, 2)];
+        assert_eq!(validate_page_allocations(&mut runs), Ok(()));
+
+        for invalid in [
+            (page, 1), (3 * page, 2), (0, 1), (page, 0), (7 * page + 1, 1),
+            (u64::MAX - page + 1, 1), (7 * page, usize::MAX),
+        ] {
+            assert_eq!(
+                validate_page_allocations(&mut [(page, 3), invalid]),
+                Err(Error::InvalidPage)
+            );
+        }
+    }
+
+    #[test]
+    fn boot_identity_checks_guest_and_nested_tables_before_sharing() {
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut ram = [Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT]),
+                       Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT])];
+        let layout = NestedPageResources {
+            guest_pages: ram.len(),
+            guest_base: ram.as_mut_ptr() as u64,
+            ..resources(&mut root, &mut level3, &mut level2, &mut leaves,
+                        &mut devices, &mut state, &mut Page([0; ENTRY_COUNT]))
+        };
+        let overlap = NestedPageResources { device_state: layout.guest_base + 3 * PAGE_SIZE, ..layout };
+        assert_eq!(overlap.validate(), Err(Error::InvalidPage));
+
+        let code = EffectGuestRange::new(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        for backend in [BackendKind::IntelVmx, BackendKind::AmdSvm] {
+            // 全ページは試験中有効で、照合時に別の実行主体は触れない。
+            let table = unsafe { NestedPageTable::initialize_with_code(backend, layout, Some(code)) }.unwrap();
+            assert_eq!(unsafe { table.initialize_guest_page_tables() }, Ok(0));
+            let check = || unsafe { table.verify_boot_identity() };
+            assert_eq!(check(), Ok(()));
+
+            for entry in [
+                &raw mut ram[0].0[0], &raw mut ram[1].0[0], &raw mut ram[2].0[0],
+                &raw mut ram[2].0[ENTRY_COUNT - 1], &raw mut leaves.0[3],
+            ] {
+                let original = unsafe { read_volatile(entry) };
+                unsafe { write_volatile(entry, original ^ PAGE_SIZE) };
+                assert_eq!(check(), Err(Error::InvalidState));
+                unsafe { write_volatile(entry, original) };
+            }
+            assert_eq!(check(), Ok(()));
+        }
+    }
 
     #[test]
     fn mediated_output_rejects_code_staging_and_straddling_writes() {

@@ -1005,6 +1005,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Err(status) => return status,
     };
     #[cfg(feature = "ea-protected")]
+    if ipm_index.is_some() {
+        let shared = [
+            (clock_page, 1),
+            (flush_pages, if flush_pages == 0 { 0 } else { 2 }),
+            surface.as_ref().map_or((0, 0), |s| (s.region.host, ea_display::PAGES as usize)),
+            input.as_ref().map_or((0, 0), |i| (i.region.host, 1)),
+        ];
+        if let Err(status) = check_boot_pages(&prepared_domains, &shared, iommu_topology.as_ref(), &iommu_resources) {
+            log!("EA boot page reservation failed: {:?}", status);
+            return status;
+        }
+    }
+    #[cfg(feature = "ea-protected")]
     let mut system_disk = match ea_disk::load(boot_services) {
         Ok(Some(_)) if ipm_index.is_none() => return Status::SECURITY_VIOLATION,
         Ok(image) => image,
@@ -1479,7 +1492,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         #[cfg(feature = "ea-protected")]
         let clock = if ipm_index == Some(index) {
-            // IPM のイメージと起動モジュールの配置後、最初の実行前に固定する。
+            // IPM のイメージ配置後、時計や通信窓の共有を開始する前に両段の変換表を照合する。
+            if let Err(error) = unsafe { nested.verify_boot_identity() } {
+                halt_with_error("IPM boot mappings", error);
+            }
             match unsafe {
                 ea_clock::Clock::install(&nested, guest_image.loaded_end(), clock_page, &prepared.entropy_root)
             } {
@@ -5916,6 +5932,48 @@ fn allocate_guest_ram(
         }
     }
     Ok(aligned)
+}
+
+// 共有予定の領域も、公開前は一つの物理割り当てとして数える。
+#[cfg(feature = "ea-protected")]
+fn check_boot_pages(
+    domains: &[PreparedDomain],
+    shared: &[(u64, usize)],
+    topology: Option<&iommu::IommuTopology>,
+    units: &[iommu::IommuResources],
+) -> Result<(), Status> {
+    let mut runs = Vec::new();
+    runs.try_reserve(shared.len()).map_err(|_| Status::OUT_OF_RESOURCES)?;
+    runs.extend_from_slice(shared);
+
+    for domain in domains {
+        let tables = domain.code_reservation.as_ref().map_or(&[][..], |code| code.tables.as_slice());
+        let nested = domain.nested_pages.allocations();
+        let control = [
+            (domain.vcpu_control_page, 1),
+            (domain.msr_permission_map, 2),
+            (domain.msr_state_page, 1),
+            (domain.stage_table, usize::from(domain.stage_table != 0)),
+        ];
+        runs.try_reserve(nested.len() + control.len() + tables.len()).map_err(|_| Status::OUT_OF_RESOURCES)?;
+        runs.extend(nested);
+        runs.extend(control);
+        runs.extend(tables.iter().map(|&address| (address, 1)));
+    }
+
+    if let Some(topology) = topology {
+        let (remap, _, commands, completion) = iommu::IommuResources::required_pages(topology.kind());
+        for unit in units {
+            runs.try_reserve(4).map_err(|_| Status::OUT_OF_RESOURCES)?;
+            runs.extend([
+                (unit.remapping_table, remap),
+                (unit.domain_tables, unit.domain_table_pages),
+                (unit.command_buffer, commands),
+                (unit.completion, completion),
+            ]);
+        }
+    }
+    mboot::memory::validate_page_allocations(&mut runs).map_err(|_| Status::SECURITY_VIOLATION)
 }
 
 fn allocate_nested_pages(
