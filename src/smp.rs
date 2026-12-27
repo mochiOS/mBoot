@@ -226,7 +226,7 @@ pub enum ResumeKind {
 
 pub struct Entry {
     #[cfg(feature = "ea-protected")]
-    pub flush_epoch: Option<core::num::NonZeroU64>,
+    pub flush_ticket: Option<mboot::effect::FlushTicket>,
     pub start: Option<mboot::GuestConfig>,
     pub resume: ResumeKind,
     pub result: u64,
@@ -234,7 +234,7 @@ pub struct Entry {
 
 pub struct GuestExit {
     #[cfg(feature = "ea-protected")]
-    pub flush_epoch: Option<core::num::NonZeroU64>,
+    pub flush_ticket: Option<mboot::effect::FlushTicket>,
     pub exit: mboot::VmExit,
     pub kernel_hypercall: bool,
 }
@@ -244,9 +244,9 @@ type ExitResult = Result<GuestExit, mboot::Error>;
 impl Entry {
     /// The backend is stopped, exclusively borrowed, and on its owning CPU.
     unsafe fn run(self, backend: &mut mboot::Virtualization) -> ExitResult {
-        // 所有 CPU での今回の入場だけに停止世代を結び付ける。
+        // 所有 CPU での今回の入場だけに無効化の確認番号を結び付ける。
         #[cfg(feature = "ea-protected")]
-        if self.flush_epoch.is_some() {
+        if self.flush_ticket.is_some() {
             let mboot::Virtualization::Amd(svm) = backend else {
                 return Err(mboot::Error::InvalidState);
             };
@@ -291,7 +291,7 @@ impl Entry {
             exit,
             kernel_hypercall,
             #[cfg(feature = "ea-protected")]
-            flush_epoch: self.flush_epoch,
+            flush_ticket: self.flush_ticket,
         })
     }
 }

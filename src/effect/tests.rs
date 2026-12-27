@@ -2230,6 +2230,40 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
     assert_eq!(view.plan(key(2)).unwrap().live_mapping, None);
 }
 
+fn pending_on_cpu(control: u64, cpu: Option<u32>) -> ControlScope<1, 64> {
+    let mut state = scope::<1, 64>();
+    state.binding.control = r(control);
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    state.register(&receive(&mut channel, &register(1, 9, 2)), validate).unwrap();
+    state.execute(&receive(&mut channel, &execute(1, 3)), valid_clock, Some(1), |_| Handoff::HandedOff).unwrap();
+    state.block();
+    assert_eq!(state.defer_mapping_flush(r(2), n(5), cpu, |_| ()), Ok(1));
+    state
+}
+
+#[test]
+fn same_cpu_and_epoch_require_distinct_flush_tickets() {
+    assert_eq!(core::mem::size_of::<Option<FlushTicket>>(), 8);
+    for cpu in [None, Some(2)] {
+        let mut left = pending_on_cpu(3, cpu);
+        let mut right = pending_on_cpu(6, cpu);
+        let a = left.flush_ticket(cpu).unwrap();
+        let b = right.flush_ticket(cpu).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(left.complete_mapping_flush(cpu, b, |_| unreachable!()), Err(ControlError::Denied));
+        assert_eq!(right.complete_mapping_flush(cpu, a, |_| unreachable!()), Err(ControlError::Denied));
+
+        let range = left.residual_mapping(key(1)).unwrap();
+        assert_eq!(left.complete_mapping_flush(cpu, a, |item| item == range), Ok(1));
+        assert_eq!(left.stop_phase(), Some(StopPhase::Stopped));
+        assert_eq!(right.stop_phase(), Some(StopPhase::Blocked));
+        assert_eq!(right.residual_mapping(key(1)), Some(range));
+        assert_eq!(right.complete_mapping_flush(cpu, b, |item| item == range), Ok(1));
+        assert_eq!(right.stop_phase(), Some(StopPhase::Stopped));
+    }
+}
+
 #[test]
 fn deferred_flush_requires_the_owning_cpu_epoch_and_restored_leaves() {
     use crate::memory::EffectGuestRange;
@@ -2252,22 +2286,27 @@ fn deferred_flush_requires_the_owning_cpu_epoch_and_restored_leaves() {
     assert_eq!(state.defer_mapping_flush(r(2), n(5), None, |item| assert_eq!(item, range)), Ok(1));
     assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
     assert!(state.mapping_stop(state.binding).is_err());
-    assert_eq!(state.flush_epoch(Some(0)), None);
-    assert_eq!(state.flush_epoch(None), Some(n(5)));
-    assert_eq!(state.complete_mapping_flush(Some(0), n(5), |_| unreachable!()), Err(ControlError::Denied));
-    assert_eq!(state.complete_mapping_flush(None, n(4), |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.flush_ticket(Some(0)), None);
+    let first = state.flush_ticket(None).unwrap();
+    assert_eq!(state.complete_mapping_flush(Some(0), first, |_| unreachable!()), Err(ControlError::Denied));
+    state.binding.issue_epoch = n(6);
+    assert_eq!(state.complete_mapping_flush(None, first, |_| unreachable!()), Err(ControlError::Denied));
+    state.binding.issue_epoch = n(5);
     assert_eq!(state.record_mapping_revoked(r(2), n(5), key, range), Err(ControlError::Conflict));
     assert_eq!(state.revoke_residual_mappings(r(2), n(5), |_, _| true), Err(ControlError::Conflict));
-    assert_eq!(state.complete_mapping_flush(None, n(5), |_| false), Ok(0));
+    assert_eq!(state.complete_mapping_flush(None, first, |_| false), Ok(0));
     assert_eq!(state.residual_mapping(key), Some(range));
     assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
     assert!(state.mapping_stop(state.binding).is_err());
 
-    assert_eq!(state.complete_mapping_flush(None, n(5), |item| item == range), Ok(1));
+    let retry = state.flush_ticket(None).unwrap();
+    assert_ne!(first, retry);
+    assert_eq!(state.complete_mapping_flush(None, first, |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.complete_mapping_flush(None, retry, |item| item == range), Ok(1));
     assert!(state.mapping_stop(state.binding).is_ok());
     assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
     assert_eq!(state.residual_mapping(key), None);
-    assert_eq!(state.complete_mapping_flush(None, n(5), |_| true), Err(ControlError::Denied));
+    assert_eq!(state.complete_mapping_flush(None, retry, |_| true), Err(ControlError::Denied));
 }
 
 #[test]
@@ -2408,19 +2447,22 @@ fn mapping_flush_finishes_before_unrelated_stop_evidence() {
     let mut expired = close(9);
     *expired.last_mut().unwrap() = 2;
     state.close(&receive(&mut channel, &expired)).unwrap();
-    assert_eq!(state.complete_mapping_flush(cpu, n(5), |range| range == ranges[0]), Ok(1));
-    assert_eq!(state.flush_epoch(cpu), Some(n(5)));
+    let first = state.flush_ticket(cpu).unwrap();
+    assert_eq!(state.complete_mapping_flush(cpu, first, |range| range == ranges[0]), Ok(1));
+    let retry = state.flush_ticket(cpu).unwrap();
+    assert_ne!(first, retry);
+    assert_eq!(state.complete_mapping_flush(cpu, first, |_| unreachable!()), Err(ControlError::Denied));
     assert_eq!(state.residual_mapping(key(1)), None);
     assert_eq!(state.residual_mapping(key(2)), Some(ranges[1]));
     assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
 
     state.block();
-    assert_eq!(state.complete_mapping_flush(cpu, n(5), |range| {
+    assert_eq!(state.complete_mapping_flush(cpu, retry, |range| {
         assert_eq!(range, ranges[1]);
         true
     }), Ok(1));
     assert!(!state.flush_pending());
-    assert_eq!(state.complete_mapping_flush(cpu, n(5), |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.complete_mapping_flush(cpu, retry, |_| unreachable!()), Err(ControlError::Denied));
     assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
     assert_eq!(state.cutoff_sequence(), Some(cutoff));
     assert_eq!(state.stop_causes(), (1 << 63) | (1 << 2) | 1);

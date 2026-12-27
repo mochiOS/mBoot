@@ -324,9 +324,26 @@ impl<const PLANS: usize, const BYTES: usize> PreparedIssue<'_, PLANS, BYTES> {
     }
 }
 
+/// 同じ CPU・発行世代でも、別の解除処理の入場結果を受理しない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlushTicket(NonZeroU64);
+
+impl FlushTicket {
+    fn next() -> Option<Self> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        // 番号は起動内の mBoot 専用。表の同期は所有者が行い、ここでは一意性だけを保証する。
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let previous = LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        NonZeroU64::new(previous + 1).map(Self)
+    }
+}
+
 // BSP は None で表す。無効化待ち自体がない状態とは区別する。
 struct FlushOwner {
     cpu: Option<u32>,
+    epoch: NonZeroU64,
+    ticket: Option<FlushTicket>,
 }
 
 /// Private state owned by the MBOOT dispatcher. The same exclusive borrow
@@ -830,7 +847,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             false
         })?;
         if count != 0 {
-            self.pending_flush = Some(FlushOwner { cpu });
+            self.reserve_flush(cpu, epoch)?;
         }
         Ok(count)
     }
@@ -839,24 +856,35 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         self.pending_flush.is_some()
     }
 
-    pub fn flush_epoch(&self, cpu: Option<u32>) -> Option<NonZeroU64> {
+    fn reserve_flush(&mut self, cpu: Option<u32>, epoch: NonZeroU64) -> Result<()> {
+        // 枯渇時も解除待ちを維持し、古い番号での完了や別経路での回収を認めない。
+        let ticket = FlushTicket::next();
+        self.pending_flush = Some(FlushOwner { cpu, epoch, ticket });
+        ticket.map(|_| ()).ok_or(ControlError::Limit)
+    }
+
+    pub fn flush_ticket(&self, cpu: Option<u32>) -> Option<FlushTicket> {
         let owner = self.pending_flush.as_ref()?;
-        (owner.cpu == cpu).then_some(self.binding.issue_epoch)
+        if owner.cpu != cpu || owner.epoch != self.binding.issue_epoch {
+            return None;
+        }
+        owner.ticket
     }
 
     /// 所有 CPU で無効化を指定した入場が成功した後、各ページの復元を再確認する。
     pub fn complete_mapping_flush(
         &mut self,
         cpu: Option<u32>,
-        epoch: NonZeroU64,
+        ticket: FlushTicket,
         mut verified: impl FnMut(EffectGuestRange) -> bool,
     ) -> Result<usize> {
-        if self.flush_epoch(cpu) != Some(epoch) {
+        if self.flush_ticket(cpu) != Some(ticket) {
             return Err(ControlError::Denied);
         }
         let target = self.binding.target;
+        let epoch = self.binding.issue_epoch;
         self.check_stop(target, epoch)?;
-        let owner = self.pending_flush.take();
+        self.pending_flush = None;
 
         // 他の操作の停止待ちと、所有 CPU で再確認するページを区別する。
         let mut retry = false;
@@ -866,7 +894,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             confirmed
         });
         if retry || result.is_err() {
-            self.pending_flush = owner;
+            self.reserve_flush(cpu, epoch)?;
         }
         result
     }

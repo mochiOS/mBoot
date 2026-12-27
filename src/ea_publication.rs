@@ -424,14 +424,14 @@ impl Publication {
         count != 0
     }
 
-    pub fn flush_epoch(&self, cpu: Option<u32>) -> Option<NonZeroU64> {
-        self.scope.flush_epoch(cpu)
+    pub fn flush_ticket(&self, cpu: Option<u32>) -> Option<mboot::effect::FlushTicket> {
+        self.scope.flush_ticket(cpu)
     }
 
     pub fn complete_flush(
         &mut self,
         cpu: Option<u32>,
-        epoch: NonZeroU64,
+        ticket: mboot::effect::FlushTicket,
         mut confirm: impl FnMut(MappingBacking, EffectGuestRange) -> bool,
     ) -> bool {
         let backing = self.backing;
@@ -448,7 +448,7 @@ impl Publication {
             false
         };
 
-        self.scope.complete_mapping_flush(cpu, epoch, verified).is_ok() && self.stopped()
+        self.scope.complete_mapping_flush(cpu, ticket, verified).is_ok() && self.stopped()
     }
 
     pub fn stopped(&self) -> bool {

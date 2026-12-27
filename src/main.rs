@@ -310,7 +310,7 @@ fn prepare_entry(
         resume: runtime.resume_kind,
         result: runtime.pending_result,
         #[cfg(feature = "ea-protected")]
-        flush_epoch: publication.flush_epoch(runtime.virtualization.owner()),
+        flush_ticket: publication.flush_ticket(runtime.virtualization.owner()),
     }
 }
 
@@ -2109,8 +2109,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             review_time.record(dispatch_time, timer::now());
         }
         #[cfg(feature = "ea-protected")]
-        if let Ok(smp::GuestExit { flush_epoch: Some(epoch), .. }) = &vm_exit {
-            confirm_mapping_flush(&mut ea_publication, &runtime_domains, index, *epoch);
+        if let Ok(smp::GuestExit { flush_ticket: Some(ticket), .. }) = &vm_exit {
+            confirm_mapping_flush(&mut ea_publication, &runtime_domains, index, *ticket);
         }
         // 解除後に IPM が応答しなくても再割り当てしない。期限後の応答は完了と扱わない。
         #[cfg(feature = "ea-protected")]
@@ -5295,13 +5295,13 @@ fn drain_mapping_flush(
     let index = domains.iter().position(|item| item.domain.id().get() == ea_publication::MAPPING_DOMAIN)
         .unwrap_or_else(|| halt_with_error("EA mapping owner", mboot::Error::InvalidState));
     let target = &mut domains[index];
-    let epoch = publication.flush_epoch(target.virtualization.owner())
-        .unwrap_or_else(|| halt_with_error("EA mapping epoch", mboot::Error::InvalidState));
+    let ticket = publication.flush_ticket(target.virtualization.owner())
+        .unwrap_or_else(|| halt_with_error("EA mapping flush ticket", mboot::Error::InvalidState));
     // 全 vCPU は停止中。専用の VMCB と空の NPT は機器にもゲストにも渡さない。
     if let Err(error) = unsafe { target.virtualization.drain_nested(scratch, target.guest) } {
         halt_with_error("EA mapping drain", error);
     }
-    confirm_mapping_flush(publication, domains, index, epoch);
+    confirm_mapping_flush(publication, domains, index, ticket);
 }
 
 #[cfg(feature = "ea-protected")]
@@ -5309,7 +5309,7 @@ fn confirm_mapping_flush(
     publication: &mut ea_publication::Publication,
     domains: &[RuntimeDomain],
     index: usize,
-    epoch: core::num::NonZeroU64,
+    ticket: mboot::effect::FlushTicket,
 ) {
     let cpu = domains[index].virtualization.owner();
     let target = domains.iter().find(|item| item.domain.id().get() == ea_publication::MAPPING_DOMAIN)
@@ -5319,7 +5319,7 @@ fn confirm_mapping_flush(
     let verified = |backing: mboot::memory::MappingBacking, range| unsafe {
         backing.verify_restored(target.domain.nested_pages(), range).is_ok()
     };
-    if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, epoch, verified) {
+    if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, ticket, verified) {
         halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
     }
 }

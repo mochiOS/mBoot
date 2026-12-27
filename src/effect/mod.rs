@@ -22,7 +22,7 @@ pub use wire::{
 };
 
 pub use control::{
-    ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
+    ClockSample, ControlError, ControlScope, ControlView, FlushTicket, FrozenCandidate, Handoff, PermitState,
     MappingStop, PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
 };
 
