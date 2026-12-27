@@ -173,9 +173,9 @@ unset HV_ACCOUNT_SLOT
 case $profile in
     data-policy|data-policy-stale|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
-    login|data-flush|data-flush-failure|desktop|input-desktop|objects-desktop)
+    login|data-flush|data-flush-failure|desktop|input-desktop|objects-desktop|data-replay)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
         settings=/var/config/account/settings.conf
         debugfs -R "cat $settings" "$HV_DATA_VOLUME" 2>/dev/null |
@@ -195,7 +195,7 @@ case $profile in
         else
             expected_slots=17
         fi
-        if [[ $profile == input-desktop || $profile == objects-desktop ]]; then
+        if [[ $profile == input-desktop || $profile == objects-desktop || $profile == data-replay ]]; then
             memory=5120
             profile=input
         else
@@ -300,26 +300,46 @@ if [[ $suite == data-readonly ]]; then
     echo 'Data read-only destination: PASS (delivery withheld, Data unchanged)'
     exit 0
 fi
+data_approval() {
+    awk -v op="operation=$1" '/^\[mBoot\] Data approval / && $5 == op {
+        sub(/\r$/, ""); print $4, $6, $7
+    }' "$2"
+}
+
+replay_data() {
+    local operation=$1 original current before
+    original=$(data_approval "$operation" "$work/approvals")
+    [[ $original =~ ^([1-9][0-9]*):([1-9][0-9]*)\ lba=[0-9]+\ sectors=[0-8]$ ]]
+    export MBOOT_PRIOR_DATA_DECISION="${original%% *}:$operation"
+    cp "$work/initial.img" "$HV_DATA_VOLUME"
+    before=$(sha256sum "$HV_DATA_VOLUME")
+
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=replay
+    run_boot "replay-$operation" --data-replay
+    current=$(data_approval "$operation" "$HV_SERIAL_LOG")
+    [[ ${current%%:*} != "${original%%:*}" && ${current#*:} == "${original#*:}" ]]
+    # 同期の前には今回の正当な書き込みがある。読み取りと初回書き込みでは媒体も不変。
+    if [[ $operation != 4 ]]; then
+        [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    fi
+    finish_boot PASS
+    echo "Data replay operation $operation: PASS"
+}
+
 if [[ $suite == data-replay ]]; then
-    # 同じ媒体で 2 回起動し、最初の読み取りの承認を次回の同じ完了位置に戻す。
+    cp "$HV_DATA_VOLUME" "$work/initial.img"
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=source
     run_boot source
-    first_read=$(awk '/^\[mBoot\] Data read approval / {sub(/\r$/, ""); print $5, $6, $7}' "$HV_SERIAL_LOG")
-    [[ $first_read =~ ^([1-9][0-9]*:2)\ lba=[0-9]+\ sectors=[1-8]$ ]]
-    export MBOOT_PRIOR_DATA_DECISION=${BASH_REMATCH[1]}
-    grep -Fq '[mBoot] IPM confirmed Data operation 1' "$HV_SERIAL_LOG"
+    grep '^\[mBoot\] Data approval ' "$HV_SERIAL_LOG" > "$work/approvals"
+    for operation in 1 2 4; do
+        grep -Fq "[mBoot] IPM confirmed Data operation $operation" "$HV_SERIAL_LOG"
+    done
     e2fsck -fn "$HV_DATA_VOLUME"
     finish_boot PASS
 
-    before=$(sha256sum "$HV_DATA_VOLUME")
-    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=replay
-    run_boot replay --data-replay
-    next_read=$(awk '/^\[mBoot\] Data read approval / {sub(/\r$/, ""); print $5, $6, $7}' "$HV_SERIAL_LOG")
-    [[ $next_read =~ ^([1-9][0-9]*:2)\ lba=[0-9]+\ sectors=[1-8]$ ]]
-    [[ ${BASH_REMATCH[1]} != "$MBOOT_PRIOR_DATA_DECISION" && ${first_read#* } == "${next_read#* }" ]]
-    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
-    finish_boot PASS
-    echo 'Data replay: PASS (prior approval rejected, Data unchanged)'
+    for operation in 1 2 4; do
+        replay_data "$operation"
+    done
     exit 0
 fi
 if [[ $suite == window-event || $suite == window-moved || $suite == data-slot || $suite == late-event ]]; then

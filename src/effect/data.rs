@@ -388,6 +388,14 @@ impl Channel {
         matches!(self.phase, Phase::Running(_))
     }
 
+    #[cfg(feature = "ea-data-replay-test")]
+    pub fn checking(&self) -> Option<Request> {
+        match self.phase {
+            Phase::Checking(request) => Some(request),
+            _ => None,
+        }
+    }
+
     pub fn confirming(&self) -> Option<Request> {
         match self.phase {
             Phase::Confirming(request) => Some(request),

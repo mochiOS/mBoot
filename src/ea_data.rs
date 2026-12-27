@@ -229,6 +229,10 @@ impl Volume {
         run: &mut [bool],
         request: Request,
     ) -> Option<()> {
+        #[cfg(feature = "ea-data-replay-test")]
+        if self.observed & request.operation == 0 {
+            super::serial::print(format_args!("[mBoot] Data issue operation={}\n", request.operation));
+        }
         let page = Self::adapter_page(guests, self.adapter, 0x31000)?;
         let data = Self::adapter_page(guests, self.adapter, 0x30000)?;
         #[cfg(feature = "ea-data-file-test")]
@@ -371,26 +375,36 @@ impl Volume {
         self.accepted && self.channel.confirms_quarantine(group, generation, sequence)
     }
 
-    // 最初の読み取りの成功応答だけを記録し、次の起動の同じ位置で再提示する。
+    // 読み取りは本文を返す直前、書き込みと同期は機器に渡す直前の承認を検査する。
     #[cfg(feature = "ea-data-replay-test")]
     fn replay_decision(&self, mut exit: VmExit) -> VmExit {
-        let Some(request) = self.channel.confirming() else { return exit };
-        if !self.checking_report || request.serial != 1 || request.operation != READ
-            || exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2)
-        {
+        if exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2) {
+            return exit;
+        }
+        let candidate = if self.checking_report {
+            self.channel.confirming().filter(|r| r.operation == READ && r.serial == 1)
+        } else {
+            self.channel.checking().filter(|r| matches!(r.operation, WRITE | FLUSH))
+        };
+        let Some(request) = candidate else { return exit };
+        if self.observed & request.operation != 0 {
             return exit;
         }
 
         super::serial::print(format_args!(
-            "[mBoot] Data read approval {}:{} lba={} sectors={}\n",
-            exit.arg1, exit.arg2, request.lba, request.sectors
+            "[mBoot] Data approval {}:{} operation={} lba={} sectors={}\n",
+            exit.arg1, exit.arg2, request.operation, request.lba, request.sectors
         ));
-        if let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") {
-            let (epoch, sequence) = saved.split_once(':').expect("missing Data decision");
-            exit.arg1 = epoch.parse().expect("invalid Data epoch");
-            exit.arg2 = sequence.parse().expect("invalid Data exchange");
-            super::serial::print(format_args!("[mBoot] replaying Data approval {}\n", saved));
+        let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") else { return exit };
+        let (identity, operation) = saved.rsplit_once(':').expect("missing Data operation");
+        if operation.parse::<u32>().ok() != Some(request.operation) {
+            return exit;
         }
+
+        let (epoch, sequence) = identity.split_once(':').expect("missing Data decision");
+        exit.arg1 = epoch.parse().expect("invalid Data epoch");
+        exit.arg2 = sequence.parse().expect("invalid Data exchange");
+        super::serial::print(format_args!("[mBoot] replaying Data approval {}\n", saved));
         exit
     }
 

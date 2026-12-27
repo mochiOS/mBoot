@@ -414,7 +414,22 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         function step(n) { if (++order != n) bad=1 }
         { sub(/\r$/, "") }
         /IPM accepted dedicated Data volume/ { step(1) }
-        /Data read approval/ { if (mode != "--data-replay" || $5 == prior) bad=1; step(2) }
+        BEGIN {
+            split(prior, id, ":")
+            op = id[3] + 0
+            # 発行前の拒否には、発行済み要求の返却保留がない。
+            quarantine = (op > 1 ? 8 : 9)
+        }
+        /Data approval / && !/replaying/ {
+            if (mode != "--data-replay") bad=1
+            if ($5 == "operation=" op) {
+                if ($4 == id[1] ":" id[2]) bad=1
+                step(2)
+            }
+        }
+        /Data issue operation=/ {
+            if (mode != "--data-replay" || order > 1 || ++issued[$NF] != 1) bad=1
+        }
         /replaying Data approval/ { if (mode != "--data-replay" || $NF != prior) bad=1; step(3) }
         /Data destination read-only serial=1$/ { if (mode != "--data-readonly") bad=1; step(2) }
         /Data destination unchanged bytes=4096$/ { if (mode != "--data-readonly") bad=1; step(3) }
@@ -428,12 +443,23 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
             step(7)
         }
         /protected peer stopped; DMA revoked/ { step(8) }
-        /Data delivery withheld/ { if ($(NF-1) != "serial=1" || $NF != "operation=1") bad=1; step(9) }
-        /IPM quarantined group/ { if (order != 9) bad=1; groups = groups ($NF + 0) }
-        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(10) }
-        /IPM confirmed device quarantine/ { step(11) }
-        /IPM confirmed Data operation|IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
-        END { if (bad || order != 11) exit 1 }
+        /Data delivery withheld/ {
+            if (op > 1 || $(NF-1) != "serial=1" || $NF != "operation=1") bad=1
+            step(9)
+        }
+        /IPM quarantined group/ { if (order != quarantine) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(quarantine + 1) }
+        /IPM confirmed device quarantine/ { step(quarantine + 2) }
+        /IPM confirmed Data operation/ {
+            if (order != 1 || $NF >= op || ++confirmed[$NF] != 1) bad=1
+        }
+        /IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
+        END {
+            if (op && (issued["operation=1"] != 1 || issued["operation=4"])) bad=1
+            if (confirmed[1] != (op > 1) || confirmed[2] != (op == 4)) bad=1
+            if (issued["operation=2"] != (op == 4)) bad=1
+            if (bad || order != quarantine + 2) exit 1
+        }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi
