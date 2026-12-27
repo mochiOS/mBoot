@@ -454,6 +454,15 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         request: &AuthenticatedRequest<'_>,
         validate_contract: impl FnOnce(FrozenCandidate, &Plan<'_>) -> Option<ValidatedPlan>,
     ) -> Result<PermitState> {
+        self.register_with_counter(request, validate_contract, &flush::LAST)
+    }
+
+    pub(super) fn register_with_counter(
+        &mut self,
+        request: &AuthenticatedRequest<'_>,
+        validate_contract: impl FnOnce(FrozenCandidate, &Plan<'_>) -> Option<ValidatedPlan>,
+        last_ticket: &core::sync::atomic::AtomicU64,
+    ) -> Result<PermitState> {
         self.authenticate(request)?;
         let ControlRequest::Register(plan) = request.request() else {
             return Err(ControlError::Invalid);
@@ -488,14 +497,15 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             return Err(ControlError::Denied);
         }
 
-        // 引き渡し後に番号が尽きても、初回の停止に必要な確認枠は確保済みとする。
+        // 世代と解除用の番号が両方そろった時だけ登録を確定する。
+        let next = self.next_revision()?;
         if row.mapping.is_some() {
-            self.flush.reserve(&flush::LAST)?;
+            self.flush.reserve(last_ticket)?;
         }
 
         let mut bytes = [0; BYTES];
         bytes[..encoded.len()].copy_from_slice(encoded);
-        self.advance()?;
+        self.published.generation = next;
         self.plans[slot] = Some(StoredPlan {
             key: plan.key,
             len: encoded.len(),
@@ -1056,14 +1066,18 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
     }
 
     fn advance(&mut self) -> Result<()> {
+        self.published.generation = self.next_revision()?;
+        Ok(())
+    }
+
+    fn next_revision(&mut self) -> Result<NonZeroU64> {
         let Some(next) = self.published.generation.checked_add(1) else {
             self.permanent_closed = true;
             self.phase = ScopePhase::Blocked;
             self.stop_causes |= FAULT_CAUSE;
             return Err(ControlError::Limit);
         };
-        self.published.generation = next;
-        Ok(())
+        Ok(next)
     }
 }
 

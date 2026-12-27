@@ -1319,6 +1319,69 @@ fn final_publication(version: u64) -> (FrozenCandidate, Vec<u8>) {
 }
 
 #[test]
+fn only_one_scope_can_reserve_the_last_flush_ticket() {
+    use core::sync::atomic::AtomicU64;
+    use std::sync::Barrier;
+
+    let tickets = AtomicU64::new(u64::MAX - 1);
+    let start = Barrier::new(2);
+    let register_last = |control, cpu| {
+        let mut state = scope::<1, 64>();
+        state.binding.control = r(control);
+        let mut channel = channel();
+        activate(&mut state, &mut channel);
+        let revision = state.published().generation;
+        let data = register(1, 9, 2);
+        let request = receive(&mut channel, &data);
+        start.wait();
+        let result = state.register_with_counter(&request, validate, &tickets);
+        if result == Err(ControlError::Limit) {
+            assert_eq!(state.published().generation, revision);
+            assert_eq!(state.status(key(1)), None);
+            assert_eq!(state.phase(), ScopePhase::Ready);
+            return false;
+        }
+
+        assert_eq!(result, Ok(PermitState::Reserved));
+        state.execute(&receive(&mut channel, &execute(1, 3)), valid_clock, Some(1), |_| Handoff::HandedOff).unwrap();
+        state.block();
+        assert_eq!(state.defer_mapping_flush(r(2), n(5), cpu, |_| ()), Ok(1));
+        let ticket = state.flush_ticket(cpu).unwrap();
+        let range = state.residual_mapping(key(1)).unwrap();
+        assert_eq!(state.complete_mapping_flush(cpu, ticket, |item| item == range), Ok(1));
+        assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+        true
+    };
+
+    std::thread::scope(|threads| {
+        let peer = threads.spawn(|| register_last(3, None));
+        let local = register_last(6, Some(2));
+        assert_ne!(local, peer.join().unwrap());
+    });
+}
+
+#[test]
+fn exhausted_revision_preserves_the_last_flush_ticket() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let tickets = AtomicU64::new(u64::MAX - 1);
+    let (candidate, payload) = final_publication(u64::MAX - 1);
+    let mut state = ControlScope::<1, 64>::new(scope::<1, 64>().binding, candidate.expected_generation);
+    state.activate_initialized().unwrap();
+    let mut channel = channel();
+    let data = frame(7, 1, &payload);
+    state.publish(&receive(&mut channel, &data), candidate, || None, None).unwrap();
+
+    let data = register(1, 9, 2);
+    let request = receive(&mut channel, &data);
+    let result = state.register_with_counter(&request, |_, plan| validate(measured(), plan), &tickets);
+    assert_eq!(result, Err(ControlError::Limit));
+    assert_eq!(state.phase(), ScopePhase::Blocked);
+    assert_eq!(state.status(key(1)), None);
+    assert_eq!(tickets.load(Ordering::Relaxed), u64::MAX - 1);
+}
+
+#[test]
 fn publication_and_stop_at_the_last_revision_never_reopen_the_gate() {
     let binding = scope::<1, 64>().binding;
     let (candidate, payload) = final_publication(u64::MAX - 1);
@@ -2240,6 +2303,53 @@ fn pending_on_cpu(control: u64, cpu: Option<u32>) -> ControlScope<1, 64> {
     state.block();
     assert_eq!(state.defer_mapping_flush(r(2), n(5), cpu, |_| ()), Ok(1));
     state
+}
+
+fn race_flushes(
+    control: u64,
+    cpu: Option<u32>,
+    send: std::sync::mpsc::SyncSender<FlushTicket>,
+    receive: std::sync::mpsc::Receiver<FlushTicket>,
+) -> Vec<FlushTicket> {
+    let mut tickets = Vec::new();
+    for _ in 0..64 {
+        let mut state = pending_on_cpu(control, cpu);
+        let range = state.residual_mapping(key(1)).unwrap();
+        let first = state.flush_ticket(cpu).unwrap();
+        send.send(first).unwrap();
+        let other = receive.recv().unwrap();
+        assert_eq!(state.complete_mapping_flush(cpu, other, |_| unreachable!()), Err(ControlError::Denied));
+
+        // 両者で復元をやり直す。旧通知と相手の新しい通知はどちらも受け付けない。
+        assert_eq!(state.complete_mapping_flush(cpu, first, |_| false), Ok(0));
+        let retry = state.flush_ticket(cpu).unwrap();
+        send.send(retry).unwrap();
+        let other = receive.recv().unwrap();
+        assert_eq!(state.complete_mapping_flush(cpu, first, |_| unreachable!()), Err(ControlError::Denied));
+        assert_eq!(state.complete_mapping_flush(cpu, other, |_| unreachable!()), Err(ControlError::Denied));
+        assert_eq!(state.residual_mapping(key(1)), Some(range));
+        assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+
+        assert_eq!(state.complete_mapping_flush(cpu, retry, |item| item == range), Ok(1));
+        assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+        assert_eq!(state.residual_mapping(key(1)), None);
+        tickets.extend([first, retry]);
+    }
+    tickets
+}
+
+#[test]
+fn concurrent_flush_retries_keep_independent_evidence() {
+    use std::sync::mpsc::sync_channel;
+
+    let (left, from_left) = sync_channel(1);
+    let (right, from_right) = sync_channel(1);
+    let peer = std::thread::spawn(move || race_flushes(3, None, left, from_right));
+    let mut tickets = race_flushes(6, Some(2), right, from_left);
+    tickets.extend(peer.join().unwrap());
+    for (i, ticket) in tickets.iter().enumerate() {
+        assert!(!tickets[..i].contains(ticket));
+    }
 }
 
 #[test]
