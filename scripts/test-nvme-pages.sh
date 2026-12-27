@@ -30,5 +30,5 @@ run_cases() {
 }
 
 run_cases nvme-code-batch-pages "$single" nvme-code-batch nvme-release nvme-failure nvme-timeout
-run_cases system-pages config/qemu-isolated-pair.toml nvme-pair nvme-pair-release nvme-pair-failure
+run_cases system-pages config/qemu-isolated-pair.toml nvme-pair nvme-pair-release nvme-pair-timeout nvme-pair-timeout-reverse nvme-pair-failure
 run_cases nvme-pages-reject "$single" nvme-pages-reject

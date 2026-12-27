@@ -106,12 +106,18 @@ static int isolated_completion(const unsigned char *command)
     if (command[0] != 'R')
         return command[0] == 'L';
 
-    if (command[1] != 'L')
+    if (command[1] != 'L' && command[1] != 'W')
         return read_isolated_blocks(0);
 
     /* 2 台の試験では各ブロックにディスク識別子と連番を記録する。 */
     if (!command[2] || read_isolated_blocks(command[2]) < 0)
         return -1;
+
+    /* もう一台の返却後もこの VM は機器を保持し、期限による停止を待つ。 */
+    if (command[1] == 'W') {
+        for (;;)
+            syscall5(SYS_PAUSE, 0, 0, 0, 0, 0);
+    }
     return 1;
 }
 

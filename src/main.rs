@@ -209,12 +209,12 @@ struct RuntimeDomain {
     boot_log: mboot::boot_log::BootLog,
 }
 
-// Count only the isolated Linux vCPU between device activation and Ready.
-// Never log in the measured path or use these counters to authorize access.
+// 専用 VM ごとに有効化から返却要求または停止判定までを測る。
+// 出力は DMA 解除後だけに行い、認可には使わない。
 #[cfg(feature = "ea-protected")]
 #[derive(Default)]
 struct DriverExits {
-    start: u64,
+    start: Option<u64>,
     total: u64,
     preemptions: u64,
     halts: u64,
@@ -248,11 +248,13 @@ impl DriverExits {
         }
     }
 
-    fn report(&self, end: u64) {
+    fn report(&mut self, owner: u32, end: u64) {
+        let Some(start) = self.start.take() else { return; };
+
         serial::print(format_args!(
-            "[mBoot] isolated NVMe exits={} preempt={} halt={} calls={} msr={} port={} eoi={} ticks={}\n",
+            "[mBoot] isolated NVMe exits={} preempt={} halt={} calls={} msr={} port={} eoi={} driver={} ticks={}\n",
             self.total, self.preemptions, self.halts, self.calls, self.msr, self.ports,
-            self.eoi, end.wrapping_sub(self.start)
+            self.eoi, owner, end.wrapping_sub(start)
         ));
     }
 }
@@ -1881,11 +1883,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     }
                 }
                 deadline = None;
-                let stopped_at = timer::now();
                 for &driver in &direct_indices {
-                    if driver_exits[driver].start != 0 && !runtime_domains[driver].ready {
-                        driver_exits[driver].report(stopped_at);
-                    }
+                    driver_exits[driver].report(runtime_domains[driver].domain.id().get(), window_time);
                 }
                 if let Some(volume) = data.as_mut() {
                     volume.stop();
@@ -2901,7 +2900,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                     ));
                                 }
                                 if window.is_none() {
-                                    driver_exits[index].start = timer::now();
+                                    driver_exits[index].start = Some(timer::now());
                                 }
                             }
                             match activation.mode {
@@ -2984,7 +2983,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 pending_quarantine = confirm_return(
                     &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
-                driver_exits[index].report(ready_ticks);
+                driver_exits[index].report(runtime_domains[index].domain.id().get(), ready_ticks);
             }
             runtime_domains[index].ready = true;
             serial::print(format_args!("[mBoot] isolated NVMe driver ready; DMA revoked\n"));
@@ -3017,6 +3016,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             }
 
+            #[cfg(feature = "ea-protected")]
+            let release_ticks = timer::now();
             let Some(revoked) = release_pci_device(
                 index, &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper, requester,
             ) else {
@@ -3032,6 +3033,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 pending_quarantine = confirm_return(
                     &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
+                driver_exits[index].report(domain_id, release_ticks);
                 serial::print(format_args!(
                     "[mBoot] isolated NVMe driver released; DMA revoked for {:04x} Driver {}\n",
                     requester, domain_id

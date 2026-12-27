@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -39,7 +39,7 @@ case ${1:-} in
             CONFIG="${HV_NVME_CONFIG:-$ROOT/config/qemu-isolated-nvme.toml}"
             MEMORY_MIB=2048
             ISOLATED=1
-            if [[ $1 == nvme-pair || $1 == nvme-pair-release || $1 == nvme-pair-failure ]]; then
+            if [[ $1 == nvme-pair || $1 == nvme-pair-* ]]; then
                 PAIR=1
                 CONFIG="$ROOT/config/qemu-isolated-pair.toml"
                 MEMORY_MIB=3072
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -104,10 +104,10 @@ else
 fi
 
 # 識別子と連番を別々の媒体に書き、先頭セクターとの取り違えも検査する。
-write_release_disk() {
-    local disk=$1 tag=$2
+write_pair_disk() {
+    local disk=$1 tag=$2 command=$3
     awk -v tag="$tag" 'BEGIN { for (i = 0; i < 256; i++) printf "%4092s%s%03d", "", tag, i }' >"$disk"
-    printf 'mochiOS isolated NVMe test\nRL%s\n' "$tag" | dd of="$disk" bs=1 conv=notrunc status=none
+    printf 'mochiOS isolated NVMe test\nR%s%s\n' "$command" "$tag" | dd of="$disk" bs=1 conv=notrunc status=none
 }
 
 truncate -s 1M "$TEST_DISK"
@@ -116,7 +116,9 @@ signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
     expected='driver ready'
-    if [[ $1 == nvme-pair-release ]]; then
+    if [[ $1 == nvme-pair-timeout* ]]; then
+        expected='lease expired'
+    elif [[ $1 == nvme-pair-release ]]; then
         expected='driver released'
     elif [[ $1 == nvme-reads || $PAIR == 1 ]]; then
         # Number the last three bytes of every 4 KiB block, including block zero.
@@ -141,16 +143,20 @@ EOF
         expected='driver crashed'
     fi
 fi
-if [[ ${1:-} == nvme-pair-release ]]; then
-    write_release_disk "$TEST_DISK" A
+if [[ ${1:-} == nvme-pair-release || ${1:-} == nvme-pair-timeout-reverse ]]; then
+    write_pair_disk "$TEST_DISK" A L
+elif [[ $ISOLATED == 1 && $1 == nvme-pair-timeout ]]; then
+    write_pair_disk "$TEST_DISK" A W
 else
     printf '%s\n' "$signature" | dd of="$TEST_DISK" bs=1 conv=notrunc status=none
 fi
 disk_before=$(sha256sum "$TEST_DISK")
 if ((PAIR)); then
     SECOND_DISK="$WORK/second.img"
-    if [[ $1 == nvme-pair-release ]]; then
-        write_release_disk "$SECOND_DISK" B
+    if [[ $1 == nvme-pair-release || $1 == nvme-pair-timeout ]]; then
+        write_pair_disk "$SECOND_DISK" B L
+    elif [[ $1 == nvme-pair-timeout-reverse ]]; then
+        write_pair_disk "$SECOND_DISK" B W
     else
         cp "$TEST_DISK" "$SECOND_DISK"
     fi
@@ -340,10 +346,13 @@ fi
 if ((PAIR)); then
     [[ $(sha256sum "$SECOND_DISK") == "$second_before" ]] || verified=0
     # Both controllers must be active together. Either VM can finish first.
-    awk -v expected="$expected" '
+    awk -v expected="$expected" -v mode="$1" '
+        BEGIN { reverse = (mode == "nvme-pair-timeout-reverse") }
         /Driver 6 reported panic/ { panic++ }
         /PCI DMA detached before reset:/ {
-            if (panic != 1 || a || b || $NF + 0 != 2) bad = 1
+            if (expected == "lease expired") {
+                if (panic || a + b != 1 || released_a + released_b != 1 || $NF + 0 != 1) bad = 1
+            } else if (panic != 1 || a || b || $NF + 0 != 2) bad = 1
             detached++
         }
         /isolated NVMe 0018 active for Driver 5 / { first++ }
@@ -354,15 +363,28 @@ if ((PAIR)); then
             if ($4 == "0018") a++
             if ($4 == "0028") b++
         }
+        /isolated NVMe exits=/ {
+            if ($11 == "driver=5" && a == 1) measured_a++
+            else if ($11 == "driver=6" && b == 1) measured_b++
+            else bad = 1
+        }
+        /isolated NVMe lease expired; DMA revoked/ {
+            if (expected != "lease expired" || detached != 1 || a != 1 || b != 1) bad = 1
+            expired++
+        }
         /isolated NVMe driver ready; DMA revoked/ { ready++ }
         /isolated NVMe driver released; DMA revoked/ {
-            if (expected != "driver released" || groups || confirmed) bad = 1
+            if (groups || confirmed || detached) bad = 1
+            if (expected == "lease expired") {
+                if (a + b != 1 || measured_a + measured_b != 1) bad = 1
+            } else if (expected != "driver released") bad = 1
             if ($9 == "0018" && $11 + 0 == 5 && a == 1) released_a++
             else if ($9 == "0028" && $11 + 0 == 6 && b == 1) released_b++
             else bad = 1
         }
         /IPM quarantined group/ {
-            if (a != 1 || b != 1 || confirmed) bad = 1
+            if (a != 1 || b != 1 || confirmed || measured_a != 1 || measured_b != 1) bad = 1
+            if (expected == "lease expired" && (expired != 1 || released_a != reverse || released_b != 1 - reverse)) bad = 1
             if (ready != (expected == "driver ready" ? 2 : 0)) bad = 1
             if (expected == "driver released" && (released_a != 1 || released_b != 1)) bad = 1
             groups = groups ($NF + 0)
@@ -371,7 +393,7 @@ if ((PAIR)); then
             if (groups != "13") bad = 1
             confirmed++
         }
-        END { exit (bad || confirmed != 1 || first != 1 || second != 1) }
+        END { exit (bad || confirmed != 1 || first != 1 || second != 1 || measured_a != 1 || measured_b != 1) }
     ' "$SERIAL" || verified=0
     if [[ $1 == nvme-pair-failure ]]; then
         grep -Fq 'pci_nvme_err_aio ' "$TRACE" || verified=0
