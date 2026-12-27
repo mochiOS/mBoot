@@ -6,6 +6,46 @@ pub const SECTORS: u64 = 262144;
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 pub const FLUSH: u32 = 4;
+pub const FRAME_SIZE: usize = 56;
+
+/// 媒体の発行番号とは別に、拒否された申請と完了報告にも一度限りの通番を割り当てる。
+pub struct Decisions {
+    epoch: core::num::NonZeroU64,
+    sequence: u64,
+    pending: bool,
+}
+
+impl Decisions {
+    pub fn new(epoch: core::num::NonZeroU64) -> Self {
+        Self { epoch, sequence: 0, pending: false }
+    }
+
+    pub fn begin(&mut self, body: [u8; 40]) -> Option<[u8; FRAME_SIZE]> {
+        if self.pending {
+            return None;
+        }
+
+        self.sequence = self.sequence.checked_add(1)?;
+        self.pending = true;
+        let mut frame = [0; FRAME_SIZE];
+        frame[..40].copy_from_slice(&body);
+        frame[40..48].copy_from_slice(&self.epoch.get().to_le_bytes());
+        frame[48..].copy_from_slice(&self.sequence.to_le_bytes());
+        Some(frame)
+    }
+
+    pub fn matches(&self, epoch: u64, sequence: u64) -> bool {
+        self.pending && epoch == self.epoch.get() && sequence == self.sequence
+    }
+
+    pub fn consume(&mut self, epoch: u64, sequence: u64) -> bool {
+        if !self.matches(epoch, sequence) {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
@@ -22,7 +62,7 @@ impl Request {
 
     fn frame(self, report: Option<bool>) -> [u8; 40] {
         let mut frame = [0; 40];
-        frame[0] = 1;
+        frame[0] = 2;
         frame[1] = if report.is_some() { 2 } else { 1 };
         frame[2] = u8::from(report == Some(true));
         // System は 1、専用 VM は 2。双方とも再起動なしの第 1 世代。
@@ -138,10 +178,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decisions_bind_each_round_trip_to_the_current_boot() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::new(43).unwrap());
+        let body = channel.submit(24, 8, WRITE).unwrap();
+        let frame = decisions.begin(body).unwrap();
+        assert_eq!(&frame[40..48], &43u64.to_le_bytes());
+        assert_eq!(&frame[48..], &1u64.to_le_bytes());
+        assert!(decisions.begin(body).is_none());
+        assert!(!decisions.consume(42, 1));
+        assert!(!decisions.consume(43, 2));
+        assert!(decisions.consume(43, 1));
+        assert!(!decisions.consume(43, 1));
+
+        assert!(channel.authorize(false).is_none());
+        let retry = channel.submit(24, 8, WRITE).unwrap();
+        assert_eq!(retry, body);
+        decisions.begin(retry).unwrap();
+        assert!(!decisions.consume(43, 1));
+        assert!(decisions.consume(43, 2));
+        channel.authorize(true).unwrap();
+        decisions.begin(channel.report(1, true).unwrap()).unwrap();
+        assert!(!decisions.consume(43, 2));
+        assert!(!decisions.consume(42, 3));
+        assert!(decisions.consume(43, 3));
+
+        decisions.sequence = u64::MAX;
+        assert!(decisions.begin(body).is_none());
+        assert!(!decisions.consume(43, 0));
+    }
+
+    #[test]
     fn only_confirmed_operations_advance_the_channel() {
         let mut channel = Channel::default();
         let frame = channel.submit(SECTORS - 8, 8, WRITE).unwrap();
-        assert_eq!(frame[..12], [1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(frame[..12], [2, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(frame[16], 1);
         assert_eq!(frame[24..32], (SECTORS - 8).to_le_bytes());
         assert_eq!(frame[32..], [8, 0, 0, 0, 2, 0, 0, 0]);
@@ -151,7 +222,7 @@ mod tests {
         assert!(channel.submit(0, 0, FLUSH).is_none());
         assert!(channel.complete(true).is_none());
         let report = channel.report(1, true).unwrap();
-        assert_eq!(report[..5], [1, 2, 1, 0, 2]);
+        assert_eq!(report[..5], [2, 2, 1, 0, 2]);
         assert_eq!(report[16..], frame[16..]);
         assert!(channel.report(1, true).is_none());
         assert_eq!(channel.complete(true), Some(request));

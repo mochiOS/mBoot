@@ -1,7 +1,7 @@
 //! 専用 Data 媒体の仲介。System を止めている間だけ、私有ページを転送に使う。
 
 use super::{ea_control_page, RuntimeDomain, HYPERCALL_INVALID_ARGUMENT};
-use mboot::effect::data::{Channel, Request, FLUSH, READ, REQUESTER, WRITE};
+use mboot::effect::data::{Channel, Decisions, Request, FLUSH, FRAME_SIZE, READ, REQUESTER, WRITE};
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 
@@ -20,6 +20,7 @@ pub struct Volume {
     adapter: usize,
     monitor: usize,
     channel: Channel,
+    decisions: Decisions,
     buffer: Option<EffectGuestRange>,
     checking_report: bool,
     active: Option<Request>,
@@ -30,12 +31,13 @@ pub struct Volume {
 }
 
 impl Volume {
-    pub fn new(system: usize, adapter: usize, monitor: usize) -> Self {
+    pub fn new(system: usize, adapter: usize, monitor: usize, epoch: core::num::NonZeroU64) -> Self {
         Self {
             system,
             adapter,
             monitor,
             channel: Channel::default(),
+            decisions: Decisions::new(epoch),
             buffer: None,
             checking_report: false,
             active: None,
@@ -91,10 +93,11 @@ impl Volume {
         true
     }
 
-    fn send(&self, guests: &mut [RuntimeDomain], run: &mut [bool], frame: [u8; 40]) -> Option<()> {
-        let page = ea_control_page(&guests[self.monitor], 40)?;
+    fn send(&mut self, guests: &mut [RuntimeDomain], run: &mut [bool], frame: [u8; 40]) -> Option<()> {
+        let page = ea_control_page(&guests[self.monitor], FRAME_SIZE as u64)?;
+        let frame = self.decisions.begin(frame)?;
         // IPM 停止中の制御ページに、送信元が確定したフレームだけを置く。
-        unsafe { (page as *mut [u8; 40]).write(frame) };
+        unsafe { (page as *mut [u8; FRAME_SIZE]).write(frame) };
         guests[self.monitor].pending_result = SUBMIT;
         run[self.monitor] = true;
         run[self.system] = false;
@@ -218,7 +221,7 @@ impl Volume {
     #[cfg(any(feature = "ea-window-event-test", feature = "ea-data-slot-test"))]
     pub fn approved_report(&self, caller: usize, exit: VmExit) -> Option<Request> {
         if caller != self.monitor || exit.hypercall_number != DECIDE || !self.checking_report
-            || exit.arg0 != 1 || exit.arg1 | exit.arg2 != 0 || self.observed & READ == 0
+            || exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2) || self.observed & READ == 0
         {
             return None;
         }
@@ -258,7 +261,11 @@ impl Volume {
                 self.checking_report = true;
                 self.send(guests, run, frame)
             }
-            DECIDE if caller == self.monitor && exit.arg0 <= 1 && exit.arg1 | exit.arg2 == 0 => {
+            DECIDE if caller == self.monitor => {
+                if exit.arg0 > 1 || !self.decisions.consume(exit.arg1, exit.arg2) {
+                    self.stop();
+                    return Some(Outcome::CompletionDenied);
+                }
                 return self.decide(guests, run, exit.arg0 == 1);
             }
             _ => None,

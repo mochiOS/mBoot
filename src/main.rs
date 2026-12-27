@@ -1708,7 +1708,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut data = data_disk.then(|| {
         let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
-        ea_data::Volume::new(system, adapter_index.unwrap(), ipm_index.unwrap())
+        let monitor = ipm_index.unwrap();
+        let epoch = ea_publication::Publication::boot_epoch(&runtime_domains[monitor].entropy_root);
+        ea_data::Volume::new(system, adapter_index.unwrap(), monitor, epoch)
     });
     #[cfg(feature = "ea-protected")]
     let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
