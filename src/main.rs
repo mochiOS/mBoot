@@ -5020,6 +5020,17 @@ fn handle_ea_publication(
         return candidate.reference.id.get();
     }
 
+    if exit.hypercall_number == ea_publication::MEASURE && exit.arg0 == 512 && exit.arg1 == 0 {
+        use sha2::{Digest, Sha256};
+
+        // ファイル用の一セクターだけを追加で受け付ける。通常の要求長は変えない。
+        let Some(block) = ea_control_page(caller, 512) else {
+            return HYPERCALL_INVALID_ARGUMENT;
+        };
+        let digest = Sha256::digest(unsafe { core::slice::from_raw_parts(block as *const u8, 512) });
+        unsafe { copy_nonoverlapping(digest.as_ptr(), block as *mut u8, digest.len()) };
+        return digest.len() as u64;
+    }
     let mut message = [0; FRAME_LIMIT];
     if exit.hypercall_number == ea_publication::RECOVERY_CHECK {
         if publication.recovery_backing_lost(owner, exit.arg0, exit.arg1) {

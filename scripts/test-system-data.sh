@@ -341,7 +341,7 @@ for boot in 1 2; do
         echo "Data settings boot $boot: PASS"
     fi
     if [[ $suite == data-file ]]; then
-        [[ $(grep -Fc 'IPM published Data test file version 2' "$HV_SERIAL_LOG") == 1 ]]
+        [[ $(grep -Fc 'IPM published Data test file version 2 and verified readback' "$HV_SERIAL_LOG") == 1 ]]
         debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/after"
         echo "Data file sector $sector: PASS"
         finish_boot PASS

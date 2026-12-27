@@ -123,6 +123,24 @@ impl Channel {
         self.authorize(true)
     }
 
+    /// 読み取りは完了報告一件だけを使う。結果を渡す相手は IPM に固定する。
+    pub fn begin_file_read(
+        &mut self,
+        decisions: &Decisions,
+        serial: u64,
+        extent: u64,
+        exchange: u64,
+    ) -> Option<Request> {
+        if decisions.pending || decisions.sequence != exchange || exchange == u64::MAX
+            || serial != self.issued.checked_add(1)?
+        {
+            return None;
+        }
+        self.submit(extent & 0xffff_ffff, (extent >> 32) as u32, READ)?;
+        self.file = true;
+        self.authorize(true)
+    }
+
     pub fn file_pending(&self) -> bool {
         self.file
     }
@@ -141,7 +159,7 @@ impl Channel {
                 self.phase = Phase::Running(flush);
                 Some(Some(flush))
             }
-            FLUSH => {
+            READ | FLUSH => {
                 self.file = false;
                 self.phase = Phase::Idle;
                 Some(None)
@@ -271,6 +289,26 @@ mod tests {
         assert!(!channel.file_pending());
         channel.submit(0, 1, READ).unwrap();
         assert_eq!(channel.authorize(true).unwrap().serial, 3);
+    }
+
+    #[test]
+    fn file_read_reserves_its_report_and_never_delivers_to_system() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let extent = (1 << 32) | (SECTORS - 1);
+        decisions.sequence = u64::MAX - 1;
+        assert!(channel.begin_file_read(&decisions, 1, extent, 0).is_none());
+        assert!(channel.begin_file_read(&decisions, 2, extent, decisions.sequence).is_none());
+        assert!(channel.begin_file_read(&decisions, 1, extent + 1, decisions.sequence).is_none());
+        let read = channel.begin_file_read(&decisions, 1, extent, decisions.sequence).unwrap();
+        assert_eq!(read.operation, READ);
+        assert!(channel.submit(0, 1, WRITE).is_none());
+        decisions.begin(channel.report(1, true).unwrap()).unwrap();
+        assert!(decisions.consume(1, u64::MAX));
+        assert!(channel.deliver(|_| panic!()).is_none());
+        assert_eq!(channel.confirm_file(), Some(None));
+        assert!(!channel.file_pending());
+        assert!(channel.begin_file_read(&decisions, 2, extent, decisions.sequence).is_none());
     }
 
     #[test]

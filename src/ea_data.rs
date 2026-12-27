@@ -9,10 +9,11 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+const FILE_READ: u64 = 0x4541_0137;
 const TEST_FILE: u64 = 0x4541_0136;
 
 pub fn handles(number: u64) -> bool {
-    (SUBMIT..=REPORT).contains(&number) || number == FILE_WRITE
+    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
 
@@ -348,17 +349,33 @@ impl Volume {
         if !self.accepted || run[self.system] || run[self.adapter] || self.buffer.is_some() {
             return None;
         }
-        let request = self.channel.begin_file(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
+        let request = if exit.hypercall_number == FILE_READ {
+            self.channel.begin_file_read(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?
+        } else {
+            self.channel.begin_file(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?
+        };
         run[self.monitor] = false;
         self.start(guests, run, request)
     }
 
     fn finish_file(&mut self, guests: &mut [RuntimeDomain], run: &mut [bool]) -> Option<()> {
+        let request = self.channel.confirming()?;
+        if request.operation == READ {
+            if run[self.adapter] || run[self.system] || run[self.monitor] {
+                return None;
+            }
+            let source = Self::adapter_page(guests, self.adapter, 0x30000)?;
+            let destination = ea_control_page(&guests[self.monitor], 4096)?;
+            // 両 VM が停止し、IPM が完了を承認した範囲だけを私有ページに戻す。
+            unsafe {
+                core::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, request.bytes());
+            }
+        }
         self.checking_report = false;
         if let Some(flush) = self.channel.confirm_file()? {
             return self.start(guests, run, flush);
         }
-        // 同期の確認後も System は停止したまま。公開の判定は IPM に戻す。
+        // System は停止したまま。公開と開示の判定は IPM に戻す。
         guests[self.monitor].pending_result = 0;
         run[self.monitor] = true;
         Some(())
@@ -374,15 +391,15 @@ impl Volume {
         match exit.hypercall_number {
             #[cfg(feature = "ea-data-file-test")]
             TEST_FILE if caller == self.monitor && !run[self.system] && !run[self.adapter]
-                && !self.channel.file_pending() && exit.arg0 == 3 && exit.arg2 == 4
+                && !self.channel.file_pending() && exit.arg0 == 4 && exit.arg2 == 5
                 && self.decisions.current(exit.arg1, exit.arg2) => {
-                super::serial::print(format_args!("[mBoot] IPM published Data test file version 2\n"));
+                super::serial::print(format_args!("[mBoot] IPM published Data test file version 2 and verified readback\n"));
                 guests[self.system].pending_result = 0;
                 run[self.system] = true;
                 run[self.monitor] = false;
                 Some(())
             }
-            FILE_WRITE if caller == self.monitor => {
+            FILE_WRITE | FILE_READ if caller == self.monitor => {
                 if self.begin_file(guests, run, exit).is_none() {
                     self.stop();
                     return Some(Outcome::TransferFailed);
