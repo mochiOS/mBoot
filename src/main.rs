@@ -4515,9 +4515,9 @@ fn handle_console_write(
         }
         #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
         if allow_display && !allow_device_status && detail == 0
-            && bytes == b"IPM prior System request rejected\n"
+            && bytes == b"IPM prior System requests rejected\n"
         {
-            serial::print(format_args!("[Domain {}] IPM prior System request rejected\n", domain_id.get()));
+            serial::print(format_args!("[Domain {}] IPM prior System requests rejected\n", domain_id.get()));
         }
         #[cfg(feature = "ea-system-effect-test")]
         if allow_display && !allow_device_status && detail == 0

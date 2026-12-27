@@ -36,18 +36,26 @@ fi
 
 # 初回にセッション照合を通過した要求と、次の起動で拒否された要求の一致を確認する。
 frames() {
-    awk -v verdict="$2" '/^\[mBoot\] System frame / && $4 == verdict {
-        sub(/\r$/, ""); print $5
-    }' "$1" | LC_ALL=C sort -u
+    awk -v verdict="$2" '
+        /IPM prior System requests rejected/ { exit }
+        /^\[mBoot\] System frame / && $4 == verdict {
+            sub(/\r$/, ""); print $5
+        }
+    ' "$1"
 }
 
 verify_previous() {
-    local first=$1 second=$2 prior=$3 epoch shared
+    local first=$1 second=$2 prior=$3 epoch
     epoch=$(awk '/^\[mBoot\] System test epoch / { sub(/\r$/, ""); print $NF }' "$second")
-    [[ $epoch =~ ^[1-9][0-9]*$ && $epoch != "$prior" ]]
-    shared=$(LC_ALL=C comm -12 <(frames "$first" accepted) <(frames "$second" rejected))
-    [[ $shared =~ ^[0-9a-f]{64}$ ]] || { echo 'expected one identical prior request' >&2; return 1; }
-    grep -Fq '[Domain 1] IPM prior System request rejected' "$second"
+    [[ $epoch =~ ^[1-9][0-9]*$ && $epoch != "$prior" ]] || return 1
+    grep -Fq '[Domain 1] IPM prior System requests rejected' "$second" || return 1
+
+    # 同じ本文の再送も含め、順序・件数・通番を保ったまま比較する。
+    frames "$first" accepted > "$work/accepted"
+    frames "$second" rejected > "$work/rejected"
+    awk 'length != 64 || /[^0-9a-f]/ { exit 1 } END { if (NR < 2) exit 1 }' "$work/accepted" || return 1
+    cmp "$work/accepted" "$work/rejected" || return 1
+    printf 'System prior frames verified: %s\n' "$(wc -l < "$work/accepted")"
 }
 
 boot() {
@@ -75,7 +83,7 @@ boot() {
     grep -Fq '[Domain 1] [BOOT] Kernel initialization complete. Entering idle loop...' "$log"
     if [[ -n $prior ]]; then
         verify_previous "$first" "$log" "$prior"
-    elif grep -Fq '[Domain 1] IPM prior System request rejected' "$log"; then
+    elif grep -Fq '[Domain 1] IPM prior System requests rejected' "$log"; then
         return 1
     fi
     if (( !query && !effect )) && grep -Eq '^\[mBoot\] System (test epoch|frame) ' "$log"; then
