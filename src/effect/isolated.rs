@@ -371,6 +371,18 @@ pub fn offer_all<'a>(
     Some(bytes)
 }
 
+/// 隔離記録を進める前に起動番号を照合し、世代と連番を分離する。
+pub fn quarantine_receipt(
+    epoch: core::num::NonZeroU64, group: u64, ticket: u64, received: u64,
+) -> Option<(u64, u64, u64)> {
+    let generation = ticket >> 32;
+    let sequence = ticket & u64::from(u32::MAX);
+    if received != epoch.get() || group == 0 || generation == 0 || sequence == 0 {
+        return None;
+    }
+    Some((group, generation, sequence))
+}
+
 pub fn acknowledge_next(
     assignments: &mut [Assignment],
     group: u64,
@@ -405,6 +417,17 @@ mod tests {
             assert!(state.acknowledge(1, 1, SEQUENCE));
             assert_eq!(state.stop_reason(Stopped, false), None);
         }
+    }
+
+    #[test]
+    fn quarantine_receipt_requires_the_current_boot_and_both_counters() {
+        let epoch = core::num::NonZeroU64::new(u64::MAX).unwrap();
+        let ticket = (2u64 << 32) | 3;
+        assert_eq!(quarantine_receipt(epoch, 4, ticket, epoch.get()), Some((4, 2, 3)));
+        assert_eq!(quarantine_receipt(epoch, 4, ticket, u64::from(u32::MAX)), None);
+        assert_eq!(quarantine_receipt(epoch, 4, 1, epoch.get()), None);
+        assert_eq!(quarantine_receipt(epoch, 4, 1 << 32, epoch.get()), None);
+        assert_eq!(quarantine_receipt(epoch, 0, ticket, epoch.get()), None);
     }
 
     #[test]

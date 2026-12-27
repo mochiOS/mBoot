@@ -2659,20 +2659,28 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
 
             check_quarantine_deadline(&mut pending_quarantine, timer::now());
+            let Some((group, generation, sequence)) = isolated::quarantine_receipt(
+                control_epoch, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2,
+            ) else {
+                serial::print(format_args!("[mBoot] rejected quarantine receipt before confirmation\n"));
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            };
+
             let direct_pending = assignments.iter().any(|access| access.phase() == Phase::Retired);
             if direct_pending {
-                if !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) {
+                if !isolated::acknowledge_next(&mut assignments, group, generation, sequence) {
                     runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                     continue;
                 }
                 if assignments.len() > 1 {
-                    serial::print(format_args!("[mBoot] IPM quarantined group {}\n", vm_exit.arg0));
+                    serial::print(format_args!("[mBoot] IPM quarantined group {}\n", group));
                 }
                 if data.is_some() || assignments.iter().any(|access| access.phase() == Phase::Retired) {
                     runtime.pending_result = isolated::SEQUENCE;
                     continue;
                 }
-            } else if data.as_ref().is_some_and(|v| v.confirms_quarantine(vm_exit)) {
+            } else if data.as_ref().is_some_and(|v| v.confirms_quarantine(group, generation, sequence)) {
                 serial::print(format_args!("[mBoot] IPM quarantined Data volume\n"));
             } else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;

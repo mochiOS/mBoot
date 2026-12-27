@@ -243,8 +243,8 @@ impl Volume {
         }
     }
 
-    pub fn confirms_quarantine(&self, exit: VmExit) -> bool {
-        self.accepted && self.channel.confirms_quarantine(exit.arg0, exit.arg1, exit.arg2)
+    pub fn confirms_quarantine(&self, group: u64, generation: u64, sequence: u64) -> bool {
+        self.accepted && self.channel.confirms_quarantine(group, generation, sequence)
     }
 
     // 最初の読み取りの成功応答だけを記録し、次の起動の同じ位置で再提示する。

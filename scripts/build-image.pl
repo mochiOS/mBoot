@@ -207,6 +207,8 @@ if ($protected) {
     die "code epoch test requires a signed System code rule\n"
         if $code_epoch && ($config->{version} != 6 || !length($ENV{MBOOT_EXEC_PAGES} // '')
             || !length($ENV{MBOOT_CODE_RULE} // ''));
+    my $quarantine_epoch = ($ENV{MBOOT_TEST_QUARANTINE_EPOCH} // '0') eq '1';
+    die "quarantine epoch test requires isolated NVMe\n" if $quarantine_epoch && $config->{version} != 7;
     my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
@@ -264,6 +266,7 @@ if ($protected) {
         if $stall && ($config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // ''));
     run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DIPM_TEST_CODE_EPOCH=' . ($code_epoch ? 'ON' : 'OFF'),
+        '-DIPM_TEST_QUARANTINE_EPOCH=' . ($quarantine_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
