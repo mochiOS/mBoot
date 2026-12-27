@@ -96,10 +96,10 @@ system-data-test:
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		bash scripts/test-system-data.sh "$(MAKE)"
 
-.PHONY: system-disk-test
-system-disk-test:
+.PHONY: system-disk-test system-exec-replay-test
+system-disk-test system-exec-replay-test:
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
-		bash scripts/test-system-disk.sh "$(MAKE)"
+		bash scripts/test-system-disk.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
 
 .PHONY: system-code-test
 system-code-test:
@@ -123,6 +123,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
+exec_replay := $(if $(findstring command line,$(origin TEST_EXEC_REPLAY)),$(filter source replay,$(TEST_EXEC_REPLAY)))
 window_replay := $(if $(findstring command line,$(origin TEST_WINDOW_REPLAY)),$(filter source replay,$(TEST_WINDOW_REPLAY)))
 data_replay := $(if $(findstring command line,$(origin TEST_DATA_REPLAY)),$(filter source replay,$(TEST_DATA_REPLAY)))
 data_slot := $(if $(and $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1,$(TEST_DATA_SLOT))),1,0)
@@ -153,8 +154,8 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	signature="v9 $(window_replay) $(data_slot) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_idle) $(window_event) $(nvme_stall) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
-	if test -z "$(filter replay,$(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
+	signature="v10 $(exec_replay) $(window_replay) $(data_slot) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_idle) $(window_event) $(nvme_stall) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
+	if test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
 		echo 'mnu repository was not found; set MNU_DIR=/path/to/mnu' >&2; exit 1; \
@@ -164,7 +165,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -260,6 +261,7 @@ help:
 	@echo '  make system-display-failure-test  Verify display quarantine after driver failure'
 	@echo '  make system-display-test  Verify display device isolation alongside Data I/O'
 	@echo '  make system-data-test     Verify dedicated Data I/O across two boots'
+	@echo '  make system-exec-replay-test   Reject previous boot approvals for init and a service'
 	@echo '  make system-disk-test     Verify the signed read-only System partition'
 	@echo '  make isolated-nvme-pages-test   Check signed init pages before NVMe startup'
 	@echo '  make isolated-nvme-test   Verify exclusive Linux NVMe access and revocation'

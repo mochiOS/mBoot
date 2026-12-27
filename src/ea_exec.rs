@@ -258,12 +258,21 @@ impl Admission {
         Some((end - cursor) as u64)
     }
 
-    fn decide(&mut self, system: &mut RuntimeDomain, approved: u64) -> u64 {
-        let accepted = self.state.approved(self.count(), approved);
-        if self.slot == 0 || accepted {
-            self.publish(system, approved);
+    fn decide(&mut self, system: &mut RuntimeDomain, exit: VmExit) -> u64 {
+        let reason = if !self.review.matches(exit.arg1, exit.arg2) {
+            "decision identity mismatch for"
+        } else if exit.arg0 == 0 {
+            "IPM denied"
+        } else if !self.state.approved(self.count(), exit.arg0) {
+            "invalid approval for"
+        } else {
+            self.publish(system);
             self.issued |= 1 << self.slot;
             return HYPERCALL_SUCCESS;
+        };
+
+        if self.slot == 0 {
+            self.reject_initial(system, reason);
         }
 
         // 初期プロセスは稼働中のまま、新規申請だけを取り消す。
@@ -279,23 +288,24 @@ impl Admission {
         }
         self.state = State::Published;
         serial::print(format_args!(
-            "[mBoot] IPM denied executable slot {}; NX restored\n",
-            self.slot
+            "[mBoot] {} executable slot {}; NX restored\n",
+            reason, self.slot
         ));
         super::HYPERCALL_INVALID_ARGUMENT
     }
 
-    fn publish(&mut self, system: &mut RuntimeDomain, approved: u64) {
-        if !self.state.approved(self.count(), approved) {
-            for &page in &self.pages[..self.count()] {
-                unsafe { system.domain.nested_pages().frozen_exec_page(page) }
-                    .unwrap_or_else(|error| halt_with_error("init isolation", error));
-            }
-            serial::print(format_args!(
-                "[mBoot] IPM denied initial executable pages; all frozen\n"
-            ));
-            halt_with_error("init admission", Error::InvalidImage);
+    fn reject_initial(&self, system: &RuntimeDomain, reason: &str) -> ! {
+        for &page in &self.pages[..self.count()] {
+            unsafe { system.domain.nested_pages().frozen_exec_page(page) }
+                .unwrap_or_else(|error| halt_with_error("init isolation", error));
         }
+        serial::print(format_args!(
+            "[mBoot] {} initial executable pages; all frozen\n", reason
+        ));
+        halt_with_error("init admission", Error::InvalidImage);
+    }
+
+    fn publish(&mut self, system: &mut RuntimeDomain) {
         let memory = system.domain.nested_pages();
         unsafe {
             memory
@@ -323,6 +333,30 @@ impl Admission {
         ));
     }
 
+    // 現在の申請の全ページが一致したときだけ、同じ通番に対する前回の承認を再提示する。
+    #[cfg(feature = "ea-exec-replay-test")]
+    fn replay_decision(&self, mut exit: VmExit) -> VmExit {
+        if exit.hypercall_number != DECIDE || !self.review.matches(exit.arg1, exit.arg2)
+            || !self.state.approved(self.count(), exit.arg0)
+        {
+            return exit;
+        }
+
+        let digest: [u8; 32] = Sha256::digest(self.entries).into();
+        serial::print(format_args!(
+            "[mBoot] executable approval {}:{} slot={} pages={} digest={:02x?}\n",
+            exit.arg1, exit.arg2, self.slot, self.count(), digest
+        ));
+        if let Some(prior) = option_env!("MBOOT_PRIOR_EXEC_DECISION") {
+            let (epoch, serial) = prior.split_once(':').expect("missing executable decision");
+            if serial.parse::<u64>().ok() == Some(exit.arg2) {
+                exit.arg1 = epoch.parse().expect("invalid executable epoch");
+                serial::print(format_args!("[mBoot] replaying executable approval {}\n", prior));
+            }
+        }
+        exit
+    }
+
     pub fn dispatch(
         &mut self,
         domains: &mut [RuntimeDomain],
@@ -341,14 +375,15 @@ impl Admission {
             return None;
         }
         if caller == ipm && !runnable[self.system] {
-            let current = self.review.matches(exit.arg1, exit.arg2);
+            #[cfg(feature = "ea-exec-replay-test")]
+            let exit = self.replay_decision(exit);
             return match exit.hypercall_number {
-                READ if current => self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize),
+                READ if self.review.matches(exit.arg1, exit.arg2) => {
+                    self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize)
+                }
                 DECIDE if matches!(self.state, State::Checking(_)) => {
                     let first = self.slot == 0;
-                    // 古い応答は拒否として処理し、凍結済みのページに実行権限を与えない。
-                    let approved = if current { exit.arg0 } else { 0 };
-                    let result = self.decide(&mut domains[self.system], approved);
+                    let result = self.decide(&mut domains[self.system], exit);
                     self.entries = self.catalog.initial;
                     self.slot = 0;
                     domains[self.system].pending_result = result;

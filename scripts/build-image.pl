@@ -210,6 +210,18 @@ if ($protected) {
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
     my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
     my $window_replay = $ENV{MBOOT_TEST_WINDOW_REPLAY} // '';
+    my $exec_replay = $ENV{MBOOT_TEST_EXEC_REPLAY} // '';
+    if (length $exec_replay) {
+        die "executable replay requires the signed System fixture without other tests\n"
+            if $config->{version} != 6 || !length($ENV{MBOOT_EXEC_PAGES} // '')
+            || $query_test || $effect_test || length $data_replay || length $window_replay;
+        if ($exec_replay eq 'source') {
+            delete $ENV{MBOOT_PRIOR_EXEC_DECISION};
+        } elsif ($exec_replay ne 'replay' || ($ENV{MBOOT_PRIOR_EXEC_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:[12]\z/) {
+            die "expected the initial or first service decision from the previous boot\n";
+        }
+        $features .= ',ea-exec-replay-test';
+    }
     if (length $data_replay || length $window_replay) {
         die "select only one replay scenario\n" if length $data_replay && length $window_replay;
         die "decision replay requires a signed input fixture without other faults\n"

@@ -15,6 +15,19 @@ build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAG
 "${build[@]}" MOCHIOS_SYSTEM_ELF=
 export MOCHIOS_SYSTEM_ELF="$MOCHIOS_SYSTEM_DIR/target/x86_64-unknown-none/release/mochios-system"
 
+if [[ ${2:-disk} == exec-replay ]]; then
+    : "${MBOOT_SERVICE_DIR:?System service directory required}"
+    export MBOOT_EXEC_IMAGES="$MBOOT_SERVICE_DIR/logger.service"
+    evidence=$work
+    if [[ -n ${EA_EVIDENCE_DIR:-} ]]; then
+        mkdir -p "$EA_EVIDENCE_DIR"
+        evidence=$(mktemp -d "$EA_EVIDENCE_DIR/system-exec-replay.XXXXXXXX")
+        echo "EA evidence: $evidence"
+    fi
+    bash scripts/test-exec-replay.sh "$evidence" "${build[@]}" MOCHIOS_SYSTEM_ELF="$MOCHIOS_SYSTEM_ELF"
+    exit 0
+fi
+
 # ハッシュだけが異なる署名済み設定も、ゲストの起動前に拒否する。
 modes=(system-disk system-disk-reject)
 if [[ -n ${MBOOT_EXEC_IMAGES:-} ]]; then
