@@ -5518,6 +5518,26 @@ fn allocate_nested_pages(
     })
 }
 
+fn verify_ipm_modules(image: &[u8], digest: [u8; 32]) -> Result<usize, Status> {
+    use mboot::effect::{BootAuthorizationError, ModuleCatalog};
+
+    let mut scratch = Vec::new();
+    let result = ModuleCatalog::verify_boot_image_with(image, digest, |len| {
+        scratch.try_reserve_exact(len).ok()?;
+        scratch.resize(len, 0);
+        Some(scratch.as_mut_slice())
+    });
+
+    result.map_err(|error| {
+        serial::print(format_args!("[mBoot] IPM boot module verification failed: {:?}
+", error));
+        match error {
+            BootAuthorizationError::ScratchTooSmall => Status::OUT_OF_RESOURCES,
+            _ => Status::SECURITY_VIOLATION,
+        }
+    })
+}
+
 fn load_domain_images(
     boot_services: &BootServices,
     image_handle: Handle,
@@ -5568,25 +5588,8 @@ fn load_domain_images(
                     }
                 };
             if role == DomainRole::Ipm {
-                // One reusable signature buffer, released before VM allocation.
-                let mut scratch = Vec::new();
-                let len = image.len().min(16 * 1024 * 1024);
-                if scratch.try_reserve_exact(len).is_err() {
-                    return Err(Status::OUT_OF_RESOURCES);
-                }
-                scratch.resize(len, 0);
-                match mboot::effect::ModuleCatalog::verify_boot_image(
-                    &image, config.initramfs_sha256, &mut scratch,
-                ) {
-                    Ok(count) => log!("IPM boot modules verified: {}", count),
-                    Err(error) => {
-                        serial::print(format_args!(
-                            "[mBoot] IPM boot module verification failed: {:?}\n",
-                            error
-                        ));
-                        return Err(Status::SECURITY_VIOLATION);
-                    }
-                }
+                let count = verify_ipm_modules(&image, config.initramfs_sha256)?;
+                log!("IPM boot modules verified: {}", count);
             } else if let Err(error) = config.verify_initramfs(&image) {
                 serial::print(format_args!(
                     "[mBoot] Domain {} initramfs verification failed: {:?}\n",

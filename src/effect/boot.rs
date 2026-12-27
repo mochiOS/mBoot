@@ -101,6 +101,15 @@ impl<'a> ModuleCatalog<'a> {
         trusted_digest: [u8; 32],
         scratch: &mut [u8],
     ) -> Result<usize> {
+        Self::verify_boot_image_with(bytes, trusted_digest, |_| Some(scratch))
+    }
+
+    /// 一式の照合と全ファイルの境界検査を終えてから、最大の署名メッセージ用に一度だけ確保する。
+    pub fn verify_boot_image_with<'s>(
+        bytes: &'a [u8],
+        trusted_digest: [u8; 32],
+        reserve: impl FnOnce(usize) -> Option<&'s mut [u8]>,
+    ) -> Result<usize> {
         if sha256(bytes) != trusted_digest {
             return Err(BootAuthorizationError::CatalogDigest);
         }
@@ -111,6 +120,7 @@ impl<'a> ModuleCatalog<'a> {
         }
         let mut files: [&[u8]; MAX_MODULES] = [&[]; MAX_MODULES];
         let files = &mut files[..catalog.count as usize];
+        let mut largest = 0;
         for slot in files.iter_mut() {
             let length = remaining
                 .get(16..24)
@@ -120,6 +130,10 @@ impl<'a> ModuleCatalog<'a> {
                 .ok()
                 .and_then(|len| len.checked_add(HEADER_LEN + SIGNATURE_LEN))
                 .ok_or(BootAuthorizationError::Format)?;
+            if size > MAX_EAM_SIZE {
+                return Err(BootAuthorizationError::Format);
+            }
+            largest = largest.max(size - SIGNATURE_LEN + DOMAIN.len());
             (*slot, remaining) = remaining
                 .split_at_checked(size)
                 .ok_or(BootAuthorizationError::Format)?;
@@ -127,6 +141,7 @@ impl<'a> ModuleCatalog<'a> {
         if !remaining.is_empty() {
             return Err(BootAuthorizationError::MissingOrExtraModule);
         }
+        let scratch = reserve(largest).ok_or(BootAuthorizationError::ScratchTooSmall)?;
         catalog.verify_all(files, scratch)?;
         Ok(files.len())
     }
@@ -731,6 +746,38 @@ mod tests {
             wrong.verify_all(&files, &mut [0; 512]),
             Err(BootAuthorizationError::ModuleIdentity)
         ));
+    }
+
+    #[test]
+    fn reserve_only_the_largest_message_after_checking_the_whole_set() {
+        use BootAuthorizationError::{CatalogDigest, MissingOrExtraModule, ScratchTooSmall};
+
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let mut payload = PAYLOAD.to_vec();
+        payload[2..8].copy_from_slice(b"::next");
+        payload.pop();
+        payload.extend([0x81, 0]);
+        let mut image = [vec![0x82], entry(&key, b"::demo"), pin(&key, b"::next", &payload),
+                         signed(&key)].concat();
+        let verify = ModuleCatalog::verify_boot_image_with;
+        assert_eq!(verify(&image, sha256(&image), |_| panic!()), Err(MissingOrExtraModule));
+
+        image.extend(signed_payload(&key, &payload));
+        let digest = sha256(&image);
+        let expected = DOMAIN.len() + HEADER_LEN + payload.len();
+        let mut scratch = vec![0; expected];
+        assert_eq!(ModuleCatalog::verify_boot_image_with(&image, digest, |size| {
+            assert_eq!(size, expected);
+            Some(scratch.as_mut_slice())
+        }), Ok(2));
+        assert_eq!(ModuleCatalog::verify_boot_image_with(&image, digest, |_| None), Err(ScratchTooSmall));
+        scratch.pop();
+        assert_eq!(ModuleCatalog::verify_boot_image(&image, digest, &mut scratch), Err(ScratchTooSmall));
+
+        image.push(0);
+        assert_eq!(ModuleCatalog::verify_boot_image_with(&image, digest, |_| panic!()), Err(CatalogDigest));
+        assert_eq!(ModuleCatalog::verify_boot_image_with(&image, sha256(&image), |_| panic!()),
+                   Err(MissingOrExtraModule));
     }
 
     #[test]

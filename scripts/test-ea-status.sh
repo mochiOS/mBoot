@@ -44,11 +44,11 @@ case $mode in
     multi-handoff-status) fixture=publish-close; features=ea-execute-recovery-test,ea-boot-replay-test; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -489,12 +489,35 @@ else:
     catalog.write_bytes(b"\x81" + consumer)
 PYTHON
     fi
-    if [[ $mode == modules-invalid-signature ]]; then
-        # カタログと本体を維持し、起動設定を作る前に署名だけを無効にする。
-        head -c -64 "$work/boot.eam" > "$work/invalid.eam"
-        head -c 64 /dev/zero >> "$work/invalid.eam"
-        files=("$work/invalid.eam")
-    fi
+    # 起動設定には試験対象の一式を記録する。認可表と先頭の正常な EAM は維持する。
+    case $mode in
+        modules-import-header-*)
+            # 2件目の指定フィールドだけを変更し、外側の起動設定は変更後の一式に合わせる。
+            python3 - "$mode" "$work/provider.eam" "$work/invalid.eam" <<'PYTHON'
+from pathlib import Path
+import sys
+
+offsets = {"magic": 0, "version": 4, "size": 8, "reserved": 92, "hash": 24}
+field = sys.argv[1].rsplit("-", 1)[1]
+data = bytearray(Path(sys.argv[2]).read_bytes())
+data[offsets[field]] ^= 1
+Path(sys.argv[3]).write_bytes(data)
+PYTHON
+            files[1]="$work/invalid.eam" ;;
+        modules-import-file-missing) files=("$work/boot.eam") ;;
+        modules-import-file-extra) files+=("$work/boot.eam") ;;
+        modules-import-file-digest)
+            build_provider other 1.0.0 provider_reject.c
+            files[1]="$work/other.eam" ;;
+        modules-import-file-key)
+            test_identity
+            eac sign --input "$work/provider.unsigned" --key "$work/seed" --output "$work/other.eam"
+            files[1]="$work/other.eam" ;;
+        modules-invalid-signature|modules-import-file-signature)
+            head -c -64 "${files[-1]}" > "$work/invalid.eam"
+            head -c 64 /dev/zero >> "$work/invalid.eam"
+            files[-1]="$work/invalid.eam" ;;
+    esac
     cat "$work/catalog" "${files[@]}" > "$work/IPM.EAM"
     modules+=(--initramfs "eam=$work/IPM.EAM")
 fi
@@ -588,6 +611,7 @@ scenario_ids() {
         modules-delegate) echo 'T03 T42' ;;
         modules-seal*) echo T01 ;;
         modules-query-import) echo 'T04 T17 T29 T32 T49' ;;
+        modules-import-file-*|modules-import-header-*) echo 'T29 T30' ;;
         modules-import*) echo 'T29 T30 T49' ;;
         modules-alias-import-owner|modules-alias-import-edge) echo 'T29 T30' ;;
         modules-alias-import*) echo 'T07 T08 T20 T49' ;;
@@ -1057,13 +1081,16 @@ passed() {
 module_error=
 case $mode in
     modules-replaced) module_error=CatalogDigest ;;
-    modules-invalid-signature) module_error=ModuleSignature ;;
+    modules-import-file-missing|modules-import-file-extra) module_error=MissingOrExtraModule ;;
+    modules-import-file-digest|modules-import-header-hash) module_error=ModuleDigest ;;
+    modules-import-header-*) module_error=Format ;;
+    modules-invalid-signature|modules-import-file-key|modules-import-file-signature) module_error=ModuleSignature ;;
 esac
 
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     if [[ -n $module_error ]]; then
         if grep -Fqx "[mBoot] IPM boot module verification failed: $module_error"$'\r' "$log"; then
-            if grep -Eq 'IPM boot modules verified:|IPM ready;|\[Domain [134]\]|bootstrap complete;' "$log"; then
+            if grep -Eq 'IPM boot modules verified:|IPM ready;|EA mapping issued|\[Domain [134]\]|bootstrap complete;' "$log"; then
                 break
             fi
             printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
