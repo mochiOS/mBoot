@@ -1015,6 +1015,9 @@ passed() {
             return
         fi
         if [[ $fixture == query ]]; then
+            if [[ $mode == ipc || $mode == ipc-async* ]]; then
+                grep -Fq '[Domain 3] EA IPC: stale buffer version rejected' "$log" || return 1
+            fi
             if [[ $mode == ipc-async ]]; then
                 grep -Fq '[Domain 4] IPM: second send accepted before first receipt settled' "$log" || return 1
             fi
