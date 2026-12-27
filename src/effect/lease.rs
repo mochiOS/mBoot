@@ -74,6 +74,13 @@ impl Lease {
         self.failure.is_none()
     }
 
+    /// 取得・有効化時の不一致も次の定期検査を待たずに遮断する。
+    pub fn reject_device(&mut self, now: u64) {
+        if self.observe(now) {
+            self.failure = Some(Failure::Denied);
+        }
+    }
+
     pub fn failure(&self) -> Option<Failure> {
         self.failure
     }
@@ -230,6 +237,25 @@ mod tests {
                 ticks_per_ms: 3, detection: 7, dma: 4, shared: 2,
             }));
         }
+    }
+
+    #[test]
+    fn device_change_closes_access_without_waiting_for_review() {
+        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        lease.reject_device(1);
+        assert!(lease.expired(1));
+        assert_eq!(lease.begin(5000), None);
+        assert_eq!(lease.failure(), Some(Failure::Denied));
+
+        let mut pending = Lease::new(0, 1, 60_000).unwrap();
+        let (serial, _) = pending.begin(5000).unwrap();
+        pending.reject_device(5001);
+        assert!(!pending.decide(5002, serial, true));
+        assert_eq!(pending.failure(), Some(Failure::Denied));
+
+        let mut expired = Lease::new(0, 1, 12_000).unwrap();
+        expired.reject_device(10_000);
+        assert_eq!(expired.failure(), Some(Failure::ReviewTimeout(None)));
     }
 
     #[test]

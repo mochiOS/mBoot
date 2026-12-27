@@ -13,6 +13,34 @@ pub struct RequesterGroups<'a> {
 }
 
 impl QuarantineReport {
+    /// ルートバスの単独機能として承認した機器を再確認する。
+    ///
+    /// # Safety
+    /// 全 VM を停止し、設定空間へのアクセスを直列化すること。
+    pub unsafe fn isolated_slot_unchanged(&self, requester: u16) -> bool {
+        self.check_slot(requester, |id, offset| unsafe { super::config_read(id, offset).ok() })
+    }
+
+    fn check_slot(&self, requester: u16, read: impl Fn(u16, u16) -> Option<u32>) -> bool {
+        if requester & 0xff07 != 0 || self.ambiguous_bus || self.inventory().len() != self.functions as usize {
+            return false;
+        }
+        let mut slot = self.inventory().iter().filter(|item| item.requester >> 3 == requester >> 3);
+        let Some(device) = slot.next() else { return false; };
+        if device.requester != requester || slot.next().is_some() || matches!(device.vendor, 0 | 0xffff) {
+            return false;
+        }
+
+        let identity = u32::from(device.vendor) | (u32::from(device.device) << 16);
+        let class = u32::from(device.class) << 24 | u32::from(device.subclass) << 16;
+        // 多機能ビットに依存せず、列挙後に出現した機能も拒否する。
+        read(requester, 0) == Some(identity)
+            && read(requester, 8).is_some_and(|value| value & 0xffff_0000 == class)
+            && read(requester, 12).is_some_and(|value| value & 0x007f_0000 == 0)
+            && (1..8).all(|function| read(requester | function, 0) == Some(u32::MAX))
+            && read(requester, 0) == Some(identity)
+    }
+
     pub fn requester_groups<'a>(&'a self, aliases: &'a [DmaAlias]) -> Option<RequesterGroups<'a>> {
         let functions = self.inventory();
         if self.ambiguous_bus
@@ -153,6 +181,46 @@ mod tests {
             function.requester = *id;
         }
         report
+    }
+
+    #[test]
+    fn assigned_slot_requires_the_original_function_and_no_new_peers() {
+        let mut report = inventory(&[0x18, 0x28]);
+        let device = &mut report.inventory[1];
+        device.vendor = 0x1234;
+        device.device = 0x5678;
+        device.class = 3;
+        device.subclass = 2;
+        let read = |id, offset| match (id, offset) {
+            (0x28, 0) => Some(0x5678_1234),
+            (0x28, 8) => Some(0x0302_0100),
+            (0x28, 12) => Some(0),
+            (0x29..=0x2f, 0) => Some(u32::MAX),
+            _ => None,
+        };
+        assert!(report.check_slot(0x28, read));
+        for id in 0x29..=0x2f {
+            assert!(!report.check_slot(0x28, |r, offset| if id == r { Some(0x5678_1234) } else { read(r, offset) }));
+            assert!(!report.check_slot(0x28, |r, offset| if id == r { None } else { read(r, offset) }));
+        }
+        for (offset, changed) in [(0, u32::MAX), (0, 0x5679_1234), (8, 0x0303_0100), (12, 1 << 16)] {
+            assert!(!report.check_slot(0x28, |r, address| {
+                if r == 0x28 && offset == address { Some(changed) } else { read(r, address) }
+            }));
+        }
+
+        let samples = core::cell::Cell::new(0);
+        assert!(!report.check_slot(0x28, |r, offset| {
+            if samples.get() == 10 { return None; }
+            samples.set(samples.get() + 1);
+            read(r, offset)
+        }));
+        assert!(!report.check_slot(0x29, read));
+        report.inventory[0].requester = 0x2f;
+        assert!(!report.check_slot(0x28, read));
+        report.inventory[0].requester = 0x18;
+        report.functions += 1;
+        assert!(!report.check_slot(0x28, read));
     }
 
     #[test]

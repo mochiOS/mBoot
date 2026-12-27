@@ -1200,6 +1200,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let groups = iommu_topology.as_ref().and_then(|topology| topology.dma_aliases())
             .and_then(|aliases| quarantine.requester_groups(aliases))
             .unwrap_or_else(|| halt_with_error("PCI isolation group", mboot::Error::DeviceQuarantineFailed));
+        // 列挙後に別の機能が現れたスロットは、BAR の測定前に拒否する。
+        if !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) } {
+            halt_with_error("PCI window slot", mboot::Error::DeviceQuarantineFailed);
+        }
         // DMA 停止後に実機の BAR と割り込み配置を測定する。申請時にも再検査する。
         let mut descriptor = unsafe { pci::probe_descriptor(policy.requester()) }
             .unwrap_or_else(|_| halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed));
@@ -1928,7 +1932,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
                 let sent = surface.as_ref().and_then(|display| ea_lease::request(
                     &runtime_domains, ipm, display, input.as_ref(), dma_remapper.as_ref(),
-                    &pci_assignments,
+                    &pci_assignments, &quarantine,
                     &assignments, &windows, &measured, ticket,
                 ));
                 if sent.is_none() {
@@ -2270,7 +2274,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let approved = vm_exit.arg1 == 1
                 && vm_exit.arg2 == 0
                 && ea_lease::devices_match(
-                    &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &assignments, &windows,
+                    &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &quarantine, &assignments, &windows,
                 );
             if limit.decide(timer::now(), vm_exit.arg0, approved) && vm_exit.arg0 == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
@@ -2628,6 +2632,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && call != HypercallNumber::Ready as u64
             {
                 runtime.pending_result = HYPERCALL_UNSUPPORTED;
+                continue;
+            }
+        }
+        #[cfg(feature = "ea-protected")]
+        if direct_owner && (vm_exit.hypercall_number == HypercallNumber::DeviceClaim as u64
+            || vm_exit.hypercall_number == HypercallNumber::DeviceActivate as u64)
+        {
+            // 取得・有効化は全 VM が停止中。ゲストの指定ではなく署名済みの要求元を読む。
+            if windows.get(slot).is_some_and(|policy| !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) }) {
+                let Some(limit) = lease.as_mut() else {
+                    halt_with_error("PCI window lease", mboot::Error::InvalidState);
+                };
+                limit.reject_device(timer::now());
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
         }

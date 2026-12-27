@@ -3,7 +3,7 @@
 use super::{ea_control_page, ea_display, ea_input, RuntimeDomain};
 use mboot::effect::{device_window::Window, isolated::{Assignment, Phase, OFFER_BYTES}};
 use mboot::iommu::DmaRemapper;
-use mboot::pci::AssignmentTable;
+use mboot::pci::{AssignmentTable, QuarantineReport};
 
 pub const REVIEW: u64 = 0x4541_0128;
 pub const DECIDE: u64 = 0x4541_0129;
@@ -85,6 +85,7 @@ pub fn devices_match(
     domains: &[RuntimeDomain],
     remapper: Option<&DmaRemapper>,
     table: &AssignmentTable,
+    quarantine: &QuarantineReport,
     assignments: &[Assignment],
     windows: &[Window],
 ) -> bool {
@@ -100,7 +101,9 @@ pub fn devices_match(
         let intact = unsafe {
             remapper.window_intact(assignment, vm.domain.nested_pages(), &vm.excluded)
         };
-        if !intact || !unchanged(table, assignment, window) {
+        // 初回の割り当てを待つ予約中も、同じスロットに機能が増えていないか確認する。
+        let isolated = unsafe { quarantine.isolated_slot_unchanged(window.requester()) };
+        if !intact || !isolated || !unchanged(table, assignment, window) {
             return false;
         }
     }
@@ -114,13 +117,14 @@ pub fn request(
     input: Option<&ea_input::Channel>,
     remapper: Option<&DmaRemapper>,
     table: &AssignmentTable,
+    quarantine: &QuarantineReport,
     assignments: &[Assignment],
     windows: &[Window],
     measured: &[[u8; OFFER_BYTES]; 2],
     (serial, elapsed): (u64, u64),
 ) -> Option<()> {
     if windows.len() != 1 + usize::from(input.is_some())
-        || !devices_match(domains, remapper, table, assignments, windows)
+        || !devices_match(domains, remapper, table, quarantine, assignments, windows)
     {
         return None;
     }
