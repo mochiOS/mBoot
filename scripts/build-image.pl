@@ -272,7 +272,7 @@ if ($protected) {
     if (length $data_replay) {
         if ($data_replay eq 'source') {
             delete $ENV{MBOOT_PRIOR_DATA_DECISION};
-        } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:(?:1:report|2:1|[1-9][0-9]{0,19}:[24])\z/) {
+        } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:(?:1:report-1|2:1|[1-9][0-9]{0,19}:(?:report-)?[24])\z/) {
             die "expected Data approval and operation from the previous boot\n";
         }
         $features .= ',ea-data-replay-test';

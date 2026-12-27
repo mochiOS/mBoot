@@ -380,16 +380,27 @@ impl Volume {
     // 同じ発行番号と成功値を持つ前回の完了報告を、IPM への転送前に再提示する。
     #[cfg(feature = "ea-data-replay-test")]
     fn replay_report(&self, mut exit: VmExit) -> VmExit {
-        if exit.arg0 != 1 || exit.arg1 != 1 || exit.arg2 != self.decisions.boot_epoch() {
+        let Some(request) = self.channel.in_flight() else { return exit };
+        if self.observed & request.operation != 0 || exit.arg0 != request.serial
+            || exit.arg1 != 1 || exit.arg2 != self.decisions.boot_epoch()
+        {
             return exit;
         }
 
-        super::serial::print(format_args!("[mBoot] Data report {}:1 success=1\n", exit.arg2));
+        super::serial::print(format_args!(
+            "[mBoot] Data report {}:{} operation={} lba={} sectors={} success=1\n",
+            exit.arg2, request.serial, request.operation, request.lba, request.sectors
+        ));
         let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") else { return exit };
-        if let Some(prior) = saved.strip_suffix(":1:report") {
-            exit.arg2 = prior.parse().expect("invalid Data report epoch");
-            super::serial::print(format_args!("[mBoot] replaying Data report {}\n", saved));
+        let Some((identity, operation)) = saved.split_once(":report-") else { return exit };
+        if operation.parse::<u32>().ok() != Some(request.operation) {
+            return exit;
         }
+
+        let (epoch, serial) = identity.split_once(':').expect("missing Data report");
+        exit.arg0 = serial.parse().expect("invalid Data report serial");
+        exit.arg2 = epoch.parse().expect("invalid Data report epoch");
+        super::serial::print(format_args!("[mBoot] replaying Data report {}\n", saved));
         exit
     }
 

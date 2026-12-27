@@ -300,39 +300,32 @@ if [[ $suite == data-readonly ]]; then
     echo 'Data read-only destination: PASS (delivery withheld, Data unchanged)'
     exit 0
 fi
-data_approval() {
-    awk -v op="operation=$1" '/^\[mBoot\] Data approval / && $5 == op {
-        sub(/\r$/, ""); print $4, $6, $7
-    }' "$2"
-}
-
-data_report() {
-    awk '/^\[mBoot\] Data report [0-9]+:1 / {sub(/\r$/, ""); print $4, $5}' "$1"
+data_event() {
+    local kind=approval
+    if [[ $1 == report-* ]]; then kind=report; fi
+    awk -v kind="$kind" -v op="operation=${1#report-}" '
+        /^\[mBoot\] Data / && $3 == kind && $5 == op {
+            sub(/\r$/, "")
+            if (kind == "report" && $8 != "success=1") exit 1
+            print $4, $6, $7
+        }
+    ' "$2"
 }
 
 replay_data() {
     local operation=$1 original current before
-    if [[ $operation == report ]]; then
-        original=$(data_report "$work/approvals")
-        [[ $original =~ ^[1-9][0-9]*:1\ success=1$ ]]
-    else
-        original=$(data_approval "$operation" "$work/approvals")
-        [[ $original =~ ^([1-9][0-9]*):([1-9][0-9]*)\ lba=[0-9]+\ sectors=[0-8]$ ]]
-    fi
+    original=$(data_event "$operation" "$work/approvals")
+    [[ $original =~ ^[1-9][0-9]*:[1-9][0-9]*\ lba=[0-9]+\ sectors=[0-8]$ ]]
     export MBOOT_PRIOR_DATA_DECISION="${original%% *}:$operation"
     cp "$work/initial.img" "$HV_DATA_VOLUME"
     before=$(sha256sum "$HV_DATA_VOLUME")
 
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=replay
     run_boot "replay-$operation" --data-replay
-    if [[ $operation == report ]]; then
-        current=$(data_report "$HV_SERIAL_LOG")
-    else
-        current=$(data_approval "$operation" "$HV_SERIAL_LOG")
-    fi
+    current=$(data_event "$operation" "$HV_SERIAL_LOG")
     [[ ${current%%:*} != "${original%%:*}" && ${current#*:} == "${original#*:}" ]]
-    # 同期の前には今回の正当な書き込みがある。読み取りと初回書き込みでは媒体も不変。
-    if [[ $operation != 4 ]]; then
+    # 発行済みの書き込みは、完了報告を拒否しても媒体に反映され得る。
+    if [[ $operation == 1 || $operation == report-1 || $operation == 2 ]]; then
         [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
     fi
     finish_boot PASS
@@ -350,7 +343,7 @@ if [[ $suite == data-replay ]]; then
     e2fsck -fn "$HV_DATA_VOLUME"
     finish_boot PASS
 
-    for operation in report 1 2 4; do
+    for operation in report-1 report-2 report-4 1 2 4; do
         replay_data "$operation"
     done
     exit 0

@@ -416,23 +416,19 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM accepted dedicated Data volume/ { step(1) }
         BEGIN {
             split(prior, id, ":")
-            report = id[3] == "report"
-            op = report ? 1 : id[3] + 0
+            report = sub(/^report-/, "", id[3])
+            op = id[3] + 0
             # 発行前の拒否には、発行済み要求の返却保留がない。
-            quarantine = (op > 1 ? 8 : 9)
+            quarantine = (!report && op > 1 ? 8 : 9)
         }
-        /Data report [0-9]+:1 success=1$/ && report {
-            if (mode != "--data-replay" || $4 == id[1] ":1") bad=1
-            step(2)
-        }
-        /replaying Data report/ { if (!report || $NF != prior) bad=1; step(3) }
-        /Data approval / && !/replaying/ {
-            if (mode != "--data-replay" || report) bad=1
-            if ($5 == "operation=" op) {
+        /^\[mBoot\] Data (report|approval) [0-9]+:/ {
+            if (mode != "--data-replay") bad=1
+            if ($5 == "operation=" op && $3 == (report ? "report" : "approval")) {
                 if ($4 == id[1] ":" id[2]) bad=1
                 step(2)
             }
         }
+        /replaying Data report/ { if (!report || $NF != prior) bad=1; step(3) }
         /Data issue operation=/ {
             if (mode != "--data-replay" || order > 1 || ++issued[$NF] != 1) bad=1
         }
@@ -451,7 +447,8 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         }
         /protected peer stopped; DMA revoked/ { step(8) }
         /Data delivery withheld/ {
-            if (op > 1 || $(NF-1) != "serial=1" || $NF != "operation=1") bad=1
+            if (quarantine != 9 || $(NF-1) != "serial=" (report ? id[2] : 1)) bad=1
+            if ($NF != "operation=" (op ? op : 1)) bad=1
             step(9)
         }
         /IPM quarantined group/ { if (order != quarantine) bad=1; groups = groups ($NF + 0) }
@@ -462,9 +459,10 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         }
         /IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
         END {
-            if (op && (issued["operation=1"] != 1 || issued["operation=4"])) bad=1
+            if (op && issued["operation=1"] != 1) bad=1
+            if (issued["operation=4"] != (report && op == 4)) bad=1
             if (confirmed[1] != (op > 1) || confirmed[2] != (op == 4)) bad=1
-            if (issued["operation=2"] != (op == 4)) bad=1
+            if (issued["operation=2"] != (op == 4 || (report && op == 2))) bad=1
             if (bad || order != quarantine + 2) exit 1
         }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }

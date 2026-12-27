@@ -408,6 +408,14 @@ impl Channel {
     }
 
     #[cfg(feature = "ea-data-replay-test")]
+    pub fn in_flight(&self) -> Option<Request> {
+        match self.phase {
+            Phase::Running(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "ea-data-replay-test")]
     pub fn checking(&self) -> Option<Request> {
         match self.phase {
             Phase::Checking(request) => Some(request),
