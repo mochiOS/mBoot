@@ -252,6 +252,13 @@ if ($protected) {
         }
         $features .= ',ea-data-replay-test';
     }
+    if (($ENV{MBOOT_TEST_DATA_READONLY} // '0') eq '1') {
+        die "read-only Data destination requires a signed input fixture without other faults\n"
+            if $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '')
+            || $slot_fault || $event_fault || $stall || $moved || length $data_replay
+            || length $window_replay || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1';
+        $features .= ',ea-data-readonly-test';
+    }
     if ($slot_fault || $event_fault) {
         die "select a single device fault\n" if $slot_fault && $event_fault;
         die "event injection requires the signed input fixture without other faults\n"

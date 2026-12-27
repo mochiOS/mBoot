@@ -90,7 +90,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -171,6 +171,15 @@ if [[ $suite == window-replay ]]; then
     run_boot replay --window-replay
     finish_boot PASS
     echo 'Device renewal replay: PASS (prior approval rejected, display and input revoked)'
+    exit 0
+fi
+if [[ $suite == data-readonly ]]; then
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_READONLY=1
+    run_boot "$suite" --data-readonly
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo 'Data read-only destination: PASS (delivery withheld, Data unchanged)'
     exit 0
 fi
 if [[ $suite == data-replay ]]; then

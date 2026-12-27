@@ -391,22 +391,27 @@ if [[ ${1:-} == --window-replay ]]; then
     exit 0
 fi
 
-if [[ ${1:-} == --data-replay ]]; then
-    [[ $VERSION == 9 && -n ${MBOOT_PRIOR_DATA_DECISION:-} ]] || exit 2
+if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
+    [[ $VERSION == 9 ]] || exit 2
+    prior=${MBOOT_PRIOR_DATA_DECISION:-}
+    [[ $1 == --data-readonly || -n $prior ]] || exit 2
     wait_for_quarantine
     printf -v display '%04x' "$((slot << 3))"
     printf -v input '%04x' "$((input_slot << 3))"
-    awk -v display="$display" -v input="$input" -v prior="$MBOOT_PRIOR_DATA_DECISION" '
+    awk -v display="$display" -v input="$input" -v prior="$prior" -v mode="$1" '
         function step(n) { if (++order != n) bad=1 }
         { sub(/\r$/, "") }
         /IPM accepted dedicated Data volume/ { step(1) }
-        /Data read approval/ { if ($5 == prior) bad=1; step(2) }
-        /replaying Data approval/ { if ($NF != prior) bad=1; step(3) }
+        /Data read approval/ { if (mode != "--data-replay" || $5 == prior) bad=1; step(2) }
+        /replaying Data approval/ { if (mode != "--data-replay" || $NF != prior) bad=1; step(3) }
+        /Data destination read-only serial=1$/ { if (mode != "--data-readonly") bad=1; step(2) }
+        /Data destination unchanged bytes=4096$/ { if (mode != "--data-readonly") bad=1; step(3) }
         /input mappings revoked: System and Driver/ { step(4) }
         /display mappings revoked: System and Driver/ { step(5) }
         /PCI DMA detached before reset:/ { if ($NF != 3) bad=1; step(6) }
         /PCI requester .* retired until reboot;/ { if (order != 6 || seen[$4]++) bad=1; retired++ }
-        /Data decision identity mismatch/ {
+        /Data decision identity mismatch|Data transfer validation failed/ {
+            if ((mode == "--data-replay") != ($0 ~ /Data decision identity mismatch/)) bad=1
             if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
             step(7)
         }

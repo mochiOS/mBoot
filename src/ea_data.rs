@@ -191,12 +191,40 @@ impl Volume {
         Some(())
     }
 
+    // 最初の読み取り承認後に同じ私有ページを読み取り専用とし、通常の再検査に渡す。
+    #[cfg(feature = "ea-data-readonly-test")]
+    fn restrict_destination(&self, guests: &mut [RuntimeDomain], run: &[bool]) -> Option<(u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+
+        let request = self.channel.confirming()?;
+        if request.serial != 1 || request.operation != READ {
+            return None;
+        }
+
+        let range = self.buffer?;
+        let host = Self::transfer_page(guests, run, self.system, self.adapter, self.buffer)?;
+        let system = &mut guests[self.system];
+        let memory = system.domain.nested_pages();
+        // System と専用 VM は停止中。割り当て先は変えず書き込みだけを禁止する。
+        unsafe {
+            memory.map_shared_page(range.start(), host, false).ok()?;
+            system.virtualization.flush_nested(memory.hardware_root()).ok()?;
+            memory.verify_readonly_range(range, host).ok()?;
+        }
+        let before = unsafe { Sha256::digest(core::slice::from_raw_parts(host as *const u8, 4096)) };
+        super::serial::print(format_args!("[mBoot] Data destination read-only serial=1\n"));
+        Some((host, before.into()))
+    }
+
     fn finish(
         &mut self,
         guests: &mut [RuntimeDomain],
         run: &mut [bool],
     ) -> Option<()> {
-        let request = self.channel.deliver(|request| {
+        #[cfg(feature = "ea-data-readonly-test")]
+        let before = self.restrict_destination(guests, run)?;
+
+        let delivery = self.channel.deliver(|request| {
             if request.operation != READ {
                 return Some(());
             }
@@ -211,8 +239,21 @@ impl Volume {
                 );
             }
             Some(())
-        })?;
+        });
 
+        #[cfg(feature = "ea-data-readonly-test")]
+        if delivery.is_none() {
+            use sha2::{Digest, Sha256};
+
+            // 転送中は両 VM とも停止したまま。宛先全体の一致を確認する。
+            let (host, expected) = before;
+            let page = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
+            if Sha256::digest(page)[..] == expected {
+                super::serial::print(format_args!("[mBoot] Data destination unchanged bytes=4096\n"));
+            }
+        }
+
+        let request = delivery?;
         if self.observed & request.operation == 0 {
             self.observed |= request.operation;
             super::serial::print(format_args!(
