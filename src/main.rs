@@ -1763,25 +1763,37 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     #[cfg(feature = "ea-protected")]
-    let system_ports = {
-        let connected = |port| event_channels.peer(DomainId::new(1), port) == Some((DomainId::new(4), port));
-        ea_mailbox::SystemPorts {
-            memory: connected(ea_mailbox::MEMORY_PORT),
-            operations: connected(ea_mailbox::OPERATIONS_PORT),
+    if ipm_index.is_some() {
+        let connected = |id, port| event_channels.peer(id, port) == Some((DomainId::new(4), port));
+        let system = DomainId::new(1);
+        let ports = ea_mailbox::SystemPorts {
+            memory: connected(system, ea_mailbox::MEMORY_PORT),
+            operations: connected(system, ea_mailbox::OPERATIONS_PORT),
+        };
+        let app = ea_mailbox::APPLICATION;
+        let clients = [
+            (system, DomainRole::System, ports.memory || ports.operations),
+            (app.domain, DomainRole::Application, connected(app.domain, app.port)),
+        ];
+        for (id, role, active) in clients {
+            if !active {
+                continue;
+            }
+            let Some(vm) = runtime_domains.iter().find(|vm| vm.domain.id() == id && vm.domain.role() == role) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            let memory = vm.domain.nested_pages();
+            let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            let session = match role {
+                DomainRole::System => ea_mailbox.bind_system(ports, control_epoch),
+                DomainRole::Application => ea_mailbox.bind_application(control_epoch),
+                _ => return Status::SECURITY_VIOLATION,
+            };
+            // 各 VM の初回実行前に、実行領域と重ならない専用通信ページへ書き込む。
+            unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
         }
-    };
-    #[cfg(feature = "ea-protected")]
-    if ipm_index.is_some() && (system_ports.memory || system_ports.operations) {
-        let Some(system) = runtime_domains.iter().find(|vm| vm.domain.id().get() == 1 && vm.domain.role() == DomainRole::System) else {
-            return Status::SECURITY_VIOLATION;
-        };
-        let memory = system.domain.nested_pages();
-        let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
-            return Status::SECURITY_VIOLATION;
-        };
-        let session = ea_mailbox.bind_system(system_ports, control_epoch);
-        // 通信ページは実行領域との重複を検査済み。初回実行前、停止中の System に渡す。
-        unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
     }
     #[cfg(feature = "ea-protected")]
     if block_adapter && !mboot::effect::BlockAccess::channels_connected(&event_channels) {

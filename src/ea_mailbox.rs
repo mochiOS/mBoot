@@ -20,6 +20,7 @@ pub const LIMIT: usize = 128;
 pub const PREFIX: usize = 16;
 
 pub const MEMORY_PORT: u32 = 11;
+pub const APPLICATION: Endpoint = Endpoint { domain: DomainId::new(3), port: 12 };
 pub const OPERATIONS_PORT: u32 = 17;
 
 #[derive(Clone, Copy)]
@@ -70,11 +71,15 @@ pub struct Mailbox<const N: usize, const SLOTS: usize> {
     serial: u64,
     transfer: Option<Transfer>,
     system_session: Option<(SystemPorts, [u8; PREFIX])>,
+    application_session: Option<[u8; PREFIX]>,
 }
 
 impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     pub const fn new() -> Self {
-        Self { slots: [None; SLOTS], serial: 0, transfer: None, system_session: None }
+        Self {
+            slots: [None; SLOTS], serial: 0, transfer: None,
+            system_session: None, application_session: None,
+        }
     }
 
     /// System 専用の通信路だけを起動番号に結び付ける。送信者の認証は従来どおり行う。
@@ -84,11 +89,22 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         session
     }
 
+    pub fn bind_application(&mut self, epoch: core::num::NonZeroU64) -> [u8; PREFIX] {
+        let session = sender_prefix(APPLICATION.domain, epoch.get());
+        self.application_session = Some(session);
+        session
+    }
+
     /// 直接転送と待ち行列が分岐する前に、今回の起動で作られた要求か確認する。
     pub fn outgoing<'a>(&self, sender: Endpoint, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        let frame = match self.system_session {
-            Some((ports, session)) if sender.domain.get() == 1 && ports.contains(sender.port) => bytes.strip_prefix(&session)?,
-            _ => bytes,
+        let session = match self.system_session {
+            Some((ports, session)) if sender.domain.get() == 1 && ports.contains(sender.port) => Some(session),
+            _ if sender == APPLICATION => self.application_session,
+            _ => None,
+        };
+        let frame = match session {
+            Some(prefix) => bytes.strip_prefix(&prefix)?,
+            None => bytes,
         };
         (!frame.is_empty() && frame.len() <= N).then_some(frame)
     }
@@ -233,6 +249,25 @@ mod tests {
         for sender in [OTHER, SYSTEM] {
             assert_eq!(next.outgoing(sender, &bytes), Some(&bytes[PREFIX..]));
         }
+    }
+
+    #[test]
+    fn application_and_system_prefixes_are_not_interchangeable() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let epoch = 23.try_into().unwrap();
+        let system = queue.bind_system(OPERATIONS, epoch);
+        let application = queue.bind_application(epoch);
+        let mut bytes = [0; PREFIX + 4];
+        bytes[PREFIX..].copy_from_slice(b"EA01");
+        bytes[..PREFIX].copy_from_slice(&system);
+        assert_eq!(queue.outgoing(APPLICATION, &bytes), None);
+
+        bytes[..PREFIX].copy_from_slice(&application);
+        assert_eq!(queue.outgoing(SYSTEM, &bytes), None);
+        assert_eq!(queue.outgoing(APPLICATION, &bytes), Some(&bytes[PREFIX..]));
+        assert_eq!(queue.outgoing(APPLICATION, b"EA01"), None);
+        bytes[PREFIX - 1] ^= 0x80;
+        assert_eq!(queue.outgoing(APPLICATION, &bytes), None);
     }
 
     #[test]

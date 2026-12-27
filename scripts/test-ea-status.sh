@@ -819,6 +819,7 @@ passed() {
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" || return 1
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
         if [[ $mode == modules-delegate ]]; then
+            grep -Fq '[Domain 3] EA01 DELEGATE: stale session and issuer scope rejected' "$log" || return 1
             grep -Fq '[Domain 3] EA01 DELEGATE: unbounded clock denied creation' "$log" || return 1
             grep -Fq '[Domain 1] EA01 DELEGATE: direct and unbound submissions denied' "$log" || return 1
             grep -Fq '[Domain 4] IPM: delegation refused without time guarantee' "$log" || return 1
