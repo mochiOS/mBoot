@@ -175,7 +175,7 @@ case $profile in
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
-    login|data-flush|data-flush-failure|desktop|input-desktop)
+    login|data-flush|data-flush-failure|desktop|input-desktop|objects-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
         settings=/var/config/account/settings.conf
         debugfs -R "cat $settings" "$HV_DATA_VOLUME" 2>/dev/null |
@@ -195,7 +195,7 @@ case $profile in
         else
             expected_slots=17
         fi
-        if [[ $profile == input-desktop ]]; then
+        if [[ $profile == input-desktop || $profile == objects-desktop ]]; then
             memory=5120
             profile=input
         else
@@ -208,7 +208,37 @@ esac
 export HV_MEMORY_MIB=${HV_MEMORY_MIB:-$memory} HV_TIMEOUT_SECONDS=${HV_TIMEOUT_SECONDS:-90}
 export HV_CONFIG="config/qemu-system-$profile.toml" HV_DISK_IMAGE="$work/mochiOS.img"
 export HV_DESKTOP_MARKER='IPM approved executable slot 11 count='
+
+# 入力用の標準構成を維持し、操作の入口を持たない二つの不変条件だけを署名する。
+prepare_external_objects() {
+    local tests="$IPM_DIR/tests"
+    eac compile --module ::contract --version 1.0.0 --idl "$tests/object_owner.idl" \
+        --source "$tests/object_owner.c" --output "$work/owner.unsigned"
+    openssl genpkey -algorithm ED25519 -out "$work/test.pem"
+    openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
+    openssl pkey -in "$work/test.pem" -pubout -outform DER | tail -c 32 > "$work/key"
+    eac sign --input "$work/owner.unsigned" --key "$work/seed" --output "$work/owner.eam"
+    eac compile --module ::ipm --version 1.0.0 --idl "$tests/object_import.idl" \
+        --source "$tests/object_import.c" --import "$work/owner.eam" --output "$work/user.unsigned"
+    eac sign --input "$work/user.unsigned" --key "$work/seed" --output "$work/user.eam"
+    rm -f -- "$work/test.pem" "$work/seed"
+
+    eac catalog --output "$work/catalog" --module "$work/owner.eam" "$work/key" \
+        --module "$work/user.eam" "$work/key"
+    cat "$work/catalog" "$work/owner.eam" "$work/user.eam" > "$work/objects.eam"
+    {
+        echo 'external_objects = "::contract::Counter@32=100,::contract::Item@33=10"'
+        sed '/^image = "ipm"$/a initramfs = "eam"\ninitramfs_path = "\\\\EFI\\\\MBOOT\\\\IPM.EAM"' "$HV_CONFIG"
+    } > "$work/objects.toml"
+    HV_CONFIG="$work/objects.toml"
+}
+
+if [[ $suite == objects-desktop ]]; then
+    umask 077
+    prepare_external_objects
+fi
 build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
+if [[ $suite == objects-desktop ]]; then build+=(IPM_MODULES="$work/objects.eam"); fi
 "${build[@]}" MOCHIOS_SYSTEM_ELF=
 bin="$MOCHIOS_SYSTEM_DIR/target/x86_64-unknown-none/release"
 export MOCHIOS_SYSTEM_ELF="$bin/mochios-system" MBOOT_DATA_ADAPTER="$bin/block-adapter"
@@ -505,6 +535,18 @@ if [[ $suite == data-file ]]; then boot_options+=(--file-flush); fi
 if [[ $suite == data-flush ]]; then boot_options+=(--flush); fi
 for boot in 1 2; do
     run_boot "boot-$boot" "${boot_options[@]}"
+    if [[ $suite == objects-desktop ]]; then
+        awk '
+            /IPM boot modules verified: 2\r?$/ { if (ready || verified++) bad=1 }
+            /IPM ready; protected dispatch enabled/ { if (verified != 1 || ready++) bad=1 }
+            /IPM query port 17 ready/ { bad=1 }
+            END { if (bad || verified != 1 || ready != 1) exit 1 }
+        ' "$HV_SERIAL_LOG"
+        if [[ -n $evidence ]]; then
+            digest=$(sha256sum < "$work/objects.eam")
+            grep -Fxq "${digest%% *}  IPM.EAM" "$evidence/sha256"
+        fi
+    fi
     awk -v expected="$expected_slots" '
         /IPM accepted dedicated Data volume/ { accepted++ }
         /IPM confirmed Data operation 1[[:space:]]*$/ { if (accepted != 1) bad=1; reads++ }

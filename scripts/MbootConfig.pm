@@ -327,9 +327,11 @@ sub read_mboot_config {
         $root{external_objects} = join ';', @entries;
     }
     if ($queries || $repair || %external) {
-        $root{protected} && !@devices
+        # デスクトップでは署名済みの不変条件と読取り専用の初期値だけを追加できる。
+        my $state_only = $input && $data_volume && %external && !$queries && !$repair;
+        $root{protected} && (!@devices || $state_only)
             && (grep { $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)
-            or die "$path: operation bindings require protected IPM modules without device assignments\n";
+            or die "$path: bindings require protected IPM modules and a compatible device profile\n";
         my @names = split /,/, ($root{mnu_queries} // ''), -1;
         (!exists $root{mnu_queries} || @names) && @names <= 64 or die "$path: invalid mnu query count\n";
         my %seen;

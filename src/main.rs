@@ -6136,7 +6136,8 @@ fn load_domain_images(
                 };
             if role == DomainRole::Ipm {
                 let count = verify_ipm_modules(&image, config.initramfs_sha256)?;
-                log!("IPM boot modules verified: {}", count);
+                display::loading_tick();
+                serial::print(format_args!("[mBoot] IPM boot modules verified: {}\n", count));
             } else if let Err(error) = config.verify_initramfs(&image) {
                 serial::print(format_args!(
                     "[mBoot] Domain {} initramfs verification failed: {:?}\n",

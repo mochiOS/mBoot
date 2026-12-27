@@ -83,14 +83,14 @@ data-file-policy-test:
 	@bash scripts/test-data-file-policy.sh
 
 .PHONY: system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test
-.PHONY: system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+.PHONY: system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
 system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test \
-system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
 		MDRIVER_INITRAMFS="$(CURDIR)/mdriver/output/artifacts/initramfs.cpio" \
-		bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
+		IPM_DIR="$(IPM_DIR)" bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
 
 .PHONY: system-operations-test
 system-operations-test:
@@ -286,6 +286,7 @@ help:
 	@echo '  make system-window-stall-test  Check revocation when IPM stops responding'
 	@echo '  make system-window-timeout-test  Check signed device renewal and final expiry'
 	@echo '  make system-peer-failure-test  Verify device quarantine on Data VM failure'
+	@echo '  make system-objects-desktop-test  Check read-only EAM state with the input desktop'
 	@echo '  make system-input-desktop-test  Verify keyboard and mouse input on the desktop'
 	@echo '  make system-display-failure-test  Verify display quarantine after driver failure'
 	@echo '  make system-display-test  Verify display device isolation alongside Data I/O'

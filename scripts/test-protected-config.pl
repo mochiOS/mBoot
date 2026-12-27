@@ -202,6 +202,20 @@ open my $input_file, '<', $input_path or die "$input_path: $!\n";
 my $input_config = do { local $/; <$input_file> };
 close $input_file;
 
+# 外部型の初期化だけでは機器構成と通信経路を増やさない。
+my $with_modules = $input_config =~ s/image = "ipm"/image = "ipm"\ninitramfs = "eam"\ninitramfs_path = '\\EFI\\MBOOT\\IPM.EAM'/r;
+rejects($objects . $input_config, qr/require protected IPM modules/);
+rejects($queries . $objects . $with_modules, qr/require protected IPM modules/);
+rejects(qq{mnu_effects = "::ipm::Ops::set\@33"\n} . $objects . $with_modules, qr/require protected IPM modules/);
+rejects(qq{repair_effect = "::ipm::Ops::set\@33"\n} . $objects . $with_modules, qr/require protected IPM modules/);
+my $desktop_file = File::Temp->new();
+print {$desktop_file} $objects, $with_modules;
+close $desktop_file;
+my $desktop = read_mboot_config($desktop_file->filename);
+is_deeply($desktop->{devices}, $input_profile->{devices}, 'external state preserves the three device assignments');
+is_deeply($desktop->{channels}, [], 'no operation channel on the desktop');
+is($desktop->{external_objects}, $startup->{external_objects}, 'same external state on the desktop');
+
 # 直接割り当ては隔離契約のある方式に限る。表示が正しくても入力だけの無制限な割り当ては拒否する。
 rejects($display_config =~ s/"isolated-passthrough"/"raw"/r, qr/invalid protected display/);
 rejects($input_config =~ s/"isolated-passthrough"(?=[^\[]*kind = "usb")/"raw"/r, qr/invalid protected usb/);

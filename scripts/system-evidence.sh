@@ -37,8 +37,12 @@ record_system_boot() {
             printf '%s_revision=' "${item##*/}"
             git -C "$item" rev-parse HEAD 2>/dev/null || echo unknown
         done
-        # この構成では独立した EAM ファイルを読み込まない。
-        echo 'external_eam=none'
+        if mdir -i "$esp" ::/EFI/MBOOT/IPM.EAM >/dev/null 2>&1; then
+            files+=(MBOOT/IPM.EAM)
+            echo 'external_eam=IPM.EAM'
+        else
+            echo 'external_eam=none'
+        fi
     } >> "$dir/environment"
 
     {
