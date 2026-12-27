@@ -72,6 +72,43 @@ impl MappingBacking {
         Ok(Self { range, source, target })
     }
 
+    /// 発行記録にある部分だけが読み取り専用で、残りが元の私有ページであることを確認する。
+    ///
+    /// # Safety
+    /// 両側の vCPU とページテーブルの更新を停止した状態で呼び出す。
+    pub unsafe fn verify_live(
+        self,
+        source: &NestedPageTable,
+        target: &NestedPageTable,
+        mappings: impl Iterator<Item = EffectGuestRange> + Clone,
+    ) -> Result<(), Error> {
+        let start = self.range.start;
+        let length = self.range.length();
+        if unsafe { source.verified_private_range(self.range)? } != self.source
+            || target.guest_host_address(start, length) != Some(self.target)
+            || mappings.clone().any(|part| part.start < start || part.end > self.range.end)
+        {
+            return Err(Error::InvalidState);
+        }
+
+        target.check_shared_range(start, self.target, length)?;
+        for page in (start..self.range.end).step_by(PAGE_SIZE as usize) {
+            let range = EffectGuestRange::new(page, PAGE_SIZE)?;
+            let offset = page - start;
+            let count = mappings.clone().filter(|part| part.start <= page && page < part.end).count();
+            match count {
+                0 => {
+                    if unsafe { target.verified_private_range(range)? } != self.target + offset {
+                        return Err(Error::InvalidState);
+                    }
+                }
+                1 => unsafe { target.verify_readonly_range(range, self.source + offset)? },
+                _ => return Err(Error::InvalidState),
+            }
+        }
+        Ok(())
+    }
+
     pub fn source_for(self, part: Self) -> Option<u64> {
         self.contains(part).then_some(part.source)
     }
@@ -1262,6 +1299,46 @@ mod tests {
             assert_eq!(table.map_shared_range(2 * PAGE_SIZE, base, 2, true), Err(Error::InvalidPage));
         }
         assert_eq!(leaves.0[..4], [0; 4]);
+    }
+
+    #[test]
+    fn live_window_follows_issued_ranges_and_private_gaps() {
+        let mut left = Page([0; ENTRY_COUNT]);
+        let mut right = Page([0; ENTRY_COUNT]);
+        let full = EffectGuestRange::new(0, 3 * PAGE_SIZE).unwrap();
+        let first = EffectGuestRange::new(0, PAGE_SIZE).unwrap();
+        let last = EffectGuestRange::new(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let outside = EffectGuestRange::new(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let target = NestedPageTable::test_new(backend, right.0.as_mut_ptr() as u64, 0x40_0000, 3);
+            // 試験用の両テーブルをこのスレッドだけが操作する。
+            unsafe {
+                source.restore_owned_range(0, 3).unwrap();
+                target.restore_owned_range(0, 3).unwrap();
+                let pin = MappingBacking::inspect(&source, &target, full).unwrap();
+                let valid = |parts: &[EffectGuestRange]| pin.verify_live(&source, &target, parts.iter().copied()).is_ok();
+                assert!(!valid(&[first]));
+                target.map_shared_range(0, pin.source, 1, false).unwrap();
+                assert!(valid(&[first]));
+                assert!(!valid(&[first, first]));
+                assert!(!valid(&[first, outside]));
+                target.map_shared_range(last.start, pin.source + last.start, 1, false).unwrap();
+                assert!(!valid(&[first]));
+                assert!(valid(&[last, first]));
+
+                left.0[0] ^= PAGE_SIZE;
+                assert!(!valid(&[first, last]));
+                left.0[0] ^= PAGE_SIZE;
+                right.0[1] ^= PAGE_SIZE;
+                assert!(!valid(&[first, last]));
+                right.0[1] ^= PAGE_SIZE;
+                assert!(valid(&[first, last]));
+                target.map_shared_range(0, pin.source, 1, true).unwrap();
+                assert!(!valid(&[first, last]));
+            }
+        }
     }
 
     #[test]

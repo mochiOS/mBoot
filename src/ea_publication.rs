@@ -207,6 +207,16 @@ impl Publication {
         self.backing.filter(|_| !self.backing_lost)
     }
 
+    pub fn active_window(&self) -> Option<(MappingBacking, impl Iterator<Item = EffectGuestRange> + Clone + '_)> {
+        let backing = self.backing()?;
+        if !self.gate_open() {
+            return None;
+        }
+        let ranges = self.scope.live_mappings();
+        ranges.clone().next()?;
+        Some((backing, ranges))
+    }
+
     pub fn successor_pending(&self) -> bool {
         self.sealed.as_ref().is_some_and(|row| row.candidate.reference.generation != self.binding.issue_epoch)
             && self.retired.is_none()

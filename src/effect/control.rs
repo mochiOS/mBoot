@@ -712,6 +712,12 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         }
     }
 
+    /// 完了後も撤回が確認されるまで共有は続く。過去の読み取り用スナップショットは使わない。
+    pub fn live_mappings(&self) -> impl Iterator<Item = EffectGuestRange> + Clone + '_ {
+        let stop = self.stop_phase();
+        self.plans.iter().flatten().filter_map(move |plan| plan.live_mapping(plan.permit, stop))
+    }
+
     pub fn residual_mapping(&self, key: PlanKey) -> Option<EffectGuestRange> {
         let cutoff = self.cutoff_sequence()?;
         let stored = self.plans[self.find(key)?].as_ref()?;

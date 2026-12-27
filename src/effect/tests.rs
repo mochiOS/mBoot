@@ -2189,6 +2189,7 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
             .register(&receive(&mut channel, &data), validate)
             .unwrap();
     }
+    assert!(scope.live_mappings().next().is_none());
     let range = crate::memory::EffectGuestRange::new(0x33000, 8192).unwrap();
     scope
         .execute(
@@ -2198,6 +2199,7 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
             |_| Handoff::Unknown,
         )
         .unwrap();
+    assert!(scope.live_mappings().eq([range]));
     let issued = scope.published().generation;
     scope.record_completion(key(1), n(5), [3; 32]).unwrap();
     assert_eq!(scope.residual_mapping(key(1)), None);
@@ -2209,6 +2211,7 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
             |_| Handoff::NotIssued,
         )
         .unwrap();
+    assert!(scope.live_mappings().eq([range]));
     scope.close(&receive(&mut channel, &close(6))).unwrap();
     assert_eq!(scope.cutoff_sequence(), Some(issued));
     assert_eq!(scope.residual_mapping(key(1)), Some(range));
@@ -2220,6 +2223,7 @@ fn residual_mapping_survives_completion_until_stop_evidence() {
     scope.record_mapping_revoked(r(2), n(5), key(1), range).unwrap();
     assert_eq!(scope.residual_mapping(key(1)), None);
     assert_eq!(scope.cutoff_sequence(), Some(issued));
+    assert!(scope.live_mappings().next().is_none());
     let view = scope.view(endpoint(), pinned).unwrap();
     assert_eq!(view.cutoff_sequence(), Some(issued));
     assert_eq!(view.plan(key(1)).unwrap().live_mapping, Some(range));

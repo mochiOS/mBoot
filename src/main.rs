@@ -1969,6 +1969,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let vm_exit = if let Some((_, exit)) = queued {
             exit
         } else {
+            #[cfg(feature = "ea-protected")]
+            if let Some((backing, ranges)) = ea_publication.active_window() {
+                let tables = ipm_index.and_then(|ipm| mapping_tables(&runtime_domains, ipm));
+                let Some((source, target)) = tables else {
+                    halt_with_error("EA mapping domains changed", mboot::Error::InvalidState);
+                };
+                // 並列実行でも両 CPU の退出処理が終わり、次の入場までテーブルは不変。
+                if let Err(error) = unsafe { backing.verify_live(source, target, ranges) } {
+                    halt_with_error("EA live mapping mismatch", error);
+                }
+            }
             let entry = prepare_entry(
                 &mut runtime_domains[index],
                 #[cfg(feature = "ea-protected")]
@@ -4817,8 +4828,20 @@ fn handle_ea_status_exchange(
 
 #[cfg(feature = "ea-protected")]
 fn mapping_backing(domains: &[RuntimeDomain], index: usize) -> Option<mboot::memory::MappingBacking> {
-    use ea_publication::{MAPPING_DOMAIN, MAPPING_PAGE, MAPPING_WINDOW};
+    use ea_publication::{MAPPING_PAGE, MAPPING_WINDOW};
     use mboot::memory::{EffectGuestRange, MappingBacking};
+
+    let (left, right) = mapping_tables(domains, index)?;
+    let range = EffectGuestRange::new(MAPPING_PAGE, MAPPING_WINDOW).ok()?;
+    // 制御呼び出し中は両ドメインとページテーブルの更新が停止している。
+    unsafe { MappingBacking::inspect(left, right, range).ok() }
+}
+
+#[cfg(feature = "ea-protected")]
+fn mapping_tables(domains: &[RuntimeDomain], index: usize)
+    -> Option<(&mboot::memory::NestedPageTable, &mboot::memory::NestedPageTable)>
+{
+    use ea_publication::{MAPPING_DOMAIN, MAPPING_PAGE, MAPPING_WINDOW};
 
     let source = &domains[index];
     let target = domains.iter().find(|vm| vm.domain.id().get() == MAPPING_DOMAIN)?;
@@ -4828,12 +4851,10 @@ fn mapping_backing(domains: &[RuntimeDomain], index: usize) -> Option<mboot::mem
 
     let left = source.domain.nested_pages();
     let right = target.domain.nested_pages();
-    let range = EffectGuestRange::new(MAPPING_PAGE, MAPPING_WINDOW).ok()?;
     if MAPPING_PAGE + MAPPING_WINDOW > device_window_start(left).min(device_window_start(right)) {
         return None;
     }
-    // 制御呼び出し中は両ドメインとページテーブルの更新が停止している。
-    unsafe { MappingBacking::inspect(left, right, range).ok() }
+    Some((left, right))
 }
 
 #[cfg(feature = "ea-protected")]
