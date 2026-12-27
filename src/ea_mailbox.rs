@@ -1,16 +1,19 @@
 //! 起動設定で確定した端点間の固定長メールボックス。
 use crate::domain::DomainId;
+use crate::effect::{ClockSample, Deadline, TimedBoundary};
 
 pub const SEND: u64 = 0x4541_0100;
 pub const RECEIVE: u64 = 0x4541_0101;
 pub const WAIT: u64 = 0x4541_0109;
 pub const SEND_WAIT: u64 = 0x4541_010a;
+pub const TIMED_SEND: u64 = 0x4541_0140;
+pub const WINDOW_SIZE: usize = 24;
 pub const TRACKED_SEND: u64 = 0x4541_0132;
 pub const TAKE_RECEIPT: u64 = 0x4541_0133;
 pub const CANCEL_DELIVERY: u64 = 0x4541_0134;
 
 pub fn tracked_call(number: u64) -> bool {
-    matches!(number, TRACKED_SEND | TAKE_RECEIPT | CANCEL_DELIVERY)
+    matches!(number, TIMED_SEND | TRACKED_SEND | TAKE_RECEIPT | CANCEL_DELIVERY)
 }
 
 // SEND_WAIT は受信可能なポートと、直接転送したバイト数を返す。
@@ -63,7 +66,30 @@ pub struct Delivery<const N: usize> {
 // IPM の開示記録は一枠。キューの空きと受信ページへの転送完了を区別する。
 struct Transfer {
     recipient: Endpoint,
-    delivered: bool,
+    receipt: Receipt,
+    window: Option<Window>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Receipt {
+    Pending = 0,
+    Delivered = 1,
+    Withdrawn = 2,
+}
+
+struct Window {
+    deadline: Deadline,
+    queued: ClockSample,
+}
+
+impl Window {
+    fn permits(&self, timing: Option<TimedBoundary>) -> bool {
+        let Some(now) = timing else { return false };
+        now.sample.earliest >= self.queued.earliest
+            && now.sample.latest >= self.queued.latest
+            && now.sample.check(self.deadline, now.max_delay).is_ok()
+    }
 }
 
 pub struct Mailbox<const N: usize, const SLOTS: usize> {
@@ -140,6 +166,28 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
 
     /// 通番の上位ビットはエラー応答に残す。未確認の転送を上書きしない。
     pub fn send_tracked(&mut self, sender: DomainId, recipient: Endpoint, frame: &[u8]) -> Option<u64> {
+        self.enqueue(sender, recipient, frame, None)
+    }
+
+    /// 期限は IPM の私有ページから本文と同時に固定し、受信者には渡さない。
+    pub fn send_timed(
+        &mut self, sender: DomainId, recipient: Endpoint, bytes: &[u8], timing: Option<TimedBoundary>,
+    ) -> Option<u64> {
+        let (header, frame) = bytes.split_at_checked(WINDOW_SIZE)?;
+        let deadline = Deadline {
+            clock_epoch: u64::from_le_bytes(header[..8].try_into().ok()?).try_into().ok()?,
+            not_before: u64::from_le_bytes(header[8..16].try_into().ok()?),
+            expires_at: u64::from_le_bytes(header[16..].try_into().ok()?),
+        };
+        let now = timing?;
+        now.sample.check(deadline, now.max_delay).ok()?;
+        let window = Window { deadline, queued: now.sample };
+        self.enqueue(sender, recipient, frame, Some(window))
+    }
+
+    fn enqueue(
+        &mut self, sender: DomainId, recipient: Endpoint, frame: &[u8], window: Option<Window>,
+    ) -> Option<u64> {
         if self.transfer.is_some() || self.serial >= i64::MAX as u64 {
             return None;
         }
@@ -148,27 +196,28 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         }
 
         self.serial += 1;
-        self.transfer = Some(Transfer { recipient, delivered: false });
+        self.transfer = Some(Transfer { recipient, receipt: Receipt::Pending, window });
         Some(self.serial)
     }
 
-    pub fn take_receipt(&mut self, recipient: Endpoint, serial: u64) -> Option<bool> {
+    pub fn take_receipt(&mut self, recipient: Endpoint, serial: u64) -> Option<Receipt> {
         let transfer = self.transfer.as_ref()?;
         if recipient != transfer.recipient || serial != self.serial {
             return None;
         }
-        if !transfer.delivered {
-            return Some(false);
+        let receipt = transfer.receipt;
+        if receipt != Receipt::Pending {
+            self.transfer = None;
         }
-
-        self.transfer = None;
-        Some(true)
+        Some(receipt)
     }
 
     /// 受信ページへの書き込みと同じキューで直列化する。転送済みなら後続の本文には触れない。
     pub fn cancel_delivery(&mut self, recipient: Endpoint, serial: u64) -> Option<bool> {
-        if self.take_receipt(recipient, serial)? {
-            return Some(true);
+        match self.take_receipt(recipient, serial)? {
+            Receipt::Delivered => return Some(true),
+            Receipt::Withdrawn => return Some(false),
+            Receipt::Pending => {}
         }
 
         let slot = self.slots.iter_mut()
@@ -181,7 +230,15 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     pub fn receive(
         &mut self, recipient: Endpoint, generation: u64, write: impl FnOnce(&[u8; PREFIX], &[u8]),
     ) -> Option<usize> {
-        let tracked = self.transfer.as_mut().filter(|t| !t.delivered && t.recipient == recipient);
+        self.receive_at(recipient, generation, || None, write)
+    }
+
+    pub fn receive_at(
+        &mut self, recipient: Endpoint, generation: u64, timing: impl FnOnce() -> Option<TimedBoundary>,
+        write: impl FnOnce(&[u8; PREFIX], &[u8]),
+    ) -> Option<usize> {
+        let tracked = self.transfer.as_mut()
+            .filter(|t| t.receipt == Receipt::Pending && t.recipient == recipient);
         // 追跡対象は初回起動の端点だけ。再起動した受信側に旧本文を渡さない。
         if tracked.is_some() && generation != 1 {
             return None;
@@ -189,9 +246,15 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         let delivery = self.slots.iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == recipient))?
             .take()?;
+        // 本文を取り出した後、私有ページへの書込み直前にだけ時計を再取得する。
+        let window = tracked.as_ref().and_then(|transfer| transfer.window.as_ref());
+        if window.is_some_and(|window| !window.permits(timing())) {
+            tracked?.receipt = Receipt::Withdrawn;
+            return None;
+        }
         write(&delivery.prefix, &delivery.frame[..delivery.size]);
         if let Some(transfer) = tracked {
-            transfer.delivered = true;
+            transfer.receipt = Receipt::Delivered;
         }
         Some(delivery.size)
     }
@@ -276,13 +339,13 @@ mod tests {
         let mut frame = [1, 2, 3];
         let serial = queue.send_tracked(IPM, SYSTEM, &frame).unwrap();
         frame.fill(0);
-        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(false));
+        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(Receipt::Pending));
         assert_eq!(queue.receive(SYSTEM, 2, |_, _| panic!()), None);
         assert!(queue.pending(SYSTEM));
 
         assert!(queue.send(IPM, 1, OTHER, &[9]));
         assert_eq!(queue.receive(OTHER, 1, |_, bytes| assert_eq!(bytes, [9])), Some(1));
-        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(false));
+        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(Receipt::Pending));
         let size = queue.receive(SYSTEM, 1, |prefix, bytes| {
             assert_eq!(*prefix, sender_prefix(IPM, 1));
             assert_eq!(bytes, [1, 2, 3]);
@@ -291,7 +354,7 @@ mod tests {
         assert_eq!(queue.take_receipt(OTHER, serial), None);
         assert_eq!(queue.take_receipt(SYSTEM, serial + 1), None);
         assert_eq!(queue.send_tracked(IPM, SYSTEM, &[4]), None);
-        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(true));
+        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(Receipt::Delivered));
         assert_eq!(queue.take_receipt(SYSTEM, serial), None);
     }
 
@@ -317,6 +380,93 @@ mod tests {
         assert_eq!(queue.receive(SYSTEM, 1, |_, bytes| assert_eq!(bytes, [4])), Some(1));
     }
 
+    fn timed_frame() -> [u8; WINDOW_SIZE + 1] {
+        let mut bytes = [0; WINDOW_SIZE + 1];
+        bytes[0] = 7;
+        bytes[8] = 10;
+        bytes[16] = 20;
+        bytes[WINDOW_SIZE] = 42;
+        bytes
+    }
+
+    fn timing(latest: u64) -> TimedBoundary {
+        TimedBoundary {
+            sample: ClockSample { epoch: 7.try_into().unwrap(), earliest: 10, latest },
+            max_delay: 1,
+        }
+    }
+
+    #[test]
+    fn deadline_is_frozen_and_checked_again_at_the_copy() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let mut bytes = timed_frame();
+        let ticket = queue.send_timed(IPM, SYSTEM, &bytes, Some(timing(12))).unwrap();
+        bytes.fill(0);
+        assert_eq!(queue.receive_at(SYSTEM, 2, || panic!(), |_, _| panic!()), None);
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Pending));
+        let copied = queue.receive_at(SYSTEM, 1, || Some(timing(18)), |_, frame| assert_eq!(frame, [42]));
+        assert_eq!(copied, Some(1));
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Delivered));
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), None);
+    }
+
+    #[test]
+    fn late_or_untrusted_copy_leaves_only_a_withdrawal_receipt() {
+        let original = timing(14);
+        let mut wrong_epoch = original;
+        wrong_epoch.sample.epoch = 8.try_into().unwrap();
+        let mut reversed = original;
+        reversed.sample.earliest = 15;
+
+        for now in [
+            None, Some(timing(19)), Some(timing(20)), Some(timing(u64::MAX)),
+            Some(wrong_epoch), Some(reversed), Some(timing(13)),
+        ] {
+            let mut queue = Mailbox::<8, 1>::new();
+            let ticket = queue.send_timed(IPM, SYSTEM, &timed_frame(), Some(original)).unwrap();
+            assert_eq!(queue.receive_at(SYSTEM, 1, || now, |_, _| panic!()), None);
+            assert!(!queue.pending(SYSTEM));
+            assert!(queue.send(IPM, 1, SYSTEM, &[17]));
+            assert_eq!(queue.take_receipt(OTHER, ticket), None);
+            assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Withdrawn));
+            assert_eq!(queue.take_receipt(SYSTEM, ticket), None);
+            assert_eq!(queue.receive(SYSTEM, 1, |_, frame| assert_eq!(frame, [17])), Some(1));
+        }
+    }
+
+    #[test]
+    fn earliest_time_cannot_move_back_even_inside_the_window() {
+        let mut queue = Mailbox::<8, 1>::new();
+        let mut original = timing(14);
+        original.sample.earliest = 12;
+        let ticket = queue.send_timed(IPM, SYSTEM, &timed_frame(), Some(original)).unwrap();
+        let mut later = timing(15);
+        later.sample.earliest = 11;
+        assert_eq!(queue.receive_at(SYSTEM, 1, || Some(later), |_, _| panic!()), None);
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Withdrawn));
+    }
+
+    #[test]
+    fn timed_send_requires_a_valid_window_and_a_guaranteed_clock() {
+        let mut queue = Mailbox::<8, 1>::new();
+        let bytes = timed_frame();
+        for length in 0..=WINDOW_SIZE {
+            assert_eq!(queue.send_timed(IPM, SYSTEM, &bytes[..length], Some(timing(12))), None);
+        }
+        for (index, value) in [(0, 0), (0, 8), (8, 13), (16, 10), (16, 13)] {
+            let mut malformed = bytes;
+            malformed[index] = value;
+            assert_eq!(queue.send_timed(IPM, SYSTEM, &malformed, Some(timing(12))), None);
+        }
+        assert_eq!(queue.send_timed(IPM, SYSTEM, &bytes, None), None);
+        assert_eq!(queue.serial, 0);
+        let ticket = queue.send_timed(IPM, SYSTEM, &bytes, Some(timing(12))).unwrap();
+        assert_eq!(queue.receive(SYSTEM, 1, |_, _| panic!()), None);
+        assert!(queue.send(IPM, 1, SYSTEM, &[3]));
+        assert_eq!(queue.cancel_delivery(SYSTEM, ticket), Some(false));
+        assert!(queue.pending(SYSTEM));
+    }
+
     #[test]
     fn occupied_slots_and_exhausted_serials_never_create_receipts() {
         let mut queue = Mailbox::<8, 1>::new();
@@ -332,7 +482,7 @@ mod tests {
         queue.serial = i64::MAX as u64 - 1;
         let serial = queue.send_tracked(IPM, SYSTEM, &[3]).unwrap();
         assert_eq!(queue.receive(SYSTEM, 1, |_, _| {}), Some(1));
-        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(true));
+        assert_eq!(queue.take_receipt(SYSTEM, serial), Some(Receipt::Delivered));
         assert_eq!(queue.send_tracked(IPM, SYSTEM, &[4]), None);
         assert!(!queue.pending(SYSTEM));
         assert!(queue.send(IPM, 1, SYSTEM, &[5]));

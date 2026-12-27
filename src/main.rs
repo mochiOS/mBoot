@@ -5515,13 +5515,14 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     if matches!(exit.hypercall_number, ea_mailbox::TAKE_RECEIPT | ea_mailbox::CANCEL_DELIVERY) {
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let result = if exit.hypercall_number == ea_mailbox::CANCEL_DELIVERY {
-            mailbox.cancel_delivery(endpoint, exit.arg1)
+            mailbox.cancel_delivery(endpoint, exit.arg1).map(u64::from)
         } else {
-            mailbox.take_receipt(endpoint, exit.arg1)
+            mailbox.take_receipt(endpoint, exit.arg1).map(|receipt| receipt as u64)
         };
-        return result.map(u64::from).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+        return result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
     }
-    let tracked = exit.hypercall_number == ea_mailbox::TRACKED_SEND;
+    let timed = exit.hypercall_number == ea_mailbox::TIMED_SEND;
+    let tracked = timed || exit.hypercall_number == ea_mailbox::TRACKED_SEND;
     if tracked {
         // 起動番号の検査後は通常の送信と同じ端点、私有ページ、空き枠の検査を通す。
         exit.hypercall_number = ea_mailbox::SEND;
@@ -5557,7 +5558,8 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         (_, 0) => ea_mailbox::PAGE,
         _ => return HYPERCALL_INVALID_ARGUMENT,
     };
-    let span = (ea_mailbox::PREFIX + N) as u64;
+    let header = if timed { ea_mailbox::WINDOW_SIZE } else { ea_mailbox::PREFIX };
+    let span = (header + N) as u64;
     if address.checked_add(4096).is_none_or(|end| end > device_window_start(memory)) {
         return HYPERCALL_INVALID_ARGUMENT;
     }
@@ -5584,7 +5586,13 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let sender = ea_mailbox::Endpoint { domain, port };
-        let frame = if inline {
+        let frame = if timed {
+            if port != ea_mailbox::OPERATIONS_PORT || peer_port != ea_mailbox::OPERATIONS_PORT {
+                return HYPERCALL_INVALID_ARGUMENT;
+            }
+            // IPM の退出中に、検査済みの私有ページから期限と本文をまとめて読む。
+            unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) }
+        } else if inline {
             notice.as_slice()
         } else {
             // SAFETY: The caller is stopped. The checked page is private RAM
@@ -5629,7 +5637,15 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             if receiver.domain.role() != DomainRole::System || receiver.restart_count != 0 {
                 return HYPERCALL_INVALID_ARGUMENT;
             }
-            let Some(serial) = mailbox.send_tracked(domain, endpoint, frame) else {
+            let ticket = if timed {
+                mailbox.send_timed(domain, endpoint, frame, ea_clock::boundary())
+            } else {
+                mailbox.send_tracked(domain, endpoint, frame)
+            };
+            let Some(serial) = ticket else {
+                if timed {
+                    serial::print(format_args!("[mBoot] timed disclosure refused before queueing\n"));
+                }
                 return HYPERCALL_INVALID_ARGUMENT;
             };
             result = serial;
@@ -5667,7 +5683,8 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let generation = u64::from(caller.restart_count) + 1;
-        let size = mailbox.receive(ea_mailbox::Endpoint { domain, port }, generation, |prefix, frame| {
+        let endpoint = ea_mailbox::Endpoint { domain, port };
+        let size = mailbox.receive_at(endpoint, generation, ea_clock::boundary, |prefix, frame| {
             // 呼び出し元は退出済みで、私有ページの範囲を確認した。
             unsafe { write_mailbox(page, prefix, frame) };
         });

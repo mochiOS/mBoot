@@ -771,10 +771,10 @@ impl<F: FnMut(EffectGuestRange) -> Handoff> ControlBackend for MappingBackend<'_
     }
 
     fn issue_timing(&mut self) -> Option<TimedBoundary> {
-        None
+        crate::ea_clock::boundary()
     }
 
     fn publication_timing(&mut self) -> Option<TimedBoundary> {
-        None
+        crate::ea_clock::boundary()
     }
 }

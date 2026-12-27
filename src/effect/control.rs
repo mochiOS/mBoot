@@ -72,7 +72,7 @@ pub struct ClockSample {
 }
 
 impl ClockSample {
-    pub(super) fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
+    pub(crate) fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
         if self.earliest > self.latest || self.epoch != deadline.clock_epoch {
             return Err(ControlError::ClockUnavailable);
         }

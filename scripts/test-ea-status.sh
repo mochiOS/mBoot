@@ -657,7 +657,7 @@ scenario_ids() {
         service) echo 'T26 T52 T54' ;;
         query) echo 'T04 T05 T17 T23' ;;
         query-range) echo 'T04 T05 T17' ;;
-        modules-effect-timed|modules-query-timed) echo 'T42 T53' ;;
+        modules-effect-timed|modules-query-timed) echo 'T05 T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
         modules-effect-pending) echo 'T02 T04 T05 T19 T54' ;;
         modules-effect-replay) echo 'T07 T08 T19 T46' ;;
@@ -877,6 +877,7 @@ passed() {
             fi
         fi
         if [[ $mode == modules-effect-timed || $mode == modules-query-timed ]]; then
+            grep -Fq '[mBoot] timed disclosure refused before queueing' "$log" || return 1
             grep -Fq '[Domain 4] IPM: clock and explicit stop retained at first cutoff' "$log" || return 1
         fi
         if [[ $mode == modules-effect-timed ]]; then

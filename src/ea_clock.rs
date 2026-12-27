@@ -9,6 +9,12 @@ const SIZE: u64 = 4096;
 const REQUEST: u64 = u64::from_le_bytes(*b"EACLOCK?");
 const VERSION: u64 = u64::from_le_bytes(*b"EACLOCK1");
 
+/// 現在の TSC には休止中の連続性と境界までの遅延上限がない。
+/// 時計ページと同じく、保証できない時刻を発行や開示に使用しない。
+pub fn boundary() -> Option<mboot::effect::TimedBoundary> {
+    None
+}
+
 pub struct Clock {
     page: u64,
     sequence: u64,
