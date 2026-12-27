@@ -132,17 +132,19 @@ impl MappingBacking {
         }
 
         target.check_shared_range(start, self.target, length)?;
+        // 私有部分と共有部分が混在しても、上位表の照合は範囲全体で一度だけ行う。
+        target.verify_ram_links(self.range)?;
         for page in (start..self.range.end).step_by(PAGE_SIZE as usize) {
             let range = EffectGuestRange::new(page, PAGE_SIZE)?;
             let offset = page - start;
             let count = mappings.clone().filter(|part| part.start <= page && page < part.end).count();
             match count {
                 0 => {
-                    if unsafe { target.verified_private_range(range)? } != self.target + offset {
+                    if unsafe { target.private_leaves(range)? } != self.target + offset {
                         return Err(Error::InvalidState);
                     }
                 }
-                1 => unsafe { target.verify_readonly_range(range, self.source + offset)? },
+                1 => unsafe { target.readonly_leaves(range, self.source + offset)? },
                 _ => return Err(Error::InvalidState),
             }
         }
@@ -523,7 +525,7 @@ impl NestedPageTable {
             let first = start / LARGE_PAGE_SIZE;
             let last = (start + size - 1) / LARGE_PAGE_SIZE;
             for index in first..=last {
-                let leaf = unsafe { (self.level2 as *const u64).add(index as usize) };
+                let leaf = self.directory_entry(index * LARGE_PAGE_SIZE, false).ok()?;
                 let frame = self.guest_base + index * LARGE_PAGE_SIZE;
                 self.verify_leaf(leaf, frame, Some(NPT_PRESENT_WRITE_USER | NESTED_LARGE_PAGE)).ok()?;
             }
@@ -624,6 +626,12 @@ impl NestedPageTable {
     /// # Safety
     /// 呼出し元は確認から割当完了まで vCPU とページテーブルの変更を停止する。
     pub unsafe fn verified_private_range(&self, range: EffectGuestRange) -> Result<u64, Error> {
+        self.verify_ram_links(range)?;
+        unsafe { self.private_leaves(range) }
+    }
+
+    // 上位表を確認した区間に限り、同じ停止期間内に呼び出す。
+    unsafe fn private_leaves(&self, range: EffectGuestRange) -> Result<u64, Error> {
         let host = self.guest_host_address(range.start, range.length()).ok_or(Error::InvalidPage)?;
         self.check_shared_range(range.start, host, range.length())?;
 
@@ -643,12 +651,20 @@ impl NestedPageTable {
         Ok(host)
     }
 
-    /// 検査窓の各リーフ表が、初期化時と同じ上位表から参照されていることを確認する。
+    /// IPM の検査窓は、実行領域を分離した私有メモリに限る。
     ///
     /// # Safety
     /// 窓の検査と変更が終わるまで全 vCPU とページテーブルの更新を停止すること。
-    pub unsafe fn verify_window_links(&self, range: EffectGuestRange) -> Result<(), Error> {
-        if range.end > self.guest_memory_size() || self.code.is_none() {
+    pub unsafe fn verified_monitor_range(&self, range: EffectGuestRange) -> Result<u64, Error> {
+        if self.code.is_none() {
+            return Err(Error::InvalidPage);
+        }
+        unsafe { self.verified_private_range(range) }
+    }
+
+    // 初期化時に確保した表だけを読み、検査中のリンク先を直接参照しない。
+    fn verify_ram_links(&self, range: EffectGuestRange) -> Result<(), Error> {
+        if range.end > self.guest_memory_size() {
             return Err(Error::InvalidPage);
         }
 
@@ -675,6 +691,12 @@ impl NestedPageTable {
         range: EffectGuestRange,
         host: u64,
     ) -> Result<(), Error> {
+        self.verify_ram_links(range)?;
+        unsafe { self.readonly_leaves(range, host) }
+    }
+
+    // 上位表は呼出側で照合済み。共有中の書き込み履歴は許容しない。
+    unsafe fn readonly_leaves(&self, range: EffectGuestRange, host: u64) -> Result<(), Error> {
         if host == 0 || host & (PAGE_SIZE - 1) != 0 || host.checked_add(range.length()).is_none() {
             return Err(Error::InvalidPage);
         }
@@ -1296,6 +1318,30 @@ unsafe fn write_entry(table: u64, index: usize, value: u64) {
     unsafe { (table as *mut u64).add(index).write_volatile(value) };
 }
 
+/* リーフだけを用意する試験でも、CPU が辿る上位三段を独立したページに置く。 */
+#[cfg(test)]
+#[repr(align(4096))]
+struct TestDirectories([[u64; ENTRY_COUNT]; 3]);
+
+#[cfg(test)]
+impl TestDirectories {
+    fn new() -> Self {
+        Self([[0; ENTRY_COUNT]; 3])
+    }
+
+    fn link(&mut self, table: &mut NestedPageTable) {
+        assert!(table.level1_pages > 0 && table.level1_pages <= ENTRY_COUNT);
+        table.root = self.0[0].as_mut_ptr() as u64;
+        table.level3 = self.0[1].as_mut_ptr() as u64;
+        table.level2 = self.0[2].as_mut_ptr() as u64;
+        self.0[0][0] = table.table_link(table.level3);
+        self.0[1][0] = table.table_link(table.level2);
+        for index in 0..table.level1_pages {
+            self.0[2][index] = table.table_link(table.level1 + index as u64 * PAGE_SIZE);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,6 +1358,8 @@ mod tests {
         let mut table = NestedPageTable::test_new(
             BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, 0x20_0000, 64,
         );
+        let mut table_dirs = TestDirectories::new();
+        table_dirs.link(&mut table);
         table.code = Some(EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap());
         let mut exclusions = CodeRanges::default();
         exclusions.insert(8 * PAGE_SIZE, CodeStaging::SIZE).unwrap();
@@ -1374,8 +1422,12 @@ mod tests {
         let outside = EffectGuestRange::new(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
 
         for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
-            let source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
-            let target = NestedPageTable::test_new(backend, right.0.as_mut_ptr() as u64, 0x40_0000, 3);
+            let mut source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let mut source_dirs = TestDirectories::new();
+            source_dirs.link(&mut source);
+            let mut target = NestedPageTable::test_new(backend, right.0.as_mut_ptr() as u64, 0x40_0000, 3);
+            let mut target_dirs = TestDirectories::new();
+            target_dirs.link(&mut target);
             // 試験用の両テーブルをこのスレッドだけが操作する。
             unsafe {
                 source.restore_owned_range(0, 3).unwrap();
@@ -1390,6 +1442,15 @@ mod tests {
                 target.map_shared_range(last.start, pin.source + last.start, 1, false).unwrap();
                 assert!(!valid(&[first]));
                 assert!(valid(&[last, first]));
+
+                // リーフが正しくても、片側の上位表が変われば公開中の範囲を認めない。
+                for link in [&raw mut source_dirs.0[0][0], &raw mut target_dirs.0[2][0]] {
+                    let original = read_volatile(link);
+                    write_volatile(link, original ^ PAGE_SIZE);
+                    assert!(!valid(&[first, last]));
+                    write_volatile(link, original);
+                    assert!(valid(&[first, last]));
+                }
 
                 left.0[0] ^= PAGE_SIZE;
                 assert!(!valid(&[first, last]));
@@ -1413,8 +1474,12 @@ mod tests {
         let last = EffectGuestRange::new(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
 
         for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
-            let source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let mut source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let mut source_dirs = TestDirectories::new();
+            source_dirs.link(&mut source);
             let mut target = NestedPageTable::test_new(backend, right.0.as_mut_ptr() as u64, 0x40_0000, 3);
+            let mut target_dirs = TestDirectories::new();
+            target_dirs.link(&mut target);
             // 両方とも試験中だけ有効な専有テーブル。
             unsafe {
                 source.restore_owned_range(0, 3).unwrap();
@@ -1454,6 +1519,8 @@ mod tests {
         let range = EffectGuestRange::new(PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
         for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
             let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, base, 3);
+            let mut table_dirs = TestDirectories::new();
+            table_dirs.link(&mut table);
             let code = EffectGuestRange::new(0, PAGE_SIZE).unwrap();
             table.code = Some(code);
             // テスト用の専有ページテーブル。2枚目だけの差異も見逃さない。
@@ -1481,7 +1548,9 @@ mod tests {
         let mut leaves = Page([0; ENTRY_COUNT]);
         let range = EffectGuestRange::new(0, 2 * PAGE_SIZE).unwrap();
         for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
-            let table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, 0x20_0000, 2);
+            let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, 0x20_0000, 2);
+            let mut table_dirs = TestDirectories::new();
+            table_dirs.link(&mut table);
             let (accessed, dirty, execute) = match backend {
                 BackendKind::IntelVmx => (1 << 8, 1 << 9, 4),
                 BackendKind::AmdSvm => (1 << 5, 1 << 6, 1 << 63),
@@ -1738,6 +1807,10 @@ mod tests {
             let excluded = CodeRanges::default();
             level2.0[0] = leaf | table.translation_bits();
             assert_eq!(table.output_address(1, 8, &excluded), Some(resources.guest_base + 1));
+            level3.0[0] ^= PAGE_SIZE;
+            assert_eq!(table.output_address(1, 8, &excluded), None);
+            level3.0[0] ^= PAGE_SIZE;
+            assert_eq!(level3.0[0], table.table_link(table.level2));
             level2.0[0] = leaf & !2;
             assert_eq!(table.output_address(1, 8, &excluded), None);
             level2.0[0] = leaf ^ LARGE_PAGE_SIZE;
@@ -1826,6 +1899,34 @@ mod tests {
     }
 
     #[test]
+    fn shared_and_private_checks_follow_the_active_directories() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut directories = TestDirectories::new();
+        let range = EffectGuestRange::new(0, 2 * PAGE_SIZE).unwrap();
+        let host = 0x40_0000;
+        let excluded = CodeRanges::default();
+
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, host, 2);
+            directories.link(&mut table);
+            unsafe { table.restore_owned_range(0, 2).unwrap() };
+            for level in 0..3 {
+                directories.0[level][0] ^= PAGE_SIZE;
+                assert!(unsafe { table.verified_private_range(range) }.is_err());
+                assert_eq!(unsafe { table.output_address(32, 8, &excluded) }, None);
+                directories.0[level][0] ^= PAGE_SIZE;
+                assert_eq!(unsafe { table.verified_private_range(range) }, Ok(host));
+            }
+
+            unsafe { table.map_shared_range(0, 0x60_0000, 2, false).unwrap() };
+            directories.0[2][0] ^= 2;
+            assert!(unsafe { table.verify_readonly_range(range, 0x60_0000) }.is_err());
+            directories.0[2][0] ^= 2;
+            assert!(unsafe { table.verify_readonly_range(range, 0x60_0000) }.is_ok());
+        }
+    }
+
+    #[test]
     fn inspection_window_requires_both_leaf_tables_and_private_restoration() {
         extern crate std;
 
@@ -1852,7 +1953,7 @@ mod tests {
 
         for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
             let table = unsafe { NestedPageTable::initialize_with_code(backend, layout, Some(code)) }.unwrap();
-            let check = || unsafe { table.verify_window_links(range) };
+            let check = || unsafe { table.verified_monitor_range(range).map(|_| ()) };
             assert_eq!(check(), Ok(()));
             let accessed = if backend == BackendKind::IntelVmx { 1 << 8 } else { 1 << 5 };
             for link in [&raw mut root.0[0], &raw mut level3.0[0], &raw mut level2.0[0], &raw mut level2.0[1]] {

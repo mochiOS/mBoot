@@ -70,6 +70,7 @@ impl NestedPageTable {
     pub unsafe fn frozen_exec_page(&self, page: u64) -> Result<u64, Error> {
         let host = self.owned_page_host_address(page).ok_or(Error::InvalidPage)?;
         self.check_shared_range(page, host, PAGE_SIZE)?;
+        self.verify_ram_links(EffectGuestRange::new(page, PAGE_SIZE)?)?;
         let (table, index) = self.page_entry(page)?;
         let value = unsafe { read_volatile((table as *const u64).add(index)) };
         if self.backend != BackendKind::AmdSvm || self.code.is_none()
@@ -360,6 +361,8 @@ mod tests {
         let mut memory = NestedPageTable::test_new(
             BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
         );
+        let mut memory_dirs = super::super::TestDirectories::new();
+        memory_dirs.link(&mut memory);
         memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
         let range = EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap();
         let pages = [PAGE_SIZE];
@@ -383,6 +386,8 @@ mod tests {
         let mut memory = NestedPageTable::test_new(
             BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
         );
+        let mut memory_dirs = super::super::TestDirectories::new();
+        memory_dirs.link(&mut memory);
         memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
         let page = 2 * PAGE_SIZE;
         let excluded = crate::memory::CodeRanges::default();
@@ -415,6 +420,8 @@ mod tests {
         );
         memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
         let pages = [PAGE_SIZE, PAGE_SIZE * 2];
+        let mut directories = super::super::TestDirectories::new();
+        directories.link(&mut memory);
 
         // 末尾が別名・重複・固定コードの場合、先頭の権限も変更しない。
         unsafe {
@@ -427,6 +434,12 @@ mod tests {
             assert_eq!(leaves.0[1], (host + PAGE_SIZE) | WRITABLE);
 
             assert!(memory.freeze_exec_pages(&pages).unwrap());
+            directories.0[1][0] ^= PAGE_SIZE;
+            assert!(memory.publish_exec_pages(&pages).is_err());
+            assert!(memory.cancel_exec_pages(&pages).is_err());
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | NPT_PRESENT_USER_NO_EXECUTE);
+            directories.0[1][0] ^= PAGE_SIZE;
+            assert_eq!(directories.0[1][0], memory.level2 | NPT_PRESENT_WRITE_USER);
             leaves.0[2] |= DIRTY;
             assert!(memory.publish_exec_pages(&pages).is_err());
             assert_eq!(leaves.0[1], (host + PAGE_SIZE) | NPT_PRESENT_USER_NO_EXECUTE);

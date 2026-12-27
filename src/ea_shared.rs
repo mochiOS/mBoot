@@ -61,8 +61,7 @@ impl Region {
         let memory = vm.domain.nested_pages();
         // IPM を含む全 vCPU の停止中に上位表とリーフを続けて照合する。
         unsafe {
-            memory.verify_window_links(range)?;
-            let private = memory.verified_private_range(range)?;
+            let private = memory.verified_monitor_range(range)?;
             if private.abs_diff(self.host) < self.bytes {
                 return Err(Error::InvalidState);
             }
@@ -81,7 +80,6 @@ impl Region {
         }
 
         unsafe {
-            memory.verify_window_links(range)?;
             memory.verify_readonly_range(range, self.host)?;
             memory.restore_owned_range(range.start(), pages)?;
             vm.virtualization.flush_nested(memory.hardware_root())?;
