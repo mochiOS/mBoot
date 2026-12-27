@@ -57,7 +57,7 @@ run_boot() {
         case $suite in
             profile-reject|input-profile-reject) related=T48 ;;
             data-flush|data-flush-failure) related=T43 ;;
-            data-replay|window-replay) related='T41 T46' ;;
+            data-replay|data-frame-replay|window-replay) related='T41 T46' ;;
             late-event) related='T28 T41 T53' ;;
             window-event|data-slot) related='T28 T41' ;;
             window-moved) related='T20 T41' ;;
@@ -168,6 +168,7 @@ reject_stale_policy() {
 
 previous=$(access_time)
 profile=${2:-data}
+if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
@@ -302,12 +303,13 @@ if [[ $suite == data-readonly ]]; then
 fi
 data_event() {
     local kind=approval
-    if [[ $1 == report-* ]]; then kind=report; fi
-    awk -v kind="$kind" -v op="operation=${1#report-}" '
+    if [[ $1 == *-* ]]; then kind=${1%-*}; fi
+    awk -v kind="$kind" -v op="operation=${1##*-}" '
         /^\[mBoot\] Data / && $3 == kind && $5 == op {
             sub(/\r$/, "")
             if (kind == "report" && $8 != "success=1") exit 1
-            print $4, $6, $7
+            if (kind == "submit" || kind == "complete") print $4, $6, $7, $8, $9
+            else print $4, $6, $7
         }
     ' "$2"
 }
@@ -315,8 +317,19 @@ data_event() {
 replay_data() {
     local operation=$1 original current before
     original=$(data_event "$operation" "$work/approvals")
-    [[ $original =~ ^[1-9][0-9]*:[1-9][0-9]*\ lba=[0-9]+\ sectors=[0-8]$ ]]
+    local format='^[1-9][0-9]*:[1-9][0-9]* lba=[0-9]+ sectors=[0-8]'
+    if [[ $suite == data-frame-replay ]]; then format+=' serial=[1-9][0-9]* [a-f0-9]{64}'; fi
+    [[ $original =~ ${format}$ ]]
     export MBOOT_PRIOR_DATA_DECISION="${original%% *}:$operation"
+    if [[ $suite == data-frame-replay ]]; then
+        MBOOT_PRIOR_DATA_FRAME=$(awk -v kind="${operation%-*}" -v op="${operation##*-}" '
+            $3 == "bytes" && $4 == kind && $5 == op {
+                for (i=6; i<=NF; i++) { gsub(/[^a-f0-9]/, "", $i); printf "%s", $i }
+            }
+        ' "$work/approvals")
+        [[ $MBOOT_PRIOR_DATA_FRAME =~ ^[a-f0-9]{112}$ ]]
+        export MBOOT_PRIOR_DATA_FRAME
+    fi
     cp "$work/initial.img" "$HV_DATA_VOLUME"
     before=$(sha256sum "$HV_DATA_VOLUME")
 
@@ -325,25 +338,29 @@ replay_data() {
     current=$(data_event "$operation" "$HV_SERIAL_LOG")
     [[ ${current%%:*} != "${original%%:*}" && ${current#*:} == "${original#*:}" ]]
     # 発行済みの書き込みは、完了報告を拒否しても媒体に反映され得る。
-    if [[ $operation == 1 || $operation == report-1 || $operation == 2 ]]; then
+    if [[ ${operation##*-} == 1 || $operation == 2 || $operation == submit-2 ]]; then
         [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
     fi
     finish_boot PASS
     echo "Data replay operation $operation: PASS"
 }
 
-if [[ $suite == data-replay ]]; then
+if [[ $suite == data-replay || $suite == data-frame-replay ]]; then
     cp "$HV_DATA_VOLUME" "$work/initial.img"
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=source
     run_boot source
-    grep -E '^\[mBoot\] Data (approval|report) ' "$HV_SERIAL_LOG" > "$work/approvals"
+    grep -E '^\[mBoot\] Data (approval|report|submit|complete|bytes) ' "$HV_SERIAL_LOG" > "$work/approvals"
     for operation in 1 2 4; do
         grep -Fq "[mBoot] IPM confirmed Data operation $operation" "$HV_SERIAL_LOG"
     done
     e2fsck -fn "$HV_DATA_VOLUME"
     finish_boot PASS
 
-    for operation in report-1 report-2 report-4 1 2 4; do
+    cases=(report-1 report-2 report-4 1 2 4)
+    if [[ $suite == data-frame-replay ]]; then
+        cases=(submit-1 complete-1 submit-2 complete-2 submit-4 complete-4)
+    fi
+    for operation in "${cases[@]}"; do
         replay_data "$operation"
     done
     exit 0

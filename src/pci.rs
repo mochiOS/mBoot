@@ -907,6 +907,22 @@ impl PciDescriptor {
         self.guest_window == Some(window)
     }
 
+    fn check_quarantine(&self, read: impl Fn(u8) -> u16) -> Result<(), PciError> {
+        if (self.original_command | read(4)) & COMMAND_BUS_MASTER != 0 {
+            return Err(PciError::InvalidState);
+        }
+
+        // 従来の PCI には PCIe Device Status がない。
+        let cap = self.pcie_capability;
+        if cap == 0 {
+            return Ok(());
+        }
+        if cap > 0xf4 || read(cap + 10) & PCIE_TRANSACTIONS_PENDING != 0 {
+            return Err(PciError::InvalidState);
+        }
+        Ok(())
+    }
+
     fn matches_registers(
         &self,
         approved: ApprovedWindow,
@@ -1045,6 +1061,10 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
         descriptor.msi_capability = unsafe { find_capability(requester, CAPABILITY_MSI)? };
         descriptor.msix_capability = unsafe { find_capability(requester, CAPABILITY_MSIX)? };
         descriptor.pcie_capability = unsafe { find_capability(requester, CAPABILITY_PCIE)? };
+        if cfg!(feature = "ea-protected") {
+            // BAR の測定前に、列挙時の停止状態と PCIe の未完了要求を確認する。
+            descriptor.check_quarantine(|offset| unsafe { read_u16(bus, device, function, offset) })?;
+        }
         unsafe { disable_interrupt(&descriptor) };
         let mut index = 0_u8;
         while usize::from(index) < MAX_BARS {
@@ -1986,6 +2006,32 @@ mod tests {
         };
         assert_eq!(bar.host_page_range(), Some((0x8000_0000, 0x1000)));
         assert_eq!(bar.guest_page_range(), Some((0x9000_0000, 0x1000)));
+    }
+
+    #[test]
+    fn probe_checks_quarantine_before_measuring_bars() {
+        let mut device = PciDescriptor::default();
+        device.check_quarantine(|offset| {
+            assert_eq!(offset, 4);
+            0
+        }).unwrap();
+
+        device.pcie_capability = 0xf4;
+        let check = |device: &PciDescriptor, command, status| device.check_quarantine(|offset| {
+            assert!(matches!(offset, 4 | 0xfe));
+            if offset == 4 { command } else { status }
+        });
+
+        assert_eq!(check(&device, 0, 0), Ok(()));
+        assert_eq!(check(&device, COMMAND_BUS_MASTER, 0), Err(PciError::InvalidState));
+        assert_eq!(check(&device, 0, PCIE_TRANSACTIONS_PENDING), Err(PciError::InvalidState));
+        assert_eq!(check(&device, 0, u16::MAX), Err(PciError::InvalidState));
+
+        device.original_command = COMMAND_BUS_MASTER;
+        assert_eq!(check(&device, 0, 0), Err(PciError::InvalidState));
+        device.original_command = 0;
+        device.pcie_capability = 0xf8;
+        assert_eq!(check(&device, 0, 0), Err(PciError::InvalidState));
     }
 
     #[test]

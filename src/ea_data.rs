@@ -5,6 +5,9 @@ use mboot::effect::data::{Channel, Decisions, Metadata, Request, FLUSH, FRAME_SI
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 
+#[cfg(feature = "ea-data-replay-test")]
+mod replay;
+
 pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
@@ -137,6 +140,8 @@ impl Volume {
     fn send(&mut self, guests: &mut [RuntimeDomain], run: &mut [bool], frame: [u8; 40]) -> Option<()> {
         let page = ea_control_page(&guests[self.monitor], FRAME_SIZE as u64)?;
         let frame = self.decisions.begin(frame)?;
+        #[cfg(feature = "ea-data-replay-test")]
+        let frame = self.replay_frame(frame);
         // IPM 停止中の制御ページに、送信元が確定したフレームだけを置く。
         unsafe { (page as *mut [u8; FRAME_SIZE]).write(frame) };
         guests[self.monitor].pending_result = SUBMIT;
@@ -377,66 +382,6 @@ impl Volume {
         self.accepted && self.channel.confirms_quarantine(group, generation, sequence)
     }
 
-    // 同じ発行番号と成功値を持つ前回の完了報告を、IPM への転送前に再提示する。
-    #[cfg(feature = "ea-data-replay-test")]
-    fn replay_report(&self, mut exit: VmExit) -> VmExit {
-        let Some(request) = self.channel.in_flight() else { return exit };
-        if self.observed & request.operation != 0 || exit.arg0 != request.serial
-            || exit.arg1 != 1 || exit.arg2 != self.decisions.boot_epoch()
-        {
-            return exit;
-        }
-
-        super::serial::print(format_args!(
-            "[mBoot] Data report {}:{} operation={} lba={} sectors={} success=1\n",
-            exit.arg2, request.serial, request.operation, request.lba, request.sectors
-        ));
-        let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") else { return exit };
-        let Some((identity, operation)) = saved.split_once(":report-") else { return exit };
-        if operation.parse::<u32>().ok() != Some(request.operation) {
-            return exit;
-        }
-
-        let (epoch, serial) = identity.split_once(':').expect("missing Data report");
-        exit.arg0 = serial.parse().expect("invalid Data report serial");
-        exit.arg2 = epoch.parse().expect("invalid Data report epoch");
-        super::serial::print(format_args!("[mBoot] replaying Data report {}\n", saved));
-        exit
-    }
-
-    // 読み取りは本文を返す直前、書き込みと同期は機器に渡す直前の承認を検査する。
-    #[cfg(feature = "ea-data-replay-test")]
-    fn replay_decision(&self, mut exit: VmExit) -> VmExit {
-        if exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2) {
-            return exit;
-        }
-        let candidate = if self.checking_report {
-            self.channel.confirming().filter(|r| r.operation == READ && r.serial == 1)
-        } else {
-            self.channel.checking().filter(|r| matches!(r.operation, WRITE | FLUSH))
-        };
-        let Some(request) = candidate else { return exit };
-        if self.observed & request.operation != 0 {
-            return exit;
-        }
-
-        super::serial::print(format_args!(
-            "[mBoot] Data approval {}:{} operation={} lba={} sectors={}\n",
-            exit.arg1, exit.arg2, request.operation, request.lba, request.sectors
-        ));
-        let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") else { return exit };
-        let (identity, operation) = saved.rsplit_once(':').expect("missing Data operation");
-        if operation.parse::<u32>().ok() != Some(request.operation) {
-            return exit;
-        }
-
-        let (epoch, sequence) = identity.split_once(':').expect("missing Data decision");
-        exit.arg1 = epoch.parse().expect("invalid Data epoch");
-        exit.arg2 = sequence.parse().expect("invalid Data exchange");
-        super::serial::print(format_args!("[mBoot] replaying Data approval {}\n", saved));
-        exit
-    }
-
     fn begin_file(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -597,6 +542,12 @@ impl Volume {
                 // 照合中に許可できるのは、管理情報の読み出し完了だけ。
                 let premature = self.pending_metadata.count() != 0 && !self.checking_report && exit.arg0 == 1;
                 if premature || exit.arg0 > 1 || !self.decisions.consume(exit.arg1, exit.arg2) {
+                    #[cfg(feature = "ea-data-replay-test")]
+                    if exit.arg0 == 0 && exit.arg1 == self.decisions.boot_epoch() {
+                        super::serial::print(format_args!(
+                            "[mBoot] IPM refused Data at exchange {} claimed={}\n", exit.arg2, self.claimed
+                        ));
+                    }
                     self.stop();
                     return Some(Outcome::InvalidDecision);
                 }

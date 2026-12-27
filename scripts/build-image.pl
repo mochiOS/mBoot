@@ -272,8 +272,13 @@ if ($protected) {
     if (length $data_replay) {
         if ($data_replay eq 'source') {
             delete $ENV{MBOOT_PRIOR_DATA_DECISION};
-        } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:(?:1:report-1|2:1|[1-9][0-9]{0,19}:(?:report-)?[24])\z/) {
+            delete $ENV{MBOOT_PRIOR_DATA_FRAME};
+        } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:(?:1:report-1|2:1|[1-9][0-9]{0,19}:(?:(?:report-)?[24]|(?:submit|complete)-[124]))\z/) {
             die "expected Data approval and operation from the previous boot\n";
+        }
+        if (($ENV{MBOOT_PRIOR_DATA_DECISION} // '') =~ /:(?:submit|complete)-/
+            && ($ENV{MBOOT_PRIOR_DATA_FRAME} // '') !~ /\A[a-f0-9]{112}\z/) {
+            die "expected a complete Data frame from the previous boot\n";
         }
         $features .= ',ea-data-replay-test';
     }

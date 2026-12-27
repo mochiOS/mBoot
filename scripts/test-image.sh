@@ -416,17 +416,36 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM accepted dedicated Data volume/ { step(1) }
         BEGIN {
             split(prior, id, ":")
-            report = sub(/^report-/, "", id[3])
-            op = id[3] + 0
-            # 発行前の拒否には、発行済み要求の返却保留がない。
-            quarantine = (!report && op > 1 ? 8 : 9)
+            stage = "approval"
+            if (split(id[3], parts, "-") == 2) stage = parts[1]
+            op = parts[2] ? parts[2] + 0 : id[3] + 0
+            report = stage == "report"
+            frame = stage == "submit" || stage == "complete"
+            # 最初の読み取りを申請時に拒否すると、ストレージ VM は機器取得前に止まる。
+            devices = (stage == "submit" && op == 1 ? 2 : 3)
+            issued_target = report || stage == "complete" || (stage == "approval" && op == 1)
+            quarantine = (op && !issued_target ? 8 : 9)
+            serial = report ? id[2] : 1
         }
-        /^\[mBoot\] Data (report|approval) [0-9]+:/ {
+        /^\[mBoot\] Data pending exchange=/ {
+            if (!frame || order != 1 || pending++) bad=1
+            split($4, current, "=")
+            split($5, issued_id, "=")
+            serial = issued_id[2]
+            if (current[2] < 1 || serial < 1) bad=1
+        }
+        /^\[mBoot\] Data (report|approval|submit|complete) [0-9]+:/ {
             if (mode != "--data-replay") bad=1
-            if ($5 == "operation=" op && $3 == (report ? "report" : "approval")) {
+            if ($5 == "operation=" op && $3 == stage) {
                 if ($4 == id[1] ":" id[2]) bad=1
+                if (frame && pending != 1) bad=1
                 step(2)
             }
+        }
+        /replaying Data frame/ { if (!frame || $NF != prior) bad=1; step(3) }
+        /IPM refused Data at exchange/ {
+            if (order != 3 || !frame || $(NF-1) + 1 != current[2] || refused++) bad=1
+            if ($NF != (devices == 2 ? "claimed=false" : "claimed=true")) bad=1
         }
         /replaying Data report/ { if (!report || $NF != prior) bad=1; step(3) }
         /Data issue operation=/ {
@@ -437,17 +456,18 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /Data destination unchanged bytes=4096$/ { if (mode != "--data-readonly") bad=1; step(3) }
         /input mappings revoked: System and Driver/ { step(4) }
         /display mappings revoked: System and Driver/ { step(5) }
-        /PCI DMA detached before reset:/ { if ($NF != 3) bad=1; step(6) }
+        /PCI DMA detached before reset:/ { if ($NF != devices) bad=1; step(6) }
         /PCI requester .* retired until reboot;/ { if (order != 6 || seen[$4]++) bad=1; retired++ }
         /Data (decision|report) identity mismatch|Data transfer validation failed/ {
             if (report != ($0 ~ /Data report identity mismatch/)) bad=1
             if ((mode == "--data-replay" && !report) != ($0 ~ /Data decision identity mismatch/)) bad=1
-            if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
+            if (retired != devices || !seen[display] || !seen[input]) bad=1
+            if (seen["0018"] != (devices == 3)) bad=1
             step(7)
         }
         /protected peer stopped; DMA revoked/ { step(8) }
         /Data delivery withheld/ {
-            if (quarantine != 9 || $(NF-1) != "serial=" (report ? id[2] : 1)) bad=1
+            if (quarantine != 9 || $(NF-1) != "serial=" serial) bad=1
             if ($NF != "operation=" (op ? op : 1)) bad=1
             step(9)
         }
@@ -459,10 +479,11 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         }
         /IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
         END {
-            if (op && issued["operation=1"] != 1) bad=1
-            if (issued["operation=4"] != (report && op == 4)) bad=1
+            if (frame && refused != 1) bad=1
+            if (issued["operation=1"] != (op > 1 || (issued_target && op == 1))) bad=1
+            if (issued["operation=4"] != (issued_target && op == 4)) bad=1
             if (confirmed[1] != (op > 1) || confirmed[2] != (op == 4)) bad=1
-            if (issued["operation=2"] != (op == 4 || (report && op == 2))) bad=1
+            if (issued["operation=2"] != (op == 4 || (issued_target && op == 2))) bad=1
             if (bad || order != quarantine + 2) exit 1
         }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
