@@ -306,17 +306,30 @@ data_approval() {
     }' "$2"
 }
 
+data_report() {
+    awk '/^\[mBoot\] Data report [0-9]+:1 / {sub(/\r$/, ""); print $4, $5}' "$1"
+}
+
 replay_data() {
     local operation=$1 original current before
-    original=$(data_approval "$operation" "$work/approvals")
-    [[ $original =~ ^([1-9][0-9]*):([1-9][0-9]*)\ lba=[0-9]+\ sectors=[0-8]$ ]]
+    if [[ $operation == report ]]; then
+        original=$(data_report "$work/approvals")
+        [[ $original =~ ^[1-9][0-9]*:1\ success=1$ ]]
+    else
+        original=$(data_approval "$operation" "$work/approvals")
+        [[ $original =~ ^([1-9][0-9]*):([1-9][0-9]*)\ lba=[0-9]+\ sectors=[0-8]$ ]]
+    fi
     export MBOOT_PRIOR_DATA_DECISION="${original%% *}:$operation"
     cp "$work/initial.img" "$HV_DATA_VOLUME"
     before=$(sha256sum "$HV_DATA_VOLUME")
 
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=replay
     run_boot "replay-$operation" --data-replay
-    current=$(data_approval "$operation" "$HV_SERIAL_LOG")
+    if [[ $operation == report ]]; then
+        current=$(data_report "$HV_SERIAL_LOG")
+    else
+        current=$(data_approval "$operation" "$HV_SERIAL_LOG")
+    fi
     [[ ${current%%:*} != "${original%%:*}" && ${current#*:} == "${original#*:}" ]]
     # 同期の前には今回の正当な書き込みがある。読み取りと初回書き込みでは媒体も不変。
     if [[ $operation != 4 ]]; then
@@ -330,14 +343,14 @@ if [[ $suite == data-replay ]]; then
     cp "$HV_DATA_VOLUME" "$work/initial.img"
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_DATA_REPLAY=source
     run_boot source
-    grep '^\[mBoot\] Data approval ' "$HV_SERIAL_LOG" > "$work/approvals"
+    grep -E '^\[mBoot\] Data (approval|report) ' "$HV_SERIAL_LOG" > "$work/approvals"
     for operation in 1 2 4; do
         grep -Fq "[mBoot] IPM confirmed Data operation $operation" "$HV_SERIAL_LOG"
     done
     e2fsck -fn "$HV_DATA_VOLUME"
     finish_boot PASS
 
-    for operation in 1 2 4; do
+    for operation in report 1 2 4; do
         replay_data "$operation"
     done
     exit 0

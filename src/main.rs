@@ -2593,6 +2593,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Some(ea_data::Outcome::MetadataRejected) => Some("IPM rejected Data metadata"),
                 Some(ea_data::Outcome::ContentRejected) => Some("IPM rejected Data file contents"),
                 Some(ea_data::Outcome::CompletionDenied) => Some("IPM rejected Data completion"),
+                Some(ea_data::Outcome::InvalidReport) => Some("Data report identity mismatch"),
                 Some(ea_data::Outcome::InvalidDecision) => Some("Data decision identity mismatch"),
                 Some(ea_data::Outcome::TransferFailed) => Some("Data transfer validation failed"),
                 _ => None,

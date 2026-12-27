@@ -32,6 +32,7 @@ pub enum Outcome {
     ContentRejected,
     MetadataRejected,
     InvalidDecision,
+    InvalidReport,
     TransferFailed,
 }
 
@@ -243,6 +244,7 @@ impl Volume {
             request.serial,
             request.lba,
             (request.operation as u64) << 32 | request.sectors as u64,
+            self.decisions.boot_epoch(),
         ];
         let source = if request.operation == WRITE {
             Some(self.write_source(guests, run)?)
@@ -250,7 +252,7 @@ impl Volume {
             None
         };
         unsafe {
-            (page as *mut [u64; 3]).write(info);
+            (page as *mut [u64; 4]).write(info);
             core::ptr::write_bytes(data as *mut u8, 0, 4096);
             if let Some(source) = source {
                 core::ptr::copy_nonoverlapping(
@@ -373,6 +375,22 @@ impl Volume {
 
     pub fn confirms_quarantine(&self, group: u64, generation: u64, sequence: u64) -> bool {
         self.accepted && self.channel.confirms_quarantine(group, generation, sequence)
+    }
+
+    // 同じ発行番号と成功値を持つ前回の完了報告を、IPM への転送前に再提示する。
+    #[cfg(feature = "ea-data-replay-test")]
+    fn replay_report(&self, mut exit: VmExit) -> VmExit {
+        if exit.arg0 != 1 || exit.arg1 != 1 || exit.arg2 != self.decisions.boot_epoch() {
+            return exit;
+        }
+
+        super::serial::print(format_args!("[mBoot] Data report {}:1 success=1\n", exit.arg2));
+        let Some(saved) = option_env!("MBOOT_PRIOR_DATA_DECISION") else { return exit };
+        if let Some(prior) = saved.strip_suffix(":1:report") {
+            exit.arg2 = prior.parse().expect("invalid Data report epoch");
+            super::serial::print(format_args!("[mBoot] replaying Data report {}\n", saved));
+        }
+        exit
     }
 
     // 読み取りは本文を返す直前、書き込みと同期は機器に渡す直前の承認を検査する。
@@ -549,8 +567,16 @@ impl Volume {
             }
             SUBMIT if caller == self.system => self.submit(guests, run, exit),
             FETCH if caller == self.adapter && self.channel.running() => Some(()),
-            REPORT if caller == self.adapter && self.claimed && exit.arg1 <= 1 && exit.arg2 == 0 => {
-                let frame = self.channel.report(exit.arg0, exit.arg1 == 1)?;
+            REPORT if caller == self.adapter && self.claimed && exit.arg1 <= 1 => {
+                #[cfg(feature = "ea-data-replay-test")]
+                let exit = self.replay_report(exit);
+                let Some(frame) = self.decisions.adapter_report(
+                    &mut self.channel, exit.arg2, exit.arg0, exit.arg1 == 1,
+                ) else {
+                    self.stop();
+                    return Some(Outcome::InvalidReport);
+                };
+
                 self.checking_report = true;
                 self.send(guests, run, frame)
             }

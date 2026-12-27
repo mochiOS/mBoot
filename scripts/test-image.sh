@@ -416,12 +416,18 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM accepted dedicated Data volume/ { step(1) }
         BEGIN {
             split(prior, id, ":")
-            op = id[3] + 0
+            report = id[3] == "report"
+            op = report ? 1 : id[3] + 0
             # 発行前の拒否には、発行済み要求の返却保留がない。
             quarantine = (op > 1 ? 8 : 9)
         }
+        /Data report [0-9]+:1 success=1$/ && report {
+            if (mode != "--data-replay" || $4 == id[1] ":1") bad=1
+            step(2)
+        }
+        /replaying Data report/ { if (!report || $NF != prior) bad=1; step(3) }
         /Data approval / && !/replaying/ {
-            if (mode != "--data-replay") bad=1
+            if (mode != "--data-replay" || report) bad=1
             if ($5 == "operation=" op) {
                 if ($4 == id[1] ":" id[2]) bad=1
                 step(2)
@@ -437,8 +443,9 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /display mappings revoked: System and Driver/ { step(5) }
         /PCI DMA detached before reset:/ { if ($NF != 3) bad=1; step(6) }
         /PCI requester .* retired until reboot;/ { if (order != 6 || seen[$4]++) bad=1; retired++ }
-        /Data decision identity mismatch|Data transfer validation failed/ {
-            if ((mode == "--data-replay") != ($0 ~ /Data decision identity mismatch/)) bad=1
+        /Data (decision|report) identity mismatch|Data transfer validation failed/ {
+            if (report != ($0 ~ /Data report identity mismatch/)) bad=1
+            if ((mode == "--data-replay" && !report) != ($0 ~ /Data decision identity mismatch/)) bad=1
             if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
             step(7)
         }

@@ -84,6 +84,25 @@ impl Decisions {
         Some(frame)
     }
 
+    pub fn boot_epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    /// 起動番号が異なる通知で、今回の発行を完了や失敗として確定しない。
+    pub fn adapter_report(
+        &self,
+        channel: &mut Channel,
+        epoch: u64,
+        serial: u64,
+        success: bool,
+    ) -> Option<[u8; 40]> {
+        if self.pending || self.sequence == 0 || epoch != self.boot_epoch() {
+            channel.stop();
+            return None;
+        }
+        channel.report(serial, success)
+    }
+
     pub fn current(&self, epoch: u64, sequence: u64) -> bool {
         !self.pending && epoch == self.epoch.get() && sequence == self.sequence
     }
@@ -369,7 +388,7 @@ impl Channel {
         Some(request)
     }
 
-    pub fn report(&mut self, serial: u64, success: bool) -> Option<[u8; 40]> {
+    fn report(&mut self, serial: u64, success: bool) -> Option<[u8; 40]> {
         let Phase::Running(request) = self.phase else {
             return None;
         };
@@ -676,6 +695,35 @@ mod tests {
         channel.report(1, true).unwrap();
         assert!(channel.confirm_file().is_none());
         assert_eq!(channel.stop(), Some(flush));
+    }
+
+    #[test]
+    fn previous_adapter_reports_preserve_the_issued_range() {
+        for operation in [READ, WRITE, FLUSH] {
+            for (epoch, success) in [(0, true), (42, true), (42, false), (43, true)] {
+                check_adapter_report(operation, epoch, success);
+            }
+        }
+    }
+
+    fn check_adapter_report(operation: u32, epoch: u64, success: bool) {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::new(43).unwrap());
+        let (lba, count) = if operation == FLUSH { (0, 0) } else { (24, 8) };
+        decisions.begin(channel.submit(lba, count, operation).unwrap()).unwrap();
+        assert!(decisions.consume(43, 1));
+        let issued = channel.authorize(true).unwrap();
+
+        let report = decisions.adapter_report(&mut channel, epoch, issued.serial, success);
+        if epoch == decisions.boot_epoch() {
+            assert_eq!(report, Some(issued.frame(Some(true))));
+            assert_eq!(channel.confirming(), Some(issued));
+            return;
+        }
+
+        assert!(report.is_none() && channel.stopped());
+        assert!(decisions.adapter_report(&mut channel, 43, issued.serial, true).is_none());
+        assert_eq!(channel.stop(), Some(issued));
     }
 
     #[test]
