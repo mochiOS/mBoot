@@ -90,7 +90,7 @@ profile=${2:-data}
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-file|data-file-failure) memory=3072; profile=data ;;
+    data-file|data-file-failure|data-file-moved) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -228,7 +228,7 @@ if [[ $suite == window-timeout || $suite == window-idle ]]; then
     finish_boot PASS
     exit 0
 fi
-if [[ $suite == data-file || $suite == data-file-failure ]]; then
+if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-moved ]]; then
     # 試験用コピーに新規作成し、既存ファイルや未割当て領域は使用しない。
     sample=/ipm-write-test
     debugfs -R "stat $sample" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
@@ -241,9 +241,36 @@ if [[ $suite == data-file || $suite == data-file-failure ]]; then
     [[ $block =~ ^[1-9][0-9]*$ && $bytes =~ ^(1024|2048|4096)$ ]]
     sector=$((block * bytes / 512))
     ((sector > 0 && sector < 262144))
-    build+=("TEST_FILE_SECTOR=$sector")
+    if [[ $suite == data-file-moved ]]; then
+        # 旧ファイルは別名で残し、元の名前には異なる領域を割り当てる。
+        old=/ipm-write-old
+        debugfs -R "stat $old" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
+        debugfs -w -R "ln $sample $old" "$HV_DATA_VOLUME"
+        debugfs -w -R "unlink $sample" "$HV_DATA_VOLUME"
+        debugfs -w -R "write $work/before $sample" "$HV_DATA_VOLUME"
+        [[ $(debugfs -R "bmap $old 0" "$HV_DATA_VOLUME" 2>/dev/null) == "$block" ]]
+        e2fsck -fn "$HV_DATA_VOLUME"
+    fi
+    observed=$(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null)
+    [[ $observed =~ ^[1-9][0-9]*$ ]]
+    observed=$((observed * bytes / 512))
+    if [[ $suite == data-file-moved ]]; then
+        ((observed != sector))
+    else
+        ((observed == sector))
+    fi
+    build+=("TEST_FILE_SECTOR=$sector:$observed")
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
+
+if [[ $suite == data-file-moved ]]; then
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    run_boot "$suite" --file-moved
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo "Data file sector $sector -> $observed: PASS (Data unchanged)"
+    exit 0
+fi
 
 if [[ $suite == data-file-failure ]]; then
     printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
