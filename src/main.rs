@@ -1723,6 +1723,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let control_epoch = ea_publication::Publication::boot_epoch(&runtime_domains[0].entropy_root);
     #[cfg(feature = "ea-protected")]
+    if query_only {
+        let Some(system) = runtime_domains.iter().find(|vm| vm.domain.role() == DomainRole::System) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let memory = system.domain.nested_pages();
+        let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        let session = ea_mailbox.bind_system(control_epoch);
+        // 専用ページはイメージとの重複を検査済み。初回実行前、停止中の System に渡す。
+        unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
+    }
+    #[cfg(feature = "ea-protected")]
     let mut data = data_disk.then(|| {
         let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
         let monitor = ipm_index.unwrap();
@@ -5474,7 +5487,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     };
 
     if matches!(exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::SEND_WAIT) {
-        if exit.arg1 == 0 || exit.arg1 > N as u64 {
+        if exit.arg1 == 0 || exit.arg1 > span {
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let Some(target) = domains.iter().position(|item| {
@@ -5497,6 +5510,10 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             // SAFETY: The caller is stopped. The checked page is private RAM
             // outside the grant, device and adapter DMA windows.
             unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) }
+        };
+        let sender = ea_mailbox::Endpoint { domain, port };
+        let Some(frame) = mailbox.outgoing(sender, frame) else {
+            return HYPERCALL_INVALID_ARGUMENT;
         };
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let next = if let Some(access) = *block_access {
@@ -5546,7 +5563,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             // SAFETY: Both vCPUs are stopped. Distinct roles and private pages
             // exclude aliasing, and the destination holds PREFIX + N bytes.
             unsafe { write_mailbox(destination, &prefix, frame) };
-            length = exit.arg1;
+            length = frame.len() as u64;
         } else if !mailbox.send(domain, generation, endpoint, frame) {
             return HYPERCALL_INVALID_ARGUMENT;
         }
