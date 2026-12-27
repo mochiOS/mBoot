@@ -212,6 +212,11 @@ if ($protected) {
             || !length($ENV{MBOOT_CODE_RULE} // ''));
     my $quarantine_epoch = ($ENV{MBOOT_TEST_QUARANTINE_EPOCH} // '0') eq '1';
     die "quarantine epoch test requires isolated NVMe\n" if $quarantine_epoch && $config->{version} != 7;
+    if (($ENV{MBOOT_TEST_NVME_PENDING} // '0') eq '1') {
+        die "pending transaction test requires isolated NVMe\n"
+            if $config->{version} != 7 || $quarantine_epoch || ($ENV{MBOOT_TEST_NVME_STALL} // '0') ne '0';
+        $features .= ',ea-nvme-pending-test';
+    }
     my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';

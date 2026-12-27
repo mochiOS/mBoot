@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -90,6 +90,9 @@ target=image
 confirmation='[mBoot] IPM confirmed device quarantine'
 if [[ ${1:-} == nvme-release ]]; then
     DRIVER_ARGS+=("TEST_QUARANTINE_EPOCH=1")
+fi
+if [[ ${1:-} == nvme-pending ]]; then
+    DRIVER_ARGS+=("TEST_NVME_PENDING=1")
 fi
 if [[ ${1:-} == nvme-quarantine-stall ]]; then
     DRIVER_ARGS+=("TEST_NVME_STALL=1")
@@ -420,11 +423,14 @@ elif ((ISOLATED)); then
             if (expected != "driver crashed" || phase != 0) bad = 1
             phase = 1
         }
-        /PCI requester .* retired until reboot; FLR Responsive/ {
-            if (!index($0, "PCI requester " retired " retired")) bad = 1
+        /PCI requester .* retired until reboot; FLR / {
+            sub(/\r$/, "")
+            result = mode == "nvme-pending" ? "Pending" : "Responsive"
+            if ($NF != result || !index($0, "PCI requester " retired " retired")) bad = 1
             if (phase != (expected == "driver crashed" ? 1 : 0)) bad = 1
             phase = 2
         }
+        /isolated NVMe .* active for Driver/ { if (phase >= 2) bad = 1 }
         /; DMA revoked/ {
             if (phase != 2 || !index($0, "isolated NVMe " expected "; DMA revoked")) bad = 1
             phase = 3

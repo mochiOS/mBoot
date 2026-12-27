@@ -265,9 +265,10 @@ pub enum PciError {
     QuarantineLost,
 }
 
-/// A successful configuration read after FLR is not evidence of data erasure.
+/// リセット後の構成読み取り成功だけでは、旧データの消去は証明できない。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResetStatus {
+    Pending,
     Unsupported,
     Unverified,
     Responsive,
@@ -1630,16 +1631,38 @@ fn reset_response(expected: u32, actual: u32, command: u16, status: u16) -> Rese
     if expected != actual
         || matches!(actual as u16, 0 | 1 | 0xffff)
         || command & COMMAND_BUS_MASTER != 0
-        || status & PCIE_TRANSACTIONS_PENDING != 0
+        || status == u16::MAX
     {
         ResetStatus::Unverified
+    } else if status & PCIE_TRANSACTIONS_PENDING != 0 {
+        ResetStatus::Pending
     } else {
         ResetStatus::Responsive
     }
 }
 
+// リセット前後で同じ割り当てを参照する。位置が変わった場合は旧レジスタに触れない。
+unsafe fn reset_observation(descriptor: &PciDescriptor, _before: bool) -> ResetStatus {
+    let Ok((bus, device, function)) = requester_parts(descriptor.requester) else {
+        return ResetStatus::Unverified;
+    };
+    let cap = descriptor.pcie_capability;
+    if !(0x40..=0xf4).contains(&cap)
+        || unsafe { find_capability(descriptor.requester, CAPABILITY_PCIE) } != Ok(cap)
+    {
+        return ResetStatus::Unverified;
+    }
+
+    let actual = unsafe { read_u32(bus, device, function, 0) };
+    let command = unsafe { read_u16(bus, device, function, 4) };
+    let status = unsafe { read_u16(bus, device, function, cap + 10) };
+    #[cfg(feature = "ea-nvme-pending-test")]
+    let status = if _before { status | PCIE_TRANSACTIONS_PENDING } else { status };
+    reset_response(descriptor.identity, actual, command, status)
+}
+
 /// # Safety
-/// The caller owns the function and has blocked DMA and interrupt delivery.
+/// 呼び出し元が機器を占有し、DMA と割り込みを遮断していること。
 pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     let cap = descriptor.pcie_capability;
     if cap == 0 {
@@ -1648,8 +1671,9 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     let Ok((bus, device, function)) = requester_parts(descriptor.requester) else {
         return ResetStatus::Unverified;
     };
-    if cap > 0xf4 {
-        return ResetStatus::Unverified;
+    let observed = unsafe { reset_observation(descriptor, true) };
+    if observed != ResetStatus::Responsive {
+        return observed;
     }
 
     let capabilities = unsafe { read_u32(bus, device, function, cap + 4) };
@@ -1663,13 +1687,6 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
     if wait == 0 {
         return ResetStatus::Unverified;
     }
-    let identity = unsafe { read_u32(bus, device, function, 0) };
-    let status = unsafe { read_u16(bus, device, function, cap + 10) };
-    let command = unsafe { read_u16(bus, device, function, 4) };
-    if reset_response(identity, identity, command, status) != ResetStatus::Responsive {
-        return ResetStatus::Unverified;
-    }
-
     let control = unsafe { read_u16(bus, device, function, cap + 8) };
     if control == u16::MAX {
         return ResetStatus::Unverified;
@@ -1680,10 +1697,7 @@ pub unsafe fn function_level_reset(descriptor: &PciDescriptor) -> ResetStatus {
         spin_loop();
     }
 
-    let actual = unsafe { read_u32(bus, device, function, 0) };
-    let command = unsafe { read_u16(bus, device, function, 4) };
-    let status = unsafe { read_u16(bus, device, function, cap + 10) };
-    reset_response(identity, actual, command, status)
+    unsafe { reset_observation(descriptor, false) }
 }
 
 static RESET_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -2091,9 +2105,19 @@ mod tests {
             (u32::MAX, 0, 0),
             (id + 1, 0, 0),
             (id, COMMAND_BUS_MASTER, 0),
-            (id, 0, PCIE_TRANSACTIONS_PENDING),
+            (id, 0, u16::MAX),
+            (id + 1, 0, PCIE_TRANSACTIONS_PENDING),
         ] {
             assert_eq!(reset_response(id, actual, command, status), ResetStatus::Unverified);
+        }
+    }
+
+    #[test]
+    fn pending_transactions_require_a_matching_disabled_endpoint() {
+        let id = 0x1042_1af4;
+        for status in [PCIE_TRANSACTIONS_PENDING, PCIE_TRANSACTIONS_PENDING | 1] {
+            assert_eq!(reset_response(id, id, 0, status), ResetStatus::Pending);
+            assert_eq!(reset_response(id, id, COMMAND_BUS_MASTER, status), ResetStatus::Unverified);
         }
     }
 

@@ -412,16 +412,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[patch.unused]]
-name = "mboot-protocol"
+name = "mochios-fonts"
 version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-mdriver-protocol"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "viewkit"
-version = "2.0.0"
 
 [[patch.unused]]
 name = "mochi-user-newlib-runtime"
@@ -544,10 +536,6 @@ name = "mochios-workspace-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "viewkit"
-version = "2.0.0"
-
-[[patch.unused]]
 name = "mochios-boot-selection"
 version = "0.1.0"
 
@@ -560,8 +548,8 @@ name = "mochios-system-image"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "ext4plus"
-version = "0.1.0-rc.2"
+name = "mboot-protocol"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-appcore"
@@ -580,8 +568,8 @@ name = "mochios-linker-driver"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-fonts"
-version = "0.1.0"
+name = "viewkit"
+version = "2.0.0"
 
 [[patch.unused]]
 name = "mnu"
@@ -590,3 +578,15 @@ version = "0.1.0"
 [[patch.unused]]
 name = "plugkit"
 version = "0.1.0"
+
+[[patch.unused]]
+name = "ext4plus"
+version = "0.1.0-rc.2"
+
+[[patch.unused]]
+name = "mochios-mdriver-protocol"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "viewkit"
+version = "2.0.0"
