@@ -1871,8 +1871,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             };
             if let Some((device, reason)) = quarantine.filter(|_| monitor_running) {
                 serial::print(format_args!("[mBoot] {} {}; DMA revoked\n", device, reason.label()));
-                // Do not dispatch a queued exit after revocation. Only IPM
-                // may run, to record quarantine before the protected stop.
+                // 解除済みの時点からリセットと後処理の時間も隔離確認の待ち時間に含める。
+                pending_stop = Some(isolated::PendingStop::new(reason, revoked, device_ticks_per_ms)
+                    .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState)));
                 // 解除処理中に期限を越えても、停止を決めた時点の原因を記録する。
                 if let Some(limit) = lease.take() {
                     ea_lease::report_stop(limit, detached, revoked);
@@ -1890,8 +1891,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 if let Some(volume) = data.as_mut() {
                     volume.stop();
                 }
-                pending_stop = Some(isolated::PendingStop::new(reason, stopped_at, device_ticks_per_ms)
-                    .unwrap_or_else(|| halt_with_error("Quarantine clock unavailable", mboot::Error::InvalidState)));
+                // 解除前に保留した退出は処理せず、隔離を記録する IPM だけを実行する。
                 completed = None;
                 for access in &mut assignments {
                     if access.phase() != Phase::Retired && !access.advance(Phase::Retired) {
@@ -1974,6 +1974,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if lease.as_mut().is_some_and(|limit| !limit.observe(dispatch_time)) {
             continue;
         }
+        #[cfg(feature = "ea-protected")]
+        check_quarantine_deadline(&mut pending_stop, dispatch_time);
         let queued = completed.take();
         let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
             .or_else(|| scheduler.next_in_slice(&runnable, dispatch_time, slice_ticks)) else {
@@ -2063,8 +2065,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         // 解除後に IPM が応答しなくても再割り当てしない。期限後の応答は完了と扱わない。
         #[cfg(feature = "ea-protected")]
-        if pending_stop.as_mut().is_some_and(|stop| stop.expired(timer::now())) {
-            halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
+        if pending_stop.is_some() {
+            check_quarantine_deadline(&mut pending_stop, timer::now());
         }
         let runtime = &mut runtime_domains[index];
         let smp::GuestExit { exit: vm_exit, kernel_hypercall, .. } = match vm_exit {
@@ -2568,6 +2570,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             }
 
+            check_quarantine_deadline(&mut pending_stop, timer::now());
             let direct_pending = assignments.iter().any(|access| access.phase() == Phase::Retired);
             if direct_pending {
                 if !isolated::acknowledge_next(&mut assignments, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2) {
@@ -2587,6 +2590,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             }
+            check_quarantine_deadline(&mut pending_stop, timer::now());
             runnable[index] = false;
             serial::print(format_args!("[mBoot] IPM confirmed device quarantine\n"));
             if let Some(stop) = &pending_stop {
@@ -3840,6 +3844,13 @@ fn isolate_crashed_domain(
         reconnect_domain_channels(index, runtime_domains, event_channels, manifest);
     }
     notify_system_domain(runtime_domains);
+}
+
+#[cfg(feature = "ea-protected")]
+fn check_quarantine_deadline(pending: &mut Option<isolated::PendingStop>, now: u64) {
+    if pending.as_mut().is_some_and(|stop| stop.expired(now)) {
+        halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
+    }
 }
 
 #[cfg(feature = "ea-protected")]

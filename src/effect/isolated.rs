@@ -125,10 +125,10 @@ pub struct PendingStop {
 }
 
 impl PendingStop {
-    pub fn new(reason: StopReason, start: u64, ticks_per_ms: u64) -> Option<Self> {
+    pub fn new(reason: StopReason, revoked: u64, ticks_per_ms: u64) -> Option<Self> {
         const CONFIRM_MS: u64 = 5_000;
-        let until = start.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
-        (until > start).then_some(Self { reason, last: start, until })
+        let until = revoked.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
+        (until > revoked).then_some(Self { reason, last: revoked, until })
     }
 
     pub fn expired(&mut self, now: u64) -> bool {
@@ -352,6 +352,19 @@ mod tests {
         assert!(!pending.expired(200));
         assert!(pending.expired(199));
         assert!(pending.expired(201));
+    }
+
+    #[test]
+    fn quarantine_cleanup_and_group_replies_share_the_original_budget() {
+        let revoked = 1_000;
+        let mut stop = PendingStop::new(StopReason::PeerStopped, revoked, 2).unwrap();
+        assert!(!stop.expired(revoked + 9_998));
+        assert!(!stop.expired(revoked + 9_999));
+        assert!(stop.expired(revoked + 10_000));
+
+        // 最初の再入場までに後処理だけで期限に達した場合も待機を延長しない。
+        let mut delayed = PendingStop::new(StopReason::Expired, revoked, 2).unwrap();
+        assert!(delayed.expired(revoked + 10_000));
     }
 
     #[test]
