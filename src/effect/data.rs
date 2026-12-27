@@ -39,7 +39,6 @@ impl Decisions {
         Some(frame)
     }
 
-    #[cfg(feature = "ea-data-file-test")]
     pub fn current(&self, epoch: u64, sequence: u64) -> bool {
         !self.pending && epoch == self.epoch.get() && sequence == self.sequence
     }
@@ -101,6 +100,7 @@ pub struct Channel {
     phase: Phase,
     issued: u64,
     file: bool,
+    file_read_delivered: bool,
 }
 
 impl Channel {
@@ -141,6 +141,15 @@ impl Channel {
         self.authorize(true)
     }
 
+    /// 読み取り内容の拒否は、直前に IPM に渡した要求だけに結び付ける。
+    pub fn reject_file_read(&mut self, serial: u64) -> bool {
+        if self.phase != Phase::Idle || !self.file_read_delivered || self.issued != serial {
+            return false;
+        }
+        self.stop();
+        true
+    }
+
     pub fn file_pending(&self) -> bool {
         self.file
     }
@@ -160,6 +169,7 @@ impl Channel {
                 Some(Some(flush))
             }
             READ | FLUSH => {
+                self.file_read_delivered = request.operation == READ;
                 self.file = false;
                 self.phase = Phase::Idle;
                 Some(None)
@@ -183,6 +193,7 @@ impl Channel {
             sectors,
             operation,
         };
+        self.file_read_delivered = false;
         self.phase = Phase::Checking(request);
         Some(request.frame(None))
     }
@@ -309,6 +320,24 @@ mod tests {
         assert_eq!(channel.confirm_file(), Some(None));
         assert!(!channel.file_pending());
         assert!(channel.begin_file_read(&decisions, 2, extent, decisions.sequence).is_none());
+    }
+
+    #[test]
+    fn only_the_latest_file_read_can_be_rejected() {
+        let decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let mut channel = Channel::default();
+        assert!(!channel.reject_file_read(0));
+        for serial in 1..=2 {
+            channel.begin_file_read(&decisions, serial, 1 << 32, 0).unwrap();
+            assert!(!channel.reject_file_read(serial));
+            channel.report(serial, true).unwrap();
+            assert_eq!(channel.confirm_file(), Some(None));
+        }
+        assert!(!channel.reject_file_read(1));
+        assert!(channel.reject_file_read(2));
+        assert!(channel.stopped());
+        assert!(!channel.reject_file_read(2));
+        assert!(channel.submit(0, 1, WRITE).is_none());
     }
 
     #[test]

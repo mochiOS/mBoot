@@ -68,7 +68,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     elif [[ ${1:-} == --write-failure ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
-    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-moved || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
+    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
         if [[ $1 == --file-* ]]; then
             [[ $VERSION == 6 ]] || exit 2
         else
@@ -438,7 +438,7 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
     exit 0
 fi
 
-if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved ]]; then
+if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart ]]; then
     wait_for_quarantine
     awk -v mode="$1" '
         function step(n) { if (++order != n) bad=1 }
@@ -450,17 +450,18 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved ]]; then
             step(2)
         }
         /PCI requester 0018 retired until reboot/ { step(3) }
-        /IPM rejected Data completion/ { step(4) }
+        /IPM rejected Data completion/ { if (mode == "--file-restart") bad=1; step(4) }
+        /IPM rejected Data file contents/ { if (mode != "--file-restart") bad=1; step(4) }
         /Data delivery withheld/ {
             if (mode == "--file-moved") {
                 if ($(NF-1) != "serial=1" || $NF != "operation=1") bad=1
-            } else if ($(NF-1) != "serial=3" || $NF != "operation=4") bad=1
+            } else if (mode != "--file-flush-failure" || $(NF-1) != "serial=4" || $NF != "operation=4") bad=1
             step(5)
         }
-        /IPM quarantined Data volume/ { step(6) }
-        /IPM confirmed device quarantine/ { step(7) }
+        /IPM quarantined Data volume/ { step(mode == "--file-restart" ? 5 : 6) }
+        /IPM confirmed device quarantine/ { step(mode == "--file-restart" ? 6 : 7) }
         /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
-        END { if (bad || order != 7) exit 1 }
+        END { if (bad || order != (mode == "--file-restart" ? 6 : 7)) exit 1 }
     ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi

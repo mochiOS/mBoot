@@ -9,11 +9,12 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+const FILE_REJECTED: u64 = 0x4541_0138;
 const FILE_READ: u64 = 0x4541_0137;
 const TEST_FILE: u64 = 0x4541_0136;
 
 pub fn handles(number: u64) -> bool {
-    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ)
+    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
 
@@ -24,6 +25,7 @@ pub enum Outcome {
     #[cfg(feature = "ea-data-file-test")]
     TestFile(u64),
     CompletionDenied,
+    ContentRejected,
     InvalidDecision,
     TransferFailed,
 }
@@ -391,13 +393,23 @@ impl Volume {
         match exit.hypercall_number {
             #[cfg(feature = "ea-data-file-test")]
             TEST_FILE if caller == self.monitor && !run[self.system] && !run[self.adapter]
-                && !self.channel.file_pending() && exit.arg0 == 4 && exit.arg2 == 5
+                && !self.channel.file_pending() && exit.arg0 == 5 && exit.arg2 == 6
                 && self.decisions.current(exit.arg1, exit.arg2) => {
                 super::serial::print(format_args!("[mBoot] IPM published Data test file version 2 and verified readback\n"));
                 guests[self.system].pending_result = 0;
                 run[self.system] = true;
                 run[self.monitor] = false;
                 Some(())
+            }
+            FILE_REJECTED if caller == self.monitor => {
+                if self.accepted && !run[self.system] && !run[self.adapter]
+                    && self.decisions.current(exit.arg1, exit.arg2)
+                    && self.channel.reject_file_read(exit.arg0)
+                {
+                    return Some(Outcome::ContentRejected);
+                }
+                self.stop();
+                return Some(Outcome::InvalidDecision);
             }
             FILE_WRITE | FILE_READ if caller == self.monitor => {
                 if self.begin_file(guests, run, exit).is_none() {

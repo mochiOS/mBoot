@@ -345,6 +345,13 @@ for boot in 1 2; do
         debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/after"
         echo "Data file sector $sector: PASS"
         finish_boot PASS
+
+        # 同じ起動構成のまま再起動する。旧版と異なる媒体には書き込まない。
+        before=$(sha256sum "$HV_DATA_VOLUME")
+        run_boot restart --file-restart
+        [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+        finish_boot PASS
+        echo 'Data file restart: PASS (unexpected contents quarantined, Data unchanged)'
         exit 0
     fi
     current=$(access_time)

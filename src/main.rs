@@ -2495,6 +2495,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runtime_domains, &mut runnable, index, vm_exit,
             )).flatten();
             data_failure = match outcome {
+                Some(ea_data::Outcome::ContentRejected) => Some("IPM rejected Data file contents"),
                 Some(ea_data::Outcome::CompletionDenied) => Some("IPM rejected Data completion"),
                 Some(ea_data::Outcome::InvalidDecision) => Some("Data decision identity mismatch"),
                 Some(ea_data::Outcome::TransferFailed) => Some("Data transfer validation failed"),
