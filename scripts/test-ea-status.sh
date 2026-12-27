@@ -1241,8 +1241,10 @@ case $mode in
     modules-replaced) module_error=CatalogDigest ;;
     modules-import-file-missing|modules-import-file-extra) module_error=MissingOrExtraModule ;;
     modules-import-file-digest|modules-import-header-hash) module_error=ModuleDigest ;;
+    modules-import-header-version) module_error=Version ;;
     modules-import-header-*) module_error=Format ;;
-    modules-invalid-signature|modules-import-file-key|modules-import-file-signature) module_error=ModuleSignature ;;
+    modules-import-file-key) module_error=UntrustedKey ;;
+    modules-invalid-signature|modules-import-file-signature) module_error=ModuleSignature ;;
 esac
 
 for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do

@@ -21,6 +21,9 @@ pub enum BootAuthorizationError {
     ModuleSignature,
     Format,
     ScratchTooSmall,
+    Version,
+    Limit,
+    UntrustedKey,
 }
 
 impl From<WireError> for BootAuthorizationError {
@@ -62,7 +65,7 @@ impl<'a> ModuleCatalog<'a> {
     /// Each entry is [moduleName, version, payloadSha256, rawEd25519PublicKey].
     pub fn authenticate(bytes: &'a [u8], trusted_digest: [u8; 32]) -> Result<Self> {
         if bytes.len() > MAX_EAM_SIZE {
-            return Err(BootAuthorizationError::Format);
+            return Err(BootAuthorizationError::Limit);
         }
         if sha256(bytes) != trusted_digest {
             return Err(BootAuthorizationError::CatalogDigest);
@@ -77,7 +80,10 @@ impl<'a> ModuleCatalog<'a> {
     fn read_prefix(bytes: &'a [u8]) -> Result<Self> {
         let mut reader = Decoder::new(bytes);
         let count = reader.array()?;
-        if count == 0 || count > MAX_MODULES as u64 {
+        if count > MAX_MODULES as u64 {
+            return Err(BootAuthorizationError::Limit);
+        }
+        if count == 0 {
             return Err(BootAuthorizationError::Format);
         }
         let mut preceding = None;
@@ -116,7 +122,7 @@ impl<'a> ModuleCatalog<'a> {
         let catalog = Self::read_prefix(bytes)?;
         let mut remaining = &bytes[catalog.bytes.len()..];
         if remaining.len() > 64 * 1024 * 1024 {
-            return Err(BootAuthorizationError::Format);
+            return Err(BootAuthorizationError::Limit);
         }
         let mut files: [&[u8]; MAX_MODULES] = [&[]; MAX_MODULES];
         let files = &mut files[..catalog.count as usize];
@@ -131,7 +137,7 @@ impl<'a> ModuleCatalog<'a> {
                 .and_then(|len| len.checked_add(HEADER_LEN + SIGNATURE_LEN))
                 .ok_or(BootAuthorizationError::Format)?;
             if size > MAX_EAM_SIZE {
-                return Err(BootAuthorizationError::Format);
+                return Err(BootAuthorizationError::Limit);
             }
             largest = largest.max(size - SIGNATURE_LEN + DOMAIN.len());
             (*slot, remaining) = remaining
@@ -192,13 +198,22 @@ impl<'a> ModulePin<'a> {
     }
 
     fn verify(self, file: &[u8], scratch: &mut [u8]) -> Result<()> {
-        if !(HEADER_LEN + SIGNATURE_LEN..=MAX_EAM_SIZE).contains(&file.len()) {
+        if file.len() > MAX_EAM_SIZE {
+            return Err(BootAuthorizationError::Limit);
+        }
+        if file.len() < HEADER_LEN + SIGNATURE_LEN {
             return Err(BootAuthorizationError::Format);
         }
         let (header, tail) = file
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(BootAuthorizationError::Format)?;
-        if &header[..16] != b"EAM1\x01\0\0\0\x80\0\0\0\0\0\0\0"
+        if &header[..4] != b"EAM1" {
+            return Err(BootAuthorizationError::Format);
+        }
+        if header[4..8] != [1, 0, 0, 0] {
+            return Err(BootAuthorizationError::Version);
+        }
+        if header[8..16] != [128, 0, 0, 0, 0, 0, 0, 0]
             || header[88..92] != [1, 0, 64, 0]
             || header[92..] != [0; 36]
         {
@@ -214,7 +229,7 @@ impl<'a> ModulePin<'a> {
             return Err(BootAuthorizationError::ModuleDigest);
         }
         if header[56..88] != sha256(&self.public_key) {
-            return Err(BootAuthorizationError::ModuleSignature);
+            return Err(BootAuthorizationError::UntrustedKey);
         }
         let signed = &file[..file.len() - SIGNATURE_LEN];
         let message = scratch
@@ -749,6 +764,27 @@ mod tests {
     }
 
     #[test]
+    fn reject_excess_modules_before_reserving_scratch() {
+        let mut image = vec![0x98, MAX_MODULES as u8 + 1];
+        assert_eq!(
+            ModuleCatalog::verify_boot_image_with(&image, sha256(&image), |_| panic!()),
+            Err(BootAuthorizationError::Format)
+        );
+
+        let key = SigningKey::from_bytes(&[8; 32]);
+        for index in 0..=MAX_MODULES {
+            let mut name = *b"::ea00";
+            name[4] += (index / 10) as u8;
+            name[5] += (index % 10) as u8;
+            image.extend(entry(&key, &name));
+        }
+        assert_eq!(
+            ModuleCatalog::verify_boot_image_with(&image, sha256(&image), |_| panic!()),
+            Err(BootAuthorizationError::Limit)
+        );
+    }
+
+    #[test]
     fn reserve_only_the_largest_message_after_checking_the_whole_set() {
         use BootAuthorizationError::{CatalogDigest, MissingOrExtraModule, ScratchTooSmall};
 
@@ -782,7 +818,7 @@ mod tests {
 
     #[test]
     fn invalid_second_module_rejects_the_entire_boot_set() {
-        use BootAuthorizationError::{Format, ModuleDigest, ModuleSignature};
+        use BootAuthorizationError::{Format, ModuleDigest, ModuleSignature, UntrustedKey, Version};
 
         let key = SigningKey::from_bytes(&[8; 32]);
         let mut payload = PAYLOAD.to_vec();
@@ -801,12 +837,13 @@ mod tests {
 
         for (offset, expected) in [
             (0, Format),
-            (4, Format),
+            (4, Version),
+            (6, Version),
             (8, Format),
             (12, Format),
             (16, Format),
             (24, ModuleDigest),
-            (56, ModuleSignature),
+            (56, UntrustedKey),
             (88, Format),
             (90, Format),
             (92, Format),
@@ -848,7 +885,7 @@ mod tests {
         let unsigned_replacement = signed(&SigningKey::from_bytes(&[9; 32]));
         assert!(matches!(
             catalog.verify_all(&[&unsigned_replacement], &mut [0; 512]),
-            Err(BootAuthorizationError::ModuleSignature)
+            Err(BootAuthorizationError::UntrustedKey)
         ));
         let mut file = signed(&key);
         file[HEADER_LEN] ^= 1;
