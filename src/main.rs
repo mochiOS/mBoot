@@ -4675,6 +4675,16 @@ fn handle_ea_publication(
         if (exit.arg1 != 0 && !return_digest) || exit.arg0 == 0 || exit.arg0 > SEAL_LIMIT as u64 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
+        if resume && !publication.stopped() {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
+
+        // 初回と再開では全ページが私有状態。複数要求の追加時は既存の共有を維持する。
+        if (resume || publication.backing().is_none())
+            && !publication.check_backing(mapping_backing(domains, index), !resume)
+        {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
         let size = exit.arg0 as usize;
         let mut message = [0; SEAL_LIMIT];
         // SAFETY: 上で確認した停止中のIPM専用ページから、許可表だけを取り込む。
@@ -4705,6 +4715,10 @@ fn handle_ea_publication(
         let Some((epoch, digest)) = publication.recovery_evidence(owner, exit.arg0, exit.arg1) else {
             return HYPERCALL_INVALID_ARGUMENT;
         };
+        // 発行世代は常に非ゼロ。実体が変わった場合は停止証拠を渡さない。
+        if !publication.check_backing(mapping_backing(domains, index), false) {
+            return 0;
+        }
         // 停止済み IPM の検査済み制御ページにだけ停止証拠を渡す。
         unsafe { copy_nonoverlapping(digest.as_ptr(), guest as *mut u8, digest.len()) };
         return epoch;
@@ -4742,7 +4756,11 @@ fn handle_ea_publication(
             message[..32].copy_from_slice(&digest);
             Some(32)
         } else {
-            let map = |range| handle_ea_mapping(domains, index, range);
+            if publication.successor_pending() {
+                publication.check_backing(mapping_backing(domains, index), false);
+            }
+            let backing = publication.backing();
+            let map = |range| handle_ea_mapping(domains, index, range, backing);
             publication.control(owner, &mut message, size, Some(map))
         }
     };
@@ -4798,10 +4816,32 @@ fn handle_ea_status_exchange(
 }
 
 #[cfg(feature = "ea-protected")]
+fn mapping_backing(domains: &[RuntimeDomain], index: usize) -> Option<mboot::memory::MappingBacking> {
+    use ea_publication::{MAPPING_DOMAIN, MAPPING_PAGE, MAPPING_WINDOW};
+    use mboot::memory::{EffectGuestRange, MappingBacking};
+
+    let source = &domains[index];
+    let target = domains.iter().find(|vm| vm.domain.id().get() == MAPPING_DOMAIN)?;
+    if source.restart_count != 0 || target.restart_count != 0 || target.domain.role() != DomainRole::System {
+        return None;
+    }
+
+    let left = source.domain.nested_pages();
+    let right = target.domain.nested_pages();
+    let range = EffectGuestRange::new(MAPPING_PAGE, MAPPING_WINDOW).ok()?;
+    if MAPPING_PAGE + MAPPING_WINDOW > device_window_start(left).min(device_window_start(right)) {
+        return None;
+    }
+    // 制御呼び出し中は両ドメインとページテーブルの更新が停止している。
+    unsafe { MappingBacking::inspect(left, right, range).ok() }
+}
+
+#[cfg(feature = "ea-protected")]
 fn handle_ea_mapping(
     domains: &mut [RuntimeDomain],
     caller_index: usize,
     range: mboot::memory::EffectGuestRange,
+    backing: Option<mboot::memory::MappingBacking>,
 ) -> mboot::effect::Handoff {
     use mboot::effect::Handoff;
     use ea_publication::{IPM_DOMAIN, MAPPING_DOMAIN};
@@ -4819,11 +4859,10 @@ fn handle_ea_mapping(
     {
         return Handoff::NotIssued;
     }
-    // 配送中は両ドメインが停止している。IPM が検査した私有ページだけを共有する。
-    let Ok(host_page) = (unsafe { source.verified_private_range(range) }) else {
+    let Some(backing) = backing else {
         return Handoff::NotIssued;
     };
-    let Some(target) = domains.iter_mut().find(|runtime| {
+    let Some(index) = domains.iter().position(|runtime| {
         runtime.domain.id().get() == MAPPING_DOMAIN
             && runtime.restart_count == 0
             && runtime.domain.role() == DomainRole::System
@@ -4832,13 +4871,17 @@ fn handle_ea_mapping(
     }) else {
         return Handoff::NotIssued;
     };
-    let memory = target.domain.nested_pages();
-    if end > device_window_start(memory)
-        // 別の割当を上書きせず、元の私有ページが残っている場合だけ置き換える。
-        || unsafe { memory.verified_private_range(range) }.is_err()
-    {
+    let memory = domains[index].domain.nested_pages();
+    if end > device_window_start(memory) {
         return Handoff::NotIssued;
     }
+    // 両側が停止中のため、照合した私有ページをそのまま引き渡せる。
+    let observed = unsafe { mboot::memory::MappingBacking::inspect(source, memory, range) };
+    let Some(host_page) = observed.ok().and_then(|part| backing.source_for(part)) else {
+        return Handoff::NotIssued;
+    };
+    let target = &mut domains[index];
+    let memory = target.domain.nested_pages();
 
     // SAFETY: Both domains have one vCPU and only the dispatch loop can
     // enter them. The fixed pages sit in private, device-free guest RAM.

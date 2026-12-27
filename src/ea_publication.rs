@@ -2,7 +2,7 @@
 use core::num::NonZeroU64;
 
 use mboot::domain::DomainId;
-use mboot::memory::EffectGuestRange;
+use mboot::memory::{EffectGuestRange, MappingBacking};
 use mboot::effect::{
     ControlBackend, ControlEndpoint, ControlRequest, ControlScope, DomainGeneration,
     EndpointIdentity, FrozenCandidate, Handoff, MappingProfile, MappingStop, PermitState, Plan, PlanKey,
@@ -31,7 +31,7 @@ pub const RECOVERY_SEAL: u64 = 0x4541_0117;
 pub const RECOVERY_CHECK: u64 = 0x4541_0116;
 pub const PAGE: u64 = 0x31000;
 pub const MAPPING_PAGE: u64 = 0x32000;
-const MAPPING_WINDOW: u64 = 3 * 4096;
+pub const MAPPING_WINDOW: u64 = 3 * 4096;
 pub const MAPPING_DOMAIN: u32 = 1;
 pub const FRAME_LIMIT: usize = 256;
 pub const SEAL_LIMIT: usize = 3 * FRAME_LIMIT;
@@ -71,6 +71,8 @@ pub struct Publication {
     recovery: bool,
     mapping_limit: usize,
     sealed: Option<Registration>,
+    backing: Option<MappingBacking>,
+    backing_lost: bool,
     inspected_boot_state: bool,
     logical: mboot::effect::LogicalSlot,
     logical_endpoint: ControlEndpoint,
@@ -140,6 +142,8 @@ impl Publication {
             recovery,
             mapping_limit,
             sealed: None,
+            backing: None,
+            backing_lost: false,
             inspected_boot_state: false,
             logical: mboot::effect::LogicalSlot::new(boot_epoch, logical),
             logical_endpoint: ControlEndpoint::new(logical.ipm, logical.channel),
@@ -197,6 +201,33 @@ impl Publication {
             VERIFY_LOGICAL_RESUME => self.logical.verify_published(self.binding.issue_epoch, projection, state),
             _ => None,
         }
+    }
+
+    pub fn backing(&self) -> Option<MappingBacking> {
+        self.backing.filter(|_| !self.backing_lost)
+    }
+
+    pub fn successor_pending(&self) -> bool {
+        self.sealed.as_ref().is_some_and(|row| row.candidate.reference.generation != self.binding.issue_epoch)
+            && self.retired.is_none()
+    }
+
+    // 初回だけ両側の実体を固定する。訂正や観測不能を同一世代の再登録で消さない。
+    pub fn check_backing(&mut self, current: Option<MappingBacking>, initial: bool) -> bool {
+        if self.backing_lost {
+            return false;
+        }
+        if initial && self.backing.is_none() && self.sealed.is_none() && self.gate_open() {
+            self.backing = current;
+        }
+        if current.is_some() && self.backing == current {
+            return true;
+        }
+
+        self.backing_lost = true;
+        self.recovery = false;
+        self.close();
+        false
     }
 
     fn recovery_stop(&mut self, owner: DomainGeneration, target: u64, generation: u64)
@@ -479,6 +510,9 @@ impl Publication {
         let closing_successor = successor.is_some();
 
         let reply = if let Some(sealed) = successor {
+            if self.backing_lost {
+                return None;
+            }
             let reply = self.scope.publish_mapping_retry(request, sealed.candidate, &sealed.mapping, &mut self.retired);
             self.binding = self.scope.current_binding();
             reply

@@ -48,6 +48,44 @@ impl EffectGuestRange {
     }
 }
 
+/// 同じゲスト範囲に対する二つの私有領域。実アドレスはホスト内だけで照合する。
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MappingBacking {
+    range: EffectGuestRange,
+    source: u64,
+    target: u64,
+}
+
+impl MappingBacking {
+    /// # Safety
+    /// 照合が終わるまで両ドメインとページテーブルの変更を停止する。
+    pub unsafe fn inspect(
+        source: &NestedPageTable,
+        target: &NestedPageTable,
+        range: EffectGuestRange,
+    ) -> Result<Self, Error> {
+        let source = unsafe { source.verified_private_range(range)? };
+        let target = unsafe { target.verified_private_range(range)? };
+        if source.abs_diff(target) < range.length() {
+            return Err(Error::InvalidState);
+        }
+        Ok(Self { range, source, target })
+    }
+
+    pub fn source_for(self, part: Self) -> Option<u64> {
+        self.contains(part).then_some(part.source)
+    }
+
+    /// 部分的な引き渡しでも、初回に固定した両側の位置から逸脱させない。
+    fn contains(self, part: Self) -> bool {
+        if part.range.start < self.range.start || part.range.end > self.range.end {
+            return false;
+        }
+        let offset = part.range.start - self.range.start;
+        part.source == self.source + offset && part.target == self.target + offset
+    }
+}
+
 /// 起動時に固定する実行可能な物理区間。登録上限を超えた範囲は切り捨てない。
 #[derive(Clone, Copy, Default)]
 pub struct CodeRanges {
@@ -1224,6 +1262,46 @@ mod tests {
             assert_eq!(table.map_shared_range(2 * PAGE_SIZE, base, 2, true), Err(Error::InvalidPage));
         }
         assert_eq!(leaves.0[..4], [0; 4]);
+    }
+
+    #[test]
+    fn mapping_registration_covers_both_private_windows() {
+        let mut left = Page([0; ENTRY_COUNT]);
+        let mut right = Page([0; ENTRY_COUNT]);
+        let full = EffectGuestRange::new(0, 3 * PAGE_SIZE).unwrap();
+        let first = EffectGuestRange::new(0, PAGE_SIZE).unwrap();
+        let last = EffectGuestRange::new(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let source = NestedPageTable::test_new(backend, left.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let mut target = NestedPageTable::test_new(backend, right.0.as_mut_ptr() as u64, 0x40_0000, 3);
+            // 両方とも試験中だけ有効な専有テーブル。
+            unsafe {
+                source.restore_owned_range(0, 3).unwrap();
+                target.restore_owned_range(0, 3).unwrap();
+                let pinned = MappingBacking::inspect(&source, &target, full).unwrap();
+                assert!(pinned.contains(MappingBacking::inspect(&source, &target, last).unwrap()));
+                assert!(MappingBacking::inspect(&source, &source, full).is_err());
+                assert!(!pinned.contains(MappingBacking::inspect(&target, &source, first).unwrap()));
+
+                // NPT と EPT の書き込み許可はどちらもビット1。
+                left.0[1] ^= 1 << 1;
+                assert!(MappingBacking::inspect(&source, &target, full).is_err());
+                left.0[1] ^= 1 << 1;
+                assert!(MappingBacking::inspect(&source, &target, full).unwrap() == pinned);
+
+                // 先頭ページの検査だけでは、末尾の変更を検出できない。
+                right.0[2] ^= PAGE_SIZE;
+                assert!(MappingBacking::inspect(&source, &target, first).is_ok());
+                assert!(MappingBacking::inspect(&source, &target, full).is_err());
+                target.guest_base += PAGE_SIZE;
+                target.restore_owned_range(0, 3).unwrap();
+                assert!(!pinned.contains(MappingBacking::inspect(&source, &target, full).unwrap()));
+                target.guest_base = source.guest_base + 2 * PAGE_SIZE;
+                target.restore_owned_range(0, 3).unwrap();
+                assert!(MappingBacking::inspect(&source, &target, full).is_err());
+            }
+        }
     }
 
     #[test]
