@@ -68,6 +68,14 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     elif [[ ${1:-} == --write-failure ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
+    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure ]]; then
+        [[ $VERSION == 8 ]] || exit 2
+        # 両試験とも書き込み完了と明示的な同期を分ける。
+        data_mode=cache=writeback,werror=report
+        if [[ $1 == --flush-failure ]]; then
+            [[ -f ${HV_DATA_VOLUME%/*}/flush-error.conf ]] || exit 2
+            data_backend="blkdebug:${HV_DATA_VOLUME%/*}/flush-error.conf:$HV_DATA_VOLUME"
+        fi
     fi
     SYSTEM_ARGS=(
         -drive "if=none,id=system,format=raw,readonly=on,file=$MBOOT_SYSTEM_DISK"
@@ -422,6 +430,34 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM confirmed device quarantine/ { step(11) }
         /IPM confirmed Data operation|IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
         END { if (bad || order != 11) exit 1 }
+    ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
+if [[ ${1:-} == --flush-failure ]]; then
+    wait_for_quarantine
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /IPM confirmed Data operation 1$/ { step(2) }
+        /IPM confirmed Data operation 2$/ { step(3) }
+        /IPM approved executable slot 13 / { step(4) }
+        /display mappings revoked: System and Driver/ { step(5) }
+        /PCI DMA detached before reset:/ { if ($NF + 0 != 2) bad=1; step(6) }
+        /PCI requester 0018 retired until reboot/ { if (order != 6 || disk++) bad=1 }
+        /PCI requester 0028 retired until reboot/ { if (order != 6 || display++) bad=1 }
+        /IPM rejected Data completion/ { if (!disk || !display) bad=1; step(7) }
+        /protected peer stopped; DMA revoked/ { step(8) }
+        /Data delivery withheld/ {
+            if ($(NF-1) !~ /^serial=[1-9][0-9]*$/ || $NF != "operation=4") bad=1
+            step(9)
+        }
+        /IPM quarantined group/ { if ($NF != 3) bad=1; step(10) }
+        /IPM quarantined Data volume/ { step(11) }
+        /IPM confirmed device quarantine/ { step(12) }
+        /IPM confirmed Data operation 4$|IPM approved executable slot 15 |IPM denied executable slot/ { bad=1 }
+        END { if (bad || order != 12) exit 1 }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi

@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+.PHONY: system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-slot-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -248,6 +248,8 @@ help:
 	@echo '  make system-device-io-test Boot System with isolated mDriver and the block adapter'
 	@echo '  make system-profile-reject-test  Reject an unregistered display profile before entry'
 	@echo '  make system-input-profile-reject-test  Reject an unregistered input profile after a valid display contract'
+	@echo '  make system-data-flush-test  Check Data sync and account settings across two protected boots'
+	@echo '  make system-data-flush-failure-test  Verify quarantine when the Data flush fails'
 	@echo '  make system-login-test    Verify the secure login screen on a temporary Data copy'
 	@echo '  make system-desktop-test  Check signed startup through Binder.app'
 	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'

@@ -56,6 +56,7 @@ run_boot() {
         printf 'EA evidence: %s\n' "$evidence"
         case $suite in
             profile-reject|input-profile-reject) related=T48 ;;
+            data-flush|data-flush-failure) related=T43 ;;
             data-replay|window-replay) related='T41 T46' ;;
             late-event) related='T28 T41 T53' ;;
             window-event|data-slot) related='T28 T41' ;;
@@ -92,7 +93,7 @@ case $profile in
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
-    login|desktop|input-desktop)
+    login|data-flush|data-flush-failure|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
         settings=/var/config/account/settings.conf
         debugfs -R "cat $settings" "$HV_DATA_VOLUME" 2>/dev/null |
@@ -103,6 +104,11 @@ case $profile in
         if [[ $profile == login ]]; then
             debugfs -w -R "rm $settings" "$HV_DATA_VOLUME"
             debugfs -R "stat $settings" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
+            expected_slots=15
+        elif [[ $profile == data-flush || $profile == data-flush-failure ]]; then
+            # コピーだけに旧設定の属性を再現する。通常の user.service が置換と同期を行う。
+            debugfs -w -R "set_inode_field $settings mode 0100664" "$HV_DATA_VOLUME"
+            debugfs -R "stat $settings" "$HV_DATA_VOLUME" 2>/dev/null | grep -Eq 'Mode: +0664 '
             expected_slots=15
         else
             expected_slots=17
@@ -223,6 +229,15 @@ if [[ $suite == window-timeout || $suite == window-idle ]]; then
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
+if [[ $suite == data-flush-failure ]]; then
+    # 書き込み自体は成功させ、専用 VM からの明示的な同期だけを失敗させる。
+    printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
+    run_boot "$suite" --flush-failure
+    finish_boot PASS
+    echo 'Data flush failure: PASS (write acknowledged, flush rejected, Data quarantined)'
+    exit 0
+fi
+
 if [[ ${2:-} == peer-failure ]]; then
     before=$(sha256sum "$HV_DATA_VOLUME")
     run_boot peer-failure --peer-failure
@@ -245,8 +260,10 @@ if [[ ${2:-} == display-failure || ${2:-} == input-failure ]]; then
     exit 0
 fi
 
+boot_options=()
+if [[ $suite == data-flush ]]; then boot_options+=(--flush); fi
 for boot in 1 2; do
-    run_boot "boot-$boot"
+    run_boot "boot-$boot" "${boot_options[@]}"
     awk -v expected="$expected_slots" '
         /IPM accepted dedicated Data volume/ { accepted++ }
         /IPM confirmed Data operation 1[[:space:]]*$/ { if (accepted != 1) bad=1; reads++ }
@@ -256,6 +273,21 @@ for boot in 1 2; do
         END { if (bad || accepted != 1 || !reads || !writes || approved != expected) exit 1 }
     ' "$HV_SERIAL_LOG"
     e2fsck -fn "$HV_DATA_VOLUME"
+    if [[ $suite == data-flush ]]; then
+        if [[ $boot == 1 ]]; then
+            awk '
+                /IPM confirmed Data operation 2[[:space:]]*$/ { written=1 }
+                /IPM approved executable slot 13 / { account=1 }
+                /IPM confirmed Data operation 4[[:space:]]*$/ { if (!written || !account) bad=1; synced=1 }
+                /IPM approved executable slot 15 / { if (!synced) bad=1 }
+                END { if (bad || !synced) exit 1 }
+            ' "$HV_SERIAL_LOG"
+        fi
+        debugfs -R "stat $settings" "$HV_DATA_VOLUME" 2>/dev/null | grep -Eq 'Mode: +0644 '
+        debugfs -R "cat $settings" "$HV_DATA_VOLUME" 2>/dev/null |
+            cmp -s - <(printf 'auto_login=false\nauto_login_user=\n')
+        echo "Data settings boot $boot: PASS"
+    fi
     current=$(access_time)
     [[ $current != "$previous" ]]
     echo "Data boot $boot: /var/lib/packages atime $previous -> $current"

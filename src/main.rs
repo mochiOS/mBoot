@@ -2702,7 +2702,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                     continue;
                 }
-                if assignments.len() > 1 {
+                // Data と直接割り当ての隔離を、機器が一台でも個別に記録する。
+                if data.is_some() || assignments.len() > 1 {
                     serial::print(format_args!("[mBoot] IPM quarantined group {}\n", group));
                 }
                 // 最初の確認後にだけ異常を加え、残りの機器の確認を引き続き要求する。

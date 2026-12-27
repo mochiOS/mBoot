@@ -49,7 +49,9 @@ record_system_boot() {
         system_hash system-disk "$MBOOT_SYSTEM_DISK"
         system_hash data-before "$HV_DATA_VOLUME"
         if [[ $data_backend == blkdebug:* ]]; then
-            system_hash write-error.conf "${HV_DATA_VOLUME%/*}/write-error.conf"
+            local fault=${data_backend#blkdebug:}
+            fault=${fault%%:*}
+            system_hash "${fault##*/}" "$fault"
         fi
         for name in test-image.sh test-system-data.sh system-evidence.sh; do
             system_hash "$name" "$ROOT/scripts/$name"
