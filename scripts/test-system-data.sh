@@ -9,8 +9,61 @@ make=$1
 : "${MBOOT_SERVICE_DIR:?directory of System service binaries required}"
 
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+requested_log=${HV_SERIAL_LOG:-}
+evidence=
+suite=${2:-data}
+
+# VM の終了後に行う媒体の検査も判定に含める。
+finish_boot() {
+    [[ -n $evidence ]] || return 0
+    local verdict=$1
+    if [[ -f $HV_SERIAL_LOG ]]; then
+        cp -- "$HV_SERIAL_LOG" "$evidence/serial.log"
+        sha256sum < "$evidence/serial.log" | awk '{ print $1 "  serial.log" }' >> "$evidence/sha256"
+    else
+        verdict=FAIL
+    fi
+    sha256sum < "$HV_DATA_VOLUME" | awk '{ print $1 "  data-after" }' >> "$evidence/sha256"
+    printf '%s\n' "$verdict" > "$evidence/result"
+    evidence=
+    [[ $verdict == PASS ]]
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $evidence ]]; then
+        finish_boot FAIL || status=1
+    fi
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+run_boot() {
+    local trial=$1 related
+    shift
+    export HV_SERIAL_LOG="${requested_log:-$work/$trial.log}"
+    if [[ -s $HV_SERIAL_LOG || -L $HV_SERIAL_LOG ]]; then
+        HV_SERIAL_LOG=$(mktemp "$HV_SERIAL_LOG.$trial.XXXXXXXX")
+        printf 'Serial log: %s\n' "$HV_SERIAL_LOG"
+    fi
+
+    if [[ -n ${EA_EVIDENCE_DIR:-} ]]; then
+        mkdir -p -- "$EA_EVIDENCE_DIR"
+        evidence=$(mktemp -d "$EA_EVIDENCE_DIR/system-$suite.$trial.XXXXXXXX")
+        printf 'EA evidence: %s\n' "$evidence"
+        case $suite in
+            profile-reject|input-profile-reject) related=T48 ;;
+            window-stall) related='T41 T46' ;;
+            window-timeout|peer-failure|input-failure|display-failure) related=T41 ;;
+            *) related=integration ;;
+        esac
+        printf 'suite=%s\ntrial=%s\nrelated_scenarios=%s\n' "$suite" "$trial" "$related" > "$evidence/environment"
+    fi
+    HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
+}
 
 # 開発用 GPT の第3区画を一度だけ複製し、原本は読み取り専用で使う。
 export HV_DATA_VOLUME="$work/data.img"
@@ -88,45 +141,50 @@ fi
 if [[ ${2:-} == profile-reject || ${2:-} == input-profile-reject ]]; then
     bash scripts/development-image.sh "system-disk-$2" "${build[@]}"
     before=$(sha256sum "$HV_DATA_VOLUME")
-    bash scripts/test-image.sh --reject-profile "$profile"
+    run_boot reject-profile --reject-profile "$profile"
     [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
     echo 'signed unregistered profile: PASS (Data unchanged)'
     exit 0
 fi
 if [[ ${2:-} == window-stall ]]; then
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_STALL=1
-    bash scripts/test-image.sh --window-stall
+    run_boot window-stall --window-stall
+    finish_boot PASS
     exit 0
 fi
 if [[ ${2:-} == window-timeout ]]; then
     MBOOT_DEVELOPMENT_WINDOW_MS=30000 bash scripts/development-image.sh system-disk-input "${build[@]}"
-    bash scripts/test-image.sh --window-timeout
+    run_boot window-timeout --window-timeout
+    finish_boot PASS
     exit 0
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
 if [[ ${2:-} == peer-failure ]]; then
     before=$(sha256sum "$HV_DATA_VOLUME")
-    bash scripts/test-image.sh --peer-failure
+    run_boot peer-failure --peer-failure
     [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
     echo 'Data VM failure: PASS (Data unchanged)'
 
     # 最初の書き込みを失敗させ、完了を拒否した IPM が隔離を続行できることを確認する。
     printf '%s\n' '[inject-error]' 'event = "write_aio"' 'errno = "5"' >"$work/write-error.conf"
-    bash scripts/test-image.sh --write-failure
+    run_boot write-failure --write-failure
     [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
     echo 'Data I/O failure: PASS (Data unchanged)'
     exit 0
 fi
 
 if [[ ${2:-} == display-failure || ${2:-} == input-failure ]]; then
-    bash scripts/test-image.sh --display-failure
+    run_boot display-failure --display-failure
+    finish_boot PASS
     exit 0
 fi
 
 for boot in 1 2; do
-    export HV_SERIAL_LOG="$work/boot-$boot.log"
-    bash scripts/test-image.sh
+    run_boot "boot-$boot"
     awk -v expected="$expected_slots" '
         /IPM accepted dedicated Data volume/ { accepted++ }
         /IPM confirmed Data operation 1[[:space:]]*$/ { if (accepted != 1) bad=1; reads++ }
@@ -139,5 +197,6 @@ for boot in 1 2; do
     current=$(access_time)
     [[ $current != "$previous" ]]
     echo "Data boot $boot: /var/lib/packages atime $previous -> $current"
+    finish_boot PASS
     previous=$current
 done

@@ -148,6 +148,11 @@ SERIAL_LOG=${HV_SERIAL_LOG:-"$WORK/serial.log"}
 mkdir -p "$(dirname "$SERIAL_LOG")"
 : > "$SERIAL_LOG"
 
+if [[ -n ${HV_SYSTEM_EVIDENCE:-} && $DATA_PROFILE == 1 ]]; then
+    source "$ROOT/scripts/system-evidence.sh"
+    record_system_boot "$HV_SYSTEM_EVIDENCE"
+fi
+
 "$QEMU" \
     -accel "$ACCEL" \
     -cpu "$CPU" \
