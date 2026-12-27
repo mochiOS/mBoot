@@ -1,6 +1,7 @@
 //! System と専用 Linux VM の初回コード変更。各 VM に一つだけ、再利用しない予約を持つ。
 
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use mboot::memory::{CodeStaging, PublishedCode};
 
 use super::{
@@ -236,10 +237,16 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
 
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
-    ipm: Option<usize>, assignments: &[Assignment], query_only: bool, exit: VmExit,
+    ipm: Option<usize>, assignments: &[Assignment], query_only: bool,
+    epoch: NonZeroU64, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
-    if exit.arg2 != 0 || !domains[ipm].ready {
+    // 署名規則の対象は起動ごとに一つで再申請はない。IPM の取得と判定を同じ起動に限定する。
+    if caller == ipm && exit.arg2 != epoch.get() {
+        serial::print(format_args!("[mBoot] rejected code review epoch for call {:#x}\n", exit.hypercall_number));
+        return None;
+    }
+    if !domains[ipm].ready || (caller != ipm && exit.arg2 != 0) {
         return None;
     }
     let driver = domains.iter().position(|item| item.change.is_some())?;

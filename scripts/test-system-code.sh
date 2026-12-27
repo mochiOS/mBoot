@@ -15,7 +15,9 @@ export HV_CONFIG="$config" HV_DISK_IMAGE="$work/mochiOS.img"
 
 for mode in system-pages system-code system-code-reject system-code-page-reject; do
     export HV_SERIAL_LOG="$work/$mode.log"
-    bash scripts/development-image.sh "$mode" "${build[@]}" image MOCHIOS_SYSTEM_ELF="$MOCHIOS_SYSTEM_ELF"
+    check_epoch=0
+    if [[ $mode == system-code ]]; then check_epoch=1; fi
+    MBOOT_TEST_CODE_EPOCH="$check_epoch" bash scripts/development-image.sh "$mode" "${build[@]}" image MOCHIOS_SYSTEM_ELF="$MOCHIOS_SYSTEM_ELF"
     if [[ $mode == system-code-page-reject ]]; then
         if scripts/test-image.sh >"$work/rejection" 2>&1; then
             echo 'unexpected System startup with a mismatched page' >&2
@@ -41,7 +43,11 @@ for mode in system-pages system-code system-code-reject system-code-page-reject;
         END { exit (bad || approved != 1 || registered != 1 || observed != 1) }
     ' "$HV_SERIAL_LOG"
     case $mode in
-        system-code) grep -F 'for System 1 count=1' "$HV_SERIAL_LOG" ;;
+        system-code)
+            grep -F 'for System 1 count=1' "$HV_SERIAL_LOG"
+            grep -F 'rejected code review epoch for call 0x45410114' "$HV_SERIAL_LOG"
+            grep -F 'rejected code review epoch for call 0x45410115' "$HV_SERIAL_LOG"
+            ;;
         system-code-reject) grep -F 'IPM denied code change; 1 original pages intact' "$HV_SERIAL_LOG" ;;
     esac
 done

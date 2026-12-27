@@ -2525,7 +2525,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if ea_code::handles(vm_exit.hypercall_number) {
             let result = ea_code::dispatch(
-                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, query_only, vm_exit,
+                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, query_only, control_epoch, vm_exit,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
