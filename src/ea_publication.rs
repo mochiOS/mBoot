@@ -73,6 +73,8 @@ pub struct Publication {
     sealed: Option<Registration>,
     backing: Option<MappingBacking>,
     backing_lost: bool,
+    #[cfg(feature = "ea-recovery-backing-test")]
+    pub(crate) recovery_observed: bool,
     inspected_boot_state: bool,
     logical: mboot::effect::LogicalSlot,
     logical_endpoint: ControlEndpoint,
@@ -144,6 +146,8 @@ impl Publication {
             sealed: None,
             backing: None,
             backing_lost: false,
+            #[cfg(feature = "ea-recovery-backing-test")]
+            recovery_observed: false,
             inspected_boot_state: false,
             logical: mboot::effect::LogicalSlot::new(boot_epoch, logical),
             logical_endpoint: ControlEndpoint::new(logical.ipm, logical.channel),

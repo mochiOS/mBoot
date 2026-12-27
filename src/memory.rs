@@ -72,6 +72,46 @@ impl MappingBacking {
         Ok(Self { range, source, target })
     }
 
+    /// 再開試験で末尾の私有ページ2枚の位置だけを入れ替え、照合後に元の対応を戻す。
+    ///
+    /// # Safety
+    /// 退避から復元の確認まで、両ドメインの全 vCPU とページテーブルの更新を止める。
+    #[cfg(any(test, feature = "ea-recovery-backing-test"))]
+    pub unsafe fn inspect_moved_tail(
+        source: &NestedPageTable,
+        target: &NestedPageTable,
+        range: EffectGuestRange,
+    ) -> Result<Option<Self>, Error> {
+        if range.length() < 2 * PAGE_SIZE {
+            return Err(Error::InvalidPage);
+        }
+        let before = unsafe { Self::inspect(source, target, range)? };
+        let leaf = |page| {
+            let (table, index) = target.page_entry(page)?;
+            Ok::<_, Error>(unsafe { (table as *mut u64).add(index) })
+        };
+        let left = leaf(range.end - 2 * PAGE_SIZE)?;
+        let right = leaf(range.end - PAGE_SIZE)?;
+
+        // 連続した2枚の実アドレスだけを交換し、権限と参照・更新ビットは各位置に残す。
+        unsafe {
+            let a = read_volatile(left);
+            let b = read_volatile(right);
+            let moved_a = a.checked_add(PAGE_SIZE).ok_or(Error::InvalidPage)?;
+            let moved_b = b.checked_sub(PAGE_SIZE).ok_or(Error::InvalidPage)?;
+            write_volatile(left, moved_a);
+            write_volatile(right, moved_b);
+            let moved = read_volatile(left) == moved_a && read_volatile(right) == moved_b;
+            let observed = Self::inspect(source, target, range);
+            write_volatile(left, a);
+            write_volatile(right, b);
+            if !moved || Self::inspect(source, target, range)? != before {
+                return Err(Error::InvalidState);
+            }
+            Ok(observed.ok())
+        }
+    }
+
     /// 発行記録にある部分だけが読み取り専用で、残りが元の私有ページであることを確認する。
     ///
     /// # Safety
@@ -1357,6 +1397,9 @@ mod tests {
                 source.restore_owned_range(0, 3).unwrap();
                 target.restore_owned_range(0, 3).unwrap();
                 let pinned = MappingBacking::inspect(&source, &target, full).unwrap();
+                let original = right.0;
+                assert!(MappingBacking::inspect_moved_tail(&source, &target, full).unwrap().is_none());
+                assert_eq!(right.0, original);
                 assert!(pinned.contains(MappingBacking::inspect(&source, &target, last).unwrap()));
                 assert!(MappingBacking::inspect(&source, &source, full).is_err());
                 assert!(!pinned.contains(MappingBacking::inspect(&target, &source, first).unwrap()));

@@ -4839,8 +4839,29 @@ fn handle_ea_publication(
         let Some((epoch, digest)) = publication.recovery_evidence(owner, exit.arg0, exit.arg1) else {
             return HYPERCALL_INVALID_ARGUMENT;
         };
+        #[cfg(feature = "ea-recovery-backing-test")]
+        let moved = core::mem::replace(&mut publication.recovery_observed, true);
+        #[cfg(feature = "ea-recovery-backing-test")]
+        let current = if moved {
+            inspect_recovery_move(domains, index)
+        } else {
+            mapping_backing(domains, index)
+        };
+        #[cfg(not(feature = "ea-recovery-backing-test"))]
+        let current = mapping_backing(domains, index);
+
         // 発行世代は常に非ゼロ。実体が変わった場合は停止証拠を渡さない。
-        if !publication.check_backing(mapping_backing(domains, index), false) {
+        if !publication.check_backing(current, false) {
+            #[cfg(feature = "ea-recovery-backing-test")]
+            if moved {
+                let restored = mapping_backing(domains, index);
+                if restored.is_none() || publication.check_backing(restored, false)
+                    || publication.recovery_evidence(owner, exit.arg0, exit.arg1).is_some()
+                {
+                    halt_with_error("EA recovery backing quarantine", mboot::Error::InvalidState);
+                }
+                serial::print(format_args!("[mBoot] EA recovery: restored backing remains quarantined\n"));
+            }
             return 0;
         }
         // 停止済み IPM の検査済み制御ページにだけ停止証拠を渡す。
@@ -4937,6 +4958,18 @@ fn handle_ea_status_exchange(
         copy_nonoverlapping(message.as_ptr(), (guest as *mut u8).add(STATUS_PREFIX), length);
     }
     (STATUS_PREFIX + length) as u64
+}
+
+#[cfg(feature = "ea-recovery-backing-test")]
+fn inspect_recovery_move(domains: &[RuntimeDomain], index: usize) -> Option<mboot::memory::MappingBacking> {
+    use ea_publication::{MAPPING_PAGE, MAPPING_WINDOW};
+    use mboot::memory::{EffectGuestRange, MappingBacking};
+
+    let (source, target) = mapping_tables(domains, index).expect("recovery test tables");
+    let range = EffectGuestRange::new(MAPPING_PAGE, MAPPING_WINDOW).expect("recovery test range");
+    // 制御呼び出し中は両ドメインが停止しており、復元が終わるまで再入場させない。
+    unsafe { MappingBacking::inspect_moved_tail(source, target, range) }
+        .unwrap_or_else(|error| halt_with_error("EA recovery backing fixture", error))
 }
 
 #[cfg(feature = "ea-protected")]
