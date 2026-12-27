@@ -1161,6 +1161,9 @@ passed() {
                 grep -Fq '[Domain 1] EA MAP: shortened parent stopped live mapping and refused fresh child' "$log"
             return
         fi
+        if [[ $mode == service || $mode == latency ]]; then
+            grep -Fq '[Domain 1] EA01 MAP: stale boot rejected' "$log" || return 1
+        fi
         grep -Fq '[Domain 1] EA01 CONTROL: old mapping revoked despite full ledger; ACK preserved stop record' "$log"
         return
     fi
@@ -1185,6 +1188,7 @@ passed() {
         grep -Fq '[Domain 1] EA MAP: two pages restored; adjacent page stayed private' "$log" || return 1
     fi
     if [[ $fixture == submit || $fixture == range ]]; then
+        grep -Fq '[Domain 1] EA01 MAP: stale boot rejected' "$log" || return 1
         grep -Fq 'Domain 1 stopped: reason=0 ' "$log" &&
             grep -Fq '[Domain 1] EA MAP: shared backing read and replaced by private backing after gate closure' "$log" &&
             grep -Fq '[Domain 1] EA01 SUBMIT: mapped page observed; replay and STATUS match' "$log" &&

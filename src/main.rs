@@ -1763,7 +1763,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     #[cfg(feature = "ea-protected")]
-    if ipm_index.is_some() && event_channels.peer(DomainId::new(1), 17) == Some((DomainId::new(4), 17)) {
+    let system_ports = {
+        let connected = |port| event_channels.peer(DomainId::new(1), port) == Some((DomainId::new(4), port));
+        ea_mailbox::SystemPorts {
+            memory: connected(ea_mailbox::MEMORY_PORT),
+            operations: connected(ea_mailbox::OPERATIONS_PORT),
+        }
+    };
+    #[cfg(feature = "ea-protected")]
+    if ipm_index.is_some() && (system_ports.memory || system_ports.operations) {
         let Some(system) = runtime_domains.iter().find(|vm| vm.domain.id().get() == 1 && vm.domain.role() == DomainRole::System) else {
             return Status::SECURITY_VIOLATION;
         };
@@ -1771,7 +1779,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
             return Status::SECURITY_VIOLATION;
         };
-        let session = ea_mailbox.bind_system(control_epoch);
+        let session = ea_mailbox.bind_system(system_ports, control_epoch);
         // 通信ページは実行領域との重複を検査済み。初回実行前、停止中の System に渡す。
         unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
     }
@@ -5456,9 +5464,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         exit.arg2 = 0;
     }
 
-    // A bound System can supply the 16 notice bytes in registers. Normalize
-    // the transport here so delivery, backpressure and sender identity use
-    // the same checks as a mailbox send. Only IPM interprets the notice.
+    // レジスタ経由では、この起動で接続した共有ページの通知だけを受け付ける。
     let mut notice = [0u8; 16];
     let inline = exit.hypercall_number == ea_stream::NOTIFY;
     if inline {
@@ -5470,6 +5476,9 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         }
         notice[..8].copy_from_slice(&exit.arg1.to_le_bytes());
         notice[8..].copy_from_slice(&exit.arg2.to_le_bytes());
+        if port != ea_mailbox::MEMORY_PORT || !notice.starts_with(b"EAS1") {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
         exit.hypercall_number = ea_mailbox::SEND;
         exit.arg1 = notice.len() as u64;
         exit.arg2 = 0;
@@ -5510,16 +5519,17 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         {
             return HYPERCALL_INVALID_ARGUMENT;
         }
+        let sender = ea_mailbox::Endpoint { domain, port };
         let frame = if inline {
             notice.as_slice()
         } else {
             // SAFETY: The caller is stopped. The checked page is private RAM
             // outside the grant, device and adapter DMA windows.
-            unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) }
-        };
-        let sender = ea_mailbox::Endpoint { domain, port };
-        let Some(frame) = mailbox.outgoing(sender, frame) else {
-            return HYPERCALL_INVALID_ARGUMENT;
+            let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) };
+            let Some(frame) = mailbox.outgoing(sender, bytes) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            frame
         };
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let next = if let Some(access) = *block_access {

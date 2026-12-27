@@ -19,6 +19,25 @@ pub const PAGE: u64 = 0x30000;
 pub const LIMIT: usize = 128;
 pub const PREFIX: usize = 16;
 
+pub const MEMORY_PORT: u32 = 11;
+pub const OPERATIONS_PORT: u32 = 17;
+
+#[derive(Clone, Copy)]
+pub struct SystemPorts {
+    pub memory: bool,
+    pub operations: bool,
+}
+
+impl SystemPorts {
+    fn contains(self, port: u32) -> bool {
+        match port {
+            MEMORY_PORT => self.memory,
+            OPERATIONS_PORT => self.operations,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub domain: DomainId,
@@ -50,7 +69,7 @@ pub struct Mailbox<const N: usize, const SLOTS: usize> {
     slots: [Option<Delivery<N>>; SLOTS],
     serial: u64,
     transfer: Option<Transfer>,
-    system_session: Option<[u8; PREFIX]>,
+    system_session: Option<(SystemPorts, [u8; PREFIX])>,
 }
 
 impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
@@ -59,16 +78,16 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     }
 
     /// System 専用の通信路だけを起動番号に結び付ける。送信者の認証は従来どおり行う。
-    pub fn bind_system(&mut self, epoch: core::num::NonZeroU64) -> [u8; PREFIX] {
+    pub fn bind_system(&mut self, ports: SystemPorts, epoch: core::num::NonZeroU64) -> [u8; PREFIX] {
         let session = sender_prefix(DomainId::new(1), epoch.get());
-        self.system_session = Some(session);
+        self.system_session = Some((ports, session));
         session
     }
 
     /// 直接転送と待ち行列が分岐する前に、今回の起動で作られた要求か確認する。
     pub fn outgoing<'a>(&self, sender: Endpoint, bytes: &'a [u8]) -> Option<&'a [u8]> {
         let frame = match self.system_session {
-            Some(session) if sender.domain.get() == 1 && sender.port == 17 => bytes.strip_prefix(&session)?,
+            Some((ports, session)) if sender.domain.get() == 1 && ports.contains(sender.port) => bytes.strip_prefix(&session)?,
             _ => bytes,
         };
         (!frame.is_empty() && frame.len() <= N).then_some(frame)
@@ -167,6 +186,7 @@ mod tests {
     use super::*;
 
     const IPM: DomainId = DomainId::new(4);
+    const OPERATIONS: SystemPorts = SystemPorts { memory: false, operations: true };
     const SYSTEM: Endpoint = Endpoint { domain: DomainId::new(1), port: 17 };
     const OTHER: Endpoint = Endpoint { domain: DomainId::new(1), port: 11 };
 
@@ -175,14 +195,14 @@ mod tests {
         let mut queue = Mailbox::<8, 2>::new();
         let mut bytes = [0u8; PREFIX + 9];
         bytes[PREFIX..].fill(7);
-        bytes[..PREFIX].copy_from_slice(&queue.bind_system(1.try_into().unwrap()));
+        bytes[..PREFIX].copy_from_slice(&queue.bind_system(OPERATIONS, 1.try_into().unwrap()));
         assert_eq!(queue.outgoing(SYSTEM, &bytes[..PREFIX + 8]), Some(&bytes[PREFIX..PREFIX + 8]));
         assert_eq!(queue.outgoing(SYSTEM, &bytes), None);
         assert_eq!(queue.outgoing(SYSTEM, &bytes[..PREFIX]), None);
         assert_eq!(queue.outgoing(SYSTEM, b"EA01"), None);
 
         let mut next = Mailbox::<8, 2>::new();
-        let current = next.bind_system(((1u64 << 32) | 1).try_into().unwrap());
+        let current = next.bind_system(OPERATIONS, ((1u64 << 32) | 1).try_into().unwrap());
         assert_eq!(next.outgoing(SYSTEM, &bytes[..PREFIX + 8]), None);
         bytes[..PREFIX].copy_from_slice(&current);
         bytes[0] = 4;
@@ -190,6 +210,29 @@ mod tests {
         assert_eq!(next.outgoing(OTHER, b"EA01"), Some(&b"EA01"[..]));
         let reply = Endpoint { domain: IPM, port: 17 };
         assert_eq!(next.outgoing(reply, b"EA01"), Some(&b"EA01"[..]));
+    }
+
+    #[test]
+    fn memory_requests_require_the_current_session_on_the_bound_port_only() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let ports = SystemPorts { memory: true, operations: false };
+        let mut bytes = [0; PREFIX + 4];
+        bytes[..PREFIX].copy_from_slice(&queue.bind_system(ports, 12.try_into().unwrap()));
+        bytes[PREFIX..].copy_from_slice(b"EA01");
+        assert_eq!(queue.outgoing(OTHER, &bytes), Some(&bytes[PREFIX..]));
+        assert_eq!(queue.outgoing(OTHER, b"EA01"), None);
+        assert_eq!(queue.outgoing(SYSTEM, b"EA01"), Some(&b"EA01"[..]));
+
+        let mut next = Mailbox::<8, 2>::new();
+        let both = SystemPorts { operations: true, ..ports };
+        let current = next.bind_system(both, 13.try_into().unwrap());
+        for sender in [OTHER, SYSTEM] {
+            assert_eq!(next.outgoing(sender, &bytes), None);
+        }
+        bytes[..PREFIX].copy_from_slice(&current);
+        for sender in [OTHER, SYSTEM] {
+            assert_eq!(next.outgoing(sender, &bytes), Some(&bytes[PREFIX..]));
+        }
     }
 
     #[test]
