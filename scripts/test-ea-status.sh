@@ -822,7 +822,8 @@ passed() {
             grep -Fq '[Domain 1] EA01 EFFECT: rejected change preserved pending disclosure' "$log" &&
             grep -Fq '[Domain 4] IPM: unread disclosure withdrawn before commit' "$log" &&
             grep -Fq '[Domain 1] EA01 EFFECT: private state denied pending and new disclosure' "$log" &&
-            grep -Fq '[Domain 1] EA01 EFFECT: relation constrained endpoint until unlink' "$log"
+            grep -Fq '[Domain 1] EA01 EFFECT: relation constrained endpoint until unlink' "$log" &&
+            grep -Fq '[Domain 1] EA01 EFFECT: independent setting and audit relation enforced both ways' "$log"
             return
         fi
         if [[ $mode == modules-effect || $mixed_repair == true ]]; then
