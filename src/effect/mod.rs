@@ -3,6 +3,7 @@ mod block;
 mod boot;
 mod cbor;
 mod control;
+mod flush;
 mod dispatch;
 pub mod data;
 pub mod lease;
@@ -21,8 +22,10 @@ pub use wire::{
     EndpointIdentity, Execute, Plan, PlanKey, Publish, Reference, WireError,
 };
 
+pub use flush::FlushTicket;
+
 pub use control::{
-    ClockSample, ControlError, ControlScope, ControlView, FlushTicket, FrozenCandidate, Handoff, PermitState,
+    ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
     MappingStop, PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,
 };
 
