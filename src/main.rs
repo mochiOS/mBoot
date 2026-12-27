@@ -1770,6 +1770,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             memory: connected(system, ea_mailbox::MEMORY_PORT),
             operations: connected(system, ea_mailbox::OPERATIONS_PORT),
         };
+        #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
+        serial::print(format_args!("[mBoot] System test epoch {}\n", control_epoch));
+
         let app = ea_mailbox::APPLICATION;
         let clients = [
             (system, DomainRole::System, ports.memory || ports.operations),
@@ -4466,6 +4469,12 @@ fn handle_console_write(
         {
             serial::print(format_args!("[Domain {}] IPM stale references rejected\n", domain_id.get()));
         }
+        #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM prior System request rejected\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM prior System request rejected\n", domain_id.get()));
+        }
         #[cfg(feature = "ea-system-effect-test")]
         if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM signed effect verified\n"
@@ -5538,7 +5547,14 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             // SAFETY: The caller is stopped. The checked page is private RAM
             // outside the grant, device and adapter DMA windows.
             let bytes = unsafe { core::slice::from_raw_parts(page as *const u8, exit.arg1 as usize) };
-            let Some(frame) = mailbox.outgoing(sender, bytes) else {
+            let outgoing = mailbox.outgoing(sender, bytes);
+            #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
+            if domain.get() == 1 && port == ea_mailbox::OPERATIONS_PORT {
+                // 試験時のみ、直接転送・待ち行列に分かれる前の要求全体を照合する。
+                let verdict = if outgoing.is_some() { "accepted" } else { "rejected" };
+                serial::print(format_args!("[mBoot] System frame {} {:x}\n", verdict, Sha256::digest(bytes)));
+            }
+            let Some(frame) = outgoing else {
                 return HYPERCALL_INVALID_ARGUMENT;
             };
             frame

@@ -26,11 +26,43 @@ sign_module() {
     cat "$work/$1.catalog" "$work/$1.eam" > "$work/$1.bundle"
 }
 
+unset MBOOT_TEST_SYSTEM_PRIOR_EPOCH
+evidence=$work
+if [[ -n ${EA_EVIDENCE_DIR:-} ]]; then
+    mkdir -p -- "$EA_EVIDENCE_DIR"
+    evidence=$(mktemp -d "$EA_EVIDENCE_DIR/system-operations.XXXXXXXX")
+    printf 'System evidence: %s\n' "$evidence"
+fi
+
+# 初回にセッション照合を通過した要求と、次の起動で拒否された要求の一致を確認する。
+frames() {
+    awk -v verdict="$2" '/^\[mBoot\] System frame / && $4 == verdict {
+        sub(/\r$/, ""); print $5
+    }' "$1" | LC_ALL=C sort -u
+}
+
+verify_previous() {
+    local first=$1 second=$2 prior=$3 epoch shared
+    epoch=$(awk '/^\[mBoot\] System test epoch / { sub(/\r$/, ""); print $NF }' "$second")
+    [[ $epoch =~ ^[1-9][0-9]*$ && $epoch != "$prior" ]]
+    shared=$(LC_ALL=C comm -12 <(frames "$first" accepted) <(frames "$second" rejected))
+    [[ $shared =~ ^[0-9a-f]{64}$ ]] || { echo 'expected one identical prior request' >&2; return 1; }
+    grep -Fq '[Domain 1] IPM prior System request rejected' "$second"
+}
+
 boot() {
     local role=$1 query=$2 effect=$3
     local config=${4:-config/qemu-system-$role.toml}
-    local log="$work/$(basename "$config")-$query-$effect.log"
-    HV_SERIAL_LOG="$log" "$make" image-test CONFIG="$config" \
+    local log="$evidence/$(basename "$config")-$query-$effect.log"
+    local first=$log prior=
+    local -a options=()
+    if [[ ${5:-} == replay ]]; then
+        prior=$(awk '/^\[mBoot\] System test epoch / { sub(/\r$/, ""); print $NF }' "$first")
+        [[ $prior =~ ^[1-9][0-9]*$ ]]
+        log="$evidence/$role-replay.log"
+        options=(-W "$config" "MBOOT_TEST_SYSTEM_PRIOR_EPOCH=$prior")
+    fi
+    HV_SERIAL_LOG="$log" "$make" image-test "${options[@]}" CONFIG="$config" \
         IPM_MODULES="$work/$role.bundle" MOCHIOS_SYSTEM_ELF= \
         OUTPUT_DIR="$work/output" IMAGE="$work/output/mochiOS.img" \
         PXE_DIR="$work/output/pxe" UEFI_NET_DIR="$work/output/uefi-net" \
@@ -39,6 +71,16 @@ boot() {
             return 1
         }
     grep -F '[Domain 1] IPM ' "$log"
+    grep -Fq '[Domain 1] [BOOT] init registered' "$log"
+    grep -Fq '[Domain 1] [BOOT] Kernel initialization complete. Entering idle loop...' "$log"
+    if [[ -n $prior ]]; then
+        verify_previous "$first" "$log" "$prior"
+    elif grep -Fq '[Domain 1] IPM prior System request rejected' "$log"; then
+        return 1
+    fi
+    if (( !query && !effect )) && grep -Eq '^\[mBoot\] System (test epoch|frame) ' "$log"; then
+        return 1
+    fi
     local rejected
     rejected=$(grep -Fc '[Domain 1] IPM stale references rejected' "$log" || :)
     (( rejected == query + effect )) || return 1
@@ -53,7 +95,11 @@ boot() {
 
     # 同じ設定で試験用 System を外したとき、IPM は同一で System と起動記録は変わる。
     local baseline="$work/$role.test"
-    if (( query || effect )); then
+    if [[ -n $prior ]]; then
+        cmp "$baseline/IPM.ELF" "$files/IPM.ELF"
+        if cmp -s "$baseline/MOCHIOS.ELF" "$files/MOCHIOS.ELF"; then return 1; fi
+        echo "System $role prior request: PASS"
+    elif (( query || effect )); then
         mkdir "$baseline"
         cp "$files"/{IPM.ELF,MOCHIOS.ELF,LAUNCH.MF} "$baseline/"
     elif [[ $config == "config/qemu-system-$role.toml" ]]; then
@@ -71,9 +117,11 @@ boot() {
 # 同じ出力先で通常起動に戻し、試験用の要求が残らないことも確認する。
 sign_module query
 boot query 1 0
+boot query 1 0 "" replay
 boot query 0 0
 sign_module effect
 boot effect 0 1
+boot effect 0 1 "" replay
 
 # 署名済みモジュールと System を固定し、修復対象だけを変えて起動する。
 check_binding() {
