@@ -680,6 +680,30 @@ mod tests {
     }
 
     #[test]
+    fn expiry_during_entry_preparation_stops_the_pair_until_retirement() {
+        let mut owners = [Assignment::new(5, 0x18).unwrap(), Assignment::new(6, 0x28).unwrap()];
+        owners[0].phase = Phase::Active;
+        owners[1].phase = Phase::Claimed;
+
+        let mut window = super::super::lease::Lease::new(43, 1, 1, 20_000).unwrap();
+        assert_eq!(window.begin(5_001), Some((1, 5_000)));
+        assert!(!access_expired(&owners, Some(&mut window), None, 10_000));
+        assert!(access_expired(&owners, Some(&mut window), None, 10_001));
+        assert!(!window.decide(10_001, 43, 1, true));
+
+        let mut nvme = Deadline::new(1, 1).unwrap();
+        assert!(!access_expired(&owners, None, Some(&mut nvme), 10_000));
+        assert!(access_expired(&owners, None, Some(&mut nvme), 10_001));
+
+        owners[0].phase = Phase::Retired;
+        assert!(access_expired(&owners, Some(&mut window), None, 10_000));
+        assert!(access_expired(&owners, None, Some(&mut nvme), 10_000));
+        owners[1].phase = Phase::Retired;
+        assert!(!access_expired(&owners, Some(&mut window), None, 10_002));
+        assert!(!access_expired(&owners, None, Some(&mut nvme), 10_002));
+    }
+
+    #[test]
     fn dma_requires_a_current_deadline_after_interrupt_setup() {
         let mut nvme = Deadline::new(1, 1).unwrap();
         let mut window = super::super::lease::Lease::new(43, 1, 1, 500).unwrap();

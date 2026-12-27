@@ -2178,8 +2178,26 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 #[cfg(feature = "ea-protected")]
                 &ea_publication,
             );
-            let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index);
-            if let Some(peer) = peer.filter(|_| review.is_none()) {
+            let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index)
+                .filter(|_| review.is_none())
+                .map(|peer| {
+                    let other = prepare_entry(
+                        &mut runtime_domains[peer],
+                        #[cfg(feature = "ea-protected")]
+                        &ea_publication,
+                    );
+                    (peer, other)
+                });
+
+            // 共有の照合や入場準備で期限を越えた場合は、どちらの CPU も起動しない。
+            #[cfg(feature = "ea-protected")]
+            if (lease.is_some() || deadline.is_some())
+                && isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), timer::now())
+            {
+                continue;
+            }
+
+            if let Some((peer, other_entry)) = peer {
                 let (runtime, other) = if index < peer {
                     let (left, right) = runtime_domains.split_at_mut(peer);
                     (&mut left[index], &mut right[0])
@@ -2187,11 +2205,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     let (left, right) = runtime_domains.split_at_mut(index);
                     (&mut right[0], &mut left[peer])
                 };
-                let other_entry = prepare_entry(
-                    other,
-                    #[cfg(feature = "ea-protected")]
-                    &ea_publication,
-                );
                 // SAFETY: Both vCPUs are stopped and exclusively borrowed. Their
                 // mappings, device assignments and shared tables stay unchanged
                 // until enter_pair has joined both physical CPUs.
