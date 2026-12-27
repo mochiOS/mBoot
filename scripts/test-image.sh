@@ -358,7 +358,7 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"; then
         marker_ready=0
     fi
-    if [[ $VERSION == 8 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
+    if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
         marker_ready=0
     fi
     if [[ $VERSION == 9 ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
@@ -422,9 +422,7 @@ if [[ $PROTECTED == 1 ]]; then
                     grep -Fq "[mBoot] $event" "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
                 done
             fi
-            if [[ $VERSION == 8 ]]; then
-                grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
-            fi
+            grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
             grep -Fq '[mBoot] IPM reserved display device' "$SERIAL_LOG"
             grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"
