@@ -44,11 +44,11 @@ case $mode in
     multi-handoff-status) fixture=publish-close; features=ea-execute-recovery-test,ea-boot-replay-test; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -156,7 +156,8 @@ case $mode in
     # 通常の一件だけの台帳で、別名を必須とする同じ署名済み不変条件を検査する。
     modules-alias-missing) ;;
     modules-alias-fault) rule_args+=("-DIPM_TEST_ALIAS=adjacent" "-DIPM_EXPECT_POLICY_REASON=4") ;;
-    modules-alias-change) rule_args+=("-DIPM_TEST_ALIAS=change") ;;
+    modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss)
+        rule_args+=("-DIPM_TEST_ALIAS=${mode#modules-alias-}") ;;
     modules-alias-import-reject) rule_args+=("-DIPM_TEST_ALIAS=overlap") ;;
     modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-adjacent|modules-query-ledger) rule_args+=("-DIPM_TEST_ALIAS=adjacent") ;;
     modules-alias-overlap) rule_args+=("-DIPM_TEST_ALIAS=overlap" "-DIPM_EXPECT_POLICY_REASON=1") ;;
@@ -616,7 +617,7 @@ scenario_ids() {
         modules-alias-import-owner|modules-alias-import-edge) echo 'T29 T30' ;;
         modules-alias-import*) echo 'T07 T08 T20 T49' ;;
         modules-alias-missing) echo 'T07 T08 T29 T30' ;;
-        modules-alias-change) echo 'T07 T08 T20 T45' ;;
+        modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss) echo 'T07 T08 T20 T27 T45' ;;
         modules-alias-fault) echo 'T07 T08 T22 T35' ;;
         modules-alias-*) echo 'T07 T08 T20' ;;
         modules-authority) echo 'T07 T08 T34 T35' ;;
@@ -1135,6 +1136,34 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
                 /stopped at IPM unavailable; protected dispatch stopped/ { if (mode == "handoff-proof-loss" || step != 4) exit 1; step = 5 }
                 step >= 3 && /\[Domain [0-9]+\]|restarted/ { exit 1 }
                 END { if (step != 5) exit 1 }
+            ' "$log" || break
+            printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
+            exit 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        continue
+    fi
+    if [[ $mode == modules-alias-request-loss || $mode == modules-alias-reply-loss ]]; then
+        if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
+            # 要求が届かなければ mBoot が残った共有を解除する。応答だけの消失では既に解除済み。
+            awk -v mode="$mode" '
+                BEGIN { pending = (mode == "modules-alias-request-loss") }
+                /IPM boot modules verified: 1$/ || /IPM boot modules verified: 1\r$/ { verified++ }
+                /IPM ready; protected dispatch enabled/ { if (verified != 1 || step) exit 1; step = 1 }
+                /EA MAP: shared page observed before alias update/ { if (step != 1) exit 1; step = 2 }
+                /EA MAP: stop (request|reply) lost/ {
+                    if ((step != 2 && step != 3) || pending != ($0 ~ /request lost/)) exit 1
+                    step++
+                }
+                /Domain 4 stopped: reason=91 / { if (step != 4) exit 1; step = 5 }
+                /IPM unavailable; gate closed and mapping revoked/ { if (!pending || step != 5) exit 1; step = 6 }
+                /stopped at IPM unavailable; protected dispatch stopped/ {
+                    if (step != 5 + pending) exit 1
+                    step = 7
+                }
+                /crashed and was isolated|bootstrap complete;|original result replayed|alias changed;|Domain 1 stopped:/ { exit 1 }
+                END { if (step != 7) exit 1 }
             ' "$log" || break
             printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
             exit 0
