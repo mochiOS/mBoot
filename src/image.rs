@@ -229,6 +229,15 @@ pub fn check_system_mailbox(image: &[u8], page: u64) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+pub const IPM_CLOCK_PAGE: u64 = 0x35000;
+
+/// 旧配置と時計ページより後の配置を受理する。通信・制御・共有・時計は常に実行不可。
+#[cfg(target_arch = "x86_64")]
+pub fn ipm_code_allowed(code: crate::memory::EffectGuestRange) -> bool {
+    code.start() + code.length() <= crate::ea_mailbox::PAGE || code.start() >= IPM_CLOCK_PAGE + 4096
+}
+
 /// 固定構成のコードは単一の RX 区間に限定する。ページ末尾の別名も検査する。
 #[cfg(target_arch = "x86_64")]
 pub fn native_code(image: &[u8]) -> Result<crate::memory::EffectGuestRange, Error> {
@@ -914,6 +923,19 @@ mod tests {
             write_test_struct(&mut image, size_of::<ElfHeader>() + index * size_of::<ProgramHeader>(), &segment);
         }
         assert!(check_system_mailbox(&image, 0x30000).is_ok());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ipm_code_cannot_cross_any_fixed_interface_page() {
+        let allowed = |start, size| ipm_code_allowed(crate::memory::EffectGuestRange::new(start, size).unwrap());
+        assert!(allowed(0x10000, 0x20000));
+        assert!(!allowed(0x10000, 0x21000));
+        for page in (0x30000..0x36000).step_by(4096) {
+            assert!(!allowed(page, 4096));
+        }
+        assert!(!allowed(0x35000, 8192));
+        assert!(allowed(0x36000, 0x22000));
     }
 
     #[cfg(target_arch = "x86_64")]

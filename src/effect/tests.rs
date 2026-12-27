@@ -1723,12 +1723,15 @@ fn logical_stop_retains_both_scopes_and_rejects_rollback() {
 #[test]
 fn logical_publication_binds_both_gates_and_the_rebuilt_state() {
     let mut slot = LogicalSlot::new(n(11), endpoint());
+    let mut lost = LogicalSlot::new(n(11), endpoint());
     let mut stop = logical_stop_row();
     stop[27] = 3;
     stop[36] = 3;
     slot.record(&stop).unwrap();
+    lost.record(&stop).unwrap();
     stop[15..18].copy_from_slice(&[4, 7, 1]);
     let digest = slot.record(&stop).unwrap();
+    assert_eq!(lost.record(&stop).unwrap(), digest);
 
     let mut projection = vec![
         0x83, 0x83, 0x83, 0x82, 11, 1, 1, 0,
@@ -1782,7 +1785,9 @@ fn logical_publication_binds_both_gates_and_the_rebuilt_state() {
     assert_eq!(slot.publish(request(), n(2), |_| Ok(Some(limit)), clock), Err(ControlError::Conflict));
     assert_eq!(slot.publish(request(), n(1), |_| Err(ControlError::Denied), clock), Err(ControlError::Denied));
     assert_eq!(slot.publish(request(), n(1), |_| Ok(None), clock), Err(ControlError::Denied));
-    assert_eq!(slot.publish(request(), n(1), |_| Ok(Some(limit)), || None), Err(ControlError::ClockUnavailable));
+    // 同一の停止記録から独立した二つの公開枠を作り、時計喪失と余裕不足を区別する。
+    assert_eq!(lost.seal(n(1), &projection, &state), Some(candidate));
+    assert_eq!(lost.publish(request(), n(1), |_| Ok(Some(limit)), || None), Err(ControlError::ClockUnavailable));
     let late = || Some(TimedBoundary { sample: valid_clock().unwrap(), max_delay: 3 });
     assert_eq!(slot.publish(request(), n(1), |_| Ok(Some(limit)), late), Err(ControlError::OutsideWindow));
     assert!(slot.published(n(1)).is_none());
@@ -1803,6 +1808,7 @@ fn logical_publication_binds_both_gates_and_the_rebuilt_state() {
     assert!(slot.published(n(2)).is_none());
     let denied = slot.publish_reply(request(), n(1), |_| Ok(Some(limit)), clock);
     assert_eq!(denied.as_bytes(), frame(6, 10, &[0x82, 1, 0xf6]));
+
     assert!(slot.record(&stop).is_err());
     assert!(slot.published(n(1)).is_some());
 
@@ -1861,6 +1867,12 @@ fn logical_publication_binds_both_gates_and_the_rebuilt_state() {
     slot.record(&stop).unwrap();
     assert_eq!(inspect(&slot, &mut channel, 19, Some(n(1))).as_bytes(), frame(6, 19, &descriptor));
     assert!(slot.published(n(1)).is_none());
+
+    // 新しい要求番号と正常な標本だけでは、時計を失った公開枠を復帰させない。
+    let retry = frame(7, 20, &payload);
+    let attempt = receive(&mut channel, &retry);
+    assert_eq!(lost.publish(attempt, n(1), |_| Ok(Some(limit)), clock), Err(ControlError::ClockUnavailable));
+    assert!(lost.published(n(1)).is_none());
 }
 
 #[test]

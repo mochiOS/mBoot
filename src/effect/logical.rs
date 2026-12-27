@@ -7,7 +7,7 @@ use super::cbor::Decoder;
 use super::wire::{nonzero, reference};
 use super::resume::{verify, StoppedGate};
 use super::{
-    AuthenticatedRequest, ControlError, ControlRequest, Deadline, EndpointIdentity,
+    AuthenticatedRequest, BoundaryClock, ControlError, ControlRequest, Deadline, EndpointIdentity,
     FrozenCandidate, PublishedState, Reference, TimedBoundary, WireError,
 };
 
@@ -276,11 +276,15 @@ pub struct LogicalSlot {
     published: Option<PublishedState>,
     retired: Option<PublishedState>,
     stop_causes: u64,
+    clock: BoundaryClock,
 }
 
 impl LogicalSlot {
     pub const fn new(boot: NonZeroU64, endpoint: EndpointIdentity) -> Self {
-        Self { boot, endpoint, stop: None, sealed: None, published: None, retired: None, stop_causes: 0 }
+        Self {
+            boot, endpoint, stop: None, sealed: None, published: None, retired: None,
+            stop_causes: 0, clock: BoundaryClock::Initial,
+        }
     }
 
     pub fn record(&mut self, bytes: &[u8]) -> Result<[u8; 32], WireError> {
@@ -361,8 +365,7 @@ impl LogicalSlot {
             return Err(ControlError::Denied);
         }
         if let Some(limit) = deadline {
-            let boundary = timing().ok_or(ControlError::ClockUnavailable)?;
-            boundary.sample.check(limit, boundary.max_delay)?;
+            self.clock.check(limit, timing())?;
         }
         self.retired = None;
         self.stop_causes = 0;

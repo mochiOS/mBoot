@@ -24,6 +24,8 @@ pub use wire::{
 
 pub use flush::FlushTicket;
 
+pub(crate) use control::BoundaryClock;
+
 pub use control::{
     ClockSample, ControlError, ControlScope, ControlView, FrozenCandidate, Handoff, PermitState,
     MappingStop, PlanView, PublishedState, ScopeBinding, ScopePhase, StopPhase, ValidatedPlan,

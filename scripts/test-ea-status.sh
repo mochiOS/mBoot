@@ -22,6 +22,7 @@ case $mode in
     handoff-proof-loss) fixture=service; features=ea-stop-proof-loss-test; default_log=ea-$mode.log ;;
     handoff-loss-source) fixture=service; features=ea-boot-replay-test,ea-reply-loss-test; default_log=ea-$mode.log ;;
     boot-source|boot-replay|handoff-loss-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
+    ipm-text-write|ipm-data-execute) fixture=service; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
     query-range) fixture=query; default_log=ea-$mode.log ;;
@@ -51,7 +52,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -107,6 +108,9 @@ if [[ -n $replay_source ]]; then
 fi
 
 rule_args=()
+if [[ $mode == ipm-text-write || $mode == ipm-data-execute ]]; then
+    rule_args+=("-DIPM_TEST_LAYOUT=${mode#ipm-}")
+fi
 if [[ $mode == query-range ]]; then rule_args+=("-DIPM_TEST_QUERY_RANGE=ON"); fi
 remote_repair=false
 logical_notice=false
@@ -351,6 +355,17 @@ if [[ $fixture == service || $fixture == query || $fixture == modules-query || $
     cp "$work/ipm/domain/IPM.ELF" "$work/"
 else
     cp "$work/ipm/IPM.ELF" "$work/"
+fi
+
+if [[ $mode == ipm-text-write || $mode == ipm-data-execute ]]; then
+    symbol=__ipm_text
+    marker='IPM: checking executable page protection'
+    if [[ $mode == ipm-data-execute ]]; then
+        symbol=__ipm_private
+        marker='IPM: checking private page protection'
+    fi
+    layout_page=$(nm --defined-only "$work/IPM.ELF" | awk -v name="$symbol" '$3 == name { print "0x" $1 }')
+    [[ $layout_page =~ ^0x[0-9a-f]+$ ]] && ((layout_page >= 0x36000 && layout_page % 4096 == 0)) || exit 1
 fi
 
 modules=()
@@ -642,7 +657,7 @@ scenario_ids() {
     case $mode in
         mapping|ea01-submit) echo 'T08 T36 T37' ;;
         range) echo 'T20 T24 T39 T40 T45' ;;
-        code-rule*|text-write|data-execute) echo 'T56' ;;
+        code-rule*|text-write|data-execute|ipm-text-write|ipm-data-execute) echo 'T56' ;;
         clock-write|clock-execute) echo 'T16 T26' ;;
         write|execute) echo 'T26' ;;
         revoke) echo 'T14 T50 T52' ;;
@@ -768,6 +783,7 @@ expected_page_fault() {
     case $mode in
         clock-*) page=0x35000 ;;
         handoff-fault|handoff-proof-loss|handoff-loss-source) page=0x35000; access=write ;;
+        ipm-text-write|ipm-data-execute) page=$layout_page ;;
         text-write) page=0x10000 ;;
         data-execute) page=0x34000 ;;
     esac
@@ -1360,9 +1376,10 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ $mode == clock-* ]]; then
+    if [[ $mode == clock-* || $mode == ipm-text-write || $mode == ipm-data-execute ]]; then
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
-            grep -Fq "[Domain 4] EA CLOCK: attempting ${mode#clock-}" "$log" || break
+            if [[ $mode == clock-* ]]; then marker="EA CLOCK: attempting ${mode#clock-}"; fi
+            grep -Fq "[Domain 4] $marker" "$log" || break
             fault=$(grep -F '[mBoot] Domain 4 crashed and was isolated:' "$log" | tr -d '\r') || break
             expected_page_fault "$fault" || break
             if grep -Eq 'IPM ready;|\[Domain [13]\]|Domain [13] (stopped|crashed)' "$log"; then

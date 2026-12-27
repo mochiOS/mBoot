@@ -1396,6 +1396,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     && (prepared.images.initramfs.is_none() || !BOOT_EXEC_PAGES.is_empty())))
         {
             match image::native_code(&prepared.images.image) {
+                Ok(code) if prepared.role == DomainRole::Ipm && image::ipm_code_allowed(code) => Some(code),
                 Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
                     || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
                         && (!query_only || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),

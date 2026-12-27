@@ -4,7 +4,7 @@ use core::ptr::{read_volatile, write_volatile};
 use mboot::{memory::NestedPageTable, Error};
 use sha2::{Digest, Sha256};
 
-const ADDRESS: u64 = 0x35000;
+const ADDRESS: u64 = mboot::image::IPM_CLOCK_PAGE;
 const SIZE: u64 = 4096;
 const REQUEST: u64 = u64::from_le_bytes(*b"EACLOCK?");
 const VERSION: u64 = u64::from_le_bytes(*b"EACLOCK1");

@@ -169,7 +169,7 @@ impl Publication {
             (LOGICAL_PUBLISH, ControlRequest::Close { .. }) => self.logical.close_reply(request),
             // 時刻の保証がない環境では期限付きの公開を拒否する。
             (LOGICAL_PUBLISH, ControlRequest::Publish(_)) if self.scope.phase() == ScopePhase::Ready => {
-                self.logical.publish_from_ipm(request, epoch?, || None)
+                self.logical.publish_from_ipm(request, epoch?, crate::ea_clock::boundary)
             }
             (LOGICAL_PUBLISH, ControlRequest::Publish(_)) => self.logical.status(request, None).ok()?,
             _ => return None,

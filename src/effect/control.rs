@@ -72,7 +72,7 @@ pub struct ClockSample {
 }
 
 impl ClockSample {
-    pub(crate) fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
+    fn check(self, deadline: Deadline, delay: u64) -> Result<()> {
         if self.earliest > self.latest || self.epoch != deadline.clock_epoch {
             return Err(ControlError::ClockUnavailable);
         }
@@ -84,6 +84,42 @@ impl ClockSample {
             return Err(ControlError::OutsideWindow);
         }
         Ok(())
+    }
+}
+
+/// 同じ強制範囲では、前の操作を回収しても時計の履歴を引き継ぐ。
+#[derive(Clone, Copy)]
+pub(crate) enum BoundaryClock {
+    Initial,
+    Observed(ClockSample),
+    Lost,
+}
+
+impl BoundaryClock {
+    pub(crate) fn check(&mut self, deadline: Deadline, timing: Option<TimedBoundary>) -> Result<()> {
+        let Some(now) = timing else {
+            *self = Self::Lost;
+            return Err(ControlError::ClockUnavailable);
+        };
+        let sample = now.sample;
+        let continuous = match *self {
+            Self::Initial => true,
+            Self::Observed(old) => sample.epoch == old.epoch
+                && sample.earliest >= old.earliest && sample.latest >= old.latest,
+            Self::Lost => false,
+        };
+        if !continuous {
+            *self = Self::Lost;
+            return Err(ControlError::ClockUnavailable);
+        }
+
+        // 期限外でも、有効な標本を捨てると次回の後退を検出できない。
+        let result = sample.check(deadline, now.max_delay);
+        *self = match result {
+            Err(ControlError::ClockUnavailable) => Self::Lost,
+            _ => Self::Observed(sample),
+        };
+        result
     }
 }
 
@@ -338,7 +374,7 @@ pub struct ControlScope<const PLANS: usize, const BYTES: usize> {
     flush: Flush,
     stop_causes: u64,
     last_issue: Option<NonZeroU64>,
-    last_clock: Option<ClockSample>,
+    clock: BoundaryClock,
     view_generation: u64,
     view: Option<Snapshot>,
 }
@@ -355,7 +391,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             flush: Flush::Idle,
             stop_causes: 0,
             last_issue: None,
-            last_clock: None,
+            clock: BoundaryClock::Initial,
             view_generation: 0,
             view: None,
             published: PublishedState {
@@ -1009,7 +1045,7 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
         // 準備中は停止時の版を照合し、公開が成功したときだけ版を進める。
         let mut next = Self::new(binding, revision);
         next.view_generation = self.view_generation;
-        next.last_clock = self.last_clock;
+        next.clock = self.clock;
         Ok(next)
     }
 
@@ -1037,29 +1073,11 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
 
     // 同じ停止範囲の公開と発行で、最後の標本を共有する。
     fn check_clock(&mut self, deadline: Deadline, timing: Option<TimedBoundary>) -> Result<()> {
-        let Some(timing) = timing else {
-            self.block();
-            return Err(ControlError::ClockUnavailable);
-        };
-
-        let now = timing.sample;
-        let discontinuity = self.last_clock.is_some_and(|old| {
-            old.epoch != now.epoch || now.earliest < old.earliest || now.latest < old.latest
-        });
-        if discontinuity {
-            self.block();
-            return Err(ControlError::ClockUnavailable);
-        }
-
-        let result = now.check(deadline, timing.max_delay);
+        let result = self.clock.check(deadline, timing);
         if result == Err(ControlError::ClockUnavailable) {
             self.block();
-            return result;
-        }
-
-        self.last_clock = Some(now);
-        // 遅延の余裕だけが不足する場合と、期限そのものに達した場合を区別する。
-        if now.latest >= deadline.expires_at {
+        } else if timing.is_some_and(|now| now.sample.latest >= deadline.expires_at) {
+            // 遅延の余裕だけが不足する場合と、期限そのものに達した場合を区別する。
             self.block_for(EXPIRED_CAUSE);
         }
         result
