@@ -235,9 +235,20 @@ if [[ ${1:-} == --window-stall ]]; then
     exit 0
 fi
 
-if [[ ${1:-} == --window-timeout ]]; then
+if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
     [[ $VERSION == 9 ]] || exit 2
     wait_for_quarantine
+    if [[ $1 == --window-idle ]]; then
+        awk '
+            /IPM reserved display device/ { reserved=1 }
+            /IPM renewed device lease/ { renewed=reserved }
+            /^\[mBoot\] idle wakes before first review: [1-9][0-9]*\r?$/ {
+                if (!renewed || wakes++) bad=1
+            }
+            /device active for Driver/ { if (!wakes) bad=1 }
+            END { if (bad || wakes != 1) exit 1 }
+        ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    fi
     awk '
         function step(n) { if (++order != n) bad=1 }
         /IPM reserved display device/ { step(1) }

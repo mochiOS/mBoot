@@ -107,6 +107,11 @@ impl Lease {
         self.checking().then_some(self.serial)
     }
 
+    /// 検査を依頼した後は、応答の到着を待てる上限で起こす。
+    pub fn wake_at(&self) -> u64 {
+        if self.checking() { self.until } else { self.check_at.min(self.until) }
+    }
+
     pub fn due(&self, now: u64) -> bool {
         !self.checking() && self.check_at < self.limit && now >= self.check_at && !self.expired(now)
     }
@@ -137,6 +142,23 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_wakeup_tracks_review_timeout_and_signed_limit() {
+        let mut lease = Lease::new(9, 2, 12_000).unwrap();
+        assert_eq!(lease.wake_at(), 10_009);
+        assert_eq!(lease.begin(10_009), Some((1, 5000)));
+        assert_eq!(lease.wake_at(), 20_009);
+        assert!(lease.decide(11_000, 1, true));
+        assert_eq!(lease.wake_at(), 20_009);
+        assert_eq!(lease.begin(20_009), Some((2, 10_000)));
+        assert_eq!(lease.wake_at(), 24_009);
+        assert!(lease.decide(21_000, 2, true));
+        assert_eq!(lease.wake_at(), 24_009);
+
+        let short = Lease::new(7, 3, 1).unwrap();
+        assert_eq!(short.wake_at(), 10);
+    }
 
     #[test]
     fn approval_cannot_extend_the_signed_limit() {

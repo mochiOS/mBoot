@@ -1679,6 +1679,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut lease: Option<mboot::effect::lease::Lease> = None;
     #[cfg(feature = "ea-protected")]
     let mut review_time = ea_lease::ReviewTime::default();
+    #[cfg(feature = "ea-window-idle-test")]
+    let mut deferred = [false; mboot::manifest::MAX_DOMAIN_COUNT];
+    #[cfg(feature = "ea-window-idle-test")]
+    let mut idle_wakes = 0u64;
     #[cfg(feature = "ea-protected")]
     let review_period = ipm_index.filter(|_| window.is_some()).map(|index| {
         // 全ゲストの初回入場前。IPM の所有 CPU の割り込み周期だけを調整する。
@@ -1973,13 +1977,29 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let queued = completed.take();
         let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
             .or_else(|| scheduler.next_in_slice(&runnable, dispatch_time, slice_ticks)) else {
-            if pci_assignments.has_active() {
-                // SAFETY: The mBoot IDT owns every enabled device vector. STI is
-                // immediately followed by HLT, and the handler returns with IF clear.
-                unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+            #[cfg(feature = "ea-protected")]
+            if pending_stop.is_some() {
+                halt_with_error("IPM quarantine unconfirmed", mboot::Error::InvalidState);
+            }
+
+            #[cfg(feature = "ea-protected")]
+            let wake_at = isolated::idle_wakeup(&assignments, lease.as_ref(), deadline, dispatch_time);
+            #[cfg(not(feature = "ea-protected"))]
+            let wake_at = None;
+            if wake_at.is_none() && !pci_assignments.has_active() {
+                break;
+            }
+            if wake_at.is_some_and(|at| !timer::prepare_idle(dispatch_time, at)) {
                 continue;
             }
-            break;
+
+            // mBoot の割り込み表とタイマーは初期化済み。待機中だけ割り込みを許可する。
+            unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+            #[cfg(feature = "ea-window-idle-test")]
+            if !pci_assignments.has_active() && wake_at.is_some() {
+                idle_wakes += 1;
+            }
+            continue;
         };
         // No management operation runs until both CPUs have returned. Always
         // consume the second exit before selecting another pair, even if the
@@ -2302,6 +2322,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             if limit.decide(timer::now(), vm_exit.arg0, true) && vm_exit.arg0 == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
+                #[cfg(feature = "ea-window-idle-test")]
+                {
+                    serial::print(format_args!("[mBoot] idle wakes before first review: {}\n", idle_wakes));
+                    let count = runnable.len();
+                    runnable.copy_from_slice(&deferred[..count]);
+                }
             }
             continue;
         }
@@ -3611,6 +3637,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         #[cfg(feature = "ea-protected")]
                         if let Some(adapter) = adapter_index {
                             runnable[adapter] = false;
+                        }
+                        // 試験では初回の再認可まで全ゲストの起動を保留する。
+                        #[cfg(feature = "ea-window-idle-test")]
+                        {
+                            deferred[..runnable.len()].copy_from_slice(&runnable);
+                            runnable.fill(false);
                         }
                         if (has_clients && !query_only) || direct_pci || data_disk {
                             serial::print(format_args!("[mBoot] IPM ready; protected dispatch enabled\n"));

@@ -78,8 +78,8 @@ development-image:
 		MDRIVER_KERNEL="$(or $(MDRIVER_KERNEL),$(CURDIR)/mdriver/output/artifacts/vmlinux)" \
 		MDRIVER_INITRAMFS="$(or $(MDRIVER_INITRAMFS),$(CURDIR)/mdriver/output/artifacts/initramfs.cpio)"
 
-.PHONY: system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
+.PHONY: system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
+system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-input-desktop-test system-display-failure-test system-login-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	$(MAKE) -C mdriver build
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -123,6 +123,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
+window_idle := $(if $(and $(findstring command line,$(origin TEST_WINDOW_IDLE)),$(filter 1,$(TEST_WINDOW_IDLE))),1,0)
 window_stall := $(if $(and $(findstring command line,$(origin TEST_WINDOW_STALL)),$(filter 1,$(TEST_WINDOW_STALL))),1,0)
 
 $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
@@ -147,7 +148,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	signature="v6 $(effect_test) $(query_test) $(window_stall) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
+	signature="v7 $(effect_test) $(query_test) $(window_stall) $(window_idle) $$digest $$rule $$pages $$window $${profile%% *} $$modules"; \
 	if test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -158,7 +159,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
@@ -242,6 +243,7 @@ help:
 	@echo '  make system-desktop-test  Check signed startup through Binder.app'
 	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'
 	@echo '  make system-input-failure-test  Verify both device groups are quarantined'
+	@echo '  make system-window-idle-test   Wait for renewal before starting device owners'
 	@echo '  make system-window-stall-test  Check revocation when IPM stops responding'
 	@echo '  make system-window-timeout-test  Check signed device renewal and final expiry'
 	@echo '  make system-peer-failure-test  Verify device quarantine on Data VM failure'

@@ -237,6 +237,27 @@ pub(crate) fn prepare_entry() {
     }
 }
 
+fn idle_deadline(observed: u64, current: u64, wake_at: u64, interval: u64) -> Option<u64> {
+    if current < observed || current >= wake_at {
+        return None;
+    }
+    Some(current.saturating_add(interval).min(wake_at))
+}
+
+/// ゲスト退出時に消費した単発割り込みを待機前に再設定する。
+/// 期限到来・時計逆行なら眠らず、呼び出し側で状態を再確認する。
+pub fn prepare_idle(observed: u64, wake_at: u64) -> bool {
+    let interval = TSC_DEADLINE_INTERVAL.load(Ordering::Acquire);
+    let Some(deadline) = idle_deadline(observed, now(), wake_at, interval) else {
+        return false;
+    };
+    // 周期 APIC は待機中も動き続ける。
+    if interval != 0 {
+        unsafe { write_msr(IA32_TSC_DEADLINE, deadline) };
+    }
+    true
+}
+
 /// Returns the monotonic counter used by virtual Local APIC timers.
 pub fn now() -> u64 {
     unsafe { _rdtsc() }
@@ -287,6 +308,16 @@ unsafe fn write_mmio(base: *mut u32, offset: usize, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_never_sleeps_past_a_known_boundary() {
+        assert_eq!(idle_deadline(100, 101, 150, 10), Some(111));
+        assert_eq!(idle_deadline(100, 149, 150, 10), Some(150));
+        assert_eq!(idle_deadline(100, 150, 150, 10), None);
+        assert_eq!(idle_deadline(100, 151, 150, 0), None);
+        assert_eq!(idle_deadline(100, 99, 150, 10), None);
+        assert_eq!(idle_deadline(0, u64::MAX - 1, u64::MAX, 10), Some(u64::MAX));
+    }
 
     #[test]
     fn periodic_count_needs_two_consistent_samples() {

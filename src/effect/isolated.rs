@@ -57,6 +57,27 @@ impl Deadline {
     pub fn expired(self, now: u64) -> bool {
         now.wrapping_sub(self.start) >= self.ticks
     }
+
+    /// TSC の周回をまたぐ場合は、周回の手前で一度起こして再計算する。
+    fn wake_at(self, now: u64) -> u64 {
+        now.saturating_add(self.ticks.saturating_sub(now.wrapping_sub(self.start)))
+    }
+}
+
+/// PCI の有効化を待つ予約も期限の対象に含める。返却済みの割り当てでは待たない。
+pub fn idle_wakeup(
+    assignments: &[Assignment],
+    lease: Option<&super::lease::Lease>,
+    deadline: Option<Deadline>,
+    now: u64,
+) -> Option<u64> {
+    if !assignments.iter().any(|assignment| assignment.live()) {
+        return None;
+    }
+
+    let review = lease.map(|limit| limit.wake_at());
+    let expiry = deadline.map(|limit| limit.wake_at(now));
+    review.into_iter().chain(expiry).min()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,8 +243,12 @@ impl Assignment {
         Some(observed)
     }
 
+    fn live(self) -> bool {
+        matches!(self.phase, Phase::Reserved | Phase::Claimed | Phase::Active)
+    }
+
     pub fn permits_owner(self, owner: u32) -> bool {
-        owner == self.owner && matches!(self.phase, Phase::Reserved | Phase::Claimed | Phase::Active)
+        owner == self.owner && self.live()
     }
 
     pub fn permits(self, owner: u32, requester: u16) -> bool {
@@ -330,10 +355,34 @@ mod tests {
     }
 
     #[test]
+    fn idle_tracks_reservations_until_the_last_owner_retires() {
+        let lease = crate::effect::lease::Lease::new(1, 2, 60_000).unwrap();
+        let deadline = Deadline::new(2, 2).unwrap();
+        let mut owners = [
+            Assignment::new(5, 0x18).unwrap(),
+            Assignment::new(6, 0x28).unwrap(),
+        ];
+        owners[0].phase = Phase::Retired;
+        for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
+            owners[1].phase = phase;
+            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10), Some(10_001));
+            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10), Some(20_002));
+        }
+        for phase in [Phase::Pending, Phase::Offered, Phase::Retired, Phase::Quarantined] {
+            owners[1].phase = phase;
+            assert_eq!(idle_wakeup(&owners, Some(&lease), None, 10), None);
+            assert_eq!(idle_wakeup(&owners, None, Some(deadline), 10), None);
+        }
+    }
+
+    #[test]
     fn lease_requires_a_clock_and_expires_across_counter_wrap() {
         assert!(Deadline::new(0, 0).is_none());
         assert!(Deadline::new(0, u64::MAX).is_none());
         let deadline = Deadline::new(u64::MAX - 999, 2).unwrap();
+        assert_eq!(deadline.wake_at(u64::MAX - 500), u64::MAX);
+        assert_eq!(deadline.wake_at(0), 19_000);
+        assert_eq!(deadline.wake_at(19_001), 19_001);
         assert!(!deadline.expired(18_999));
         assert!(deadline.expired(19_000));
     }
