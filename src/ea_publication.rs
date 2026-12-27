@@ -401,11 +401,14 @@ impl Publication {
     pub fn revoke_mappings(
         &mut self,
         invalidation: &Invalidation,
-        mut revoke: impl FnMut(EffectGuestRange),
+        mut restore: impl FnMut(MappingBacking, EffectGuestRange),
     ) -> bool {
         if self.scope.stop_phase() != Some(StopPhase::Blocked) || self.scope.flush_pending() {
             return false;
         }
+        // 再発行が禁止されていても、旧割当の解除には発行時の実体を使う。
+        let backing = self.backing;
+        let mut revoke = |range| restore(backing.expect("missing issued mapping backing"), range);
         if let Invalidation::OnEntry(cpu) = invalidation {
             return self.scope.defer_mapping_flush(self.binding.target, self.binding.issue_epoch, *cpu, revoke)
                 .expect("mapping restoration before gate closure") != 0;
@@ -429,8 +432,11 @@ impl Publication {
         &mut self,
         cpu: Option<u32>,
         epoch: NonZeroU64,
-        verified: impl FnMut(EffectGuestRange) -> bool,
+        mut confirm: impl FnMut(MappingBacking, EffectGuestRange) -> bool,
     ) -> bool {
+        let backing = self.backing;
+        let verified = |range| backing.is_some_and(|original| confirm(original, range));
+
         // 試験時も復元を読み戻す。確認結果だけを失い、停止証拠を発行できない場合を再現する。
         #[cfg(feature = "ea-stop-proof-loss-test")]
         let mut check = verified;

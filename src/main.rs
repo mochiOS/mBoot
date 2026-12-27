@@ -1838,7 +1838,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ea_publication.close();
         }
         #[cfg(feature = "ea-protected")]
-        if ea_publication.revoke_mappings(&invalidation, |range| revoke_ea_mapping(&mut runtime_domains, range)) {
+        if ea_publication.revoke_mappings(&invalidation, |backing, range| {
+            revoke_ea_mapping(&mut runtime_domains, backing, range)
+        }) {
             if let ea_publication::Invalidation::OnEntry(cpu) = invalidation {
                 // IPM と所有 CPU が異なると、応答待ちの対象を次に実行できない。
                 if !monitor_running || ipm_index.is_some_and(|ipm| owners[ipm] != cpu) {
@@ -5314,14 +5316,20 @@ fn confirm_mapping_flush(
         .unwrap_or_else(|| halt_with_error("EA flush target", mboot::Error::InvalidState));
 
     // 並行実行した両 CPU が戻った後に、元の私有ページと権限を全範囲で照合する。
-    let verified = |range| unsafe { target.domain.nested_pages().verified_private_range(range).is_ok() };
+    let verified = |backing: mboot::memory::MappingBacking, range| unsafe {
+        backing.verify_restored(target.domain.nested_pages(), range).is_ok()
+    };
     if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, epoch, verified) {
         halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
     }
 }
 
 #[cfg(feature = "ea-protected")]
-fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::EffectGuestRange) {
+fn revoke_ea_mapping(
+    domains: &mut [RuntimeDomain],
+    backing: mboot::memory::MappingBacking,
+    range: mboot::memory::EffectGuestRange,
+) {
     use ea_publication::MAPPING_DOMAIN;
 
     let Ok(pages) = u32::try_from(range.length() / 4096) else {
@@ -5341,11 +5349,10 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
         halt_with_error("EA diagnostic revocation target", mboot::Error::InvalidState);
     };
     let memory = target.domain.nested_pages();
-    // SAFETY: Dispatch remains stopped while the original backing is restored
-    // and the nested translation is invalidated before the next guest entry.
+    // 元の実ページを復元し、次の入場に向けて変換を無効化するまで全 vCPU を停止する。
     unsafe {
         // 旧割当の不一致を上書きして停止済みと報告してはならない。
-        if let Err(error) = memory.verify_readonly_range(range, source) {
+        if let Err(error) = backing.verify_revocation(memory, range, source) {
             halt_with_error("EA revocation mapping mismatch", error);
         }
         if let Err(error) = memory.restore_owned_range(range.start(), pages) {
@@ -5355,7 +5362,7 @@ fn revoke_ea_mapping(domains: &mut [RuntimeDomain], range: mboot::memory::Effect
             halt_with_error("EA diagnostic revocation flush", error);
         }
         // AMD ではこの時点で無効化は未完了。入場後に同じ範囲を再確認する。
-        if let Err(error) = memory.verified_private_range(range) {
+        if let Err(error) = backing.verify_restored(memory, range) {
             halt_with_error("EA revocation backing mismatch", error);
         }
     }

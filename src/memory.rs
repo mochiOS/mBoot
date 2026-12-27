@@ -157,11 +157,39 @@ impl MappingBacking {
 
     /// 部分的な引き渡しでも、初回に固定した両側の位置から逸脱させない。
     fn contains(self, part: Self) -> bool {
-        if part.range.start < self.range.start || part.range.end > self.range.end {
-            return false;
+        self.addresses(part.range) == Some((part.source, part.target))
+    }
+
+    fn addresses(self, range: EffectGuestRange) -> Option<(u64, u64)> {
+        if range.start < self.range.start || range.end > self.range.end {
+            return None;
         }
-        let offset = part.range.start - self.range.start;
-        part.source == self.source + offset && part.target == self.target + offset
+        let offset = range.start - self.range.start;
+        Some((self.source + offset, self.target + offset))
+    }
+
+    /// 解除対象と復元先の両方を、発行時に固定した実ページと照合する。
+    ///
+    /// # Safety
+    /// 検査から復元まで対象の vCPU とページテーブル更新を停止すること。
+    pub unsafe fn verify_revocation(
+        self, target: &NestedPageTable, range: EffectGuestRange, source: u64,
+    ) -> Result<(), Error> {
+        let current = target.guest_host_address(range.start, range.length()).ok_or(Error::InvalidPage)?;
+        if self.addresses(range) != Some((source, current)) {
+            return Err(Error::InvalidState);
+        }
+        unsafe { target.verify_readonly_range(range, source) }
+    }
+
+    /// # Safety
+    /// 復元後の検査が終わるまで対象の vCPU とページテーブル更新を停止すること。
+    pub unsafe fn verify_restored(self, target: &NestedPageTable, range: EffectGuestRange) -> Result<(), Error> {
+        let (_, expected) = self.addresses(range).ok_or(Error::InvalidState)?;
+        if unsafe { target.verified_private_range(range)? } != expected {
+            return Err(Error::InvalidState);
+        }
+        Ok(())
     }
 }
 
@@ -1462,6 +1490,51 @@ mod tests {
                 target.map_shared_range(0, pin.source, 1, true).unwrap();
                 assert!(!valid(&[first, last]));
             }
+        }
+    }
+
+    #[test]
+    fn shared_source_requires_each_original_destination_on_revocation() {
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            check_shared_source(backend);
+        }
+    }
+
+    fn check_shared_source(backend: BackendKind) {
+        let mut pages = [Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT])];
+        let mut dirs = [TestDirectories::new(), TestDirectories::new(), TestDirectories::new()];
+        let [source, left, right] = core::array::from_fn(|index| {
+            let base = (index as u64 + 1) * 0x20_0000;
+            let mut table = NestedPageTable::test_new(backend, pages[index].0.as_mut_ptr() as u64, base, 4);
+            dirs[index].link(&mut table);
+            table
+        });
+        let window = EffectGuestRange::new(PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        let part = EffectGuestRange::new(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let outside = EffectGuestRange::new(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let host = source.guest_host_address(part.start, PAGE_SIZE).unwrap();
+
+        // 試験が全テーブルを所有し、ゲストは実行しない。
+        unsafe {
+            for table in [&source, &left, &right] {
+                table.restore_owned_range(0, 4).unwrap();
+            }
+            let a = MappingBacking::inspect(&source, &left, window).unwrap();
+            let b = MappingBacking::inspect(&source, &right, window).unwrap();
+            left.map_shared_range(part.start, host, 1, false).unwrap();
+            right.map_shared_range(part.start, host, 1, false).unwrap();
+            assert!(a.verify_revocation(&right, part, host).is_err());
+            assert!(a.verify_revocation(&left, part, host - PAGE_SIZE).is_err());
+            a.verify_revocation(&left, part, host).unwrap();
+            left.restore_owned_range(part.start, 1).unwrap();
+            a.verify_restored(&left, part).unwrap();
+            assert!(a.verify_restored(&left, outside).is_err());
+            assert!(b.verify_restored(&left, part).is_err());
+            assert!(b.verify_restored(&right, part).is_err());
+            b.verify_revocation(&right, part, host).unwrap();
+            right.restore_owned_range(part.start, 1).unwrap();
+            b.verify_restored(&right, part).unwrap();
+            assert!(a.verify_restored(&right, part).is_err());
         }
     }
 
