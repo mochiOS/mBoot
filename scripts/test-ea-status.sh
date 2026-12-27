@@ -852,7 +852,7 @@ passed() {
         fi
         if [[ $mode == modules-query-busy ]]; then
             grep -Fq '[Domain 4] IPM: refused disclosure charged once without confirmation' "$log" &&
-                grep -Fq '[Domain 1] EA01 QUERY: occupied mailbox; disclosure cancelled and retired' "$log"
+                grep -Fq '[Domain 1] EA01 QUERY: stop confirmed after lost reply on occupied mailbox' "$log"
             return
         fi
         if [[ $mode == modules-query-restricted || $mode == modules-query-ledger ]]; then
