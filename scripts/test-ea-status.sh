@@ -44,11 +44,11 @@ case $mode in
     multi-handoff-status) fixture=publish-close; features=ea-execute-recovery-test,ea-boot-replay-test; default_log=ea-$mode.log ;;
     prepare-close) fixture=publish-close; features=ea-prepare-close-test; default_log=ea-$mode.log ;;
     publish-close) fixture=publish-close; features=ea-publish-close-test; default_log=ea-publish-close.log ;;
-    modules|modules-authority|modules-alias-adjacent|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
+    modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range) fixture=service; default_log=ea-$mode.log ;;
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -157,7 +157,8 @@ case $mode in
     modules-alias-missing) ;;
     modules-alias-fault) rule_args+=("-DIPM_TEST_ALIAS=adjacent" "-DIPM_EXPECT_POLICY_REASON=4") ;;
     modules-alias-change) rule_args+=("-DIPM_TEST_ALIAS=change") ;;
-    modules-alias-adjacent|modules-query-ledger) rule_args+=("-DIPM_TEST_ALIAS=adjacent") ;;
+    modules-alias-import-reject) rule_args+=("-DIPM_TEST_ALIAS=overlap") ;;
+    modules-alias-import|modules-alias-adjacent|modules-query-ledger) rule_args+=("-DIPM_TEST_ALIAS=adjacent") ;;
     modules-alias-overlap) rule_args+=("-DIPM_TEST_ALIAS=overlap" "-DIPM_EXPECT_POLICY_REASON=1") ;;
     modules-budget-fault|modules-overlap-fault) rule_args+=("-DIPM_EXPECT_POLICY_REASON=4") ;;
     modules-budget-stop) rule_args+=("-DIPM_EXPECT_POLICY_REASON=5" "-DIPM_TEST_BUDGET_STOP=ON") ;;
@@ -428,6 +429,15 @@ if [[ $mode == modules* ]]; then
         fi
     fi
 
+    if [[ $mode == modules-alias-import* ]]; then
+        eac compile --module ::ledger --version 1.0.0 --import "$work/boot.eam" \
+            --idl "$ipm/tests/boot_import_ledger.idl" --source "$ipm/tests/boot_import_ledger.c" \
+            --output "$work/ledger.unsigned"
+        eac sign --input "$work/ledger.unsigned" --key "$work/seed" --output "$work/ledger.eam"
+        catalog+=(--module "$work/ledger.eam" "$work/key")
+        files+=("$work/ledger.eam")
+    fi
+
     if [[ $mode == modules-seal* ]]; then
         eac compile --module ::maintenance --version 1.0.0 --import "$work/boot.eam" \
             --idl "$ipm/tests/boot_maintain.idl" --source "$ipm/tests/boot_maintain.c" \
@@ -574,6 +584,7 @@ scenario_ids() {
         modules-seal*) echo T01 ;;
         modules-query-import) echo 'T04 T17 T29 T32 T49' ;;
         modules-import*) echo 'T29 T30 T49' ;;
+        modules-alias-import*) echo 'T07 T08 T20 T49' ;;
         modules-alias-missing) echo 'T07 T08 T29 T30' ;;
         modules-alias-change) echo 'T07 T08 T20 T45' ;;
         modules-alias-fault) echo 'T07 T08 T22 T35' ;;
@@ -623,6 +634,9 @@ if [[ -n $evidence ]]; then
             # 一時鍵が異なる試行間でも、署名前の規則を比較できるようにする。
             if [[ $mode != modules-replaced && -f $work/unsigned.eam ]]; then
                 record_hash unsigned.eam "$work/unsigned.eam"
+                if [[ $mode == modules-alias-import* ]]; then
+                    record_hash ledger.unsigned "$work/ledger.unsigned"
+                fi
             fi
             record_hash IPM.EAM "$work/IPM.EAM"
             for file in "${files[@]}"; do record_hash "${file##*/}" "$file"; done
@@ -1099,7 +1113,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         sleep 0.1
         continue
     fi
-    if [[ -n $replay_source || $fixture == failure || $mode == modules-import-* || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-alias-missing || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
+    if [[ -n $replay_source || $fixture == failure || $mode == modules-import-* || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-alias-missing || $mode == modules-alias-import-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing || $mode == modules-repair-invalid-args || $mode == code-rule-* ]]; then
         if [[ -n $replay_source ]] && grep -Eq 'IPM ready;|EA mapping issued' "$log"; then break; fi
         if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
             reason=41
@@ -1122,7 +1136,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
                 code-rule-wrong-image) reason=52 ;;
                 code-rule-wrong-cpu) reason=53 ;;
             esac
-            if [[ $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-alias-missing || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing ]]; then
+            if [[ $mode == modules-import-reject || $mode == modules-seal-disabled || $mode == modules-reject || $mode == modules-alias-missing || $mode == modules-alias-import-reject || $mode == modules-state-range || $mode == modules-repair-missing || $mode == modules-query-missing ]]; then
                 grep -Fq "IPM boot modules verified: ${#files[@]}" "$log" || break
                 reason=47
             fi
