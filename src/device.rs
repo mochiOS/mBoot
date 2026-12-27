@@ -301,6 +301,25 @@ impl DeviceTable {
         Ok(())
     }
 
+    // 起動時に解決した機器の位置は、所有権を返却しても動かさない。
+    pub(crate) fn permitted_devices(&self) -> impl Iterator<Item = (usize, u32, u16)> + '_ {
+        self.devices[..self.count]
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, record)| {
+                (record.allowed_domain != 0).then_some((
+                    slot,
+                    record.allowed_domain,
+                    record.info.requester,
+                ))
+            })
+    }
+
+    pub(crate) fn owner_at(&self, slot: usize, requester: u16) -> Option<u32> {
+        let record = self.devices[..self.count].get(slot)?;
+        (record.info.requester == requester).then_some(record.info.owner_domain)
+    }
+
     pub fn claimed_requesters(&self, domain_id: u32) -> impl Iterator<Item = u16> + '_ {
         self.devices[..self.count]
             .iter()

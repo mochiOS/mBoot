@@ -875,7 +875,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     // 終了時の機器一覧も、ファームウェアがメモリを割り当てられる間に予約する。
     let joint_count = if direct_pci || data_disk { manifest.device_count() } else { 0 };
-    let mut pci_shutdown = pci_shutdown::Shutdown::new(joint_count);
+    let stop_slots = match pci_shutdown::Shutdown::reserve(joint_count) {
+        Ok(slots) => slots,
+        Err(_) => return Status::OUT_OF_RESOURCES,
+    };
     let mut direct_indices = Vec::with_capacity(assignments.len());
     // 直接割り当てと併用する場合も、Data の変換表と割り込み表を別に確保する。
     let mut isolated_pages = if direct_pci && data_disk {
@@ -1272,6 +1275,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 halt_with_error("PCI ownership policy", mboot::Error::InvalidManifest)
             }
         };
+    let mut pci_shutdown = pci_shutdown::Shutdown::bind(stop_slots, &devices, &prepared_domains);
     let mut pci_assignments = pci::AssignmentTable::new();
     log!("PCI ownership table: {} device(s)", devices.len());
     let mut dma_remapper = if let Some(topology) = iommu_topology {

@@ -68,17 +68,37 @@ pub(super) fn release_pci_device(
 }
 
 pub(super) struct Shutdown {
-    joint: bool,
-    pending: Vec<Request>,
+    plan: Option<revocation::Plan>,
+    slots: Vec<Request>,
 }
 
 impl Shutdown {
-    // ファームウェアのメモリ割り当てが使える起動時に、機器の登録数だけ予約する。
-    pub fn new(count: usize) -> Self {
-        Self {
-            joint: count != 0,
-            pending: Vec::with_capacity(count),
-        }
+    // ファームウェア終了後は拡張しない。予約できなければ機器を公開しない。
+    pub fn reserve(count: usize) -> Result<Vec<Request>, alloc::collections::TryReserveError> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count)?;
+        slots.resize_with(count, || Request::new(0, 0, 0));
+        Ok(slots)
+    }
+
+    pub fn bind(
+        slots: Vec<Request>,
+        devices: &DeviceTable,
+        domains: &[super::PreparedDomain],
+    ) -> Self {
+        let plan = if slots.is_empty() {
+            None
+        } else {
+            Some(
+                revocation::Plan::bind(devices, slots.len(), |owner| {
+                    domains.iter().position(|domain| domain.id == owner)
+                })
+                .unwrap_or_else(|_| {
+                    halt_with_error("PCI shutdown reservation", mboot::Error::InvalidManifest)
+                }),
+            )
+        };
+        Self { plan, slots }
     }
 
     pub fn stop(
@@ -100,32 +120,24 @@ impl Shutdown {
         remapper: &mut Option<iommu::DmaRemapper>,
         before_reset: impl FnOnce(&mut [RuntimeDomain]) -> T,
     ) -> (Option<u64>, T) {
-        if !self.joint {
+        let Some(plan) = &self.plan else {
+            return (None, before_reset(domains));
+        };
+        let pending = plan
+            .pending(devices, &mut self.slots, |index| {
+                domains.get(index).map(|runtime| runtime.domain.id().get())
+            })
+            .unwrap_or_else(|_| {
+                halt_with_error("PCI shutdown inventory", mboot::Error::InvalidState)
+            });
+        if pending.is_empty() {
             return (None, before_reset(domains));
         }
-        let inventory = &*devices;
-        let claimed = domains.iter().enumerate().flat_map(|(index, runtime)| {
-            let owner = runtime.domain.id().get();
-            inventory
-                .claimed_requesters(owner)
-                .map(move |id| (index, owner, id))
-        });
-        for (index, owner, requester) in claimed {
-            if self.pending.len() == self.pending.capacity() {
-                halt_with_error("PCI shutdown inventory", mboot::Error::InvalidState);
-            }
-            self.pending.push(Request::new(index, owner, requester));
-        }
-
-        if self.pending.is_empty() {
-            return (None, before_reset(domains));
-        }
-        let count = self.pending.len();
+        let count = pending.len();
         // 専用 VM の実行はすべて停止済み。失敗時はリセットにも隔離完了通知にも進まない。
-        let stopped = unsafe {
-            revocation::revoke(&mut self.pending, devices, assignments, remapper.as_mut())
-        }
-        .unwrap_or_else(|error| failed(error));
+        let stopped =
+            unsafe { revocation::revoke(pending, devices, assignments, remapper.as_mut()) }
+                .unwrap_or_else(|error| failed(error));
         let detached = super::timer::now();
         let result = before_reset(domains);
         serial::print(format_args!(
@@ -135,7 +147,6 @@ impl Shutdown {
         for (index, descriptor) in stopped {
             finish(index, descriptor, domains, devices, assignments);
         }
-        self.pending.clear();
         (Some(detached), result)
     }
 }
