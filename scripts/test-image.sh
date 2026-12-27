@@ -68,11 +68,15 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     elif [[ ${1:-} == --write-failure ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
-    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure ]]; then
-        [[ $VERSION == 8 ]] || exit 2
+    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
+        if [[ $1 == --file-* ]]; then
+            [[ $VERSION == 6 ]] || exit 2
+        else
+            [[ $VERSION == 8 ]] || exit 2
+        fi
         # 両試験とも書き込み完了と明示的な同期を分ける。
         data_mode=cache=writeback,werror=report
-        if [[ $1 == --flush-failure ]]; then
+        if [[ $1 == --flush-failure || $1 == --file-flush-failure ]]; then
             [[ -f ${HV_DATA_VOLUME%/*}/flush-error.conf ]] || exit 2
             data_backend="blkdebug:${HV_DATA_VOLUME%/*}/flush-error.conf:$HV_DATA_VOLUME"
         fi
@@ -431,6 +435,28 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
         /IPM confirmed Data operation|IPM rejected Data completion|protected peer [0-9]+ Stopped/ { bad=1 }
         END { if (bad || order != 11) exit 1 }
     ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
+if [[ ${1:-} == --file-flush-failure ]]; then
+    wait_for_quarantine
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /IPM confirmed Data operation 1$/ { step(2) }
+        /PCI DMA detached before reset:/ { if ($NF != 1) bad=1; step(3) }
+        /PCI requester 0018 retired until reboot/ { step(4) }
+        /IPM rejected Data completion/ { step(5) }
+        /Data delivery withheld/ {
+            if ($(NF-1) != "serial=3" || $NF != "operation=4") bad=1
+            step(6)
+        }
+        /IPM quarantined Data volume/ { step(7) }
+        /IPM confirmed device quarantine/ { step(8) }
+        /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
+        END { if (bad || order != 8) exit 1 }
+    ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi
 

@@ -2446,9 +2446,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if (ea_data::SUBMIT..=ea_data::REPORT).contains(&vm_exit.hypercall_number)
-            || vm_exit.hypercall_number == ea_data::FILE_WRITE
-        {
+        if ea_data::handles(vm_exit.hypercall_number) {
             // 撤回中は進行中の承認を破棄し、停止済みの Data VM を再開しない。
             if pending_quarantine.is_some() {
                 notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
@@ -2503,6 +2501,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 _ => None,
             };
             if data_failure.is_some() {
+                continue;
+            }
+            #[cfg(feature = "ea-data-file-test")]
+            if let Some(ea_data::Outcome::TestFile(number)) = outcome {
+                runtime_domains[index].pending_result = number;
                 continue;
             }
             let dispatched = outcome.is_some();

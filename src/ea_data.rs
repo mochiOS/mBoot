@@ -9,10 +9,19 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+const TEST_FILE: u64 = 0x4541_0136;
+
+pub fn handles(number: u64) -> bool {
+    (SUBMIT..=REPORT).contains(&number) || number == FILE_WRITE
+        || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
+}
+
 pub const FILE_WRITE: u64 = 0x4541_0135;
 
 pub enum Outcome {
     Handled,
+    #[cfg(feature = "ea-data-file-test")]
+    TestFile(u64),
     CompletionDenied,
     InvalidDecision,
     TransferFailed,
@@ -363,6 +372,16 @@ impl Volume {
         exit: VmExit,
     ) -> Option<Outcome> {
         match exit.hypercall_number {
+            #[cfg(feature = "ea-data-file-test")]
+            TEST_FILE if caller == self.monitor && !run[self.system] && !run[self.adapter]
+                && !self.channel.file_pending() && exit.arg0 == 3 && exit.arg2 == 4
+                && self.decisions.current(exit.arg1, exit.arg2) => {
+                super::serial::print(format_args!("[mBoot] IPM published Data test file version 2\n"));
+                guests[self.system].pending_result = 0;
+                run[self.system] = true;
+                run[self.monitor] = false;
+                Some(())
+            }
             FILE_WRITE if caller == self.monitor => {
                 if self.begin_file(guests, run, exit).is_none() {
                     self.stop();
@@ -402,6 +421,8 @@ impl Volume {
             self.stop();
             return Some(Outcome::CompletionDenied);
         }
+        #[cfg(feature = "ea-data-file-test")]
+        let first_read = self.channel.confirming().is_some_and(|r| r.serial == 1 && r.operation == READ);
         let transfer = if self.checking_report && self.channel.file_pending() {
             self.finish_file(guests, run)
         } else if self.checking_report {
@@ -420,6 +441,13 @@ impl Volume {
         if transfer.is_none() {
             self.stop();
             return Some(Outcome::TransferFailed);
+        }
+        #[cfg(feature = "ea-data-file-test")]
+        if first_read {
+            // 最初の読み取りを返す直前に、IPM の試験用要求を一件だけ実行する。
+            run[self.system] = false;
+            run[self.monitor] = true;
+            return Some(Outcome::TestFile(TEST_FILE));
         }
         Some(Outcome::Handled)
     }

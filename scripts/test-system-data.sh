@@ -90,6 +90,7 @@ profile=${2:-data}
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
+    data-file|data-file-failure) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -227,7 +228,30 @@ if [[ $suite == window-timeout || $suite == window-idle ]]; then
     finish_boot PASS
     exit 0
 fi
+if [[ $suite == data-file || $suite == data-file-failure ]]; then
+    # 試験用コピーに新規作成し、既存ファイルや未割当て領域は使用しない。
+    sample=/ipm-write-test
+    debugfs -R "stat $sample" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
+    printf '%0512d' 0 > "$work/before"
+    tr '0' 'B' < "$work/before" > "$work/after"
+    debugfs -w -R "write $work/before $sample" "$HV_DATA_VOLUME"
+    debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/before"
+    block=$(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null)
+    bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
+    [[ $block =~ ^[1-9][0-9]*$ && $bytes =~ ^(1024|2048|4096)$ ]]
+    sector=$((block * bytes / 512))
+    ((sector > 0 && sector < 262144))
+    build+=("TEST_FILE_SECTOR=$sector")
+fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
+
+if [[ $suite == data-file-failure ]]; then
+    printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
+    run_boot "$suite" --file-flush-failure
+    finish_boot PASS
+    echo 'Data file sync failure: PASS (publication withheld, Data quarantined)'
+    exit 0
+fi
 
 if [[ $suite == data-flush-failure ]]; then
     # 書き込み自体は成功させ、専用 VM からの明示的な同期だけを失敗させる。
@@ -261,6 +285,7 @@ if [[ ${2:-} == display-failure || ${2:-} == input-failure ]]; then
 fi
 
 boot_options=()
+if [[ $suite == data-file ]]; then boot_options+=(--file-flush); fi
 if [[ $suite == data-flush ]]; then boot_options+=(--flush); fi
 for boot in 1 2; do
     run_boot "boot-$boot" "${boot_options[@]}"
@@ -287,6 +312,13 @@ for boot in 1 2; do
         debugfs -R "cat $settings" "$HV_DATA_VOLUME" 2>/dev/null |
             cmp -s - <(printf 'auto_login=false\nauto_login_user=\n')
         echo "Data settings boot $boot: PASS"
+    fi
+    if [[ $suite == data-file ]]; then
+        [[ $(grep -Fc 'IPM published Data test file version 2' "$HV_SERIAL_LOG") == 1 ]]
+        debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/after"
+        echo "Data file sector $sector: PASS"
+        finish_boot PASS
+        exit 0
     fi
     current=$(access_time)
     [[ $current != "$previous" ]]

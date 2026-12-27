@@ -39,6 +39,11 @@ impl Decisions {
         Some(frame)
     }
 
+    #[cfg(feature = "ea-data-file-test")]
+    pub fn current(&self, epoch: u64, sequence: u64) -> bool {
+        !self.pending && epoch == self.epoch.get() && sequence == self.sequence
+    }
+
     pub fn matches(&self, epoch: u64, sequence: u64) -> bool {
         self.pending && epoch == self.epoch.get() && sequence == self.sequence
     }
