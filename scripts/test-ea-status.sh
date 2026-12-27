@@ -23,7 +23,7 @@ case $mode in
     handoff-loss-source) fixture=service; features=ea-boot-replay-test,ea-reply-loss-test; default_log=ea-$mode.log ;;
     boot-source|boot-replay|handoff-loss-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
-    modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
+    modules-lifetime|modules-effect|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
     query-range) fixture=query; default_log=ea-$mode.log ;;
     query|modules-query) fixture=$mode; default_log=ea-$mode.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
@@ -51,7 +51,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -240,6 +240,7 @@ if $recovery; then
 fi
 if [[ $fixture == modules-query ]]; then
     if [[ $mode == modules-query ]]; then rule_args+=("-DIPM_TEST_QUERY_RECEIPT=ON"); fi
+    if [[ $mode == modules-effect-pending ]]; then rule_args+=("-DIPM_TEST_EFFECT_PENDING=ON"); fi
     if [[ $mode == modules-query-cancel ]]; then rule_args+=("-DIPM_TEST_QUERY_CANCEL=ON"); fi
     if [[ $mode == modules-query-busy ]]; then rule_args+=("-DIPM_TEST_QUERY_BUSY=ON"); fi
     if [[ $mode == modules-query-timed || $mode == modules-effect-timed ]]; then
@@ -253,7 +254,7 @@ if [[ $fixture == modules-query ]]; then
         names=::ipm::Ops::get
         rule_args+=("-DIPM_TEST_LIFETIME=ON")
         printf 'mnu_effects = "::ipm::Ops::gen@32+33,::ipm::Ops::use@32+34+35,::ipm::Ops::cut@32+33+34,::ipm::Ops::zap@32+34,::ipm::Ops::aud@32+34,::ipm::Ops::dep@32,::ipm::Ops::off@32,::ipm::Ops::pin@34,::ipm::Ops::rel@32+34"\n' > "$work/queries.toml"
-    elif [[ $mode == modules-effect || $mixed_repair == true || $mode == modules-effect-timed ]]; then
+    elif [[ $mode == modules-effect || $mode == modules-effect-pending || $mixed_repair == true || $mode == modules-effect-timed ]]; then
         names=::ipm::Ops::get
         printf 'mnu_effects = "::ipm::Ops::duo@32+95,::ipm::Ops::set@32,::ipm::Ops::del@33,::ipm::Ops::tie@32+95,::ipm::Ops::rev@32+95,::ipm::Ops::cut@32+95,::ipm::Ops::own@32+95,::ipm::Ops::aud@32+95,::ipm::Ops::use@32+33,::ipm::Ops::via@32+33+95,::ipm::Ops::zap@33+95,::ipm::Ops::pin@33+95,::ipm::Ops::pop@33+95"\n' > "$work/queries.toml"
     fi
@@ -370,7 +371,7 @@ if [[ $mode == modules* ]]; then
         elif [[ $mode == modules-lifetime ]]; then
             idl=boot_lifetime.idl
             source=boot_lifetime.c
-        elif [[ $mode == modules-effect || $mixed_repair == true || $mode == modules-effect-timed ]]; then
+        elif [[ $mode == modules-effect || $mode == modules-effect-pending || $mixed_repair == true || $mode == modules-effect-timed ]]; then
             idl=boot_effect.idl
             source=boot_effect.c
         fi
@@ -605,6 +606,7 @@ scenario_ids() {
         query-range) echo 'T04 T05 T17' ;;
         modules-effect-timed|modules-query-timed) echo 'T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
+        modules-effect-pending) echo 'T04 T05' ;;
         modules-effect) echo 'T07 T08 T19' ;;
         modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss) echo 'T46 T55' ;;
         modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice) echo 'T04 T07 T08 T19 T55' ;;
@@ -814,6 +816,11 @@ passed() {
         fi
         if [[ $mode == modules-lifetime ]]; then
             grep -Fq '[Domain 1] EA01 EFFECT: explicit and automatic retirement blocked new references; dependency released; reuse denied' "$log"
+            return
+        fi
+        if [[ $mode == modules-effect-pending ]]; then
+            grep -Fq '[Domain 4] IPM: unread disclosure withdrawn before commit' "$log" &&
+            grep -Fq '[Domain 1] EA01 EFFECT: private state denied pending and new disclosure' "$log"
             return
         fi
         if [[ $mode == modules-effect || $mixed_repair == true ]]; then
