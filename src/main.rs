@@ -4263,10 +4263,15 @@ fn cleanup_domain_resources(
     {
         ea_stream::disconnect(runtime_domains, index);
         // 同じ番号の端点を再接続する前に、制御とブロック転送の両方向を閉じる。
+        let old_reply = domain_id == ea_mailbox::APPLICATION.domain
+            && mailboxes.control.pending(ea_mailbox::APPLICATION);
         mailboxes.block.disconnect(domain_id);
         if let Some(ticket) = mailboxes.control.disconnect(domain_id) {
             serial::print(format_args!("[mBoot] Domain {} stopped; unread disclosure {} withdrawn\n",
                 domain_id.get(), ticket));
+        }
+        if old_reply && !mailboxes.control.pending(ea_mailbox::APPLICATION) {
+            log!("Application mailbox retired with unread reply");
         }
     }
     // 専用 VM の障害でも、最初の機器のリセット前に同じ構成の全機器を遮断する。

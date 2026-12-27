@@ -27,6 +27,13 @@ sub rejects {
     like($@, $reason, "$reason");
 }
 
+for my $policy ('always', 'on-failure') {
+    my $restart = $source;
+    $restart =~ s/(role = "application".*?restart = )"never"\nmax_restarts = 0/$1"$policy"\nmax_restarts = 1/s
+        or die "application restart policy missing";
+    rejects($restart, qr/protected Domains require restart = never/);
+}
+
 is(read_mboot_config($config)->{mapping_limit}, 1, 'one mapping by default');
 for my $limit (1 .. 3) {
     my $file = File::Temp->new();

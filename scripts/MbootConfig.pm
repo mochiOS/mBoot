@@ -191,6 +191,8 @@ sub read_mboot_config {
             or die "$path: current bootstrap requires autostart Domains\n";
         $domain->{restart} =~ /^(?:never|on-failure|always)$/
             or die "$path: invalid Domain restart policy\n";
+        die "$path: protected Domains require restart = never\n"
+            if $root{protected} && $domain->{restart} ne 'never';
         if ($domain->{restart} eq 'never') {
             $domain->{max_restarts} == 0
                 or die "$path: never-restarted Domain must use max_restarts = 0\n";
