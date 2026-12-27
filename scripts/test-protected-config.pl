@@ -88,6 +88,24 @@ for my $invalid ('::ipm::*', '::other::count', '::ipm::a,::ipm::a', '::ipm::a,',
     rejects(qq{mnu_queries = "$invalid"\n} . $system, qr/invalid or duplicate mnu query/);
 }
 
+my $objects = qq{external_objects = "::contract::Item\@32=0,::contract::Counter\@95=18446744073709551615"\n};
+my $seeded = File::Temp->new();
+print {$seeded} $objects, $system;
+close $seeded;
+my $startup = read_mboot_config($seeded->filename);
+is($startup->{external_objects}, '::contract::Item@32=0;::contract::Counter@95=18446744073709551615',
+    'external state keeps the full unsigned range');
+is_deeply($startup->{channels}, [], 'initial state grants no communication channel');
+rejects($objects . $source, qr/require protected IPM modules/);
+rejects($system . "\n" . $objects, qr/external_objects must be a root/);
+rejects($objects . qq{mnu_effects = "::ipm::Ops::set\@32"\n} . $system, qr/read-only/);
+rejects($objects . qq{repair_effect = "::ipm::Ops::set\@95"\n} . $system, qr/read-only/);
+for my $bad ('', '::contract::Item@31=0', '::contract::Item@96=0', '::contract::Item@32=01',
+             '::contract::Item@32=18446744073709551616', '::contract::Item@32=-1', '::ea::A@32=1',
+             '::ipm::A@32=1', '::a::B@32=1,::a::C@32=1', '::a::B@33=1,::a::C@32=1') {
+    rejects(qq{external_objects = "$bad"\n} . $system, qr/invalid external/);
+}
+
 my $repair = qq{repair_effect = "::ipm::Ops::set\@32+33"\n};
 my $repair_file = File::Temp->new();
 print {$repair_file} $repair, $system;

@@ -319,6 +319,7 @@ if ($protected) {
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
         '-DIPM_REPAIR_ARGUMENTS=' . ($config->{repair_arguments} // ''),
         '-DIPM_REPAIR_EFFECT=' . ($config->{repair_effect} // ''),
+        '-DIPM_EXTERNAL_OBJECTS=' . ($config->{external_objects} // ''),
         '-DIPM_MNU_EFFECTS=' . ($config->{mnu_effects} // ''),
         '-DIPM_MNU_QUERIES=' . ($config->{mnu_queries} // ''));
     run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');

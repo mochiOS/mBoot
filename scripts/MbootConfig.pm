@@ -73,7 +73,7 @@ sub read_mboot_config {
         $line =~ /^([a-z][a-z0-9_]*)\s*=\s*(.+)$/
             or die "$path:$line_number: invalid config line\n";
         my ($key, $raw) = ($1, $2);
-        if (($key eq 'repair_effect' || $key eq 'repair_arguments') && $current != \%root) {
+        if (($key eq 'repair_effect' || $key eq 'repair_arguments' || $key eq 'external_objects') && $current != \%root) {
             die "$path:$line_number: $key must be a root setting\n";
         }
         if ($key eq 'data_metadata') {
@@ -308,7 +308,25 @@ sub read_mboot_config {
             && $root{repair_arguments} =~ /\A(?:[0-9a-f]{2}){1,1024}\z/
             or die "$path: invalid repair arguments or missing operation bindings\n";
     }
-    if ($queries || $repair) {
+    # 起動時の読取り専用オブジェクトは型名と論理IDで指定し、権限を付与しない。
+    my %external;
+    if (exists $root{external_objects}) {
+        my @entries = split /,/, $root{external_objects}, -1;
+        @entries && @entries <= 16 or die "$path: invalid external object count\n";
+        my $previous = 31;
+        for my $entry (@entries) {
+            $entry =~ /\A((?:::[A-Za-z_][A-Za-z0-9_]*){2,})\@([1-9][0-9])=(0|[1-9][0-9]{0,19})\z/
+                or die "$path: invalid external object\n";
+            my ($type, $id, $state) = ($1, $2, $3);
+            length($type) <= 255 && $type !~ /\A::(?:ea|ipm)::/ && $id > $previous && $id <= 95
+                && (length($state) < 20 || $state le '18446744073709551615')
+                or die "$path: invalid external type, ID or state\n";
+            $external{$id} = 1;
+            $previous = $id;
+        }
+        $root{external_objects} = join ';', @entries;
+    }
+    if ($queries || $repair || %external) {
         $root{protected} && !@devices
             && (grep { $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)
             or die "$path: operation bindings require protected IPM modules without device assignments\n";
@@ -333,6 +351,7 @@ sub read_mboot_config {
 
                 my $previous = 31;
                 for my $id (split /\+/, $2) {
+                    !$external{$id} or die "$path: read-only external target in $label\n";
                     $id > $previous && $id <= 95 or die "$path: invalid or duplicate $label target\n";
                     $previous = $id;
                 }

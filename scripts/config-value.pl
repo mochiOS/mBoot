@@ -9,7 +9,7 @@ use MbootConfig qw(read_mboot_config);
 @ARGV == 2 or die "usage: $0 CONFIG KEY\n";
 my ($file, $key) = @ARGV;
 my $config = read_mboot_config($file);
-if ($key eq 'mnu_queries' || $key eq 'mnu_effects' || $key eq 'repair_effect' || $key eq 'repair_arguments') {
+if ($key eq 'external_objects' || $key eq 'mnu_queries' || $key eq 'mnu_effects' || $key eq 'repair_effect' || $key eq 'repair_arguments') {
     print(($config->{$key} // ''), "\n");
     exit 0;
 }
