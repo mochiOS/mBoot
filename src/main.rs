@@ -23,7 +23,7 @@ mod ea_shared;
 #[cfg(feature = "ea-protected")]
 mod ea_exec;
 #[cfg(feature = "ea-protected")]
-mod ea_mailbox;
+use mboot::ea_mailbox;
 #[cfg(feature = "ea-protected")]
 mod ea_publication;
 #[cfg(feature = "ea-protected")]
@@ -2609,7 +2609,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if matches!(
             vm_exit.hypercall_number,
             ea_mailbox::SEND | ea_mailbox::RECEIVE | ea_stream::NOTIFY
+                | ea_mailbox::TRACKED_SEND | ea_mailbox::TAKE_RECEIPT
         ) {
+            let tracked = matches!(vm_exit.hypercall_number, ea_mailbox::TRACKED_SEND | ea_mailbox::TAKE_RECEIPT);
+            if tracked && (ipm_index != Some(index) || !runtime.ready || runtime.restart_count != 0
+                || vm_exit.arg2 != control_epoch.get() || block_access.is_some())
+            {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
             let before = block_access;
             let result = if block_adapter && vm_exit.arg0 == 16 {
                 handle_ea_mailbox(
@@ -5336,6 +5344,17 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         return HYPERCALL_INVALID_ARGUMENT;
     };
 
+    if exit.hypercall_number == ea_mailbox::TAKE_RECEIPT {
+        let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
+        return mailbox.take_receipt(endpoint, exit.arg1).map(u64::from).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+    }
+    let tracked = exit.hypercall_number == ea_mailbox::TRACKED_SEND;
+    if tracked {
+        // 起動番号の検査後は通常の送信と同じ端点、私有ページ、空き枠の検査を通す。
+        exit.hypercall_number = ea_mailbox::SEND;
+        exit.arg2 = 0;
+    }
+
     // A bound System can supply the 16 notice bytes in registers. Normalize
     // the transport here so delivery, backpressure and sender identity use
     // the same checks as a mailbox send. Only IPM interprets the notice.
@@ -5419,7 +5438,16 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             );
 
         let mut length = 0;
-        if direct {
+        let mut result = HYPERCALL_SUCCESS;
+        if tracked {
+            if receiver.domain.role() != DomainRole::System || receiver.restart_count != 0 {
+                return HYPERCALL_INVALID_ARGUMENT;
+            }
+            let Some(serial) = mailbox.send_tracked(domain, endpoint, frame) else {
+                return HYPERCALL_INVALID_ARGUMENT;
+            };
+            result = serial;
+        } else if direct {
             // A parked receiver has no queued message on the watched port.
             // Keep the ordinary backpressure check even on direct transfers.
             if mailbox.pending(endpoint) {
@@ -5447,20 +5475,21 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             receiver.pending_result = ready | (length << ea_mailbox::SIZE_SHIFT);
             runnable[target] = true;
         }
-        HYPERCALL_SUCCESS
+        result
     } else {
         if exit.arg1 != 0 {
             return HYPERCALL_INVALID_ARGUMENT;
         }
-        let Some(delivery) = mailbox.receive(ea_mailbox::Endpoint { domain, port }) else {
-            return 0;
-        };
-        // SAFETY: The caller exited and the private span was checked above.
-        unsafe { write_mailbox(page, &delivery.prefix, &delivery.frame[..delivery.size]) };
+        let generation = u64::from(caller.restart_count) + 1;
+        let size = mailbox.receive(ea_mailbox::Endpoint { domain, port }, generation, |prefix, frame| {
+            // 呼び出し元は退出済みで、私有ページの範囲を確認した。
+            unsafe { write_mailbox(page, prefix, frame) };
+        });
+        let Some(size) = size else { return 0 };
         if let Some(access) = block_access {
             access.on_receive(domain.get(), port);
         }
-        delivery.size as u64
+        size as u64
     }
 }
 

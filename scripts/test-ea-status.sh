@@ -239,6 +239,7 @@ if $recovery; then
     fi
 fi
 if [[ $fixture == modules-query ]]; then
+    if [[ $mode == modules-query ]]; then rule_args+=("-DIPM_TEST_QUERY_RECEIPT=ON"); fi
     if [[ $mode == modules-query-busy ]]; then rule_args+=("-DIPM_TEST_QUERY_BUSY=ON"); fi
     if [[ $mode == modules-query-timed || $mode == modules-effect-timed ]]; then
         rule_args+=("-DIPM_TEST_TIMED_OPERATION=ON")
@@ -868,6 +869,9 @@ passed() {
         if [[ $mode == modules-query-restricted || $mode == modules-query-ledger ]]; then
             grep -Fq '[Domain 1] EA01 QUERY: unlisted operation and memory authority denied' "$log"
             return
+        fi
+        if [[ $mode == modules-query ]]; then
+            grep -Fq '[Domain 4] IPM: mailbox receipt matched once after epoch and serial rejection' "$log" || return 1
         fi
         if [[ $mode == modules-query || $mode == modules-query-import ]]; then
             grep -Fq '[Domain 1] EA01 QUERY: nested report delivered once at byte limit' "$log" &&
