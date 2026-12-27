@@ -53,7 +53,7 @@ record_system_boot() {
             fault=${fault%%:*}
             system_hash "${fault##*/}" "$fault"
         fi
-        for name in test-image.sh test-system-data.sh system-evidence.sh; do
+        for name in test-image.sh test-system-data.sh system-evidence.sh data-file-policy.py; do
             system_hash "$name" "$ROOT/scripts/$name"
         done
         # EFI 区画から読み出す。開発用秘密鍵やディスク本体は保存しない。

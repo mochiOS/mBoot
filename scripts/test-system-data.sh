@@ -91,12 +91,87 @@ metadata_range() {
     echo "$1${3:-.}$2${3:-.}${digest%% *}"
 }
 
+# 変更が指定範囲内だけに収まることを確かめる。引数なしなら全件一致を要求する。
+check_policy_ranges() {
+    local item start size hash changed=0
+    for item in "${ranges[@]}"; do
+        IFS=: read -r start size hash <<< "$item"
+        [[ $(metadata_range "$start" "$size" :) == "$item" ]] && continue
+        [[ $# == 2 ]] && (( start >= $1 && start + size <= $2 ))
+        changed=1
+    done
+    (( changed == ($# == 2) ))
+}
+
+prepare_policy_files() {
+    local name policy table offset inode_bytes
+    sample=/ipm-policy-test
+    peer=/ipm-policy-peer
+    printf '%0512d' 1 > "$work/payload"
+    for name in "$sample" "$peer"; do
+        debugfs -R "stat $name" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
+        debugfs -w -R "write $work/payload $name" "$HV_DATA_VOLUME"
+        debugfs -R "cat $name" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/payload"
+    done
+
+    inode_bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '$1 == "Inode" && $2 == "size:" {print $3}')
+    read -r table offset < <(debugfs -R "imap $sample" "$HV_DATA_VOLUME" 2>/dev/null |
+        awk '/located at block/ {sub(/,/, "", $4); print $4, $6}')
+    [[ $table =~ ^[1-9][0-9]*$ && $offset =~ ^0x[0-9a-f]+$ && $inode_bytes =~ ^[1-9][0-9]*$ ]]
+    inode_start=$((table * bytes + offset))
+    inode_end=$((inode_start + inode_bytes))
+
+    policy=$(python3 scripts/data-file-policy.py "$HV_DATA_VOLUME" "$sample")
+    [[ $policy =~ ^data_metadata\ =\ \"([^\"]+)\"$ ]]
+    range=${BASH_REMATCH[1]}
+}
+
+swap_policy_blocks() {
+    # 同じ内容の二つのファイルで、名前・inode 番号・内容を保ったまま配置を交換する。
+    local first second name
+    first=$(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null)
+    second=$(debugfs -R "bmap $peer 0" "$HV_DATA_VOLUME" 2>/dev/null)
+    [[ $first =~ ^[1-9][0-9]*$ && $second =~ ^[1-9][0-9]*$ && $first != "$second" ]]
+    debugfs -R 'ls -p /' "$HV_DATA_VOLUME" 2>/dev/null > "$work/names"
+
+    debugfs -w -R "bmap $sample 0 $second" "$HV_DATA_VOLUME"
+    debugfs -w -R "bmap $peer 0 $first" "$HV_DATA_VOLUME"
+    [[ $(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null) == "$second" ]]
+    [[ $(debugfs -R "bmap $peer 0" "$HV_DATA_VOLUME" 2>/dev/null) == "$first" ]]
+    debugfs -R 'ls -p /' "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/names"
+    for name in "$sample" "$peer"; do
+        debugfs -R "cat $name" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/payload"
+    done
+    echo "Data policy: $sample moved from block $first to $second"
+}
+
+change_policy_contents() {
+    local block
+    block=$(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null)
+    [[ $block =~ ^[1-9][0-9]*$ ]]
+    # 元の位置に戻した後、ファイル先頭の一バイトだけを変更する。
+    debugfs -w -R "zap_block -f $sample -o 0 -l 1 -p 65 0" "$HV_DATA_VOLUME"
+    { printf A; tail -c +2 "$work/payload"; } > "$work/changed"
+    debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/changed"
+    check_policy_ranges "$((block * bytes))" "$(((block + 1) * bytes))"
+}
+
+reject_stale_policy() {
+    local before
+    e2fsck -fn "$HV_DATA_VOLUME"
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    run_boot "$1" --file-stale
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo "Data startup metadata: PASS (Data unchanged)"
+}
+
 previous=$(access_time)
 profile=${2:-data}
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -307,12 +382,18 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
-if [[ $suite == data-policy || $suite == data-policy-stale ]]; then
-    # 起動設定だけでルートディレクトリの先頭ブロックを保護する。
-    root=$(debugfs -R 'bmap / 0' "$HV_DATA_VOLUME" 2>/dev/null)
+if [[ $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-moved ]]; then
     bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
-    [[ $root =~ ^[1-9][0-9]*$ && $bytes =~ ^(1024|2048|4096)$ ]]
-    range=$(metadata_range "$((root * bytes))" "$bytes" :)
+    [[ $bytes =~ ^(1024|2048|4096)$ ]]
+    if [[ $suite == data-policy-moved ]]; then
+        prepare_policy_files
+    else
+        # 起動設定だけでルートディレクトリの先頭ブロックを保護する。
+        root=$(debugfs -R 'bmap / 0' "$HV_DATA_VOLUME" 2>/dev/null)
+        [[ $root =~ ^[1-9][0-9]*$ ]]
+        range=$(metadata_range "$((root * bytes))" "$bytes" :)
+    fi
+    IFS=, read -ra ranges <<< "$range"
     {
         printf 'data_metadata = "%s"\n' "$range"
         cat "$HV_CONFIG"
@@ -332,12 +413,7 @@ elif [[ $suite == data-policy-stale ]]; then
     [[ $(metadata_range "$((root * bytes))" "$bytes" :) != "$range" ]]
 fi
 if [[ $suite == data-file-stale || $suite == data-policy-stale ]]; then
-    e2fsck -fn "$HV_DATA_VOLUME"
-    before=$(sha256sum "$HV_DATA_VOLUME")
-    run_boot "$suite" --file-stale
-    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
-    finish_boot PASS
-    echo "Data startup metadata: PASS (Data unchanged)"
+    reject_stale_policy "$suite"
     exit 0
 fi
 
@@ -470,18 +546,33 @@ for boot in 1 2; do
         echo 'Data file restart: PASS (unexpected contents quarantined, Data unchanged)'
         exit 0
     fi
-    if [[ $suite == data-policy ]]; then
-        awk '
-            /IPM verified Data metadata ranges=1[[:space:]]*$/ { verified++ }
+    if [[ $suite == data-policy || $suite == data-policy-moved ]]; then
+        awk -v expected="${#ranges[@]}" '
+            /IPM verified Data metadata/ {
+                sub(/\r$/, "")
+                if ($NF != "ranges=" expected) bad=1
+                verified++
+            }
             /IPM confirmed Data operation/ { if (verified != 1) bad=1 }
             /IPM denied Data request|IPM published Data test file/ { bad=1 }
             END { if (bad || verified != 1) exit 1 }
         ' "$HV_SERIAL_LOG"
-        [[ $(metadata_range "$((root * bytes))" "$bytes" :) == "$range" ]]
+        check_policy_ranges
     fi
     current=$(access_time)
     [[ $current != "$previous" ]]
     echo "Data boot $boot: /var/lib/packages atime $previous -> $current"
     finish_boot PASS
+    if [[ $suite == data-policy-moved ]]; then
+        swap_policy_blocks
+        check_policy_ranges "$inode_start" "$inode_end"
+        reject_stale_policy relocated
+
+        swap_policy_blocks
+        check_policy_ranges
+        change_policy_contents
+        reject_stale_policy changed
+        exit 0
+    fi
     previous=$current
 done
