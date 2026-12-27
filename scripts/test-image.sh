@@ -68,7 +68,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     elif [[ ${1:-} == --write-failure ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
-    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-metadata || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
+    elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-metadata || ${1:-} == --file-stale || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ]]; then
         if [[ $1 == --file-* ]]; then
             [[ $VERSION == 6 ]] || exit 2
         else
@@ -438,6 +438,23 @@ if [[ ${1:-} == --data-replay || ${1:-} == --data-readonly ]]; then
     exit 0
 fi
 
+if [[ ${1:-} == --file-stale ]]; then
+    wait_for_quarantine
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /IPM accepted dedicated Data volume/ { step(1) }
+        /PCI DMA detached before reset:/ { if ($NF != 1) bad=1; step(2) }
+        /PCI requester 0018 retired until reboot/ { step(3) }
+        /IPM rejected Data metadata/ { step(4) }
+        /IPM quarantined Data volume/ { step(5) }
+        /IPM confirmed device quarantine/ { step(6) }
+        /IPM verified Data metadata|IPM confirmed Data operation|IPM published Data test file|Data write lba=/ { bad=1 }
+        END { if (bad || order != 6) exit 1 }
+    ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
 if [[ ${1:-} == --file-metadata ]]; then
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq '[mBoot] IPM denied Data request before issue' "$SERIAL_LOG" && break
@@ -446,11 +463,12 @@ if [[ ${1:-} == --file-metadata ]]; then
     done
     awk '
         /IPM accepted dedicated Data volume/ { accepted++ }
+        /IPM verified Data metadata ranges=3/ { verified++ }
         /IPM published Data test file version 2 and verified readback/ { published++ }
         /measured Data metadata bytes=/ { measured=1; next }
         /IPM confirmed Data operation/ { measured=0 }
         /IPM denied Data request before issue/ {
-            if (accepted != 1 || published != 1 || !measured) bad=1
+            if (accepted != 1 || verified != 1 || published != 1 || !measured) bad=1
             rejected=1
             exit
         }
@@ -465,9 +483,10 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         function step(n) { if (++order != n) bad=1 }
         { sub(/\r$/, "") }
         /IPM accepted dedicated Data volume/ { step(1) }
-        /IPM confirmed Data operation 1$/ { if (order != 1) bad=1; reads++ }
+        /IPM verified Data metadata ranges=2$/ { if (order != 1) bad=1; verified++ }
+        /IPM confirmed Data operation 1$/ { if (order != 1 || verified != 1) bad=1; reads++ }
         /PCI DMA detached before reset:/ {
-            if ($NF != 1 || reads + 0 != (mode == "--file-moved" ? 0 : 1)) bad=1
+            if (verified != 1 || $NF != 1 || reads + 0 != (mode == "--file-moved" ? 0 : 1)) bad=1
             step(2)
         }
         /PCI requester 0018 retired until reboot/ { step(3) }
@@ -475,8 +494,8 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         /IPM rejected Data file contents/ { if (mode != "--file-restart") bad=1; step(4) }
         /Data delivery withheld/ {
             if (mode == "--file-moved") {
-                if ($(NF-1) != "serial=1" || $NF != "operation=1") bad=1
-            } else if (mode != "--file-flush-failure" || $(NF-1) != "serial=4" || $NF != "operation=4") bad=1
+                if ($(NF-1) != "serial=3" || $NF != "operation=1") bad=1
+            } else if (mode != "--file-flush-failure" || $(NF-1) != "serial=6" || $NF != "operation=4") bad=1
             step(5)
         }
         /IPM quarantined Data volume/ { step(mode == "--file-restart" ? 5 : 6) }

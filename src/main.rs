@@ -2495,6 +2495,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runtime_domains, &mut runnable, index, vm_exit,
             )).flatten();
             data_failure = match outcome {
+                Some(ea_data::Outcome::MetadataRejected) => Some("IPM rejected Data metadata"),
                 Some(ea_data::Outcome::ContentRejected) => Some("IPM rejected Data file contents"),
                 Some(ea_data::Outcome::CompletionDenied) => Some("IPM rejected Data completion"),
                 Some(ea_data::Outcome::InvalidDecision) => Some("Data decision identity mismatch"),
@@ -2504,8 +2505,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if data_failure.is_some() {
                 continue;
             }
-            #[cfg(feature = "ea-data-file-test")]
-            if let Some(ea_data::Outcome::TestFile(number)) = outcome {
+            if let Some(ea_data::Outcome::Monitor(number)) = outcome {
                 runtime_domains[index].pending_result = number;
                 continue;
             }

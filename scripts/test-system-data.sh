@@ -90,7 +90,7 @@ profile=${2:-data}
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata) memory=3072; profile=data ;;
+    data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|late-event|data-readonly|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -229,7 +229,7 @@ if [[ $suite == window-timeout || $suite == window-idle ]]; then
     exit 0
 fi
 if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-moved ||
-      $suite == data-file-renamed || $suite == data-file-metadata ]]; then
+      $suite == data-file-renamed || $suite == data-file-metadata || $suite == data-file-stale ]]; then
     # 試験用コピーに新規作成し、既存ファイルや未割当て領域は使用しない。
     sample=/ipm-write-test
     debugfs -R "stat $sample" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
@@ -292,26 +292,44 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
         digest=$(dd if="$HV_DATA_VOLUME" bs=1 skip="$1" count="$2" status=none | sha256sum)
         echo "$1.$2.${digest%% *}"
     }
+    if [[ $suite == data-file-metadata ]]; then
+        # 起動後にアクセス日時を更新するディレクトリのセクターも固定する。
+        read -r other position < <(debugfs -R 'imap /var/lib/packages' "$HV_DATA_VOLUME" 2>/dev/null |
+            awk '/located at block/ {sub(/,/, "", $4); print $4, $6}')
+        [[ $other =~ ^[1-9][0-9]*$ && $position =~ ^0x[0-9a-f]+$ ]]
+        start=$((other * bytes + position / 512 * 512))
+    fi
     metadata=$( {
         metadata_range "$((root * bytes))" "$bytes"
         metadata_range "$((table * bytes + offset))" "$inode_bytes"
+        if [[ $suite == data-file-metadata ]]; then metadata_range "$start" 512; fi
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
-if [[ $suite == data-file-metadata ]]; then
-    # 試験用コピーの inode だけを変更する。隣の inode を更新する書き込みでも全体を拒否する。
+if [[ $suite == data-file-stale ]]; then
+    # 起動前に登録時と異なる inode にする。最初の System 要求もファイルの更新も拒否する。
     start=$((table * bytes + offset))
     debugfs -w -R "set_inode_field $sample atime 1000000000" "$HV_DATA_VOLUME"
     [[ $metadata != *"$(metadata_range "$start" "$inode_bytes")"* ]]
     e2fsck -fn "$HV_DATA_VOLUME"
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    run_boot "$suite" --file-stale
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo "Data startup metadata: PASS (Data unchanged)"
+    exit 0
+fi
+
+if [[ $suite == data-file-metadata ]]; then
+    table=$other
     dd if="$HV_DATA_VOLUME" bs="$bytes" skip="$table" count=1 status=none > "$work/table.before"
     run_boot "$suite" --file-metadata
     dd if="$HV_DATA_VOLUME" bs="$bytes" skip="$table" count=1 status=none > "$work/table.after"
     # 同じ表の別セクターには先行する正当な更新がある。全差分を発行済みの範囲と照合する。
     cmp -l "$work/table.before" "$work/table.after" > "$work/differences" || [[ $? == 1 ]]
-    awk -v base="$((table * bytes / 512))" -v start="$start" -v size="$inode_bytes" '
+    awk -v base="$((table * bytes / 512))" -v start="$start" -v size=512 '
         function number(field) { sub(/^[a-z]+=/, "", field); return field + 0 }
         FILENAME == ARGV[1] {
             if (/System write lba=/) { first=number($4); count=number($5); measured=0 }
@@ -419,6 +437,7 @@ for boot in 1 2; do
     if [[ $suite == data-file ]]; then
         [[ $(grep -Fc 'IPM published Data test file version 2 and verified readback' "$HV_SERIAL_LOG") == 1 ]]
         debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/after"
+        grep -Fq '[mBoot] IPM verified Data metadata ranges=2' "$HV_SERIAL_LOG"
         grep -Fq "[mBoot] measured Data metadata bytes=$inode_bytes" "$HV_SERIAL_LOG"
         if grep -Fq '[mBoot] IPM denied Data request before issue' "$HV_SERIAL_LOG"; then exit 1; fi
         echo "Data file sector $sector: PASS"

@@ -104,9 +104,73 @@ pub struct Channel {
     file: bool,
     file_read_delivered: bool,
     checked_write: Option<[u8; 32]>,
+    deferred: Option<(Request, u64)>,
+    metadata: Option<core::ops::Range<usize>>,
 }
 
 impl Channel {
+    /// 未発行の初回申請だけを保留する。元の判定番号は消費し、再審査には使わない。
+    pub fn defer(&mut self, decisions: &mut Decisions, count: u64, epoch: u64, sequence: u64) -> bool {
+        let Phase::Checking(request) = self.phase else { return false };
+        if count == 0 || count > SECTORS * 512 || sequence != 1 || self.issued != 0
+            || self.deferred.is_some() || self.checked_write.is_some() || !decisions.consume(epoch, sequence)
+        {
+            return false;
+        }
+        self.deferred = Some((request, count));
+        self.phase = Phase::Idle;
+        true
+    }
+
+    pub fn begin_metadata(
+        &mut self,
+        decisions: &Decisions,
+        serial: u64,
+        span: u64,
+        exchange: u64,
+    ) -> Option<Request> {
+        let (_, count) = self.deferred?;
+        let offset = u64::from(span as u32);
+        let size = span >> 32;
+        let start = offset % 512;
+        if self.issued >= count || size == 0 || start + size > 4096 || self.metadata.is_some()
+            || decisions.pending || decisions.sequence != exchange || serial != self.issued.checked_add(1)?
+        {
+            return None;
+        }
+
+        let sectors = (start + size).div_ceil(512);
+        self.queue(offset / 512, sectors as u32, READ)?;
+        self.metadata = Some(start as usize..(start + size) as usize);
+        self.file = true;
+        self.authorize(true)
+    }
+
+    /// セクターの隣接項目は開示しない。照合対象のバイト列だけを測定する。
+    pub fn metadata_digest(&self, bytes: &[u8]) -> Option<[u8; 32]> {
+        let request = self.confirming()?;
+        if !self.file || request.operation != READ || request.bytes() != bytes.len() {
+            return None;
+        }
+        Some(Sha256::digest(bytes.get(self.metadata.clone()?)?).into())
+    }
+
+    pub fn deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    pub fn resume(&mut self, decisions: &Decisions, serial: u64, epoch: u64, exchange: u64) -> Option<[u8; 40]> {
+        let (request, count) = self.deferred?;
+        if serial != count || self.issued != count || !self.file_read_delivered
+            || !decisions.current(epoch, exchange) || !decisions.can_submit()
+        {
+            return None;
+        }
+        let frame = self.queue(request.lba, request.sectors, request.operation)?;
+        self.deferred = None;
+        Some(frame)
+    }
+
     /// IPM が確定した範囲だけを扱う。書き込みと同期の両方に発行番号を残す。
     pub fn begin_file(
         &mut self,
@@ -172,6 +236,7 @@ impl Channel {
                 Some(Some(flush))
             }
             READ | FLUSH => {
+                self.metadata = None;
                 self.file_read_delivered = request.operation == READ;
                 self.file = false;
                 self.phase = Phase::Idle;
@@ -182,6 +247,13 @@ impl Channel {
     }
 
     pub fn submit(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
+        if self.deferred() {
+            return None;
+        }
+        self.queue(lba, sectors, operation)
+    }
+
+    fn queue(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
         if self.phase != Phase::Idle {
             return None;
         }
@@ -319,6 +391,61 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_request_waits_for_all_metadata_and_a_new_decision() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let original = channel.submit(20, 4, WRITE).unwrap();
+        decisions.begin(original).unwrap();
+        assert!(!channel.defer(&mut decisions, 2, 2, 1));
+        assert!(channel.defer(&mut decisions, 2, 1, 1));
+        assert!(!decisions.consume(1, 1));
+        assert!(channel.submit(1, 1, READ).is_none());
+        assert!(channel.begin_file(&decisions, 1, 1 << 32, 1).is_none());
+        assert!(channel.begin_metadata(&decisions, 1, (4096 << 32) | 1, 1).is_none());
+        for serial in 1..=2 {
+            let span = (256 << 32) | 768;
+            let request = channel.begin_metadata(&decisions, serial, span, serial).unwrap();
+            assert_eq!((request.lba, request.sectors, request.operation), (1, 1, READ));
+            decisions.begin(channel.report(serial, true).unwrap()).unwrap();
+            assert!(decisions.consume(1, serial + 1));
+            let mut page = [9; 512];
+            page[..256].fill(0);
+            assert_eq!(channel.metadata_digest(&page), Some(Sha256::digest([9; 256]).into()));
+            assert_eq!(channel.confirm_file(), Some(None));
+            assert!(channel.resume(&decisions, serial, 1, serial).is_none());
+            assert!(channel.resume(&decisions, 2, 2, serial + 1).is_none());
+            if serial == 1 {
+                assert!(channel.resume(&decisions, 1, 1, 2).is_none());
+            }
+        }
+
+        let frame = channel.resume(&decisions, 2, 1, 3).unwrap();
+        assert_eq!(&frame[24..], &original[24..]);
+        assert!(channel.resume(&decisions, 2, 1, 3).is_none());
+        decisions.begin(frame).unwrap();
+        assert!(decisions.consume(1, 4));
+        assert_eq!(channel.authorize(true).unwrap().serial, 3);
+    }
+
+    #[test]
+    fn a_rejected_metadata_read_cannot_resume_the_held_request() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        decisions.begin(channel.submit(0, 1, READ).unwrap()).unwrap();
+        assert!(channel.defer(&mut decisions, 1, 1, 1));
+        let span = 512 << 32;
+        assert!(channel.begin_metadata(&decisions, 1, span, 0).is_none());
+        assert!(channel.begin_metadata(&decisions, 1, span, 1).is_some());
+        decisions.begin(channel.report(1, true).unwrap()).unwrap();
+        assert!(decisions.consume(1, 2));
+        assert!(channel.metadata_digest(&[0; 512]).is_some());
+        assert_eq!(channel.confirm_file(), Some(None));
+        assert!(channel.reject_file_read(1));
+        assert!(channel.resume(&decisions, 1, 1, 2).is_none());
+        assert!(channel.stopped());
+    }
 
     #[test]
     fn measured_writes_bind_the_checked_bytes_to_the_transfer() {

@@ -9,13 +9,17 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+const DEFER: u64 = 0x4541_013a;
+const METADATA_READ: u64 = 0x4541_013b;
+const RESUME: u64 = 0x4541_013c;
 const MEASURE_WRITE: u64 = 0x4541_0139;
 const FILE_REJECTED: u64 = 0x4541_0138;
 const FILE_READ: u64 = 0x4541_0137;
 const TEST_FILE: u64 = 0x4541_0136;
 
 pub fn handles(number: u64) -> bool {
-    (SUBMIT..=REPORT).contains(&number) || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE)
+    (SUBMIT..=REPORT).contains(&number) || (DEFER..=RESUME).contains(&number)
+        || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
 
@@ -23,10 +27,10 @@ pub const FILE_WRITE: u64 = 0x4541_0135;
 
 pub enum Outcome {
     Handled,
-    #[cfg(feature = "ea-data-file-test")]
-    TestFile(u64),
+    Monitor(u64),
     CompletionDenied,
     ContentRejected,
+    MetadataRejected,
     InvalidDecision,
     TransferFailed,
 }
@@ -43,6 +47,8 @@ pub struct Volume {
     pub claimed: bool,
     pub offered: bool,
     observed: u32,
+    #[cfg(feature = "ea-data-file-test")]
+    metadata_reads: u64,
 }
 
 impl Volume {
@@ -59,6 +65,8 @@ impl Volume {
             claimed: false,
             offered: false,
             observed: 0,
+            #[cfg(feature = "ea-data-file-test")]
+            metadata_reads: 0,
         }
     }
 
@@ -394,9 +402,13 @@ impl Volume {
             }
             let source = Self::adapter_page(guests, self.adapter, 0x30000)?;
             let destination = ea_control_page(&guests[self.monitor], 4096)?;
-            // 両 VM が停止し、IPM が完了を承認した範囲だけを私有ページに戻す。
-            unsafe {
-                core::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, request.bytes());
+            // 管理情報は指定された部分だけを測定し、隣接する内容は渡さない。
+            if self.channel.deferred() {
+                let bytes = unsafe { core::slice::from_raw_parts(source as *const u8, request.bytes()) };
+                let digest = self.channel.metadata_digest(bytes)?;
+                unsafe { (destination as *mut [u8; 32]).write(digest) };
+            } else {
+                unsafe { core::ptr::copy_nonoverlapping(source as *const u8, destination as *mut u8, request.bytes()) };
             }
         }
         self.checking_report = false;
@@ -409,6 +421,39 @@ impl Volume {
         Some(())
     }
 
+    fn prepare_data(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        exit: VmExit,
+    ) -> Option<Outcome> {
+        if !self.accepted || self.checking_report || run[self.system] || run[self.adapter] {
+            return None;
+        }
+        match exit.hypercall_number {
+            DEFER => {
+                if !self.channel.defer(&mut self.decisions, exit.arg0, exit.arg1, exit.arg2) {
+                    return None;
+                }
+                #[cfg(feature = "ea-data-file-test")]
+                { self.metadata_reads = exit.arg0; }
+            }
+            METADATA_READ => {
+                let request = self.channel.begin_metadata(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
+                run[self.monitor] = false;
+                self.start(guests, run, request)?;
+            }
+            RESUME => {
+                let frame = self.channel.resume(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
+                self.send(guests, run, frame)?;
+                super::serial::print(format_args!("[mBoot] IPM verified Data metadata ranges={}\n", exit.arg0));
+                return Some(Outcome::Monitor(SUBMIT));
+            }
+            _ => return None,
+        }
+        Some(Outcome::Handled)
+    }
+
     pub fn dispatch(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -419,13 +464,20 @@ impl Volume {
         match exit.hypercall_number {
             #[cfg(feature = "ea-data-file-test")]
             TEST_FILE if caller == self.monitor && !run[self.system] && !run[self.adapter]
-                && !self.channel.file_pending() && exit.arg0 == 5 && exit.arg2 == 6
+                && !self.channel.file_pending() && exit.arg0 == 5 + self.metadata_reads
+                && exit.arg2 == 6 + self.metadata_reads + u64::from(self.metadata_reads != 0)
                 && self.decisions.current(exit.arg1, exit.arg2) => {
                 super::serial::print(format_args!("[mBoot] IPM published Data test file version 2 and verified readback\n"));
                 guests[self.system].pending_result = 0;
                 run[self.system] = true;
                 run[self.monitor] = false;
                 Some(())
+            }
+            DEFER..=RESUME if caller == self.monitor => {
+                return self.prepare_data(guests, run, exit).or_else(|| {
+                    self.stop();
+                    Some(Outcome::InvalidDecision)
+                });
             }
             MEASURE_WRITE if caller == self.monitor => {
                 if self.measure_write(guests, run, exit).is_none() {
@@ -439,7 +491,11 @@ impl Volume {
                     && self.decisions.current(exit.arg1, exit.arg2)
                     && self.channel.reject_file_read(exit.arg0)
                 {
-                    return Some(Outcome::ContentRejected);
+                    return Some(if self.channel.deferred() {
+                        Outcome::MetadataRejected
+                    } else {
+                        Outcome::ContentRejected
+                    });
                 }
                 self.stop();
                 return Some(Outcome::InvalidDecision);
@@ -484,7 +540,8 @@ impl Volume {
             return Some(Outcome::CompletionDenied);
         }
         #[cfg(feature = "ea-data-file-test")]
-        let first_read = self.channel.confirming().is_some_and(|r| r.serial == 1 && r.operation == READ);
+        let first_read = !self.channel.file_pending() && self.channel.confirming()
+            .is_some_and(|r| r.serial == 1 + self.metadata_reads && r.operation == READ);
         let transfer = if self.checking_report && self.channel.file_pending() {
             self.finish_file(guests, run)
         } else if self.checking_report {
@@ -511,7 +568,7 @@ impl Volume {
             // 最初の読み取りを返す直前に、IPM の試験用要求を一件だけ実行する。
             run[self.system] = false;
             run[self.monitor] = true;
-            return Some(Outcome::TestFile(TEST_FILE));
+            return Some(Outcome::Monitor(TEST_FILE));
         }
         Some(Outcome::Handled)
     }
