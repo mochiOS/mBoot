@@ -187,7 +187,7 @@ check_group_stop() {
     local display input
     printf -v display '%04x' "$((slot << 3))"
     printf -v input '%04x' "$((input_slot << 3))"
-    awk -v display="$display" -v input="$input" '
+    awk -v display="$display" -v input="$input" -v reason="${1:-expiry}" '
         /input mappings revoked:/ { if (count || retired || shared) bad=1; shared++ }
         /display mappings revoked:/ { if (count || retired || shared != 1) bad=1; shared++ }
         /PCI DMA detached before reset:/ { if (count || retired || shared != 2) bad=1; count=$NF + 0 }
@@ -198,7 +198,9 @@ check_group_stop() {
         /cutoff ticks/ {
             if (retired != count || !count || samples++) bad=1
             sub(/\r$/, "")
-            if ($0 !~ /^\[mBoot\] cutoff ticks\/ms=[1-9][0-9]* detection=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
+            if (reason == "denied") {
+                if ($0 !~ /^\[mBoot\] denied cutoff ticks\/ms=[1-9][0-9]* dma=[0-9]+ shared=[0-9]+$/) bad=1
+            } else if ($0 !~ /^\[mBoot\] cutoff ticks\/ms=[1-9][0-9]* detection=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
         }
         /review timer=/ {
             if (samples != 1 || timers++) bad=1
@@ -263,6 +265,27 @@ if [[ ${1:-} == --window-event || ${1:-} == --data-slot ]]; then
         END { if (bad || order != 9 || withheld != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
     echo "simulated $fault: PASS (display, input and Data quarantined)"
+    exit 0
+fi
+
+if [[ ${1:-} == --window-moved ]]; then
+    [[ $VERSION == 9 ]] || exit 2
+    wait_for_quarantine
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        /IPM renewed device lease/ { step(1) }
+        /input mappings revoked: System and Driver/ { step(2) }
+        /display mappings revoked: System and Driver/ { step(3) }
+        /display lease expired; DMA revoked/ { step(4) }
+        /device review denied/ { step(5) }
+        /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
+        /IPM confirmed device quarantine/ { step(7) }
+        /device review timed out|signed device limit reached|device inspection failed|reported panic/ { bad=1 }
+        END { if (bad || order != 7) exit 1 }
+    ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    check_group_stop denied
+    echo 'Input backing change: PASS (renewal denied, both mappings revoked)'
     exit 0
 fi
 

@@ -20,6 +20,13 @@ pub struct Cutoff {
     pub shared: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeniedCutoff {
+    pub ticks_per_ms: u64,
+    pub dma: u64,
+    pub shared: u64,
+}
+
 pub struct Lease {
     boot_epoch: u64,
     start: u64,
@@ -95,6 +102,18 @@ impl Lease {
         Some(Cutoff {
             ticks_per_ms: self.ticks_per_ms,
             detection: self.last.checked_sub(self.until)?,
+            dma: detached.checked_sub(self.last)?,
+            shared: revoked.checked_sub(detached)?,
+        })
+    }
+
+    /// 期限内の拒否では、判定を受け取った時刻からの遮断時間だけを記録する。
+    pub fn denied_cutoff(&self, detached: u64, revoked: u64) -> Option<DeniedCutoff> {
+        if self.failure != Some(Failure::Denied) {
+            return None;
+        }
+        Some(DeniedCutoff {
+            ticks_per_ms: self.ticks_per_ms,
             dma: detached.checked_sub(self.last)?,
             shared: revoked.checked_sub(detached)?,
         })
@@ -301,6 +320,15 @@ mod tests {
         assert_eq!(lease.begin(5000), Some((1, 5000)));
         assert!(!lease.decide(5001, EPOCH, 1, false));
         assert_eq!(lease.cutoff(10_001, 10_002), None);
+        assert!(!lease.observe(60_000));
+        assert_eq!(lease.denied_cutoff(5000, 5010), None);
+        assert_eq!(lease.denied_cutoff(5008, 5007), None);
+        assert_eq!(lease.denied_cutoff(5008, 5011), Some(DeniedCutoff {
+            ticks_per_ms: 1, dma: 7, shared: 3,
+        }));
+        let mut expired = Lease::new(EPOCH, 0, 1, 5000).unwrap();
+        assert!(!expired.observe(5001));
+        assert_eq!(expired.denied_cutoff(5008, 5011), None);
     }
 
     #[test]

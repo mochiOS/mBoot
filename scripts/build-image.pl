@@ -212,6 +212,7 @@ if ($protected) {
     my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
+    my $moved = ($ENV{MBOOT_TEST_WINDOW_MOVED} // '0') eq '1';
     my $slot_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
     my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
@@ -262,12 +263,17 @@ if ($protected) {
             if $stall || $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '');
         $features .= ',ea-window-idle-test';
     }
+    die "input backing change requires the signed input fixture without other faults\n"
+        if $moved && ($stall || $slot_fault || $event_fault || length($window_replay)
+            || length($data_replay) || length($exec_replay) || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1'
+            || $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // ''));
     die "IPM review stall requires the signed input fixture\n"
         if $stall && ($config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // ''));
     run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DIPM_TEST_CODE_EPOCH=' . ($code_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_QUARANTINE_EPOCH=' . ($quarantine_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
+        '-DIPM_TEST_WINDOW_MOVED=' . ($moved ? 'ON' : 'OFF'),
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},

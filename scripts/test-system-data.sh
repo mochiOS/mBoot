@@ -58,6 +58,7 @@ run_boot() {
             profile-reject|input-profile-reject) related=T48 ;;
             data-replay|window-replay) related='T41 T46' ;;
             window-event|data-slot) related='T28 T41' ;;
+            window-moved) related='T20 T41' ;;
             window-stall) related='T41 T46' ;;
             window-timeout|window-idle|peer-failure|input-failure|display-failure) related=T41 ;;
             *) related=integration ;;
@@ -88,7 +89,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event|data-slot|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -193,8 +194,9 @@ if [[ $suite == data-replay ]]; then
     echo 'Data replay: PASS (prior approval rejected, Data unchanged)'
     exit 0
 fi
-if [[ $suite == window-event || $suite == data-slot ]]; then
+if [[ $suite == window-event || $suite == window-moved || $suite == data-slot ]]; then
     fault=TEST_WINDOW_EVENT=1
+    if [[ $suite == window-moved ]]; then fault=TEST_WINDOW_MOVED=1; fi
     if [[ $suite == data-slot ]]; then fault=TEST_DATA_SLOT=1; fi
     bash scripts/development-image.sh system-disk-input "${build[@]}" "$fault"
     run_boot "$suite" "--$suite"

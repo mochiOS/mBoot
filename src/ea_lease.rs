@@ -47,6 +47,11 @@ pub fn report_stop(lease: mboot::effect::lease::Lease, detached: Option<u64>, re
             "[mBoot] cutoff ticks/ms={} detection={} dma={} shared={}\n",
             sample.ticks_per_ms, sample.detection, sample.dma, sample.shared
         ));
+    } else if let Some(sample) = detached.and_then(|time| lease.denied_cutoff(time, revoked)) {
+        super::serial::print(format_args!(
+            "[mBoot] denied cutoff ticks/ms={} dma={} shared={}\n",
+            sample.ticks_per_ms, sample.dma, sample.shared
+        ));
     }
 }
 
