@@ -1196,7 +1196,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
     fi
     if passed; then
         if [[ $mode == modules-query-busy ]]; then
-            for sample in '1 send' '1 fence' '4 dispatch'; do
+            for sample in '1 pending' '1 send' '1 fence' '4 dispatch'; do
                 key="[Domain ${sample% *}] EA stop ${sample#* } ticks: "
                 mapfile -t times < <(awk -v key="$key" 'index($0, key) { print $NF + 0 }' "$log")
                 [[ ${#times[@]} == 1 && ${times[0]} -gt 0 ]] || break 2

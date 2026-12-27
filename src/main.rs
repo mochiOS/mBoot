@@ -2419,10 +2419,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 && vm_exit.arg0 < 63
                 && ports == 1 << vm_exit.arg0;
 
-            // After a stream burst the monitor has no pending mailbox reply.
-            // It can still opt into delivery while parked, as in SEND_WAIT.
+            // IPM が本文の受け取りを指定した場合だけ待機と受信をまとめる。
             let receive = !send && monitor && vm_exit.arg1 == 1
-                && runtime.stream != ea_stream::Binding::Unbound;
+                && (!block_adapter || runtime.stream != ea_stream::Binding::Unbound);
             if !(monitor || client)
                 || ports == 0
                 || ports & (1 | (1 << 63)) != 0
@@ -2450,12 +2449,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     || event_channels.peer(domain, port).is_none()
             });
 
-            // The sender can exit first in a paired run. Deliver an already
-            // queued notice through the same checked path as an explicit RECEIVE.
+            // 通知先が一つなら通常の RECEIVE と同じ検査で保留中の本文も返す。
+            // 複数の通知、切断、ブロック転送は従来どおり受信側が順に処理する。
             let port = ready.trailing_zeros();
             let mut result = ready;
-            if receive && ready.is_power_of_two()
-                && matches!(runtime.stream, ea_stream::Binding::Connected(_, p) if p == port)
+            let stream_notice = matches!(runtime.stream, ea_stream::Binding::Connected(_, p) if p == port);
+            if receive && ready.is_power_of_two() && (!block_adapter || stream_notice)
+                && ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
             {
                 let delivery = mboot::VmExit {
                     hypercall_number: ea_mailbox::RECEIVE,
