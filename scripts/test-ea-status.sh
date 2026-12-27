@@ -775,7 +775,7 @@ passed() {
             return
         fi
         if [[ $mode == modules-query-grid ]]; then
-            grep -Fq '[Domain 1] EA01 QUERY: signed grid reversed once; invalid cell and short row denied' "$log"
+            grep -Fq '[Domain 1] EA01 QUERY: signed grid reversed once; invalid cell, short row and new serial denied' "$log"
             return
         fi
         if [[ $mode == modules-query-busy ]]; then
