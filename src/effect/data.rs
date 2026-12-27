@@ -144,11 +144,21 @@ impl Channel {
         Some(request.frame(Some(valid)))
     }
 
-    pub fn complete(&mut self, confirmed: bool) -> Option<Request> {
-        let Phase::Confirming(request) = self.phase else {
-            return None;
-        };
-        if !confirmed {
+    pub fn running(&self) -> bool {
+        matches!(self.phase, Phase::Running(_))
+    }
+
+    pub fn confirming(&self) -> Option<Request> {
+        match self.phase {
+            Phase::Confirming(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// 完了報告の承認後も、転送が成功するまでは発行時の範囲を保持する。
+    pub fn deliver(&mut self, transfer: impl FnOnce(Request) -> Option<()>) -> Option<Request> {
+        let request = self.confirming()?;
+        if transfer(request).is_none() {
             self.phase = Phase::Stopped(Some(request));
             return None;
         }
@@ -231,7 +241,7 @@ mod tests {
             let report = channel.report(request.serial, true).unwrap();
             decisions.begin(report).unwrap();
             assert!(decisions.consume(1, u64::MAX));
-            assert_eq!(channel.complete(true), Some(request));
+            assert_eq!(channel.deliver(|_| Some(())), Some(request));
             assert!(!decisions.can_submit());
             assert!(decisions.begin(report).is_none());
         }
@@ -249,13 +259,13 @@ mod tests {
         let request = channel.authorize(true).unwrap();
         assert_eq!(request.bytes(), 4096);
         assert!(channel.submit(0, 0, FLUSH).is_none());
-        assert!(channel.complete(true).is_none());
+        assert!(channel.deliver(|_| Some(())).is_none());
         let report = channel.report(1, true).unwrap();
         assert_eq!(report[..5], [2, 2, 1, 0, 2]);
         assert_eq!(report[16..], frame[16..]);
         assert!(channel.report(1, true).is_none());
-        assert_eq!(channel.complete(true), Some(request));
-        assert!(channel.complete(true).is_none());
+        assert_eq!(channel.deliver(|_| Some(())), Some(request));
+        assert!(channel.deliver(|_| Some(())).is_none());
         assert_eq!(channel.submit(0, 0, FLUSH).unwrap()[16], 2);
     }
 
@@ -266,7 +276,7 @@ mod tests {
         channel.submit(0, 1, WRITE).unwrap();
         channel.authorize(true).unwrap();
         channel.report(1, true).unwrap();
-        assert!(channel.complete(false).is_none());
+        assert!(channel.deliver(|_| None).is_none());
         assert!(channel.confirms_quarantine(1, 1, 1));
         assert!(!channel.confirms_quarantine(3, 1, 1));
         assert!(!channel.confirms_quarantine(1, 2, 1));
@@ -293,14 +303,37 @@ mod tests {
             channel.report(1, stage != 3).unwrap();
         }
         if stage == 4 {
-            assert_eq!(channel.complete(false), None);
+            assert_eq!(channel.deliver(|_| None), None);
         }
         assert_eq!(channel.stop(), expected);
         assert!(channel.authorize(true).is_none());
         assert!(channel.report(1, true).is_none());
-        assert!(channel.complete(true).is_none());
+        assert!(channel.deliver(|_| Some(())).is_none());
         assert!(channel.submit(0, 1, READ).is_none());
         assert_eq!(channel.stop(), expected);
+    }
+
+    #[test]
+    fn failed_delivery_retains_the_range_until_quarantine() {
+        let mut channel = Channel::default();
+        channel.submit(SECTORS - 8, 8, READ).unwrap();
+        let issued = channel.authorize(true).unwrap();
+        assert!(channel.running());
+        assert!(channel.deliver(|_| unreachable!()).is_none());
+        channel.report(issued.serial, true).unwrap();
+        assert!(!channel.running());
+        assert_eq!(channel.confirming(), Some(issued));
+
+        assert_eq!(channel.deliver(|request| {
+            assert_eq!(request, issued);
+            None
+        }), None);
+        assert!(channel.stopped());
+        assert!(channel.confirming().is_none());
+        assert!(channel.deliver(|_| unreachable!()).is_none());
+        assert_eq!(channel.stop(), Some(issued));
+        assert!(channel.submit(0, 1, WRITE).is_none());
+        assert_eq!(channel.stop(), Some(issued));
     }
 
     #[test]
@@ -310,7 +343,7 @@ mod tests {
             channel.submit(0, 1, READ).unwrap();
             channel.authorize(true).unwrap();
             assert_eq!(channel.report(serial, success).unwrap()[2], 0);
-            assert!(channel.complete(true).is_none());
+            assert!(channel.deliver(|_| Some(())).is_none());
             assert!(channel.submit(0, 1, WRITE).is_none());
         }
     }

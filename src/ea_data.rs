@@ -14,6 +14,7 @@ pub enum Outcome {
     Handled,
     CompletionDenied,
     InvalidDecision,
+    TransferFailed,
 }
 
 pub struct Volume {
@@ -24,7 +25,6 @@ pub struct Volume {
     decisions: Decisions,
     buffer: Option<EffectGuestRange>,
     checking_report: bool,
-    active: Option<Request>,
     pub accepted: bool,
     pub claimed: bool,
     pub offered: bool,
@@ -41,7 +41,6 @@ impl Volume {
             decisions: Decisions::new(epoch),
             buffer: None,
             checking_report: false,
-            active: None,
             accepted: false,
             claimed: false,
             offered: false,
@@ -84,7 +83,7 @@ impl Volume {
     pub fn claim(&mut self, index: usize, requester: u16) -> bool {
         if !self.accepted
             || self.claimed
-            || self.active.is_none()
+            || !self.channel.running()
             || index != self.adapter
             || requester != REQUESTER
         {
@@ -112,7 +111,7 @@ impl Volume {
         run: &mut [bool],
         exit: VmExit,
     ) -> Option<()> {
-        if !self.accepted || run[self.monitor] || run[self.adapter] || self.active.is_some() {
+        if !self.accepted || run[self.monitor] || run[self.adapter] || self.channel.running() {
             return None;
         }
         if !self.decisions.can_submit() {
@@ -136,17 +135,23 @@ impl Volume {
     }
 
     // 申請時のホストアドレスは保持しない。転送直前にも私有・書込み可・実行不可を確認する。
-    fn transfer_page(&self, guests: &[RuntimeDomain], run: &[bool]) -> Option<u64> {
-        if run[self.system] || run[self.adapter] {
+    fn transfer_page(
+        guests: &[RuntimeDomain],
+        run: &[bool],
+        system: usize,
+        adapter: usize,
+        buffer: Option<EffectGuestRange>,
+    ) -> Option<u64> {
+        if run[system] || run[adapter] {
             return None;
         }
-        let memory = guests[self.system].domain.nested_pages();
-        unsafe { memory.verified_private_range(self.buffer?).ok() }
+        let memory = guests[system].domain.nested_pages();
+        unsafe { memory.verified_private_range(buffer?).ok() }
     }
 
-    fn adapter_page(&self, guests: &[RuntimeDomain], page: u64) -> Option<u64> {
+    fn adapter_page(guests: &[RuntimeDomain], adapter: usize, page: u64) -> Option<u64> {
         // 0x30000 と 0x31000 は専用 VM の私有ページ。機器の DMA 窓には含めない。
-        guests[self.adapter]
+        guests[adapter]
             .domain
             .nested_pages()
             .guest_host_address(page, 4096)
@@ -158,15 +163,15 @@ impl Volume {
         run: &mut [bool],
         request: Request,
     ) -> Option<()> {
-        let page = self.adapter_page(guests, 0x31000)?;
-        let data = self.adapter_page(guests, 0x30000)?;
+        let page = Self::adapter_page(guests, self.adapter, 0x31000)?;
+        let data = Self::adapter_page(guests, self.adapter, 0x30000)?;
         let info = [
             request.serial,
             request.lba,
             (request.operation as u64) << 32 | request.sectors as u64,
         ];
         let source = if request.operation == WRITE {
-            Some(self.transfer_page(guests, run)?)
+            Some(Self::transfer_page(guests, run, self.system, self.adapter, self.buffer)?)
         } else {
             None
         };
@@ -181,7 +186,6 @@ impl Volume {
                 );
             }
         }
-        self.active = Some(request);
         guests[self.adapter].pending_result = 0;
         run[self.adapter] = true;
         Some(())
@@ -192,13 +196,12 @@ impl Volume {
         guests: &mut [RuntimeDomain],
         run: &mut [bool],
     ) -> Option<()> {
-        let request = self.channel.complete(true)?;
-        if self.active.take() != Some(request) {
-            return None;
-        }
-        if request.operation == READ {
-            let data = self.adapter_page(guests, 0x30000)?;
-            let destination = self.transfer_page(guests, run)?;
+        let request = self.channel.deliver(|request| {
+            if request.operation != READ {
+                return Some(());
+            }
+            let data = Self::adapter_page(guests, self.adapter, 0x30000)?;
+            let destination = Self::transfer_page(guests, run, self.system, self.adapter, self.buffer)?;
             // 両 VM とも停止中。承認済みの読み取り以外は System に返さない。
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -207,7 +210,9 @@ impl Volume {
                     request.bytes(),
                 );
             }
-        }
+            Some(())
+        })?;
+
         if self.observed & request.operation == 0 {
             self.observed |= request.operation;
             super::serial::print(format_args!(
@@ -229,7 +234,7 @@ impl Volume {
         {
             return None;
         }
-        self.active
+        self.channel.confirming()
     }
 
     fn stop(&mut self) -> Option<Request> {
@@ -253,7 +258,7 @@ impl Volume {
     // 最初の読み取りの成功応答だけを記録し、次の起動の同じ位置で再提示する。
     #[cfg(feature = "ea-data-replay-test")]
     fn replay_decision(&self, mut exit: VmExit) -> VmExit {
-        let Some(request) = self.active else { return exit };
+        let Some(request) = self.channel.confirming() else { return exit };
         if !self.checking_report || request.serial != 1 || request.operation != READ
             || exit.arg0 != 1 || !self.decisions.matches(exit.arg1, exit.arg2)
         {
@@ -282,7 +287,7 @@ impl Volume {
     ) -> Option<Outcome> {
         match exit.hypercall_number {
             SUBMIT if caller == self.system => self.submit(guests, run, exit),
-            FETCH if caller == self.adapter && self.active.is_some() => Some(()),
+            FETCH if caller == self.adapter && self.channel.running() => Some(()),
             REPORT if caller == self.adapter && self.claimed && exit.arg2 == 0 => {
                 let frame = self.channel.report(exit.arg0, exit.arg1 == 1)?;
                 self.checking_report = true;
@@ -313,14 +318,22 @@ impl Volume {
             self.stop();
             return Some(Outcome::CompletionDenied);
         }
-        if self.checking_report {
-            self.finish(guests, run)?;
+        let transfer = if self.checking_report {
+            self.finish(guests, run)
         } else if let Some(request) = self.channel.authorize(approved) {
-            self.start(guests, run, request)?;
-        } else {
+            self.start(guests, run, request)
+        } else if !approved {
             self.buffer = None;
             guests[self.system].pending_result = HYPERCALL_INVALID_ARGUMENT;
             run[self.system] = true;
+            return Some(Outcome::Handled);
+        } else {
+            None
+        };
+
+        if transfer.is_none() {
+            self.stop();
+            return Some(Outcome::TransferFailed);
         }
         Some(Outcome::Handled)
     }

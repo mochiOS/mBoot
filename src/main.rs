@@ -2497,6 +2497,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             data_failure = match outcome {
                 Some(ea_data::Outcome::CompletionDenied) => Some("IPM rejected Data completion"),
                 Some(ea_data::Outcome::InvalidDecision) => Some("Data decision identity mismatch"),
+                Some(ea_data::Outcome::TransferFailed) => Some("Data transfer validation failed"),
                 _ => None,
             };
             if data_failure.is_some() {
