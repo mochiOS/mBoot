@@ -878,6 +878,7 @@ passed() {
         fi
         if [[ $fixture == query ]]; then
             if [[ $mode == query-range ]]; then
+                grep -Fq 'IPM: three delayed stream units confirmed once' "$log" || return 1
                 grep -Fq '[Domain 1] EA01 QUERY: separate authority returned only the middle unit once' "$log" || return 1
             else
                 grep -Fq '[Domain 1] EA01 QUERY: pending result survived full scope and prefix retirement' "$log" || return 1
