@@ -100,6 +100,11 @@ my @mnu_patches = (
 my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
+if (($ENV{MBOOT_TEST_QEMU_BOOTSTRAP} // '0') eq '1') {
+    die "bootstrap diagnostics require the QEMU test profile\n"
+        if $protected || $config_file ne abs_path("$FindBin::Bin/../config/qemu.toml");
+    $features .= ',qemu-bootstrap-test';
+}
 my %domain_images = (
     recovery => { path => "$work/ipm/domain/RECOVERY.ELF" },
     ipm => { path => "$work/ipm/domain/IPM.ELF" },

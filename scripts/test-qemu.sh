@@ -226,7 +226,9 @@ grep -Fq '[Domain 1] Shared Ring response verified' "$SERIAL" || {
     echo 'test-qemu: System Domain did not verify the Shared Ring response' >&2
     exit 1
 }
-grep -Fq 'Grant 257 mapped: Domain 2 GPA 0x1f0000' "$SERIAL" || {
+# 2 MiB の試験構成では先頭 16 ページと機器用 64 ページの直後から共有する。
+grep -Fq 'Grant 257 created: 1:0x50000+1 pages -> 2 writable=true' "$SERIAL" &&
+grep -Fq 'Grant 257 mapped: Domain 2 GPA 0x50000' "$SERIAL" || {
     sed -n '1,200p' "$SERIAL" >&2
     echo 'test-qemu: Grant page was not mapped into the Hardware Domain' >&2
     exit 1

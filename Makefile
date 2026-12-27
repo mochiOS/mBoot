@@ -127,6 +127,7 @@ image: $(IMAGE)
 RULE_STAMP := $(IMAGE).code-rule-key
 .PHONY: check-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
+bootstrap_test := $(if $(and $(findstring command line,$(origin TEST_QEMU_BOOTSTRAP)),$(filter 1,$(TEST_QEMU_BOOTSTRAP))),1,0)
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
 exec_replay := $(if $(findstring command line,$(origin TEST_EXEC_REPLAY)),$(filter source replay,$(TEST_EXEC_REPLAY)))
@@ -170,7 +171,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	signature="v11 $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
+	signature="v11 $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
 	if test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -185,6 +186,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \
+	MBOOT_TEST_QEMU_BOOTSTRAP="$(bootstrap_test)" \
 	MBOOT_OUTPUT_DIR="$(OUTPUT_DIR)" \
 	MBOOT_MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \
 	MBOOT_MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)" \
@@ -233,7 +235,7 @@ mdriver-test:
 		scripts/test-device-io.sh protected
 
 qemu-test:
-	$(MAKE) image CONFIG="$(CURDIR)/config/qemu.toml" IMAGE="$(OUTPUT_DIR)/qemu.img"
+	$(MAKE) image TEST_QEMU_BOOTSTRAP=1 CONFIG="$(CURDIR)/config/qemu.toml" IMAGE="$(OUTPUT_DIR)/qemu.img"
 	RING_BOOTSTRAP_DOMAIN_ELF="$(MOCHIOS_SYSTEM_DIR)/target/x86_64-unknown-none/release/ring-bootstrap" \
 	MBOOT_LAUNCH_MANIFEST="$(OUTPUT_DIR)/launch.manifest" scripts/test-qemu.sh
 

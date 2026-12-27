@@ -108,10 +108,14 @@ const MAX_NETWORK_BUNDLE_SIZE: usize = 256 * 1024 * 1024;
 
 include!(concat!(env!("OUT_DIR"), "/launch_manifest_digest.rs"));
 
+// 通常のリリースではゲストの出力を公開しない。起動試験は障害と再起動の順序を検査する。
+const SERIAL_DIAGNOSTICS: bool = cfg!(debug_assertions)
+    || cfg!(all(feature = "qemu-bootstrap-test", not(feature = "ea-protected")));
+
 macro_rules! log {
     ($($arg:tt)*) => {{
         crate::display::loading_tick();
-        if cfg!(debug_assertions) {
+        if crate::SERIAL_DIAGNOSTICS {
             crate::serial::print(format_args!("[mBoot] {}\n", format_args!($($arg)*)))
         }
     }};
@@ -1759,7 +1763,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut data_failure: Option<&str> = None;
     let mut event_channels = EventChannelTable::new();
     #[cfg(feature = "ea-protected")]
-    let mut ea_mailbox = ea_mailbox::Mailbox::<{ ea_mailbox::LIMIT }, 4>::new();
+    let mut mailboxes = DomainMailboxes {
+        control: ea_mailbox::Mailbox::new(),
+        block: ea_mailbox::Mailbox::new(),
+    };
     #[cfg(feature = "ea-protected")]
     let mut block_access = block_adapter.then_some(mboot::effect::BlockAccess::Pending);
     #[cfg(feature = "ea-protected")]
@@ -1772,8 +1779,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let monitor = ipm_index.unwrap();
         ea_data::Volume::new(system, adapter_index.unwrap(), monitor, control_epoch, data_metadata)
     });
-    #[cfg(feature = "ea-protected")]
-    let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
     #[cfg(feature = "ea-protected")]
     let mut ea_publication = ea_publication::Publication::new(
         &runtime_domains[0].entropy_root,
@@ -1834,8 +1839,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 return Status::SECURITY_VIOLATION;
             };
             let session = match role {
-                DomainRole::System => ea_mailbox.bind_system(ports, control_epoch),
-                DomainRole::Application => ea_mailbox.bind_application(control_epoch),
+                DomainRole::System => mailboxes.control.bind_system(ports, control_epoch),
+                DomainRole::Application => mailboxes.control.bind_application(control_epoch),
                 _ => return Status::SECURITY_VIOLATION,
             };
             // 各 VM の初回実行前に、実行領域と重ならない専用通信ページへ書き込む。
@@ -1938,7 +1943,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if !monitor_running {
-            if let Some(ticket) = ea_mailbox.withdraw_pending() {
+            if let Some(ticket) = mailboxes.control.withdraw_pending() {
                 serial::print(format_args!("[mBoot] IPM unavailable; unread disclosure {} withdrawn\n", ticket));
             }
         }
@@ -2000,6 +2005,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut runnable,
                     &mut grants,
                     &mut event_channels,
+                    #[cfg(feature = "ea-protected")]
+                    &mut mailboxes,
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
@@ -2263,6 +2270,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut runnable,
                     &mut grants,
                     &mut event_channels,
+                    #[cfg(feature = "ea-protected")]
+                    &mut mailboxes,
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
@@ -2390,6 +2399,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runnable,
                 &mut grants,
                 &mut event_channels,
+                #[cfg(feature = "ea-protected")]
+                &mut mailboxes,
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
@@ -2414,6 +2425,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runnable,
                 &mut grants,
                 &mut event_channels,
+                #[cfg(feature = "ea-protected")]
+                &mut mailboxes,
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
@@ -2637,6 +2650,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if !dispatched && index != volume.system {
                 isolate_crashed_domain(
                     index, &mut runtime_domains, &mut runnable, &mut grants, &mut event_channels,
+                    #[cfg(feature = "ea-protected")]
+                    &mut mailboxes,
                     &mut devices, &mut pci_assignments, &mut dma_remapper, &mut pci_shutdown, manifest,
                     vm_exit.raw_reason, 0, 0,
                 );
@@ -2699,7 +2714,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             // Queue and park in one serialized exit. Never sleep on a failed send.
             if send {
                 let result = handle_ea_mailbox(
-                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut mailboxes.control, &mut block_access, &mut runtime_domains,
                     &mut runnable, index, &event_channels, vm_exit,
                 );
                 if result != HYPERCALL_SUCCESS {
@@ -2709,7 +2724,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             let runtime = &mut runtime_domains[index];
             let ready = runtime.waiting.wait_for_mailbox(ports, send || receive, |port| {
-                ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
+                mailboxes.control.pending(ea_mailbox::Endpoint { domain, port })
                     || event_channels.peer(domain, port).is_none()
             });
 
@@ -2719,7 +2734,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let mut result = ready;
             let stream_notice = matches!(runtime.stream, ea_stream::Binding::Connected(_, p) if p == port);
             if receive && ready.is_power_of_two() && (!block_adapter || stream_notice)
-                && ea_mailbox.pending(ea_mailbox::Endpoint { domain, port })
+                && mailboxes.control.pending(ea_mailbox::Endpoint { domain, port })
             {
                 let delivery = mboot::VmExit {
                     hypercall_number: ea_mailbox::RECEIVE,
@@ -2729,7 +2744,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     ..vm_exit
                 };
                 let length = handle_ea_mailbox(
-                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut mailboxes.control, &mut block_access, &mut runtime_domains,
                     &mut runnable, index, &event_channels, delivery,
                 );
                 if length <= ea_mailbox::LIMIT as u64 {
@@ -2755,12 +2770,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let before = block_access;
             let result = if block_adapter && vm_exit.arg0 == 16 {
                 handle_ea_mailbox(
-                    &mut block_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut mailboxes.block, &mut block_access, &mut runtime_domains,
                     &mut runnable, index, &event_channels, vm_exit,
                 )
             } else {
                 handle_ea_mailbox(
-                    &mut ea_mailbox, &mut block_access, &mut runtime_domains,
+                    &mut mailboxes.control, &mut block_access, &mut runtime_domains,
                     &mut runnable, index, &event_channels, vm_exit,
                 )
             };
@@ -3250,7 +3265,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             #[cfg(feature = "ea-protected")]
             let ready_ticks = timer::now();
             runnable[index] = false;
-            let Some(revoked) = release_pci_device(
+            let Some(_revoked) = release_pci_device(
                 index,
                 &mut runtime_domains,
                 &mut devices,
@@ -3266,7 +3281,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     halt_with_error("Unexpected device retirement", mboot::Error::InvalidState);
                 }
                 pending_quarantine = confirm_return(
-                    &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
+                    &assignments, _revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
                 driver_exits[index].report(runtime_domains[index].domain.id().get(), ready_ticks);
             }
@@ -3303,7 +3318,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
             #[cfg(feature = "ea-protected")]
             let release_ticks = timer::now();
-            let Some(revoked) = release_pci_device(
+            let Some(_revoked) = release_pci_device(
                 index, &mut runtime_domains, &mut devices, &mut pci_assignments, &mut dma_remapper, requester,
             ) else {
                 runtime_domains[index].pending_result = HYPERCALL_INVALID_ARGUMENT;
@@ -3316,7 +3331,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 }
                 runnable[index] = false;
                 pending_quarantine = confirm_return(
-                    &assignments, revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
+                    &assignments, _revoked, device_ticks_per_ms, ipm_index, &mut runtime_domains, &mut runnable,
                 );
                 driver_exits[index].report(domain_id, release_ticks);
                 serial::print(format_args!(
@@ -3379,6 +3394,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     &mut runnable,
                     &mut grants,
                     &mut event_channels,
+                    #[cfg(feature = "ea-protected")]
+                    &mut mailboxes,
                     &mut devices,
                     &mut pci_assignments,
                     &mut dma_remapper,
@@ -3397,6 +3414,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &mut runnable,
                 &mut grants,
                 &mut event_channels,
+                #[cfg(feature = "ea-protected")]
+                &mut mailboxes,
                 &mut devices,
                 &mut pci_assignments,
                 &mut dma_remapper,
@@ -4092,6 +4111,7 @@ fn isolate_crashed_domain(
     runnable: &mut [bool],
     grants: &mut GrantTable,
     event_channels: &mut EventChannelTable,
+    #[cfg(feature = "ea-protected")] mailboxes: &mut DomainMailboxes,
     devices: &mut DeviceTable,
     pci_assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
@@ -4123,6 +4143,8 @@ fn isolate_crashed_domain(
         runnable,
         grants,
         event_channels,
+        #[cfg(feature = "ea-protected")]
+        mailboxes,
         devices,
         pci_assignments,
         dma_remapper,
@@ -4218,12 +4240,19 @@ fn notify_revocation(
     runnable[ipm] = true;
 }
 
+#[cfg(feature = "ea-protected")]
+struct DomainMailboxes {
+    control: ea_mailbox::Mailbox<{ ea_mailbox::LIMIT }, 4>,
+    block: ea_mailbox::Mailbox<512, 2>,
+}
+
 fn cleanup_domain_resources(
     index: usize,
     runtime_domains: &mut [RuntimeDomain],
     _runnable: &mut [bool],
     grants: &mut GrantTable,
     event_channels: &mut EventChannelTable,
+    #[cfg(feature = "ea-protected")] mailboxes: &mut DomainMailboxes,
     devices: &mut DeviceTable,
     pci_assignments: &mut pci::AssignmentTable,
     dma_remapper: &mut Option<iommu::DmaRemapper>,
@@ -4231,7 +4260,15 @@ fn cleanup_domain_resources(
 ) {
     let domain_id = runtime_domains[index].domain.id();
     #[cfg(feature = "ea-protected")]
-    ea_stream::disconnect(runtime_domains, index);
+    {
+        ea_stream::disconnect(runtime_domains, index);
+        // 同じ番号の端点を再接続する前に、制御とブロック転送の両方向を閉じる。
+        mailboxes.block.disconnect(domain_id);
+        if let Some(ticket) = mailboxes.control.disconnect(domain_id) {
+            serial::print(format_args!("[mBoot] Domain {} stopped; unread disclosure {} withdrawn\n",
+                domain_id.get(), ticket));
+        }
+    }
     // 専用 VM の障害でも、最初の機器のリセット前に同じ構成の全機器を遮断する。
     if devices.claimed_requesters(domain_id.get()).next().is_some() {
         pci_shutdown.stop(runtime_domains, devices, pci_assignments, dma_remapper);
@@ -4535,7 +4572,7 @@ fn handle_console_write(
     // SAFETY: `guest_host_address` checked the complete immutable guest range and
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
-    if !cfg!(debug_assertions) {
+    if !SERIAL_DIAGNOSTICS {
         if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM query channel verified\n"
         {

@@ -1365,8 +1365,8 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
                 /IPM boot modules verified:/ { if (step != 0) exit 1; step = 1 }
                 /IPM ready; protected dispatch enabled/ { if (step != 1) exit 1; step = 2 }
                 /\[Domain 4\] IPM: fault with unread disclosure 1/ { if (step != 2) exit 1; step = 3 }
-                /Domain 4 crashed and was isolated:/ { if (step != 3) exit 1; step = 4 }
-                /IPM unavailable; unread disclosure 1 withdrawn/ { if (step != 4) exit 1; step = 5 }
+                /Domain 4 stopped; unread disclosure 1 withdrawn/ { if (step != 3) exit 1; step = 4 }
+                /Domain 4 crashed and was isolated:/ { if (step != 4) exit 1; step = 5 }
                 /stopped at IPM unavailable; protected dispatch stopped/ { if (step != 5) exit 1; step = 6 }
                 /bootstrap complete;|restarted|Domain 1 (stopped|crashed)/ { exit 1 }
                 step >= 4 && /\[Domain [0-9]+\]/ { exit 1 }

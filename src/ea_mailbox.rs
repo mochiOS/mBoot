@@ -227,6 +227,26 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         Some(self.serial)
     }
 
+    /// 通信路を外す前に両方向の未読分を破棄する。配達済みの証拠は変更しない。
+    pub fn disconnect(&mut self, domain: DomainId) -> Option<u64> {
+        let sender = u64::from(domain.get()).to_le_bytes();
+        let mut withdrawn = None;
+        for slot in &mut self.slots {
+            let Some(delivery) = slot else { continue };
+            if delivery.recipient.domain != domain && delivery.prefix[..8] != sender {
+                continue;
+            }
+            let recipient = delivery.recipient;
+            *slot = None;
+            let Some(transfer) = &mut self.transfer else { continue };
+            if transfer.recipient == recipient && transfer.receipt == Receipt::Pending {
+                transfer.receipt = Receipt::Withdrawn;
+                withdrawn = Some(self.serial);
+            }
+        }
+        withdrawn
+    }
+
     pub fn receive(
         &mut self, recipient: Endpoint, generation: u64, write: impl FnOnce(&[u8; PREFIX], &[u8]),
     ) -> Option<usize> {
@@ -332,6 +352,46 @@ mod tests {
         assert_eq!(queue.outgoing(APPLICATION, b"EA01"), None);
         bytes[PREFIX - 1] ^= 0x80;
         assert_eq!(queue.outgoing(APPLICATION, &bytes), None);
+    }
+
+    #[test]
+    fn disconnect_drops_both_directions_before_reusing_a_port() {
+        let mut queue = Mailbox::<8, 3>::new();
+        let monitor = Endpoint { domain: IPM, port: APPLICATION.port };
+        assert!(queue.send(APPLICATION.domain, 1, monitor, b"request"));
+        assert!(queue.send(IPM, 1, APPLICATION, b"reply"));
+        let ticket = queue.send_tracked(IPM, SYSTEM, b"kept").unwrap();
+
+        assert_eq!(queue.disconnect(APPLICATION.domain), None);
+        assert_eq!(queue.receive(APPLICATION, 2, |_, _| panic!()), None);
+        assert_eq!(queue.receive(monitor, 1, |_, _| panic!()), None);
+        assert!(queue.send(APPLICATION.domain, 2, monitor, b"new"));
+        assert_eq!(queue.receive(monitor, 1, |prefix, frame| {
+            assert_eq!(*prefix, sender_prefix(APPLICATION.domain, 2));
+            assert_eq!(frame, b"new");
+        }), Some(3));
+        assert_eq!(queue.receive(SYSTEM, 1, |_, frame| assert_eq!(frame, b"kept")), Some(4));
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Delivered));
+    }
+
+    #[test]
+    fn disconnect_only_withdraws_unread_transfers_once() {
+        for domain in [IPM, SYSTEM.domain] {
+            let mut queue = Mailbox::<8, 2>::new();
+            let ticket = queue.send_tracked(IPM, SYSTEM, b"pending").unwrap();
+            assert_eq!(queue.disconnect(domain), Some(ticket));
+            assert_eq!(queue.disconnect(domain), None);
+            assert_eq!(queue.receive(SYSTEM, 1, |_, _| panic!()), None);
+            assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Withdrawn));
+            assert_eq!(queue.take_receipt(SYSTEM, ticket), None);
+
+            let next = queue.send_tracked(IPM, SYSTEM, b"done").unwrap();
+            assert_eq!(queue.receive(SYSTEM, 1, |_, _| {}), Some(4));
+            assert!(queue.send(IPM, 1, SYSTEM, b"later"));
+            assert_eq!(queue.disconnect(domain), None);
+            assert!(!queue.pending(SYSTEM));
+            assert_eq!(queue.take_receipt(SYSTEM, next), Some(Receipt::Delivered));
+        }
     }
 
     #[test]
