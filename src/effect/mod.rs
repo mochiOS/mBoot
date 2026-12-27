@@ -34,7 +34,7 @@ pub use dispatch::{ControlBackend, ControlReply, TimedBoundary};
 #[cfg(test)]
 mod tests;
 
-pub use admission::{read_exec_list, ExecState, MAX_EXEC_PAGES};
+pub use admission::{read_exec_list, ExecReview, ExecState, MAX_EXEC_PAGES};
 pub use block::BlockAccess;
 pub use boot::{
     system_disk, verify_code_rule, verify_exec_catalog, verify_exec_pages, BootAuthorizationError,

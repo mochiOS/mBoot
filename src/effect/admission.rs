@@ -3,6 +3,38 @@
 pub const MAX_EXEC_PAGES: usize = 2048;
 const PER_LIST: usize = 4096 / size_of::<u64>();
 
+/// 凍結した一覧ごとの照合番号。拒否後に同じスロットを再申請しても番号を再利用しない。
+#[derive(Clone, Copy)]
+pub struct ExecReview {
+    epoch: core::num::NonZeroU64,
+    serial: u64,
+}
+
+impl ExecReview {
+    pub const HEADER: usize = 32;
+
+    pub fn new(epoch: core::num::NonZeroU64) -> Self {
+        Self { epoch, serial: 0 }
+    }
+
+    pub fn next_request(self) -> Option<Self> {
+        Some(Self { serial: self.serial.checked_add(1)?, ..self })
+    }
+
+    pub fn matches(self, epoch: u64, serial: u64) -> bool {
+        self.serial != 0 && self.epoch.get() == epoch && self.serial == serial
+    }
+
+    pub fn header(self, total: usize, cursor: usize) -> [u8; Self::HEADER] {
+        let mut header = [0; Self::HEADER];
+        header[..8].copy_from_slice(&(total as u64).to_le_bytes());
+        header[8..16].copy_from_slice(&(cursor as u64).to_le_bytes());
+        header[16..24].copy_from_slice(&self.epoch.get().to_le_bytes());
+        header[24..].copy_from_slice(&self.serial.to_le_bytes());
+        header
+    }
+}
+
 /// 小さい実行ファイルは従来どおり 1 枚で渡す。大きい場合は親に一覧ページの GPA を置く。
 /// 呼び出し元は全ページの所有者を検査し、申請 VM を停止した状態で読み取る。
 pub fn read_exec_list(
@@ -79,7 +111,29 @@ impl ExecState {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_exec_list, ExecState, MAX_EXEC_PAGES};
+    use super::{read_exec_list, ExecReview, ExecState, MAX_EXEC_PAGES};
+
+    #[test]
+    fn executable_reviews_do_not_reuse_a_boot_or_request() {
+        let epoch = core::num::NonZeroU64::new(43).unwrap();
+        let channel = ExecReview::new(epoch);
+        assert!(!channel.matches(43, 0));
+        let first = channel.next_request().unwrap();
+        let retry = first.next_request().unwrap();
+        assert!(first.matches(43, 1));
+        assert!(!retry.matches(43, 1));
+        assert!(!retry.matches(42, 2));
+        assert!(!retry.matches(43 + (1 << 32), 2));
+        assert!(retry.matches(43, 2));
+
+        let header = retry.header(51, 50);
+        assert_eq!(header[..8], 51u64.to_le_bytes());
+        assert_eq!(header[8..16], 50u64.to_le_bytes());
+        assert_eq!(header[16..24], 43u64.to_le_bytes());
+        assert_eq!(header[24..], 2u64.to_le_bytes());
+        let exhausted = ExecReview { epoch, serial: u64::MAX };
+        assert!(exhausted.next_request().is_none());
+    }
 
     #[test]
     fn preserves_page_order_at_list_boundaries() {

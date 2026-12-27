@@ -5,7 +5,7 @@ use super::{
     CODE_RULE_KEY, HYPERCALL_SUCCESS, HYPERCALL_UNSUPPORTED,
 };
 use alloc::vec::Vec;
-use mboot::effect::{read_exec_list, ExecCatalog, ExecState as State};
+use mboot::effect::{read_exec_list, ExecCatalog, ExecReview, ExecState as State};
 use mboot::{effect::verify_exec_catalog, memory::EffectGuestRange, Error, VmExit};
 use sha2::{Digest, Sha256};
 
@@ -16,6 +16,7 @@ const DECIDE: u64 = 0x4541_011b;
 const LOOKUP: u64 = 0x4541_011e;
 const ROW: usize = 40;
 const BATCH: usize = 50;
+const _: () = assert!(ExecReview::HEADER + BATCH * 80 <= 4096);
 
 pub fn handles(number: u64) -> bool {
     number == LOOKUP || (INFO..=DECIDE).contains(&number)
@@ -27,6 +28,7 @@ pub struct Admission {
     catalog: ExecCatalog<'static>,
     slot: usize,
     issued: u64,
+    review: ExecReview,
     entries: &'static [u8],
     pages: Vec<u64>,
     state: State,
@@ -41,6 +43,7 @@ impl Admission {
         drivers: &[usize],
         data: bool,
         pages: Vec<u64>,
+        epoch: core::num::NonZeroU64,
     ) -> Result<Self, Error> {
         let mut admission = Self {
             system: 0,
@@ -48,6 +51,7 @@ impl Admission {
             catalog: ExecCatalog::default(),
             slot: 0,
             issued: 0,
+            review: ExecReview::new(epoch),
             entries: &[],
             pages,
             state: State::Idle,
@@ -143,8 +147,7 @@ impl Admission {
     pub fn cancel_at_decision(&mut self, exit: VmExit) -> bool {
         if !matches!(self.state, State::Revoked(_))
             || exit.hypercall_number != DECIDE
-            || exit.arg1 != 0
-            || exit.arg2 != 0
+            || !self.review.matches(exit.arg1, exit.arg2)
         {
             return false;
         }
@@ -197,6 +200,7 @@ impl Admission {
         if !system.boot_ram.contains(&exit.arg0) {
             return None;
         }
+        let review = self.review.next_request()?;
         let memory = system.domain.nested_pages();
         let pages = self.pages.get_mut(..count)?;
         read_exec_list(exit.arg0, pages, |address, target| {
@@ -226,6 +230,7 @@ impl Admission {
                 .drain_nested(scratch, system.guest)
                 .unwrap_or_else(|error| halt_with_error("init drain", error));
         }
+        self.review = review;
         self.slot = slot;
         self.entries = rows;
         self.state = State::Checking(0);
@@ -239,11 +244,10 @@ impl Admission {
         let address = ea_control_page(ipm, 4096)?;
         let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
         let end = self.count().min(cursor + BATCH);
-        out[..8].copy_from_slice(&(self.count() as u64).to_le_bytes());
-        out[8..16].copy_from_slice(&(cursor as u64).to_le_bytes());
+        out[..ExecReview::HEADER].copy_from_slice(&self.review.header(self.count(), cursor));
         let memory = system.domain.nested_pages();
         for i in cursor..end {
-            let row = &mut out[16 + (i - cursor) * 80..][..80];
+            let row = &mut out[ExecReview::HEADER + (i - cursor) * 80..][..80];
             let host = unsafe { memory.frozen_exec_page(self.pages[i]).ok()? };
             let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
             row[..40].copy_from_slice(&self.entries[i * ROW..][..ROW]);
@@ -336,12 +340,15 @@ impl Admission {
         if !domains[ipm].ready || !domains[self.system].ready {
             return None;
         }
-        if caller == ipm && exit.arg1 == 0 && exit.arg2 == 0 && !runnable[self.system] {
+        if caller == ipm && !runnable[self.system] {
+            let current = self.review.matches(exit.arg1, exit.arg2);
             return match exit.hypercall_number {
-                READ => self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize),
+                READ if current => self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize),
                 DECIDE if matches!(self.state, State::Checking(_)) => {
                     let first = self.slot == 0;
-                    let result = self.decide(&mut domains[self.system], exit.arg0);
+                    // 古い応答は拒否として処理し、凍結済みのページに実行権限を与えない。
+                    let approved = if current { exit.arg0 } else { 0 };
+                    let result = self.decide(&mut domains[self.system], approved);
                     self.entries = self.catalog.initial;
                     self.slot = 0;
                     domains[self.system].pending_result = result;

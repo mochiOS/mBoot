@@ -1766,7 +1766,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(not(feature = "ea-protected"))]
     let system_change = false;
     #[cfg(feature = "ea-protected")]
-    let mut exec = ea_exec::Admission::new(&runtime_domains, system_change, query_only, &direct_indices, data_disk, exec_pages)
+    let mut exec = ea_exec::Admission::new(
+        &runtime_domains, system_change, query_only, &direct_indices, data_disk, exec_pages, control_epoch,
+    )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     let mut scheduler = CooperativeScheduler::new();
     let mut owners = [None; mboot::manifest::MAX_DOMAIN_COUNT];
