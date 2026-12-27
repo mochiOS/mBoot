@@ -2606,12 +2606,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if matches!(
-            vm_exit.hypercall_number,
-            ea_mailbox::SEND | ea_mailbox::RECEIVE | ea_stream::NOTIFY
-                | ea_mailbox::TRACKED_SEND | ea_mailbox::TAKE_RECEIPT
-        ) {
-            let tracked = matches!(vm_exit.hypercall_number, ea_mailbox::TRACKED_SEND | ea_mailbox::TAKE_RECEIPT);
+        if ea_mailbox::tracked_call(vm_exit.hypercall_number)
+            || matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE | ea_stream::NOTIFY)
+        {
+            let tracked = ea_mailbox::tracked_call(vm_exit.hypercall_number);
             if tracked && (ipm_index != Some(index) || !runtime.ready || runtime.restart_count != 0
                 || vm_exit.arg2 != control_epoch.get() || block_access.is_some())
             {
@@ -5344,9 +5342,14 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         return HYPERCALL_INVALID_ARGUMENT;
     };
 
-    if exit.hypercall_number == ea_mailbox::TAKE_RECEIPT {
+    if matches!(exit.hypercall_number, ea_mailbox::TAKE_RECEIPT | ea_mailbox::CANCEL_DELIVERY) {
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
-        return mailbox.take_receipt(endpoint, exit.arg1).map(u64::from).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+        let result = if exit.hypercall_number == ea_mailbox::CANCEL_DELIVERY {
+            mailbox.cancel_delivery(endpoint, exit.arg1)
+        } else {
+            mailbox.take_receipt(endpoint, exit.arg1)
+        };
+        return result.map(u64::from).unwrap_or(HYPERCALL_INVALID_ARGUMENT);
     }
     let tracked = exit.hypercall_number == ea_mailbox::TRACKED_SEND;
     if tracked {

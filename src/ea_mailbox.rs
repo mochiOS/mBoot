@@ -7,6 +7,12 @@ pub const WAIT: u64 = 0x4541_0109;
 pub const SEND_WAIT: u64 = 0x4541_010a;
 pub const TRACKED_SEND: u64 = 0x4541_0132;
 pub const TAKE_RECEIPT: u64 = 0x4541_0133;
+pub const CANCEL_DELIVERY: u64 = 0x4541_0134;
+
+pub fn tracked_call(number: u64) -> bool {
+    matches!(number, TRACKED_SEND | TAKE_RECEIPT | CANCEL_DELIVERY)
+}
+
 // SEND_WAIT は受信可能なポートと、直接転送したバイト数を返す。
 pub const SIZE_SHIFT: u32 = 48;
 pub const PAGE: u64 = 0x30000;
@@ -107,6 +113,19 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         Some(true)
     }
 
+    /// 受信ページへの書き込みと同じキューで直列化する。転送済みなら後続の本文には触れない。
+    pub fn cancel_delivery(&mut self, recipient: Endpoint, serial: u64) -> Option<bool> {
+        if self.take_receipt(recipient, serial)? {
+            return Some(true);
+        }
+
+        let slot = self.slots.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == recipient))?;
+        *slot = None;
+        self.transfer = None;
+        Some(false)
+    }
+
     pub fn receive(
         &mut self, recipient: Endpoint, generation: u64, write: impl FnOnce(&[u8; PREFIX], &[u8]),
     ) -> Option<usize> {
@@ -157,6 +176,28 @@ mod tests {
         assert_eq!(queue.send_tracked(IPM, SYSTEM, &[4]), None);
         assert_eq!(queue.take_receipt(SYSTEM, serial), Some(true));
         assert_eq!(queue.take_receipt(SYSTEM, serial), None);
+    }
+
+    #[test]
+    fn cancellation_only_withdraws_the_matching_unread_frame() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let serial = queue.send_tracked(IPM, SYSTEM, &[1]).unwrap();
+        assert!(queue.send(IPM, 1, OTHER, &[2]));
+        assert_eq!(queue.cancel_delivery(OTHER, serial), None);
+        assert_eq!(queue.cancel_delivery(SYSTEM, serial + 1), None);
+        assert!(queue.pending(SYSTEM));
+        assert_eq!(queue.cancel_delivery(SYSTEM, serial), Some(false));
+        assert_eq!(queue.receive(SYSTEM, 1, |_, _| panic!()), None);
+        assert_eq!(queue.take_receipt(SYSTEM, serial), None);
+        assert_eq!(queue.receive(OTHER, 1, |_, bytes| assert_eq!(bytes, [2])), Some(1));
+
+        let next = queue.send_tracked(IPM, SYSTEM, &[3]).unwrap();
+        assert_eq!(queue.cancel_delivery(SYSTEM, serial), None);
+        assert_eq!(queue.receive(SYSTEM, 1, |_, bytes| assert_eq!(bytes, [3])), Some(1));
+        assert!(queue.send(IPM, 1, SYSTEM, &[4]));
+        assert_eq!(queue.cancel_delivery(SYSTEM, next), Some(true));
+        assert_eq!(queue.cancel_delivery(SYSTEM, next), None);
+        assert_eq!(queue.receive(SYSTEM, 1, |_, bytes| assert_eq!(bytes, [4])), Some(1));
     }
 
     #[test]
