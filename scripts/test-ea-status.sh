@@ -24,7 +24,7 @@ case $mode in
     boot-source|boot-replay|handoff-loss-replay) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     ipm-text-write|ipm-data-execute) fixture=service; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
-    modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
+    modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
     query-range) fixture=query; default_log=ea-$mode.log ;;
     query|modules-query) fixture=$mode; default_log=ea-$mode.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
@@ -52,7 +52,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -275,6 +275,7 @@ if [[ $fixture == modules-query ]]; then
     if [[ $mode == modules-effect-pending ]]; then rule_args+=("-DIPM_TEST_EFFECT_PENDING=ON"); fi
     if [[ $mode == modules-query-cancel ]]; then rule_args+=("-DIPM_TEST_QUERY_CANCEL=ON"); fi
     if [[ $mode == modules-query-revoked ]]; then rule_args+=("-DIPM_TEST_QUERY_REVOKED=ON"); fi
+    if [[ $mode == modules-query-fault ]]; then rule_args+=("-DIPM_TEST_QUERY_FAULT=ON"); fi
     if [[ $mode == modules-query-busy ]]; then rule_args+=("-DIPM_TEST_QUERY_BUSY=ON"); fi
     if [[ $mode == modules-query-timed || $mode == modules-effect-timed ]]; then
         rule_args+=("-DIPM_TEST_TIMED_OPERATION=ON")
@@ -680,6 +681,7 @@ scenario_ids() {
         modules-effect|modules-effect-source) echo 'T07 T08 T19' ;;
         modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss) echo 'T46 T55' ;;
         modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice) echo 'T04 T07 T08 T19 T55' ;;
+        modules-query-fault) echo 'T05 T17 T46' ;;
         modules-query-cancel|modules-query-revoked) echo 'T05 T17 T23' ;;
         modules-query-busy) echo 'T04 T05 T17 T32' ;;
         modules-query|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-missing) echo 'T04 T17 T29 T32' ;;
@@ -783,7 +785,7 @@ expected_page_fault() {
     local page=0x32000
     case $mode in
         clock-*) page=0x35000 ;;
-        handoff-fault|handoff-proof-loss|handoff-loss-source) page=0x35000; access=write ;;
+        modules-query-fault|handoff-fault|handoff-proof-loss|handoff-loss-source) page=0x35000; access=write ;;
         ipm-text-write|ipm-data-execute) page=$layout_page ;;
         text-write) page=0x10000 ;;
         data-execute) page=0x34000 ;;
@@ -1315,6 +1317,28 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
             if grep -Eq 'IPM boot modules verified:|IPM ready;|EA mapping issued|\[Domain [134]\]|bootstrap complete;' "$log"; then
                 break
             fi
+            printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
+            exit 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        continue
+    fi
+    if [[ $mode == modules-query-fault ]]; then
+        if grep -Fq 'IPM unavailable; protected dispatch stopped' "$log"; then
+            fault=$(grep -F '[mBoot] Domain 4 crashed and was isolated:' "$log" | tr -d '\r') || break
+            expected_page_fault "$fault" || break
+            awk '
+                /IPM boot modules verified:/ { if (step != 0) exit 1; step = 1 }
+                /IPM ready; protected dispatch enabled/ { if (step != 1) exit 1; step = 2 }
+                /\[Domain 4\] IPM: fault with unread disclosure 1/ { if (step != 2) exit 1; step = 3 }
+                /Domain 4 crashed and was isolated:/ { if (step != 3) exit 1; step = 4 }
+                /IPM unavailable; unread disclosure 1 withdrawn/ { if (step != 4) exit 1; step = 5 }
+                /stopped at IPM unavailable; protected dispatch stopped/ { if (step != 5) exit 1; step = 6 }
+                /bootstrap complete;|restarted|Domain 1 (stopped|crashed)/ { exit 1 }
+                step >= 4 && /\[Domain [0-9]+\]/ { exit 1 }
+                END { if (step != 6) exit 1 }
+            ' "$log" || break
             printf 'EA %s PASS. Serial log: %s\n' "$mode" "$result_log"
             exit 0
         fi

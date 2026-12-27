@@ -208,11 +208,23 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
             Receipt::Pending => {}
         }
 
-        let slot = self.slots.iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == recipient))?;
-        *slot = None;
+        self.withdraw_pending()?;
         self.transfer = None;
         Some(false)
+    }
+
+    /// IPM 停止時は未受信の本文だけを取り除き、最後の転送結果と通番を残す。
+    pub fn withdraw_pending(&mut self) -> Option<u64> {
+        let transfer = self.transfer.as_mut()?;
+        if transfer.receipt != Receipt::Pending {
+            return None;
+        }
+
+        let slot = self.slots.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == transfer.recipient))?;
+        *slot = None;
+        transfer.receipt = Receipt::Withdrawn;
+        Some(self.serial)
     }
 
     pub fn receive(
@@ -367,6 +379,31 @@ mod tests {
         assert_eq!(queue.cancel_delivery(SYSTEM, next), Some(true));
         assert_eq!(queue.cancel_delivery(SYSTEM, next), None);
         assert_eq!(queue.receive(SYSTEM, 1, |_, bytes| assert_eq!(bytes, [4])), Some(1));
+    }
+
+    #[test]
+    fn monitor_stop_withdraws_only_unread_payload_and_preserves_evidence() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let ticket = queue.send_tracked(IPM, SYSTEM, b"query").unwrap();
+        assert!(queue.send(IPM, 1, OTHER, b"other"));
+        assert_eq!(queue.withdraw_pending(), Some(ticket));
+        assert_eq!(queue.withdraw_pending(), None);
+        assert_eq!(queue.receive(SYSTEM, 1, |_, _| panic!()), None);
+        assert!(queue.pending(OTHER));
+        assert_eq!(queue.send_tracked(IPM, SYSTEM, b"new"), None);
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Withdrawn));
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), None);
+    }
+
+    #[test]
+    fn monitor_stop_preserves_delivery_and_successor_on_the_same_port() {
+        let mut queue = Mailbox::<8, 1>::new();
+        let ticket = queue.send_tracked(IPM, SYSTEM, b"query").unwrap();
+        assert_eq!(queue.receive(SYSTEM, 1, |_, data| assert_eq!(data, b"query")), Some(5));
+        assert!(queue.send(IPM, 1, SYSTEM, b"next"));
+        assert_eq!(queue.withdraw_pending(), None);
+        assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Delivered));
+        assert_eq!(queue.receive(SYSTEM, 1, |_, data| assert_eq!(data, b"next")), Some(4));
     }
 
     fn timed_frame() -> [u8; WINDOW_SIZE + 1] {

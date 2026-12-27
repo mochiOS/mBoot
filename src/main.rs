@@ -1937,6 +1937,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             ea_publication.close();
         }
         #[cfg(feature = "ea-protected")]
+        if !monitor_running {
+            if let Some(ticket) = ea_mailbox.withdraw_pending() {
+                serial::print(format_args!("[mBoot] IPM unavailable; unread disclosure {} withdrawn\n", ticket));
+            }
+        }
+        #[cfg(feature = "ea-protected")]
         if ea_publication.revoke_mappings(&invalidation, |backing, range| {
             revoke_ea_mapping(&mut runtime_domains, backing, range)
         }) {
