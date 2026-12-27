@@ -192,7 +192,12 @@ fn decide(driver: &mut RuntimeDomain, result: u64) -> Option<u64> {
     let count = change.reservation.targets.len();
     let page = change.page;
     if result == 0 {
-        if let Err(error) = unsafe { CodeTarget::verify_originals(&change.reservation.targets) } {
+        let stage = driver.staging.as_ref().unwrap_or_else(|| {
+            halt_with_error("driver staging unavailable", Error::InvalidState)
+        });
+        if let Err(error) = unsafe {
+            stage.verify_pending(driver.domain.nested_pages(), &change.reservation.targets)
+        } {
             halt_with_error("driver original pages", error);
         }
         change.state = State::Denied;
@@ -222,8 +227,7 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
         State::Published(published) => unsafe { published.verify(targets) },
         State::Denied => unsafe {
             driver.staging.as_ref().ok_or(Error::InvalidState)
-                .and_then(|stage| stage.verify_frozen())
-                .and_then(|_| CodeTarget::verify_originals(targets))
+                .and_then(|stage| stage.verify_pending(driver.domain.nested_pages(), targets))
         },
         _ => return false,
     };
@@ -296,7 +300,8 @@ pub fn dispatch(
             flush(runtime);
         }
         SUBMIT if matches!(change.state, State::Frozen) => {
-            unsafe { runtime.staging.as_ref()?.verify_frozen().ok()? };
+            let stage = runtime.staging.as_ref()?;
+            unsafe { stage.verify_pending(runtime.domain.nested_pages(), &change.reservation.targets).ok()? };
             change.state = State::Checking;
             runnable[driver] = false;
             domains[ipm].pending_result = SUBMIT;
