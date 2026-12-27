@@ -9,6 +9,7 @@ pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
 const FETCH: u64 = 0x4541_0122;
 pub const REPORT: u64 = 0x4541_0123;
+pub const FILE_WRITE: u64 = 0x4541_0135;
 
 pub enum Outcome {
     Handled,
@@ -157,6 +158,16 @@ impl Volume {
             .guest_host_address(page, 4096)
     }
 
+    fn write_source(&self, guests: &[RuntimeDomain], run: &[bool]) -> Option<u64> {
+        if !self.channel.file_pending() {
+            return Self::transfer_page(guests, run, self.system, self.adapter, self.buffer);
+        }
+        if run[self.monitor] || run[self.system] || run[self.adapter] {
+            return None;
+        }
+        ea_control_page(&guests[self.monitor], 4096)
+    }
+
     fn start(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -171,7 +182,7 @@ impl Volume {
             (request.operation as u64) << 32 | request.sectors as u64,
         ];
         let source = if request.operation == WRITE {
-            Some(Self::transfer_page(guests, run, self.system, self.adapter, self.buffer)?)
+            Some(self.write_source(guests, run)?)
         } else {
             None
         };
@@ -319,6 +330,31 @@ impl Volume {
         exit
     }
 
+    fn begin_file(
+        &mut self,
+        guests: &mut [RuntimeDomain],
+        run: &mut [bool],
+        exit: VmExit,
+    ) -> Option<()> {
+        if !self.accepted || run[self.system] || run[self.adapter] || self.buffer.is_some() {
+            return None;
+        }
+        let request = self.channel.begin_file(&self.decisions, exit.arg0, exit.arg1, exit.arg2)?;
+        run[self.monitor] = false;
+        self.start(guests, run, request)
+    }
+
+    fn finish_file(&mut self, guests: &mut [RuntimeDomain], run: &mut [bool]) -> Option<()> {
+        self.checking_report = false;
+        if let Some(flush) = self.channel.confirm_file()? {
+            return self.start(guests, run, flush);
+        }
+        // 同期の確認後も System は停止したまま。公開の判定は IPM に戻す。
+        guests[self.monitor].pending_result = 0;
+        run[self.monitor] = true;
+        Some(())
+    }
+
     pub fn dispatch(
         &mut self,
         guests: &mut [RuntimeDomain],
@@ -327,6 +363,13 @@ impl Volume {
         exit: VmExit,
     ) -> Option<Outcome> {
         match exit.hypercall_number {
+            FILE_WRITE if caller == self.monitor => {
+                if self.begin_file(guests, run, exit).is_none() {
+                    self.stop();
+                    return Some(Outcome::TransferFailed);
+                }
+                Some(())
+            }
             SUBMIT if caller == self.system => self.submit(guests, run, exit),
             FETCH if caller == self.adapter && self.channel.running() => Some(()),
             REPORT if caller == self.adapter && self.claimed && exit.arg1 <= 1 && exit.arg2 == 0 => {
@@ -359,7 +402,9 @@ impl Volume {
             self.stop();
             return Some(Outcome::CompletionDenied);
         }
-        let transfer = if self.checking_report {
+        let transfer = if self.checking_report && self.channel.file_pending() {
+            self.finish_file(guests, run)
+        } else if self.checking_report {
             self.finish(guests, run)
         } else if let Some(request) = self.channel.authorize(approved) {
             self.start(guests, run, request)

@@ -95,9 +95,56 @@ enum Phase {
 pub struct Channel {
     phase: Phase,
     issued: u64,
+    file: bool,
 }
 
 impl Channel {
+    /// IPM が確定した範囲だけを扱う。書き込みと同期の両方に発行番号を残す。
+    pub fn begin_file(
+        &mut self,
+        decisions: &Decisions,
+        serial: u64,
+        extent: u64,
+        exchange: u64,
+    ) -> Option<Request> {
+        if !decisions.can_submit() || decisions.sequence != exchange
+            || self.issued > u64::MAX - 2 || serial != self.issued + 1
+        {
+            return None;
+        }
+
+        self.submit(extent & 0xffff_ffff, (extent >> 32) as u32, WRITE)?;
+        self.file = true;
+        self.authorize(true)
+    }
+
+    pub fn file_pending(&self) -> bool {
+        self.file
+    }
+
+    /// 書き込み確認から同期発行まで通常の受付には戻らない。
+    pub fn confirm_file(&mut self) -> Option<Option<Request>> {
+        if !self.file {
+            return None;
+        }
+        let request = self.confirming()?;
+        match request.operation {
+            WRITE => {
+                let serial = self.issued.checked_add(1)?;
+                let flush = Request { serial, lba: 0, sectors: 0, operation: FLUSH };
+                self.issued = serial;
+                self.phase = Phase::Running(flush);
+                Some(Some(flush))
+            }
+            FLUSH => {
+                self.file = false;
+                self.phase = Phase::Idle;
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
     pub fn submit(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
         if self.phase != Phase::Idle {
             return None;
@@ -158,6 +205,9 @@ impl Channel {
 
     /// 完了報告の承認後も、転送が成功するまでは発行時の範囲を保持する。
     pub fn deliver(&mut self, transfer: impl FnOnce(Request) -> Option<()>) -> Option<Request> {
+        if self.file {
+            return None;
+        }
         let request = self.confirming()?;
         if transfer(request).is_none() {
             self.phase = Phase::Stopped(Some(request));
@@ -192,6 +242,49 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_write_and_flush_occupy_one_slot_until_both_reports_are_confirmed() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let extent = (8 << 32) | 21;
+        assert!(channel.begin_file(&decisions, 2, extent, 0).is_none());
+        assert!(channel.begin_file(&decisions, 1, extent, 1).is_none());
+        assert!(channel.begin_file(&decisions, 1, 9 << 32, 0).is_none());
+        let write = channel.begin_file(&decisions, 1, extent, 0).unwrap();
+        assert_eq!(write, Request { serial: 1, lba: 21, sectors: 8, operation: WRITE });
+        assert!(channel.confirm_file().is_none());
+        decisions.begin(channel.report(1, true).unwrap()).unwrap();
+        assert!(decisions.consume(1, 1));
+        assert!(channel.deliver(|_| Some(())).is_none());
+        let flush = channel.confirm_file().unwrap().unwrap();
+        assert_eq!(flush, Request { serial: 2, lba: 0, sectors: 0, operation: FLUSH });
+        assert!(channel.submit(0, 1, READ).is_none());
+        decisions.begin(channel.report(2, true).unwrap()).unwrap();
+        assert!(decisions.consume(1, 2));
+        assert_eq!(channel.confirm_file(), Some(None));
+        assert!(!channel.file_pending());
+        channel.submit(0, 1, READ).unwrap();
+        assert_eq!(channel.authorize(true).unwrap().serial, 3);
+    }
+
+    #[test]
+    fn file_pair_requires_two_serials_and_two_reports() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        channel.issued = u64::MAX - 1;
+        assert!(channel.begin_file(&decisions, u64::MAX, 1 << 32, 0).is_none());
+        channel.issued = 0;
+        decisions.sequence = u64::MAX - 1;
+        assert!(channel.begin_file(&decisions, 1, 1 << 32, decisions.sequence).is_none());
+        decisions.sequence -= 1;
+        channel.begin_file(&decisions, 1, 1 << 32, decisions.sequence).unwrap();
+        channel.report(1, true).unwrap();
+        let flush = channel.confirm_file().unwrap().unwrap();
+        channel.report(1, true).unwrap();
+        assert!(channel.confirm_file().is_none());
+        assert_eq!(channel.stop(), Some(flush));
+    }
 
     #[test]
     fn decisions_bind_each_round_trip_to_the_current_boot() {
