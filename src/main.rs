@@ -1783,10 +1783,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[ipm].domain.state() == DomainState::Running
         });
         #[cfg(feature = "ea-protected")]
-        let window_time = lease.as_ref().map(|_| timer::now()).unwrap_or(0);
+        let window_time = if lease.is_some() || deadline.is_some() { timer::now() } else { 0 };
         #[cfg(feature = "ea-protected")]
-        let expired = deadline.is_some_and(|limit| limit.expired(timer::now()))
-            || lease.as_mut().is_some_and(|limit| !limit.observe(window_time));
+        let expired = isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), window_time);
         #[cfg(feature = "ea-protected")]
         let stop = assignments.iter().zip(&direct_indices).find_map(|(access, &driver)| {
             access.stop_reason(runtime_domains[driver].domain.state(), expired)
@@ -1971,7 +1970,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // PCI と共有ページの照合中に期限に達した場合は、VM に戻る前に停止する。
         let dispatch_time = timer::now();
         #[cfg(feature = "ea-protected")]
-        if lease.as_mut().is_some_and(|limit| !limit.observe(dispatch_time)) {
+        if isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), dispatch_time) {
             continue;
         }
         #[cfg(feature = "ea-protected")]
@@ -2264,7 +2263,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // 実行中に期限を越えた要求は、機器の有効化や書き込みの前に破棄する。
         // IPM 自身の応答は専用の判定処理で確認し、隔離通知との順序を保つ。
         #[cfg(feature = "ea-protected")]
-        if ipm_index != Some(index) && lease.as_mut().is_some_and(|limit| !limit.observe(timer::now())) {
+        if ipm_index != Some(index) && (lease.is_some() || deadline.is_some())
+            && isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), timer::now())
+        {
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::FirmwareRealtimeSeconds as u64 {
@@ -2868,6 +2869,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             requester,
                             [config_vector, queue_vector],
                             dma_remapper.as_mut(),
+                            || {
+                                #[cfg(feature = "ea-protected")]
+                                if direct_owner {
+                                    return isolated::may_start_dma(lease.as_mut(), deadline.as_mut(), timer::now());
+                                }
+                                true
+                            },
                         )
                     } {
                         Ok(activation) => {

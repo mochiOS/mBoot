@@ -46,21 +46,61 @@ impl Access {
 pub struct Deadline {
     start: u64,
     ticks: u64,
+    elapsed: u64,
 }
 
 impl Deadline {
     pub fn new(start: u64, ticks_per_ms: u64) -> Option<Self> {
         let ticks = ticks_per_ms.checked_mul(u64::from(LEASE_MS))?;
-        (ticks != 0).then_some(Self { start, ticks })
+        (ticks != 0).then_some(Self { start, ticks, elapsed: 0 })
     }
 
     pub fn expired(self, now: u64) -> bool {
-        now.wrapping_sub(self.start) >= self.ticks
+        let elapsed = now.wrapping_sub(self.start);
+        elapsed < self.elapsed || elapsed >= self.ticks
+    }
+
+    // 起点からの経過時間で比較し、TSC の周回と観測後の逆行を区別する。
+    fn observe(&mut self, now: u64) -> bool {
+        if self.expired(now) {
+            self.elapsed = self.ticks;
+            return false;
+        }
+        self.elapsed = now.wrapping_sub(self.start);
+        true
     }
 
     /// TSC の周回をまたぐ場合は、周回の手前で一度起こして再計算する。
     fn wake_at(self, now: u64) -> u64 {
-        now.saturating_add(self.ticks.saturating_sub(now.wrapping_sub(self.start)))
+        if self.expired(now) {
+            return now;
+        }
+        now.saturating_add(self.ticks - now.wrapping_sub(self.start))
+    }
+}
+
+/// 最後の NVMe を返却した後は、隔離を記録する IPM の実行を妨げない。
+pub fn access_expired(
+    assignments: &[Assignment],
+    lease: Option<&mut super::lease::Lease>,
+    deadline: Option<&mut Deadline>,
+    now: u64,
+) -> bool {
+    let expired = lease.is_some_and(|limit| !limit.observe(now))
+        || deadline.is_some_and(|limit| !limit.observe(now));
+    expired && assignments.iter().any(|assignment| assignment.live())
+}
+
+/// 直接割り当ての DMA 開始には、その構成に対応する有効な期限が必要。
+pub fn may_start_dma(
+    lease: Option<&mut super::lease::Lease>,
+    deadline: Option<&mut Deadline>,
+    now: u64,
+) -> bool {
+    match (lease, deadline) {
+        (Some(window), None) => window.observe(now),
+        (None, Some(nvme)) => nvme.observe(now),
+        _ => false,
     }
 }
 
@@ -398,6 +438,37 @@ mod tests {
         assert_eq!(deadline.wake_at(19_001), 19_001);
         assert!(!deadline.expired(18_999));
         assert!(deadline.expired(19_000));
+    }
+
+    #[test]
+    fn nvme_expiry_survives_rollback_and_stops_only_live_owners() {
+        let mut owners = [Assignment::new(5, 0x18).unwrap(), Assignment::new(6, 0x28).unwrap()];
+        owners[0].phase = Phase::Retired;
+        let mut limit = Deadline::new(u64::MAX - 999, 2).unwrap();
+        assert!(limit.observe(u64::MAX));
+        assert!(limit.observe(0));
+        assert!(limit.observe(18_999));
+        assert!(!limit.observe(18_998));
+        assert_eq!(limit.wake_at(18_999), 18_999);
+        for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
+            owners[1].phase = phase;
+            assert!(access_expired(&owners, None, Some(&mut limit), 18_999));
+        }
+        owners[1].phase = Phase::Retired;
+        assert!(!access_expired(&owners, None, Some(&mut limit), 19_000));
+    }
+
+    #[test]
+    fn dma_requires_a_current_deadline_after_interrupt_setup() {
+        let mut nvme = Deadline::new(1, 1).unwrap();
+        let mut window = super::super::lease::Lease::new(1, 1, 500).unwrap();
+        assert!(!may_start_dma(None, None, 1));
+        assert!(!may_start_dma(Some(&mut window), Some(&mut nvme), 1));
+        assert!(may_start_dma(Some(&mut window), None, 500));
+        assert!(!may_start_dma(Some(&mut window), None, 501));
+        assert!(may_start_dma(None, Some(&mut nvme), 10_000));
+        assert!(!may_start_dma(None, Some(&mut nvme), 10_001));
+        assert!(!may_start_dma(None, Some(&mut nvme), 10_000));
     }
 
     #[test]

@@ -469,6 +469,7 @@ impl AssignmentTable {
         requester: u16,
         guest_vectors: [u8; PCI_DEVICE_INTERRUPT_COUNT],
         remapper: Option<&mut crate::iommu::DmaRemapper>,
+        may_start_dma: impl FnOnce() -> bool,
     ) -> Result<PciActivation, PciError> {
         let slot = self
             .assignments
@@ -508,7 +509,9 @@ impl AssignmentTable {
         } else {
             physical_vectors
         };
-        unsafe { activate_descriptor(&self.assignments[slot].descriptor, destination, messages, mode)? };
+        unsafe {
+            activate_descriptor(&self.assignments[slot].descriptor, destination, messages, mode, may_start_dma)?
+        };
         self.assignments[slot].active = true;
         self.assignments[slot].guest_vectors = guest_vectors;
         self.assignments[slot].interrupt_count = interrupt_count as u8;
@@ -1215,6 +1218,7 @@ unsafe fn activate_descriptor(
     apic_id: u8,
     messages: [u8; PCI_DEVICE_INTERRUPT_COUNT],
     mode: PciInterruptMode,
+    may_start_dma: impl FnOnce() -> bool,
 ) -> Result<(), PciError> {
     let (bus, device, function) = requester_parts(descriptor.requester)?;
     let message_address = if cfg!(feature = "ea-protected") {
@@ -1250,6 +1254,11 @@ unsafe fn activate_descriptor(
         },
     }
     asm_fence();
+    // 割り込み経路の設定中に期限を越えた場合は、バスマスターを有効にしない。
+    if !may_start_dma() {
+        unsafe { disable_interrupt(descriptor) };
+        return Err(PciError::InvalidState);
+    }
     unsafe {
         write_u16(
             bus,
