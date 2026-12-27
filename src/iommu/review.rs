@@ -19,12 +19,7 @@ impl DmaRemapper {
 
         let unit = &self.topology.units[0];
         let runtime = &self.units[0];
-        let control = unsafe { mmio_read_u64(unit.register_base, AMD_CONTROL) };
-        let required = AMD_IOMMU_ENABLE | AMD_COMMAND_BUFFER_ENABLE;
-        if control & (required | AMD_DEVICE_TABLE_SEGMENT_ENABLE) != required
-            || !unsafe { amd_bases_match(unit, runtime.resources) }
-            || !unsafe { events::clean(unit, runtime.resources) }
-        {
+        if !unsafe { events::clean(unit, runtime.resources) } {
             return false;
         }
 
@@ -179,6 +174,7 @@ mod tests {
             (0x2010, 16), (0x2018, 16), (0x2020, 1), (0x2020, 2), (0x2020, 8),
         ] {
             registers[offset as usize / 8] ^= bit;
+            assert!(unsafe { remapper.device_fault(true) });
             assert!(!intact(&remapper, assignment));
             registers[offset as usize / 8] ^= bit;
         }

@@ -215,6 +215,11 @@ impl Volume {
         Some(())
     }
 
+    #[cfg(feature = "ea-window-event-test")]
+    pub fn read_confirmed(&self) -> bool {
+        self.observed & READ != 0
+    }
+
     pub fn stop(&mut self) {
         self.buffer = None;
         self.channel.stop();

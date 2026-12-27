@@ -1795,6 +1795,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             access.stop_reason(runtime_domains[driver].domain.state(), expired)
                 .map(|reason| (reason, access.owner()))
         });
+        // 表示・入力の準備と Data の読み取り確認後に異常を模擬する。
+        #[cfg(feature = "ea-window-event-test")]
+        if pending_quarantine.is_none() && direct_indices.len() == 2
+            && direct_indices.iter().all(|&index| runtime_domains[index].ready)
+            && data.as_ref().is_some_and(|volume| volume.read_confirmed())
+            && dma_remapper.as_ref().is_some_and(|dma| dma.simulate_event())
+        {
+            serial::print(format_args!("[mBoot] simulated AMD-Vi event after device readiness\n"));
+        }
         #[cfg(feature = "ea-protected")]
         let iommu_fault = device_ticks_per_ms != 0 && pending_quarantine.is_none()
             && dma_remapper.as_ref().is_some_and(|dma| {

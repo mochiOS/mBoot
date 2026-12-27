@@ -209,6 +209,50 @@ check_group_stop() {
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
 }
 
+if [[ ${1:-} == --window-event ]]; then
+    [[ $VERSION == 9 ]] || exit 2
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    printf -v display '%04x' "$((slot << 3))"
+    printf -v input '%04x' "$((input_slot << 3))"
+    awk -v display="$display" -v input="$input" '
+        function step(n) { if (++order != n) bad=1 }
+        /Driver 5 reported framebuffer ready/ { if (order || gpu++) bad=1 }
+        /Driver 6 reported input ready/ { if (order || keyboard++) bad=1 }
+        /IPM confirmed Data operation 1\r?$/ { data=1 }
+        /simulated AMD-Vi event after device readiness/ {
+            if (!gpu || !keyboard || !data) bad=1
+            step(1)
+        }
+        /input mappings revoked: System and Driver/ { step(2) }
+        /display mappings revoked: System and Driver/ { step(3) }
+        /PCI DMA detached before reset:/ { if ($NF + 0 != 3) bad=1; step(4) }
+        /PCI requester .* retired until reboot;/ {
+            if (order != 4 || seen[$4]++) bad=1
+            retired++
+        }
+        /AMD-Vi event or monitoring failure; devices stopped/ {
+            if (retired != 3 || !seen[display] || !seen[input] || !seen["0018"]) bad=1
+            step(5)
+        }
+        /protected IOMMU event or monitoring failure; DMA revoked/ { step(6) }
+        /IPM quarantined group/ { if (order != 6) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(7) }
+        /IPM confirmed device quarantine/ { step(8) }
+        /stopped at IOMMU event or monitoring failure/ { step(9) }
+        /IPM renewed device lease|IPM confirmed Data operation|device active for Driver/ {
+            if (order) bad=1
+        }
+        /reported panic|signed device limit reached|device review timed out|unconfirmed/ { bad=1 }
+        END { if (bad || order != 9) exit 1 }
+    ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
+    echo 'simulated AMD-Vi event: PASS (display, input and Data quarantined)'
+    exit 0
+fi
+
 if [[ ${1:-} == --window-stall ]]; then
     [[ $VERSION == 9 ]] || exit 2
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do

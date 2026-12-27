@@ -45,17 +45,27 @@ pub(super) unsafe fn prepare(unit: &IommuUnit, resources: IommuResources) -> Res
 // 先頭の 1 件は読み取り専用で保持する。部分的に届いた記録も異常として扱う。
 unsafe fn recorded(resources: IommuResources) -> bool {
     let first = buffer(resources) as *const u64;
-    unsafe { read_volatile(first) != 0 || read_volatile(first.add(1)) != 0 }
+    let low = unsafe { read_volatile(first) };
+    #[cfg(feature = "ea-window-event-test")]
+    let low = low | TEST_EVENT.load(core::sync::atomic::Ordering::Acquire);
+    low != 0 || unsafe { read_volatile(first.add(1)) != 0 }
 }
 
 pub(super) unsafe fn clean(unit: &IommuUnit, resources: IommuResources) -> bool {
+    // 定期監視と再認可で同じ変換表、コマンド領域、記録先を確認する。
+    let base = unit.register_base;
+    let control = unsafe { mmio_read_u64(base, AMD_CONTROL) };
+    let required = AMD_IOMMU_ENABLE | AMD_COMMAND_BUFFER_ENABLE | CONTROL;
+    if control & (required | AMD_DEVICE_TABLE_SEGMENT_ENABLE) != required
+        || !unsafe { amd_bases_match(unit, resources) }
+    {
+        return false;
+    }
     if PAGES == 0 {
         return true;
     }
-    let base = unit.register_base;
     unsafe {
-        mmio_read_u64(base, AMD_CONTROL) & ENABLE != 0
-            && mmio_read_u64(base, BASE) == buffer(resources) | SIZE
+        mmio_read_u64(base, BASE) == buffer(resources) | SIZE
             && mmio_read_u64(base, HEAD) == 0
             && mmio_read_u64(base, TAIL) == 0
             && mmio_read_u64(base, STATUS) & (RUNNING | OVERFLOW | PENDING) == RUNNING
@@ -63,7 +73,17 @@ pub(super) unsafe fn clean(unit: &IommuUnit, resources: IommuResources) -> bool 
     }
 }
 
+// 試験では読み取った記録に 1 ビットだけ加える。機器が書き込む領域は変更しない。
+#[cfg(feature = "ea-window-event-test")]
+static TEST_EVENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl DmaRemapper {
+    #[cfg(feature = "ea-window-event-test")]
+    pub fn simulate_event(&self) -> bool {
+        self.topology.kind == IommuKind::AmdVi
+            && TEST_EVENT.swap(1, core::sync::atomic::Ordering::AcqRel) == 0
+    }
+
     /// # Safety
     /// mBoot が確保した記録領域とレジスタを初期化時のまま保持すること。
     pub unsafe fn device_fault(&self, inspect_registers: bool) -> bool {
@@ -71,10 +91,15 @@ impl DmaRemapper {
             return false;
         }
         for (unit, runtime) in self.topology.units().iter().zip(&self.units) {
-            if !runtime.enabled || unsafe { recorded(runtime.resources) } {
+            if !runtime.enabled {
                 return true;
             }
-            if inspect_registers && !unsafe { clean(unit, runtime.resources) } {
+            let fault = if inspect_registers {
+                !unsafe { clean(unit, runtime.resources) }
+            } else {
+                unsafe { recorded(runtime.resources) }
+            };
+            if fault {
                 return true;
             }
         }

@@ -56,6 +56,7 @@ run_boot() {
         printf 'EA evidence: %s\n' "$evidence"
         case $suite in
             profile-reject|input-profile-reject) related=T48 ;;
+            window-event) related='T28 T41' ;;
             window-stall) related='T41 T46' ;;
             window-timeout|window-idle|peer-failure|input-failure|display-failure) related=T41 ;;
             *) related=integration ;;
@@ -86,7 +87,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -153,7 +154,8 @@ if [[ ${2:-} == window-stall ]]; then
     finish_boot PASS
     exit 0
 fi
-if [[ $suite == window-timeout || $suite == window-idle ]]; then
+if [[ $suite == window-timeout || $suite == window-idle || $suite == window-event ]]; then
+    if [[ $suite == window-event ]]; then build+=(TEST_WINDOW_EVENT=1); fi
     if [[ $suite == window-idle ]]; then build+=(TEST_WINDOW_IDLE=1); fi
     MBOOT_DEVELOPMENT_WINDOW_MS=30000 bash scripts/development-image.sh system-disk-input "${build[@]}"
     run_boot "$suite" "--$suite"
