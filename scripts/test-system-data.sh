@@ -56,7 +56,7 @@ run_boot() {
         printf 'EA evidence: %s\n' "$evidence"
         case $suite in
             profile-reject|input-profile-reject) related=T48 ;;
-            data-replay) related='T41 T46' ;;
+            data-replay|window-replay) related='T41 T46' ;;
             window-event|data-slot) related='T28 T41' ;;
             window-stall) related='T41 T46' ;;
             window-timeout|window-idle|peer-failure|input-failure|display-failure) related=T41 ;;
@@ -88,7 +88,7 @@ expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event|data-slot|data-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-event|data-slot|data-replay|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|desktop|input-desktop)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -153,6 +153,22 @@ if [[ ${2:-} == window-stall ]]; then
     bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_STALL=1
     run_boot window-stall --window-stall
     finish_boot PASS
+    exit 0
+fi
+if [[ $suite == window-replay ]]; then
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_REPLAY=source
+    run_boot source
+    approval=$(awk '/^\[mBoot\] device renewal approval / {sub(/\r$/, ""); print $NF}' "$HV_SERIAL_LOG")
+    [[ $approval =~ ^([1-9][0-9]*):1$ ]]
+    export MBOOT_PRIOR_WINDOW_EPOCH=${BASH_REMATCH[1]}
+    grep -Fq '[mBoot] IPM renewed device lease' "$HV_SERIAL_LOG"
+    e2fsck -fn "$HV_DATA_VOLUME"
+    finish_boot PASS
+
+    bash scripts/development-image.sh system-disk-input "${build[@]}" TEST_WINDOW_REPLAY=replay
+    run_boot replay --window-replay
+    finish_boot PASS
+    echo 'Device renewal replay: PASS (prior approval rejected, display and input revoked)'
     exit 0
 fi
 if [[ $suite == data-replay ]]; then

@@ -328,6 +328,37 @@ if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
     exit 0
 fi
 
+if [[ ${1:-} == --window-replay ]]; then
+    [[ $VERSION == 9 && -n ${MBOOT_PRIOR_WINDOW_EPOCH:-} ]] || exit 2
+    wait_for_quarantine
+    printf -v display '%04x' "$((slot << 3))"
+    printf -v input '%04x' "$((input_slot << 3))"
+    awk -v display="$display" -v input="$input" -v prior="$MBOOT_PRIOR_WINDOW_EPOCH:1" '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /IPM reserved display device/ { step(1) }
+        /input device active for Driver 6/ { input_active++ }
+        /display device active for Driver 5/ { display_active++ }
+        /device renewal approval/ { if (display_active != 1 || input_active != 1 || $NF == prior || $NF !~ /^[1-9][0-9]*:1$/) bad=1; step(2) }
+        /replaying device renewal/ { if ($NF != prior) bad=1; step(3) }
+        /input mappings revoked: System and Driver/ { step(4) }
+        /display mappings revoked: System and Driver/ { step(5) }
+        /PCI DMA detached before reset:/ { count=$NF+0; if (count < 2 || count > 3) bad=1; step(6) }
+        /PCI requester .* retired until reboot;/ { if (order != 6 || seen[$4]++) bad=1; retired++ }
+        /display lease expired; DMA revoked/ {
+            if (retired != count || !seen[display] || !seen[input] || (count == 3 && !seen["0018"])) bad=1
+            step(7)
+        }
+        /device review denied/ { step(8) }
+        /IPM quarantined group/ { if (order != 8) bad=1; groups = groups ($NF + 0) }
+        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(9) }
+        /IPM confirmed device quarantine/ { step(10) }
+        /IPM renewed device lease|device review timed out|signed device limit reached|reported panic/ { bad=1 }
+        END { if (bad || order != 10) exit 1 }
+    ' "$SERIAL_LOG" || { tail -60 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
 if [[ ${1:-} == --data-replay ]]; then
     [[ $VERSION == 9 && -n ${MBOOT_PRIOR_DATA_DECISION:-} ]] || exit 2
     wait_for_quarantine

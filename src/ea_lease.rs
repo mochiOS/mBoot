@@ -130,6 +130,19 @@ pub fn checked_plans(
     Some(plans)
 }
 
+// 初回の正当な更新応答を記録し、次回の同じ通番でだけ旧応答を再提示する。
+#[cfg(feature = "ea-window-replay-test")]
+pub fn replay_epoch(lease: &mboot::effect::lease::Lease, serial: u64, approved: u64, epoch: u64) -> u64 {
+    if serial != 1 || approved != 1 || !lease.awaiting(epoch, serial) {
+        return epoch;
+    }
+
+    super::serial::print(format_args!("[mBoot] device renewal approval {}:{}\n", epoch, serial));
+    let Some(saved) = option_env!("MBOOT_PRIOR_WINDOW_EPOCH") else { return epoch };
+    super::serial::print(format_args!("[mBoot] replaying device renewal {}:{}\n", saved, serial));
+    saved.parse().expect("invalid device renewal epoch")
+}
+
 pub fn request(
     domains: &[RuntimeDomain],
     ipm: usize,
@@ -142,18 +155,20 @@ pub fn request(
     windows: &[Window],
     measured: &[[u8; OFFER_BYTES]; 2],
     (serial, elapsed): (u64, u64),
+    boot_epoch: u64,
 ) -> Option<()> {
     let plans = checked_plans(domains, Some(display), input, windows)?;
     if !devices_match(domains, remapper, table, quarantine, assignments, windows) {
         return None;
     }
 
-    let mut frame = [0u8; 256];
+    let mut frame = [0u8; 264];
     frame[..8].copy_from_slice(&serial.to_le_bytes());
     frame[8..16].copy_from_slice(&elapsed.to_le_bytes());
     mboot::effect::device_window::encode_windows(
-        &mut frame[16..], windows, &measured[..windows.len()], &plans[..windows.len()],
+        &mut frame[16..256], windows, &measured[..windows.len()], &plans[..windows.len()],
     )?;
+    frame[256..].copy_from_slice(&boot_epoch.to_le_bytes());
     let address = ea_control_page(&domains[ipm], frame.len() as u64)?;
     // IPM の停止中に専用ページの検証済み範囲だけを更新する。
     unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), address as *mut u8, frame.len()) };

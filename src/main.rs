@@ -1706,11 +1706,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let adapter_index = runtime_domains.iter().position(|item| item.domain.role() == DomainRole::Hardware);
     #[cfg(feature = "ea-protected")]
+    let control_epoch = ea_publication::Publication::boot_epoch(&runtime_domains[0].entropy_root);
+    #[cfg(feature = "ea-protected")]
     let mut data = data_disk.then(|| {
         let system = runtime_domains.iter().position(|vm| vm.domain.id().get() == 1).unwrap();
         let monitor = ipm_index.unwrap();
-        let epoch = ea_publication::Publication::boot_epoch(&runtime_domains[monitor].entropy_root);
-        ea_data::Volume::new(system, adapter_index.unwrap(), monitor, epoch)
+        ea_data::Volume::new(system, adapter_index.unwrap(), monitor, control_epoch)
     });
     #[cfg(feature = "ea-protected")]
     let mut block_mailbox = ea_mailbox::Mailbox::<512, 2>::new();
@@ -1990,7 +1991,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 let sent = surface.as_ref().and_then(|display| ea_lease::request(
                     &runtime_domains, ipm, display, input.as_ref(), dma_remapper.as_ref(),
                     &pci_assignments, &quarantine,
-                    &assignments, &windows, &measured, ticket,
+                    &assignments, &windows, &measured, ticket, limit.boot_epoch(),
                 ));
                 if sent.is_none() {
                     limit.reject_device(timer::now());
@@ -2350,9 +2351,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             };
             runnable[index] = false;
-            let approved = vm_exit.arg1 == 1 && vm_exit.arg2 == 0;
-            if !approved || limit.pending_serial() != Some(vm_exit.arg0) {
-                limit.decide(timer::now(), vm_exit.arg0, false);
+            let (serial, epoch) = (vm_exit.arg0, vm_exit.arg2);
+            #[cfg(feature = "ea-window-replay-test")]
+            let epoch = ea_lease::replay_epoch(limit, serial, vm_exit.arg1, epoch);
+            if vm_exit.arg1 != 1 || !limit.awaiting(epoch, serial) {
+                limit.decide(timer::now(), epoch, serial, false);
                 continue;
             }
 
@@ -2365,7 +2368,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 limit.reject_device(timer::now());
                 continue;
             }
-            if limit.decide(timer::now(), vm_exit.arg0, true) && vm_exit.arg0 == 1 {
+            if limit.decide(timer::now(), epoch, serial, true) && serial == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
                 #[cfg(feature = "ea-window-idle-test")]
                 {
@@ -3696,7 +3699,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         }
                         if let Some(policy) = window {
                             lease = mboot::effect::lease::Lease::new(
-                                timer::now(), device_ticks_per_ms, policy.lifetime_ms(),
+                                control_epoch.get(), timer::now(), device_ticks_per_ms, policy.lifetime_ms(),
                             );
                             if lease.is_none() {
                                 halt_with_error("PCI window clock", mboot::Error::InvalidState);

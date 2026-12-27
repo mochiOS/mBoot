@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn idle_tracks_data_without_postponing_a_window_review() {
-        let lease = crate::effect::lease::Lease::new(1, 2, 60_000).unwrap();
+        let lease = crate::effect::lease::Lease::new(43, 1, 2, 60_000).unwrap();
         assert_eq!(idle_wakeup(&[], None, None, 10, Some(80)), Some(80));
         assert_eq!(idle_wakeup(&[], None, None, 10, None), None);
 
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn idle_tracks_reservations_until_the_last_owner_retires() {
-        let lease = crate::effect::lease::Lease::new(1, 2, 60_000).unwrap();
+        let lease = crate::effect::lease::Lease::new(43, 1, 2, 60_000).unwrap();
         let deadline = Deadline::new(2, 2).unwrap();
         let mut owners = [
             Assignment::new(5, 0x18).unwrap(),
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn dma_requires_a_current_deadline_after_interrupt_setup() {
         let mut nvme = Deadline::new(1, 1).unwrap();
-        let mut window = super::super::lease::Lease::new(1, 1, 500).unwrap();
+        let mut window = super::super::lease::Lease::new(43, 1, 1, 500).unwrap();
         assert!(!may_start_dma(None, None, 1));
         assert!(!may_start_dma(Some(&mut window), Some(&mut nvme), 1));
         assert!(may_start_dma(Some(&mut window), None, 500));

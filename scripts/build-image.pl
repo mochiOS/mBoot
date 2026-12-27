@@ -209,10 +209,22 @@ if ($protected) {
     my $slot_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq '1';
     my $event_fault = ($ENV{MBOOT_TEST_WINDOW_EVENT} // '0') eq '1';
     my $data_replay = $ENV{MBOOT_TEST_DATA_REPLAY} // '';
-    if (length $data_replay) {
-        die "Data replay requires a signed input fixture without other faults\n"
+    my $window_replay = $ENV{MBOOT_TEST_WINDOW_REPLAY} // '';
+    if (length $data_replay || length $window_replay) {
+        die "select only one replay scenario\n" if length $data_replay && length $window_replay;
+        die "decision replay requires a signed input fixture without other faults\n"
             if $config->{version} != 9 || !length($ENV{MBOOT_PCI_WINDOW} // '') || $stall
             || $slot_fault || $event_fault || ($ENV{MBOOT_TEST_WINDOW_IDLE} // '0') eq '1';
+    }
+    if (length $window_replay) {
+        if ($window_replay eq 'source') {
+            delete $ENV{MBOOT_PRIOR_WINDOW_EPOCH};
+        } elsif ($window_replay ne 'replay' || ($ENV{MBOOT_PRIOR_WINDOW_EPOCH} // '') !~ /\A[1-9][0-9]{0,19}\z/) {
+            die "expected the prior boot epoch for the first device renewal\n";
+        }
+        $features .= ',ea-window-replay-test';
+    }
+    if (length $data_replay) {
         if ($data_replay eq 'source') {
             delete $ENV{MBOOT_PRIOR_DATA_DECISION};
         } elsif ($data_replay ne 'replay' || ($ENV{MBOOT_PRIOR_DATA_DECISION} // '') !~ /\A[1-9][0-9]{0,19}:2\z/) {

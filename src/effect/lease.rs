@@ -21,6 +21,7 @@ pub struct Cutoff {
 }
 
 pub struct Lease {
+    boot_epoch: u64,
     start: u64,
     last: u64,
     ticks_per_ms: u64,
@@ -33,13 +34,13 @@ pub struct Lease {
 }
 
 impl Lease {
-    pub fn new(start: u64, ticks_per_ms: u64, lifetime_ms: u32) -> Option<Self> {
-        if ticks_per_ms == 0 || lifetime_ms == 0 {
+    pub fn new(boot_epoch: u64, start: u64, ticks_per_ms: u64, lifetime_ms: u32) -> Option<Self> {
+        if boot_epoch == 0 || ticks_per_ms == 0 || lifetime_ms == 0 {
             return None;
         }
         let limit = start.checked_add(ticks_per_ms.checked_mul(u64::from(lifetime_ms))?)?;
         let mut lease = Self {
-            start, last: start, ticks_per_ms, limit, check_at: 0, until: 0, serial: 0, review_started: None, failure: None,
+            boot_epoch, start, last: start, ticks_per_ms, limit, check_at: 0, until: 0, serial: 0, review_started: None, failure: None,
         };
         lease.extend(start);
         Some(lease)
@@ -99,6 +100,14 @@ impl Lease {
         })
     }
 
+    pub fn boot_epoch(&self) -> u64 {
+        self.boot_epoch
+    }
+
+    pub fn awaiting(&self, epoch: u64, serial: u64) -> bool {
+        epoch == self.boot_epoch && self.pending_serial() == Some(serial)
+    }
+
     pub fn checking(&self) -> bool {
         self.review_started.is_some()
     }
@@ -125,11 +134,12 @@ impl Lease {
         Some((self.serial, (now - self.start) / self.ticks_per_ms))
     }
 
-    pub fn decide(&mut self, now: u64, serial: u64, approved: bool) -> bool {
+    pub fn decide(&mut self, now: u64, epoch: u64, serial: u64, approved: bool) -> bool {
         if !self.observe(now) {
             return false;
         }
-        if let Some(sample) = self.review_started.take().filter(|_| self.serial == serial && approved) {
+        let accepted = approved && self.awaiting(epoch, serial);
+        if let Some(sample) = self.review_started.take().filter(|_| accepted) {
             self.extend(sample);
             return true;
         }
@@ -143,32 +153,34 @@ impl Lease {
 mod tests {
     use super::*;
 
+    const EPOCH: u64 = 43;
+
     #[test]
     fn idle_wakeup_tracks_review_timeout_and_signed_limit() {
-        let mut lease = Lease::new(9, 2, 12_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 9, 2, 12_000).unwrap();
         assert_eq!(lease.wake_at(), 10_009);
         assert_eq!(lease.begin(10_009), Some((1, 5000)));
         assert_eq!(lease.wake_at(), 20_009);
-        assert!(lease.decide(11_000, 1, true));
+        assert!(lease.decide(11_000, EPOCH, 1, true));
         assert_eq!(lease.wake_at(), 20_009);
         assert_eq!(lease.begin(20_009), Some((2, 10_000)));
         assert_eq!(lease.wake_at(), 24_009);
-        assert!(lease.decide(21_000, 2, true));
+        assert!(lease.decide(21_000, EPOCH, 2, true));
         assert_eq!(lease.wake_at(), 24_009);
 
-        let short = Lease::new(7, 3, 1).unwrap();
+        let short = Lease::new(EPOCH, 7, 3, 1).unwrap();
         assert_eq!(short.wake_at(), 10);
     }
 
     #[test]
     fn approval_cannot_extend_the_signed_limit() {
-        let mut lease = Lease::new(9, 2, 12_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 9, 2, 12_000).unwrap();
         assert!(!lease.due(10_008));
         assert_eq!(lease.begin(10_009), Some((1, 5000)));
         assert!(!lease.due(10_010));
-        assert!(lease.decide(10_011, 1, true));
+        assert!(lease.decide(10_011, EPOCH, 1, true));
         assert_eq!(lease.begin(20_011), Some((2, 10_001)));
-        assert!(lease.decide(20_012, 2, true));
+        assert!(lease.decide(20_012, EPOCH, 2, true));
         assert!(lease.observe(24_008));
         assert!(!lease.expired(24_008));
         assert!(!lease.observe(24_009));
@@ -178,11 +190,11 @@ mod tests {
 
     #[test]
     fn review_latency_does_not_extend_the_inspection_window() {
-        let mut lease = Lease::new(3, 10, 60_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 3, 10, 60_000).unwrap();
         assert_eq!(lease.begin(50_012), Some((1, 5000)));
         assert_eq!(lease.pending_serial(), Some(1));
         assert!(lease.observe(80_000));
-        assert!(lease.decide(99_999, 1, true));
+        assert!(lease.decide(99_999, EPOCH, 1, true));
         assert_eq!(lease.pending_serial(), None);
         assert!(!lease.due(100_011));
         assert!(lease.due(100_012));
@@ -194,11 +206,11 @@ mod tests {
     #[test]
     fn missing_late_replayed_and_denied_responses_close_access() {
         for (now, serial, approved) in [(10_000, 1, true), (5001, 0, true), (5001, 1, false)] {
-            let mut lease = Lease::new(0, 1, 60_000).unwrap();
+            let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
             assert_eq!(lease.begin(5000), Some((1, 5000)));
             assert!(lease.expired(10_000));
             assert_eq!(lease.failure(), None);
-            assert!(!lease.decide(now, serial, approved));
+            assert!(!lease.decide(now, EPOCH, serial, approved));
             assert!(lease.expired(now));
             assert!(lease.begin(15_000).is_none());
         }
@@ -210,37 +222,37 @@ mod tests {
             (9_000, Failure::SignedLimit),
             (12_000, Failure::ReviewTimeout(Some(1))),
         ] {
-            let mut lease = Lease::new(0, 1, ms).unwrap();
+            let mut lease = Lease::new(EPOCH, 0, 1, ms).unwrap();
             assert_eq!(lease.begin(5000), Some((1, 5000)));
-            assert!(!lease.decide(13_000, 1, true));
+            assert!(!lease.decide(13_000, EPOCH, 1, true));
             assert!(!lease.observe(14_000));
-            assert!(!lease.decide(15_000, 1, false));
+            assert!(!lease.decide(15_000, EPOCH, 1, false));
             assert_eq!(lease.failure(), Some(cause));
         }
     }
 
     #[test]
     fn unavailable_monitor_and_rejected_review_are_distinct() {
-        let mut busy = Lease::new(0, 1, 30_000).unwrap();
+        let mut busy = Lease::new(EPOCH, 0, 1, 30_000).unwrap();
         assert!(!busy.observe(10_000));
         assert_eq!(busy.failure(), Some(Failure::ReviewTimeout(None)));
 
-        let mut denied = Lease::new(0, 1, 30_000).unwrap();
+        let mut denied = Lease::new(EPOCH, 0, 1, 30_000).unwrap();
         assert_eq!(denied.begin(5000), Some((1, 5000)));
-        assert!(!denied.decide(5001, 1, false));
+        assert!(!denied.decide(5001, EPOCH, 1, false));
         assert!(!denied.observe(30_000));
         assert_eq!(denied.failure(), Some(Failure::Denied));
     }
 
     #[test]
     fn a_clock_rollback_never_reopens_access() {
-        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
         assert_eq!(lease.begin(8000), Some((1, 8000)));
-        assert!(!lease.decide(6000, 1, true));
+        assert!(!lease.decide(6000, EPOCH, 1, true));
         assert!(!lease.observe(9000));
         assert_eq!(lease.failure(), Some(Failure::ClockRollback));
 
-        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
         assert!(lease.observe(100));
         assert!(!lease.observe(99));
         assert!(!lease.observe(101));
@@ -249,7 +261,7 @@ mod tests {
     #[test]
     fn cutoff_uses_the_first_observation_and_the_actual_deadline() {
         for ms in [8_000, 60_000] {
-            let mut lease = Lease::new(100, 3, ms).unwrap();
+            let mut lease = Lease::new(EPOCH, 100, 3, ms).unwrap();
             let deadline = 100 + 3 * u64::from(ms.min(10_000));
             assert_eq!(lease.begin(15_100), Some((1, 5000)));
             assert_eq!(lease.cutoff(deadline, deadline), None);
@@ -265,37 +277,52 @@ mod tests {
 
     #[test]
     fn device_change_closes_access_without_waiting_for_review() {
-        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
         lease.reject_device(1);
         assert!(lease.expired(1));
         assert_eq!(lease.begin(5000), None);
         assert_eq!(lease.failure(), Some(Failure::InspectionFailed));
 
-        let mut pending = Lease::new(0, 1, 60_000).unwrap();
+        let mut pending = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
         let (serial, _) = pending.begin(5000).unwrap();
         pending.reject_device(5001);
         assert_eq!(pending.pending_serial(), None);
-        assert!(!pending.decide(5002, serial, true));
+        assert!(!pending.decide(5002, EPOCH, serial, true));
         assert_eq!(pending.failure(), Some(Failure::InspectionFailed));
 
-        let mut expired = Lease::new(0, 1, 12_000).unwrap();
+        let mut expired = Lease::new(EPOCH, 0, 1, 12_000).unwrap();
         expired.reject_device(10_000);
         assert_eq!(expired.failure(), Some(Failure::ReviewTimeout(None)));
     }
 
     #[test]
     fn a_rejected_lease_has_no_expiry_sample() {
-        let mut lease = Lease::new(0, 1, 60_000).unwrap();
+        let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
         assert_eq!(lease.begin(5000), Some((1, 5000)));
-        assert!(!lease.decide(5001, 1, false));
+        assert!(!lease.decide(5001, EPOCH, 1, false));
         assert_eq!(lease.cutoff(10_001, 10_002), None);
     }
 
     #[test]
+    fn previous_boot_cannot_renew_the_same_review() {
+        assert!(Lease::new(0, 0, 1, 60_000).is_none());
+        for old in [0, EPOCH - 1, EPOCH + (1 << 32)] {
+            let mut lease = Lease::new(EPOCH, 0, 1, 60_000).unwrap();
+            let (serial, _) = lease.begin(5_000).unwrap();
+            assert!(lease.awaiting(EPOCH, serial));
+            assert!(!lease.awaiting(old, serial));
+            assert!(!lease.decide(5_001, old, serial, true));
+            assert_eq!(lease.failure(), Some(Failure::Denied));
+            assert!(!lease.decide(5_002, EPOCH, serial, true));
+            assert!(lease.expired(5_002));
+        }
+    }
+
+    #[test]
     fn unrepresentable_deadlines_fail_closed() {
-        assert!(Lease::new(0, 0, 1).is_none());
-        assert!(Lease::new(0, 1, 0).is_none());
-        assert!(Lease::new(u64::MAX, 1, 1).is_none());
-        assert!(Lease::new(0, u64::MAX, 2).is_none());
+        assert!(Lease::new(EPOCH, 0, 0, 1).is_none());
+        assert!(Lease::new(EPOCH, 0, 1, 0).is_none());
+        assert!(Lease::new(EPOCH, u64::MAX, 1, 1).is_none());
+        assert!(Lease::new(EPOCH, 0, u64::MAX, 2).is_none());
     }
 }
