@@ -165,6 +165,7 @@ impl StopReason {
 
 /// DMA と共有の解除後、IPM が隔離を記録するまでの待機。機器の利用期間は延長しない。
 pub struct PendingQuarantine {
+    reviewed: Option<(u64, u64, u64)>,
     pub stop_reason: Option<StopReason>,
     last: u64,
     until: u64,
@@ -193,7 +194,31 @@ impl PendingQuarantine {
     fn begin(stop_reason: Option<StopReason>, revoked: u64, ticks_per_ms: u64) -> Option<Self> {
         const CONFIRM_MS: u64 = 5_000;
         let until = revoked.checked_add(ticks_per_ms.checked_mul(CONFIRM_MS)?)?;
-        (until > revoked).then_some(Self { stop_reason, last: revoked, until })
+        (until > revoked).then_some(Self { reviewed: None, stop_reason, last: revoked, until })
+    }
+
+    /// 全機器の停止後、登録順の先頭だけを照合する。Data は直接割り当ての後に扱う。
+    pub fn review(
+        &mut self, assignments: &[Assignment], receipt: (u64, u64, u64), data_matches: bool,
+    ) -> bool {
+        if self.reviewed.is_some() || assignments.iter().any(|a| !matches!(a.phase, Phase::Retired | Phase::Quarantined)) {
+            return false;
+        }
+        let expected = assignments.iter().find(|a| a.phase == Phase::Retired);
+        if !expected.map_or(data_matches, |a| receipt == (a.group(), 1, SEQUENCE)) {
+            return false;
+        }
+
+        self.reviewed = Some(receipt);
+        true
+    }
+
+    pub fn consume_review(&mut self, receipt: (u64, u64, u64)) -> bool {
+        if self.reviewed != Some(receipt) {
+            return false;
+        }
+        self.reviewed = None;
+        true
     }
 
     /// 返却後の異常は正常完了だけを取り消す。既に決まった停止原因は変更しない。
@@ -428,6 +453,39 @@ mod tests {
         assert_eq!(quarantine_receipt(epoch, 4, 1, epoch.get()), None);
         assert_eq!(quarantine_receipt(epoch, 4, 1 << 32, epoch.get()), None);
         assert_eq!(quarantine_receipt(epoch, 0, ticket, epoch.get()), None);
+    }
+
+    #[test]
+    fn review_precedes_each_record_without_extending_the_deadline() {
+        let mut wait = PendingQuarantine::new(StopReason::Expired, 100, 2).unwrap();
+        let mut owners = [Assignment::new(5, 0x28).unwrap(), Assignment::new(6, 0x38).unwrap()];
+        let first = (3, 1, 1);
+        let second = (5, 1, 1);
+        let data = (1, 1, 1);
+
+        owners[0].phase = Phase::Retired;
+        assert!(!wait.review(&owners, first, false));
+        owners[1].phase = Phase::Retired;
+        assert!(!wait.consume_review(first));
+        assert!(!wait.review(&owners, data, true));
+        assert!(!wait.review(&owners, second, false));
+        assert!(!wait.review(&owners, (3, 2, 1), false));
+        assert!(!wait.review(&owners, (3, 1, 2), false));
+        assert!(wait.review(&owners, first, false));
+        assert!(!wait.review(&owners, first, false));
+        assert!(!wait.consume_review(second));
+        assert!(wait.consume_review(first));
+        assert!(!wait.consume_review(first));
+        assert!(acknowledge_next(&mut owners, 3, 1, 1));
+
+        assert!(!wait.review(&owners, first, false));
+        assert!(wait.review(&owners, second, false));
+        assert!(wait.consume_review(second));
+        assert!(acknowledge_next(&mut owners, 5, 1, 1));
+        assert!(!wait.review(&owners, data, false));
+        assert!(wait.review(&owners, data, true));
+        assert!(wait.consume_review(data));
+        assert!(wait.expired(10_100));
     }
 
     #[test]

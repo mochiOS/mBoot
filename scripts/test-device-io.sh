@@ -430,7 +430,10 @@ elif ((ISOLATED)); then
             phase = 3
         }
         /rejected quarantine receipt before confirmation/ {
-            if (mode != "nvme-release" || phase != 3 || ++rejected != 1) bad = 1
+            if (mode != "nvme-release" || phase != 3 || ++rejected > 2) bad = 1
+        }
+        /rejected unreviewed quarantine confirmation/ {
+            if (mode != "nvme-release" || phase != 3 || rejected != 1 || ++early != 1) bad = 1
         }
         /quarantine confirmation deadline expired/ {
             if (mode != "nvme-quarantine-stall" || phase != 3) bad = 1
@@ -442,7 +445,7 @@ elif ((ISOLATED)); then
         }
         /IPM confirmed device quarantine/ {
             if (mode == "nvme-quarantine-stall" || phase != 3) bad = 1
-            if (mode == "nvme-release" && rejected != 1) bad = 1
+            if (mode == "nvme-release" && (rejected != 2 || early != 1)) bad = 1
             phase = 5
         }
         END { exit (bad || phase != 5) }
@@ -505,7 +508,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|rejected unreviewed quarantine|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

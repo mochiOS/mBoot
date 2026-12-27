@@ -2652,7 +2652,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if vm_exit.hypercall_number == ea_publication::DEVICE_QUARANTINED {
+        if matches!(vm_exit.hypercall_number, ea_publication::CHECK_REVOCATION | ea_publication::DEVICE_QUARANTINED) {
             if ipm_index != Some(index) || !runtime.ready || pending_quarantine.is_none() {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
@@ -2666,6 +2666,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             };
+
+            let receipt = (group, generation, sequence);
+            let wait = pending_quarantine.as_mut().unwrap();
+            if vm_exit.hypercall_number == ea_publication::CHECK_REVOCATION {
+                let matches = data.as_ref().is_some_and(|v| v.confirms_quarantine(group, generation, sequence));
+                runtime.pending_result = if wait.review(&assignments, receipt, matches) {
+                    HYPERCALL_SUCCESS
+                } else {
+                    HYPERCALL_INVALID_ARGUMENT
+                };
+                continue;
+            }
+            if !wait.consume_review(receipt) {
+                serial::print(format_args!("[mBoot] rejected unreviewed quarantine confirmation\n"));
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
 
             let direct_pending = assignments.iter().any(|access| access.phase() == Phase::Retired);
             if direct_pending {
