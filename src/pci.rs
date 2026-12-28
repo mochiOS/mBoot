@@ -1718,17 +1718,31 @@ const SAMPLE_MS: u64 = 10;
 pub fn prepare_device_clock(mut stall: impl FnMut(usize)) -> u64 {
     let (lease, reset) = match timer::tsc_frequency_hz() {
         Some(hz) => (hz / 1_000, hz.div_ceil(10)),
-        None => {
-            let samples = core::array::from_fn(|_| {
-                let start = timer::now();
-                stall((SAMPLE_MS * 1_000) as usize);
-                timer::now().checked_sub(start).unwrap_or(0)
-            });
-            device_clock_samples(samples).unwrap_or((0, 0))
-        }
+        None => calibrate_device_clock(|| {
+            let start = timer::now();
+            stall((SAMPLE_MS * 1_000) as usize);
+            timer::now().checked_sub(start).unwrap_or(0)
+        }).unwrap_or((0, 0)),
     };
     RESET_WAIT_TICKS.store(reset, Ordering::Release);
     lease
+}
+
+// 最初の5点がばらついた場合だけ独立に再測定する。停止・逆行・桁あふれは再試行しない。
+fn calibrate_device_clock(mut sample: impl FnMut() -> u64) -> Option<(u64, u64)> {
+    let first = core::array::from_fn(|_| sample());
+    if let Some(clock) = device_clock_samples(first) {
+        return Some(clock);
+    }
+    if first.iter().any(|&ticks| ticks < SAMPLE_MS || ticks > u64::MAX / 100) {
+        return None;
+    }
+
+    // 再測定の安定した区間を初回にも観測していることを要求する。
+    let clock = device_clock_samples(core::array::from_fn(|_| sample()))?;
+    let lower = clock.0.checked_mul(SAMPLE_MS)?;
+    let upper = lower.checked_add(lower / 20)?;
+    first.iter().any(|&ticks| (lower..=upper).contains(&ticks)).then_some(clock)
 }
 
 // ホストの割り込みで一度だけ長く待たされた値を、機器の利用期限に使わない。
@@ -2037,6 +2051,24 @@ mod tests {
         assert_eq!(device_clock_samples([1; 5]), None);
         assert_eq!(device_clock_samples([10, 20, 30, 40, 50]), None);
         assert_eq!(device_clock_samples([u64::MAX; 5]), None);
+    }
+
+    #[test]
+    fn device_clock_rechecks_jitter_without_accepting_a_stopped_clock() {
+        let stable = [1000, 1010, 1020, 1030, 1040];
+        let jitter = [1000, 1300, 1700, 2100, 2600];
+        let check = |first: [u64; 5], next: [u64; 5]| {
+            let mut values = first.into_iter().chain(next);
+            calibrate_device_clock(|| values.next().unwrap())
+        };
+        assert_eq!(check(jitter, stable), Some((100, 10200)));
+        assert_eq!(check(jitter, jitter), None);
+        assert_eq!(check(jitter, [8000; 5]), None);
+        assert_eq!(check(jitter, [0, 1000, 1000, 1000, 1000]), None);
+        let mut stopped = [0, 1000, 1000, 1000, 1000].into_iter();
+        assert_eq!(calibrate_device_clock(|| stopped.next().unwrap()), None);
+        let mut normal = stable.into_iter();
+        assert_eq!(calibrate_device_clock(|| normal.next().unwrap()), Some((100, 10200)));
     }
 
     #[test]

@@ -15,6 +15,10 @@ suite=${2:-data}
 
 # 専用領域は内容を保存せず、試験に使ったサービスとページ全体の測定値を残す。
 directory_hash() {
+    if [[ $content == true ]]; then
+        dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none |
+            sha256sum | awk -v label="body-${1#directory-}" '{print $1 "  " label}'
+    fi
     tail -c 4096 "$HV_DATA_VOLUME" | sha256sum | awk -v label="$1" '{print $1 "  " label}'
 }
 
@@ -29,7 +33,7 @@ finish_boot() {
         verdict=FAIL
     fi
     sha256sum < "$HV_DATA_VOLUME" | awk '{ print $1 "  data-after" }' >> "$evidence/sha256"
-    if [[ $suite == data-directory-update ]]; then
+    if [[ $suite == data-directory-update || $content == true ]]; then
         directory_hash directory-after >> "$evidence/sha256"
     fi
     printf '%s\n' "$verdict" > "$evidence/result"
@@ -76,7 +80,7 @@ run_boot() {
         printf 'suite=%s\ntrial=%s\nrelated_scenarios=%s\n' "$suite" "$trial" "$related" > "$evidence/environment"
     fi
     local initial=
-    if [[ -n $evidence && $suite == data-directory-update ]]; then
+    if [[ -n $evidence && ( $suite == data-directory-update || $content == true ) ]]; then
         initial=$(directory_hash directory-before)
     fi
     HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
@@ -720,24 +724,41 @@ check_directory_page() {
     tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/expected-page"
 }
 
+check_body() {
+    if [[ $1 == content ]]; then
+        python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)).ljust(4096, bytes(1)))' > "$work/content"
+        dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp - "$work/content"
+    else
+        dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp -n 4096 - /dev/zero
+    fi
+}
+
 # 初回起動の前に専用領域を分岐し、同期失敗時の媒体を正常系に持ち込まない。
 directory_flush_failure() {
     local trial=$1 page=$2 restart=$3 mode=$4
     cp --sparse=always "$HV_DATA_VOLUME" "$work/$trial.img"
     local HV_DATA_VOLUME="$work/$trial.img"
 
-    # 削除の試験では作成の同期を通し、次の同期でだけエラーを返す。
+    # 名前、初期化、内容の同期を区別し、対象の同期だけを失敗させる。
+    local fail_at=1 state
+    case $mode in
+        --file-directory-flush-failure) ;;
+        --file-directory-unlink-failure|--file-directory-bind-failure) fail_at=2 ;;
+        --file-directory-content-failure) fail_at=3 ;;
+        *) return 1 ;;
+    esac
     {
-        if [[ $page == deleted ]]; then
-            printf '%s\n' '[set-state]' 'event = "flush_to_disk"' 'state = "1"' 'new_state = "2"' ''
-        fi
-        printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"'
-        if [[ $page == deleted ]]; then
-            printf '%s\n' 'state = "2"'
-        fi
+        for ((state=1; state<fail_at; state++)); do
+            printf '[set-state]\nevent = "flush_to_disk"\nstate = "%d"\nnew_state = "%d"\n\n' "$state" "$((state+1))"
+        done
+        printf '[inject-error]\nevent = "flush_to_disk"\nerrno = "5"\nstate = "%d"\n' "$fail_at"
     } >"$work/flush-error.conf"
     run_boot "$trial" "$mode"
     check_directory_page "$page"
+    case $mode in
+        --file-directory-bind-failure) check_body empty ;;
+        --file-directory-content-failure) check_body content ;;
+    esac
     finish_boot PASS
     echo "Data directory: PASS ($trial quarantined before publication)"
 
@@ -757,6 +778,9 @@ if [[ $suite == data-directory-update ]]; then
     boot_digest=$(sha256sum "$HV_DISK_IMAGE")
     directory_flush_failure directory-failure created unconfirmed --file-directory-flush-failure
     directory_flush_failure unlink-failure deleted unconfirmed-unlink --file-directory-unlink-failure
+elif [[ $content == true ]]; then
+    directory_flush_failure bind-failure created unconfirmed-bind --file-directory-bind-failure
+    directory_flush_failure content-failure created unconfirmed-content --file-directory-content-failure
 fi
 
 boot_options=()
@@ -855,12 +879,7 @@ for boot in 1 2; do
                       updates != (content == "true" ? 1 : 0)) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
-        if [[ $content == true ]]; then
-            python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)).ljust(4096, bytes(1)))' > "$work/content"
-            dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp - "$work/content"
-        else
-            dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp -n 4096 - /dev/zero
-        fi
+        if [[ $content == true ]]; then check_body content; else check_body empty; fi
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
         if [[ $content == true ]]; then

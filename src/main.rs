@@ -1099,6 +1099,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         pci::prepare_device_clock(|us| boot_services.stall(us))
     };
 
+    // 隔離完了の確認期限を設定できない状態では、機器の利用を開始しない。
+    if !device_policies.is_empty() && device_ticks_per_ms == 0 {
+        log!("device clock calibration failed before assignment");
+        return Status::UNSUPPORTED;
+    }
+
     // Data の日時用。QEMU は RTC を UTC で起動する。権限の期限には使わない。
     let realtime = (data_disk && device_ticks_per_ms != 0).then(|| {
         let time = system_table.runtime_services().get_time().ok()?;
