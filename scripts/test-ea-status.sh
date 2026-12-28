@@ -992,6 +992,7 @@ passed() {
             ' "$log" || return 1
         fi
         if [[ $mode == memory-share ]]; then
+            grep -Fq '[Domain 1] EA share: six claim changes denied before one acceptance' "$log" &&
             grep -Fq '[Domain 1] EA share: wrong generation denied; fresh request refused after ACK' "$log" &&
                 grep -Fq '[Domain 1] EA share: changed recipient refused; replay preserved stop and private pages' "$log" &&
                 grep -Fq '[Domain 4] EA share: stopped claim retained; parent spent once; no mapping plan' "$log" &&
