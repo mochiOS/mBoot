@@ -82,7 +82,33 @@ def blocks(image, number, size):
         raise ValueError("incomplete extent map")
 
 
-def node_ranges(image, path, directory):
+def allocation_maps(image):
+    # geometry で確認済みの単一グループ。上位 32 ビットを含む配置を読む。
+    group = os.pread(image.fileno(), 64, BLOCK)
+    if len(group) != 64 or int.from_bytes(group[18:20], "little") & 3:
+        raise ValueError("uninitialized allocation map")
+
+    def location(at):
+        low = int.from_bytes(group[at:at + 4], "little")
+        high = int.from_bytes(group[32 + at:36 + at], "little")
+        if high or not 1 < low < BLOCKS:
+            raise ValueError("invalid allocation map")
+        return low * BLOCK
+
+    blocks_at, inodes_at = location(0), location(4)
+    if blocks_at == inodes_at:
+        raise ValueError("overlapping allocation maps")
+    return blocks_at, inodes_at
+
+
+def reserve_bit(masks, base, bit):
+    if not 0 <= bit < BLOCK * 8:
+        raise ValueError("allocation outside group")
+    offset = base + bit // 8
+    masks[offset] = masks.get(offset, 0) | (1 << (bit % 8))
+
+
+def node_ranges(image, path, directory, maps, masks):
     entry = debugfs(image, f"stat {path}")
     header = re.match(r"Inode: (\d+)\s+Type: (\w+)\s+Mode:\s+\d+\s+Flags: 0x80000\b", entry)
     if not header or header[2] != ("directory" if directory else "regular"):
@@ -101,8 +127,10 @@ def node_ranges(image, path, directory):
         raise ValueError(f"unsupported size: {path}")
 
     # ディレクトリ項目、inode、末尾の余白を含む割当ブロックを一緒に固定する。
+    reserve_bit(masks, maps[1], number - 1)
     yield inode_offset(image, number), INODE
     for block in blocks(image, number, size):
+        reserve_bit(masks, maps[0], block)
         yield block * BLOCK, BLOCK
 
 
@@ -122,16 +150,19 @@ def path_nodes(path):
 
 def collect_ranges(image, paths):
     ranges = list(geometry(image))
+    maps = allocation_maps(image)
+    masks = {}
     seen = set()
     for path in paths:
         for node in path_nodes(path):
             if node in seen:
                 continue
-            ranges.extend(node_ranges(image, *node))
+            ranges.extend(node_ranges(image, *node, maps, masks))
             seen.add(node)
-            if len(ranges) > LIMIT:
+            if len(ranges) + len(masks) > LIMIT:
                 raise ValueError("too many Data metadata ranges")
-    return checked_ranges(ranges)
+    ranges.extend((offset, 1) for offset in masks)
+    return checked_ranges(ranges), masks
 
 
 def checked_ranges(ranges):
@@ -148,11 +179,19 @@ def checked_ranges(ranges):
 def policy(image, paths):
     before = os.fstat(image.fileno())
     rows = []
-    for offset, size in collect_ranges(image, paths):
+    ranges, masks = collect_ranges(image, paths)
+    for offset, size in ranges:
         data = os.pread(image.fileno(), size, offset)
         if len(data) != size:
             raise ValueError("short read")
-        rows.append(f"{offset}:{size}:{sha256(data).hexdigest()}")
+        suffix = ""
+        if offset in masks:
+            mask = masks[offset]
+            if data[0] & mask != mask:
+                raise ValueError("unallocated file or directory")
+            data = bytes([mask])
+            suffix = f":{mask:02x}"
+        rows.append(f"{offset}:{size}:{sha256(data).hexdigest()}{suffix}")
 
     after = os.fstat(image.fileno())
     if (before.st_ctime_ns, before.st_mtime_ns) != (after.st_ctime_ns, after.st_mtime_ns):

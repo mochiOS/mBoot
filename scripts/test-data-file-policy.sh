@@ -32,7 +32,19 @@ reject() {
 python3 - <<'PYTHON'
 import runpy
 
-check = runpy.run_path("scripts/data-file-policy.py")["checked_ranges"]
+policy = runpy.run_path("scripts/data-file-policy.py")
+check = policy["checked_ranges"]
+reserve = policy["reserve_bit"]
+masks = {}
+for bit in (0, 7, 8, 7, 32767):
+    reserve(masks, 8192, bit)
+assert masks == {8192: 0x81, 8193: 1, 12287: 0x80}
+for bit in (-1, 32768):
+    try:
+        reserve(masks, 8192, bit)
+    except ValueError:
+        continue
+    raise AssertionError(bit)
 assert check([(8192, 4096), (4096, 4096)]) == [(4096, 4096), (8192, 4096)]
 for other in [(4096, 4096), (4352, 256), (4095, 2), (8192, 0), (128 << 20, 1)]:
     try:

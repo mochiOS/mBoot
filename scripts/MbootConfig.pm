@@ -17,10 +17,16 @@ sub data_policy_body {
     my $body = "mBoot-Data-Metadata-1\0" . pack("V3", $device->{requester}, $device->{domain}, 262144);
     my $end = 0;
     for my $range (@ranges) {
-        my ($start, $length, $digest) = $range =~ /\A(0|[1-9][0-9]{0,8}):([1-9][0-9]{0,3}):([0-9a-f]{64})\z/;
+        my ($start, $length, $digest, $mask) = $range =~ /\A(0|[1-9][0-9]{0,8}):([1-9][0-9]{0,3}):([0-9a-f]{64})(?::([0-9a-f]{2}))?\z/;
         defined $digest && $start >= $end && $start % 512 + $length <= 4096
             && $start + $length <= 262144 * 512 or die "invalid Data metadata range\n";
-        $body .= pack("V2H*", $start, $length, $digest);
+        # 割当表では指定したビットだけを固定する。通常の範囲は従来の表現を保つ。
+        my $encoded = $length;
+        if (defined $mask) {
+            $length == 1 && hex($mask) or die "invalid Data metadata mask\n";
+            $encoded |= hex($mask) << 24;
+        }
+        $body .= pack("V2H*", $start, $encoded, $digest);
         $end = $start + $length;
     }
     return $body;

@@ -337,11 +337,16 @@ close $data_input;
        pack("V2H*", 134217727, 1, $hash), 'Data metadata signature body');
     is(data_policy_body($volume), '', 'no implicit metadata ranges');
 
+    my $masked = {%$volume, data_metadata => "12:1:${hash}:81"};
+    is(data_policy_body($masked), "mBoot-Data-Metadata-1\0" . pack("V3", 0x18, 2, 262144) .
+       pack("V2H*", 12, 0x81000001, $hash), 'allocation mask is signed');
+
     rejects($setting . $source, qr/requires a protected Data volume/);
     rejects($data_config . "\n$setting", qr/data_metadata must be/);
     rejects($setting . $setting . $data_config, qr/duplicate key/);
     rejects("data_metadata = true\n$data_config", qr/data_metadata must be/);
-    for my $bad ('', "0:0:$hash", "01:1:$hash", "1:4096:$hash", "134217727:2:$hash",
+    for my $bad ("0:1:${hash}:00", "0:2:${hash}:01", "0:1:${hash}:fff",
+                 '', "0:0:$hash", "01:1:$hash", "1:4096:$hash", "134217727:2:$hash",
                  "0:1:$hash,", "0:1:$hash$hash", "1:4:$hash,4:1:$hash", "2:1:$hash,0:1:$hash",
                  join(',', map { "$_:1:$hash" } 0 .. 95)) {
         rejects(qq{data_metadata = "$bad"\n$data_config}, qr/invalid Data metadata/);

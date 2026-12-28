@@ -159,6 +159,34 @@ enum Phase {
     Stopped(Option<Request>),
 }
 
+/// 署名された長さの上位 8 ビットは、1 バイト内で照合するビットの指定。
+/// 指定なしの範囲は従来どおり全バイトを照合する。
+struct Measurement {
+    range: core::ops::Range<usize>,
+    mask: u8,
+}
+
+impl Measurement {
+    fn new(start: usize, encoded: u32) -> Option<Self> {
+        let size = (encoded & 0x00ff_ffff) as usize;
+        let mask = (encoded >> 24) as u8;
+        if size == 0 || mask != 0 && size != 1 {
+            return None;
+        }
+
+        let end = start.checked_add(size)?;
+        (end <= 4096).then_some(Self { range: start..end, mask })
+    }
+
+    fn digest(&self, bytes: &[u8]) -> Option<[u8; 32]> {
+        let part = bytes.get(self.range.clone())?;
+        if self.mask != 0 {
+            return Some(Sha256::digest([part[0] & self.mask]).into());
+        }
+        Some(Sha256::digest(part).into())
+    }
+}
+
 #[derive(Default)]
 pub struct Channel {
     phase: Phase,
@@ -167,7 +195,7 @@ pub struct Channel {
     file_read_delivered: bool,
     checked_write: Option<[u8; 32]>,
     deferred: Option<(Request, u64)>,
-    metadata: Option<core::ops::Range<usize>>,
+    metadata: Option<Measurement>,
 }
 
 impl Channel {
@@ -193,17 +221,16 @@ impl Channel {
     ) -> Option<Request> {
         let (_, count) = self.deferred?;
         let offset = u64::from(span as u32);
-        let size = span >> 32;
-        let start = offset % 512;
-        if self.issued >= count || size == 0 || start + size > 4096 || self.metadata.is_some()
+        let measurement = Measurement::new((offset % 512) as usize, (span >> 32) as u32)?;
+        if self.issued >= count || self.metadata.is_some()
             || decisions.pending || decisions.sequence != exchange || serial != self.issued.checked_add(1)?
         {
             return None;
         }
 
-        let sectors = (start + size).div_ceil(512);
+        let sectors = measurement.range.end.div_ceil(512);
         self.queue(offset / 512, sectors as u32, READ)?;
-        self.metadata = Some(start as usize..(start + size) as usize);
+        self.metadata = Some(measurement);
         self.file = true;
         self.authorize(true)
     }
@@ -214,7 +241,7 @@ impl Channel {
         if !self.file || request.operation != READ || request.bytes() != bytes.len() {
             return None;
         }
-        Some(Sha256::digest(bytes.get(self.metadata.clone()?)?).into())
+        self.metadata.as_ref()?.digest(bytes)
     }
 
     pub fn deferred(&self) -> bool {
@@ -350,10 +377,9 @@ impl Channel {
             return None;
         }
         let offset = (span as u32) as usize;
-        let length = (span >> 32) as usize;
+        let measurement = Measurement::new(offset, (span >> 32) as u32)?;
         let bytes = page.get(..request.bytes())?;
-        let part = bytes.get(offset..offset.checked_add(length)?)?;
-        if part.is_empty() {
+        if measurement.range.end > bytes.len() {
             return None;
         }
 
@@ -362,7 +388,10 @@ impl Channel {
             return None;
         }
         self.checked_write = Some(digest);
-        Some(if length == bytes.len() { digest } else { Sha256::digest(part).into() })
+        if measurement.range.len() == bytes.len() && measurement.mask == 0 {
+            return Some(digest);
+        }
+        measurement.digest(bytes)
     }
 
     /// 停止中のアダプターにコピーした後、機器を再開する前に最終照合する。
@@ -579,6 +608,32 @@ mod tests {
         assert!(channel.reject_file_read(1));
         assert!(channel.resume(&decisions, 1, 1, 2).is_none());
         assert!(channel.stopped());
+    }
+
+    #[test]
+    fn allocation_checks_select_bits_but_keep_the_entire_write_bound() {
+        let mut channel = Channel::default();
+        let mut decisions = Decisions::new(core::num::NonZeroU64::MIN);
+        let mut page = [0u8; 512];
+        let frame = channel.submit(10, 1, WRITE).unwrap();
+        decisions.begin(frame).unwrap();
+
+        let field = Measurement::new(511, 0x8100_0001).unwrap();
+        let expected = Some(<[u8; 32]>::from(Sha256::digest([0x81])));
+        page[511] = 0x81;
+        assert_eq!(field.digest(&page), expected);
+        page[511] = 0xff;
+        assert_eq!(field.digest(&page), expected);
+        page[511] = 0x7f;
+        assert_ne!(field.digest(&page), expected);
+        assert!(Measurement::new(0, 0x8100_0002).is_none());
+        assert!(Measurement::new(0, 0x8100_0000).is_none());
+
+        let span = (0x8100_0001u64 << 32) | 511;
+        page[511] = 0x81;
+        assert_eq!(channel.measure_write(&decisions, 1, 1, span, &page), expected);
+        page[511] = 0xff;
+        assert_eq!(channel.measure_write(&decisions, 1, 1, span, &page), None);
     }
 
     #[test]

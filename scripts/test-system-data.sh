@@ -93,14 +93,23 @@ metadata_range() {
 
 # 変更が指定範囲内だけに収まることを確かめる。引数なしなら全件一致を要求する。
 check_policy_ranges() {
-    local item start size hash changed=0
+    local item start size hash mask value changed=0
     for item in "${ranges[@]}"; do
-        IFS=: read -r start size hash <<< "$item"
+        IFS=: read -r start size hash mask <<< "$item"
+        if [[ -n $mask ]]; then
+            [[ $size == 1 && $mask =~ ^[0-9a-f]{2}$ && $mask != 00 ]]
+            value=$(od -An -tu1 -j "$start" -N 1 "$HV_DATA_VOLUME")
+            if (( (value & 16#$mask) != 16#$mask )); then
+                [[ $# == 1 && $1 == released && $changed == 0 ]]
+                changed=1
+            fi
+            continue
+        fi
         [[ $(metadata_range "$start" "$size" :) == "$item" ]] && continue
         [[ $# == 2 ]] && (( start >= $1 && start + size <= $2 ))
         changed=1
     done
-    (( changed == ($# == 2) ))
+    (( changed == ($# != 0) ))
 }
 
 prepare_policy_files() {
@@ -123,7 +132,14 @@ prepare_policy_files() {
 
     policy=$(python3 scripts/data-file-policy.py "$HV_DATA_VOLUME" "$sample")
     [[ $policy =~ ^data_metadata\ =\ \"([^\"]+)\"$ ]]
-    range=${BASH_REMATCH[1]}
+    # 比較用ファイルは割当ビットだけを追加で署名する。内容と inode は更新可能に保つ。
+    local primary=${BASH_REMATCH[1]}
+    policy=$(python3 scripts/data-file-policy.py "$HV_DATA_VOLUME" "$sample" "$peer")
+    [[ $policy =~ ^data_metadata\ =\ \"([^\"]+)\"$ ]]
+    range=$({
+        tr ',' '\n' <<< "$primary" | awk -F: 'NF == 3'
+        tr ',' '\n' <<< "${BASH_REMATCH[1]}" | awk -F: 'NF == 4'
+    } | sort -n | paste -sd, )
 }
 
 swap_policy_blocks() {
@@ -670,6 +686,13 @@ for boot in 1 2; do
         check_policy_ranges
         change_policy_contents
         reject_stale_policy changed
+
+        # 先頭の文字を元の 0 に戻し、比較用ファイルの領域だけを正規の手順で解放する。
+        debugfs -w -R "zap_block -f $sample -o 0 -l 1 -p 48 0" "$HV_DATA_VOLUME"
+        check_policy_ranges
+        debugfs -w -R "punch $peer 0 0" "$HV_DATA_VOLUME"
+        check_policy_ranges released
+        reject_stale_policy released
         exit 0
     fi
     previous=$current
