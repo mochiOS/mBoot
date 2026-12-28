@@ -797,8 +797,9 @@ scenario_ids() {
         service) echo 'T26 T52 T54' ;;
         network|network-replay) echo 'T44' ;;
         query) echo 'T04 T05 T17 T23' ;;
-        ipc-retire|ipc-replay) echo 'T05 T07 T17 T46' ;;
-        ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-generation-missing|ipc-async-generation-reject|ipc-async-generation-mixed-reject|ipc-async-generation-shift|ipc-async-read) echo 'T05 T07 T17' ;;
+        ipc-retire|ipc-replay) echo 'T05 T07 T17 T37 T46' ;;
+        ipc-async-read) echo 'T05 T07 T17 T37' ;;
+        ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-generation-missing|ipc-async-generation-reject|ipc-async-generation-mixed-reject|ipc-async-generation-shift) echo 'T05 T07 T17' ;;
         query-range) echo 'T04 T05 T17' ;;
         modules-effect-timed|modules-query-timed) echo 'T05 T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
@@ -1227,6 +1228,7 @@ passed() {
             fi
             if [[ $mode == ipc-async-read || $mode == ipc-retire || $mode == ipc-replay ]]; then
                 grep -Fq '[Domain 4] IPM: disconnect retained delivery before receipt settlement' "$log" || return 1
+                grep -Fq '[Domain 1] EA IPC: mixed ACK refused until delivery settled' "$log" || return 1
             fi
             if [[ $mode == ipc-async-stop || $mode == ipc-async-generation ]]; then
                 grep -Fq '[Domain 3] EA IPC: buffer replaced, send repeated, channel disconnected' "$log" || return 1
