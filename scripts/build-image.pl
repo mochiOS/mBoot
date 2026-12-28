@@ -293,7 +293,7 @@ if ($protected) {
         if $code_epoch && ($config->{version} != 6 || !length($ENV{MBOOT_EXEC_PAGES} // '')
             || !length($ENV{MBOOT_CODE_RULE} // ''));
     my $quarantine_epoch = ($ENV{MBOOT_TEST_QUARANTINE_EPOCH} // '0') eq '1';
-    die "quarantine epoch test requires isolated NVMe\n" if $quarantine_epoch && $config->{version} != 7;
+
     my $stop = $ENV{MBOOT_TEST_NVME_STOP} // '0';
     if ($stop eq '1' || $stop eq 'route') {
         die "stop test requires isolated NVMe without other faults\n"
@@ -335,6 +335,8 @@ if ($protected) {
                $config->{version} != 6 || !length($ENV{MBOOT_EXEC_PAGES} // '');
         $features .= ',ea-data-file-test';
     }
+    die "quarantine epoch test requires isolated NVMe or the signed Data file fixture\n"
+        if $quarantine_epoch && $config->{version} != 7 && !length($sector);
     my $moved = ($ENV{MBOOT_TEST_WINDOW_MOVED} // '0') eq '1';
     my $late_event = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq 'late-event';
     my $start_fault = ($ENV{MBOOT_TEST_DATA_SLOT} // '0') eq 'pci-start';

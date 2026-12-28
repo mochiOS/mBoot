@@ -531,6 +531,9 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
         if [[ $suite == data-file-metadata ]]; then metadata_range "$start" 512; fi
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
+    if [[ $suite == data-file-failure ]]; then
+        build+=(TEST_QUARANTINE_EPOCH=1)
+    fi
 fi
 if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
     bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
@@ -686,6 +689,13 @@ fi
 if [[ $suite == data-file-failure ]]; then
     printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
     run_boot "$suite" --file-flush-failure
+    awk '
+        /Data delivery withheld/ { if (++phase != 1) exit 1 }
+        /rejected quarantine receipt before confirmation/ { if (phase != 1 && phase != 3) exit 1; phase++ }
+        /rejected unreviewed quarantine confirmation/ { if (phase != 2 && phase != 4) exit 1; phase++ }
+        /IPM quarantined Data volume/ { if (++phase != 6) exit 1 }
+        END { if (phase != 6) exit 1 }
+    ' "$HV_SERIAL_LOG"
     finish_boot PASS
     echo 'Data file sync failure: PASS (publication withheld, Data quarantined)'
     exit 0
