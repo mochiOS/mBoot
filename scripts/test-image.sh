@@ -345,8 +345,20 @@ if [[ ${1:-} == --window-moved ]]; then
         /display mappings revoked: System and Driver/ { step(3) }
         /display lease expired; DMA revoked/ { step(4) }
         /device review denied/ { step(5) }
-        /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
-        /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
+        /rejected quarantine receipt before confirmation/ {
+            if (order != 5 || (probe != 0 && probe != 2)) bad=1
+            probe++
+        }
+        /rejected unreviewed quarantine confirmation/ {
+            if (order != 5 || (probe != 1 && probe != 3)) bad=1
+            probe++
+        }
+        /IPM quarantined group/ {
+            if (order != 5 || probe != 4) bad=1
+            groups = groups ($NF + 0)
+            probe=0
+        }
+        /IPM quarantined Data volume/ { if (groups != "35" || probe != 4) bad=1; step(6) }
         /IPM confirmed device quarantine/ { step(7) }
         /device review timed out|signed device limit reached|device inspection failed|reported panic/ { bad=1 }
         END { if (bad || order != 7) exit 1 }
@@ -756,11 +768,11 @@ if [[ ${1:-} == --display-failure ]]; then
     exit 0
 fi
 
-if [[ ${1:-} == --reject-profile || ${1:-} == --reject-window-size ]]; then
+if [[ ${1:-} == --reject-profile || ${1:-} == --reject-window-size || ${1:-} == --reject-group ]]; then
     case "$1:${2:-display}:$VERSION" in
         --reject-profile:display:8|--reject-profile:input:9)
             marker='[mBoot] PCI contract rejected: UnsupportedDomainConfig' ;;
-        --reject-window-size:input:9)
+        --reject-window-size:input:9|--reject-group:input:9)
             marker='[mBoot] PCI contract rejected: InvalidManifest' ;;
         *) exit 2 ;;
     esac

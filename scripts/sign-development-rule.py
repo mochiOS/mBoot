@@ -25,14 +25,14 @@ def openssl(*args, data=None):
     ).stdout
 
 
-def window_bodies(config, unregistered, oversized=None):
+def window_bodies(config, unregistered, input_fault=None):
     import tomllib
 
     with config.open("rb") as stream:
         manifest = tomllib.load(stream)
     version = manifest["version"]
-    if oversized and version != 9:
-        raise ValueError("oversized window test requires the input profile")
+    if input_fault and version != 9:
+        raise ValueError("input window test requires the input profile")
     if version not in (8, 9) or manifest["protected"] is not True:
         raise ValueError("expected protected device configuration")
 
@@ -60,13 +60,16 @@ def window_bodies(config, unregistered, oversized=None):
         driver, = [d for d in manifest["domains"] if d["id"] == device["domain"]]
         if driver["role"] != "driver" or device["segment"] != 0:
             raise ValueError("expected dedicated PCI owner")
-        # 拒否試験は入力側の一項目だけを 1 ページ超過させ、変更後の値に署名する。
-        if kind == "usb" and oversized == "mmio":
+        # 入力の一項目だけを変更してから署名する。別スロットの番号も正規の範囲内から選ぶ。
+        if kind == "usb" and input_fault == "group":
+            other = next(g for g in range(2, 29) if all(d["group"] != g for d in devices))
+            device = dict(device, group=other)
+        if kind == "usb" and input_fault == "mmio":
             device = dict(device, mmio_bytes=256 * 1024 + 4096)
-        if kind == "usb" and oversized == "offset":
+        if kind == "usb" and input_fault == "offset":
             device = dict(device, mmio_offset=256 * 1024 + 4096 - device["mmio_bytes"])
         dma_bytes = driver["memory_mib"] << 20
-        if kind == "usb" and oversized == "dma":
+        if kind == "usb" and input_fault == "dma":
             dma_bytes = 512 * 1024 * 1024 + 4096
         bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
     return bodies
@@ -81,7 +84,7 @@ def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     )
 
 
-def sign(directory, pages_only=False, config=None, unregistered=False, oversized=None):
+def sign(directory, pages_only=False, config=None, unregistered=False, input_fault=None):
     body = directory / "body"
     public = directory / "rule.der"
     key = openssl("genpkey", "-algorithm", "ED25519")
@@ -92,7 +95,7 @@ def sign(directory, pages_only=False, config=None, unregistered=False, oversized
     if data.exists() and data.stat().st_size:
         names.append("data")
     if config is not None:
-        for name, contents in window_bodies(config, unregistered, oversized).items():
+        for name, contents in window_bodies(config, unregistered, input_fault).items():
             (directory / (name + ".body")).write_bytes(contents)
             names.append(name)
     for name in names:
@@ -130,9 +133,11 @@ if __name__ == "__main__":
     fault = args.add_mutually_exclusive_group()
     fault.add_argument("--unregistered-profile", action="store_true")
     fault.add_argument("--oversized-window", choices=("dma", "mmio", "offset"))
+    fault.add_argument("--wrong-group", action="store_true")
     options = args.parse_args()
     if options.unregistered_profile and not options.window:
         args.error("--unregistered-profile requires --window")
-    if options.oversized_window and not options.window:
-        args.error("--oversized-window requires --window")
-    sign(options.directory, options.pages_only, options.window, options.unregistered_profile, options.oversized_window)
+    input_fault = "group" if options.wrong_group else options.oversized_window
+    if input_fault and not options.window:
+        args.error("input window test requires --window")
+    sign(options.directory, options.pages_only, options.window, options.unregistered_profile, input_fault)

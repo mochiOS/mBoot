@@ -1,7 +1,7 @@
 //! 署名済みの PCI 資源窓。機器の操作方法はドライバーだけが扱う。
 
 use super::boot::verify_signature;
-use super::isolated::{Access, OFFER_BYTES};
+use super::isolated::{Access, Assignment, OFFER_BYTES};
 use crate::manifest::{DEVICE_WINDOW_BYTES, ISOLATED_DMA_BYTES};
 use crate::pci::RequesterGroups;
 
@@ -92,12 +92,12 @@ impl Window {
         let group = u16::from_le_bytes(policy[6..8].try_into().ok()?);
         let lifetime_ms = u32::from_le_bytes(policy[8..12].try_into().ok()?);
 
+        let owner = u32::from_le_bytes(policy[12..16].try_into().ok()?);
+        let assignment = Assignment::new(owner, requester)?;
         if policy[0] != 5
             || policy[2..4] != [0, 1]
-            || requester == 0
-            || !(1..=256).contains(&group)
+            || assignment.group() != u64::from(group)
             || !(1..=86_400_000).contains(&lifetime_ms)
-            || policy[12..16] == [0; 4]
             || policy[16..24] != 1u64.to_le_bytes()
             || policy[42..44] != [3, 0]
         {
@@ -298,6 +298,26 @@ mod tests {
         for ms in [0, 86_400_001, u32::MAX] {
             let (file, key) = signed_for(DISPLAY_PROFILE, 2, ms);
             assert!(Window::authenticate(&file, key).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_group_must_match_the_slot_used_for_retirement() {
+        let signer = SigningKey::from_bytes(&[8; 32]);
+        for profile in [DISPLAY_PROFILE, INPUT_PROFILE] {
+            let (mut file, key) = signed(profile, 2);
+            for (requester, group) in [(0x38, 4), (0x39, 5), (0x10, 1), (0xf8, 29)] {
+                let (body, signature) = file.split_at_mut(RECORD - 64);
+                body[TAG.len() + 4] = requester;
+                body[TAG.len() + 6] = group;
+                signature.copy_from_slice(&signer.sign(body).to_bytes());
+                let result = if profile == DISPLAY_PROFILE {
+                    Window::authenticate(&file, key)
+                } else {
+                    Window::authenticate_input(&file, key)
+                };
+                assert!(matches!(result, Err(crate::Error::InvalidManifest)));
+            }
         }
     }
 

@@ -291,8 +291,8 @@ impl Assignment {
         self.phase
     }
 
-    // One slot per Q35 isolation group. Slot 3 retains the original ID 1.
-    fn group(self) -> u64 {
+    // Q35 のスロット 3 を先頭に、署名の照合と隔離確認で同じ番号を使う。
+    pub(super) fn group(self) -> u64 {
         u64::from(self.requester >> 3) - 2
     }
 
