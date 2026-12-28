@@ -4,7 +4,6 @@ use super::{
     ea_control_page, halt_with_error, serial, DomainRole, RuntimeDomain, BOOT_EXEC_PAGES,
     CODE_RULE_KEY, HYPERCALL_SUCCESS, HYPERCALL_UNSUPPORTED,
 };
-use alloc::vec::Vec;
 use mboot::effect::{read_exec_list, ExecCatalog, ExecReview, ExecState as State};
 use mboot::{effect::verify_exec_catalog, memory::EffectGuestRange, Error, VmExit};
 use sha2::{Digest, Sha256};
@@ -24,13 +23,14 @@ pub fn handles(number: u64) -> bool {
 
 pub struct Admission {
     system: usize,
+    mediated_driver: Option<usize>,
     system_channel: bool,
     catalog: ExecCatalog<'static>,
     slot: usize,
     issued: u64,
     review: ExecReview,
     entries: &'static [u8],
-    pages: Vec<u64>,
+    pages: &'static mut [u64],
     state: State,
     samples_left: u8,
 }
@@ -43,11 +43,13 @@ impl Admission {
         process: bool,
         drivers: &[usize],
         data: bool,
-        pages: Vec<u64>,
+        mediated: bool,
+        pages: &'static mut [u64],
         epoch: core::num::NonZeroU64,
     ) -> Result<Self, Error> {
         let mut admission = Self {
             system: 0,
+            mediated_driver: None,
             system_channel,
             catalog: ExecCatalog::default(),
             slot: 0,
@@ -61,8 +63,23 @@ impl Admission {
         if !system_change && BOOT_EXEC_PAGES.is_empty() {
             return Ok(admission);
         }
+        // The signed snapshot and the mDriver test device are separate.
+        // Admit only the exact mediated layout validated by the manifest.
+        if mediated {
+            if data || process || system_change || system_channel || !drivers.is_empty()
+                || !domains.iter().any(|item| {
+                    item.domain.role() == DomainRole::Hardware && item.domain.id().get() == 2
+                })
+            {
+                return Err(Error::InvalidState);
+            }
+            let index = domains.iter().position(|item| {
+                item.domain.role() == DomainRole::Driver && item.domain.id().get() == 5
+            }).ok_or(Error::InvalidState)?;
+            admission.mediated_driver = Some(index);
+        }
         // 起動マニフェストと IOMMU の所有者照合を済ませた専用 VM だけを追加する。
-        if domains.len() != 2 + drivers.len() + usize::from(data) + usize::from(process)
+        if domains.len() != 2 + drivers.len() + 2 * usize::from(mediated) + usize::from(data) + usize::from(process)
             || drivers
                 .iter()
                 .any(|&i| domains[i].domain.role() != DomainRole::Driver)
@@ -96,7 +113,7 @@ impl Admission {
         .map_err(|_| Error::InvalidImage)?;
         admission.system = index;
 
-        if admission.catalog.additional() && (system_channel || (!drivers.is_empty() && !data)) {
+        if admission.catalog.additional() && (mediated || system_channel || (!drivers.is_empty() && !data)) {
             return Err(Error::InvalidState);
         }
         admission.entries = admission.catalog.initial;
@@ -132,9 +149,13 @@ impl Admission {
         self.state == State::Published && self.system == index
     }
 
+    pub fn waiting_for_initial_review(&self) -> bool {
+        self.mediated_driver.is_some() && !self.entries.is_empty()
+    }
+
     pub fn hold_drivers(&self, runnable: &mut [bool], drivers: &[usize]) {
         if !self.entries.is_empty() {
-            for &driver in drivers {
+            for &driver in drivers.iter().chain(self.mediated_driver.iter()) {
                 runnable[driver] = false;
             }
         }
@@ -390,11 +411,11 @@ impl Admission {
                     domains[self.system].pending_result = result;
                     runnable[self.system] = true;
                     if first && result == HYPERCALL_SUCCESS {
-                        for &driver in drivers {
+                        for &driver in drivers.iter().chain(self.mediated_driver.iter()) {
                             runnable[driver] = true;
                         }
                     }
-                    runnable[ipm] = self.system_channel;
+                    runnable[ipm] = self.system_channel || self.mediated_driver.is_some();
                     Some(0)
                 }
                 _ => None,

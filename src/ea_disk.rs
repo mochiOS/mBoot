@@ -11,8 +11,12 @@ use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
 use uefi::table::boot::{AllocateType, BootServices, MemoryType};
 use uefi::{guid, Handle, Status};
 
-pub const INFO: u64 = 0x4541_011c;
-pub const READ: u64 = 0x4541_011d;
+pub const EXCHANGE: u64 = 0x4541_0150;
+const DESCRIBE: u32 = 1;
+const SYSTEM_READ: u32 = 2;
+pub const DATA_READ: u32 = 3;
+pub const DATA_WRITE: u32 = 4;
+pub const DATA_FLUSH: u32 = 5;
 const SYSTEM: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727401"));
 const CHUNK: usize = 2 * 1024 * 1024;
 
@@ -141,14 +145,24 @@ impl Image {
     }
 
     pub fn dispatch(&mut self, caller: &RuntimeDomain, exit: VmExit) -> Option<u64> {
-        if exit.hypercall_number == INFO && exit.arg0 | exit.arg1 | exit.arg2 == 0 {
-            return Some(self.layout.sectors | (u64::from(self.layout.adapter.is_some()) << 32));
+        let len = exit.arg2 >> 32;
+        match exit.arg2 as u32 {
+            0 if exit.arg0 | exit.arg1 | len == 0 => return Some(1),
+            DESCRIBE if exit.arg0 | exit.arg1 | len == 0 => {
+                return Some(self.layout.sectors | (u64::from(self.layout.adapter.is_some()) << 32));
+            }
+            6 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(mboot::effect::data::SECTORS),
+            7 if exit.arg0 | exit.arg1 | len == 0 => return Some(self.layout.first),
+            8 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => {
+                return self.layout.first.checked_add(self.layout.sectors);
+            }
+            SYSTEM_READ if len != 0 && len % 512 == 0 => {}
+            _ => return None,
         }
+        let offset = exit.arg0.checked_mul(512)?.checked_add(SystemDisk::START)?;
         let page = exit.arg1 & !4095;
         let within = exit.arg1 - page;
-        if exit.hypercall_number != READ
-            || exit.arg2 == 0
-            || exit.arg2 > 4096 - within
+        if len > 4096 - within
             || !caller.boot_ram.contains(&page)
         {
             return None;
@@ -158,10 +172,10 @@ impl Image {
         let memory = caller.domain.nested_pages();
         let address = unsafe { memory.verified_private_range(range).ok()? };
         let output = unsafe {
-            core::slice::from_raw_parts_mut((address + within) as *mut u8, exit.arg2 as usize)
+            core::slice::from_raw_parts_mut((address + within) as *mut u8, len as usize)
         };
-        self.read(exit.arg0, output)?;
-        if !self.observed && exit.arg0 >= SystemDisk::START {
+        self.read(offset, output)?;
+        if !self.observed {
             self.observed = true;
             super::serial::print(format_args!("[mBoot] System snapshot payload read\n"));
         }

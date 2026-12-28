@@ -119,6 +119,6 @@ def manifest(system, module, mode):
 
 if __name__ == "__main__":
     body = manifest(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4])
-    if sys.argv[4] in ("system-code-page-reject", "nvme-pages-reject"):
+    if sys.argv[4] in ("system-code-page-reject", "nvme-pages-reject", "system-disk-pages-reject"):
         body = body[:-1] + bytes([body[-1] ^ 1])
     Path(sys.argv[3]).write_bytes(body)

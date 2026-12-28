@@ -1227,7 +1227,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             if !image.verify() {
                 halt_with_error("System snapshot digest", mboot::Error::InvalidImage);
             }
-            serial::print(format_args!("[mBoot] System snapshot verified\n"));
+            serial::print(format_args!(
+                "[mBoot] System snapshot verified at LBA {} sectors {}\n",
+                image.layout.first, image.layout.sectors
+            ));
         }
         serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
     }
@@ -1909,8 +1912,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(not(feature = "ea-protected"))]
     let system_change = false;
     #[cfg(feature = "ea-protected")]
+    // Admission must not invoke the firmware allocator after ExitBootServices.
     let mut exec = ea_exec::Admission::new(
-        &runtime_domains, system_change, system_channel, process, &direct_indices, data_disk, exec_pages, control_epoch,
+        &runtime_domains, system_change, system_channel, process, &direct_indices, data_disk,
+        block_adapter && system_disk.is_some(), exec_pages.leak(), control_epoch,
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
@@ -2539,7 +2544,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if matches!(vm_exit.hypercall_number, ea_disk::INFO | ea_disk::READ) {
+        if vm_exit.hypercall_number == ea_disk::EXCHANGE
+            && !ea_data::is_request(vm_exit)
+        {
             runtime.pending_result = match &mut system_disk {
                 Some(image) if exec.published_for(index) => {
                     image.dispatch(runtime, vm_exit).unwrap_or(HYPERCALL_INVALID_ARGUMENT)
@@ -2652,7 +2659,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
-        if ea_data::handles(vm_exit.hypercall_number) {
+        if ea_data::handles(vm_exit.hypercall_number) || ea_data::is_request(vm_exit) {
             // 撤回中は進行中の承認を破棄し、停止済みの Data VM を再開しない。
             if pending_quarantine.is_some() {
                 notify_revocation(&assignments, ipm_index, &mut runtime_domains, &mut runnable);
@@ -4088,7 +4095,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             runnable[template.index()] = false;
                         }
                         #[cfg(feature = "ea-protected")]
-                        exec.hold_drivers(&mut runnable, &direct_indices);
+                        {
+                            exec.hold_drivers(&mut runnable, &direct_indices);
+                            if exec.waiting_for_initial_review() {
+                                runnable[index] = false;
+                            }
+                        }
                         // Without any clients there is no mailbox work. Keep IPM
                         // alive and the initial gate closed without polling.
                         if !has_clients || system_change {

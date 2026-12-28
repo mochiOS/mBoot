@@ -20,8 +20,13 @@ const FILE_REJECTED: u64 = 0x4541_0138;
 const FILE_READ: u64 = 0x4541_0137;
 const TEST_FILE: u64 = 0x4541_0136;
 
+pub fn is_request(exit: VmExit) -> bool {
+    use super::ea_disk::{EXCHANGE, DATA_READ, DATA_WRITE, DATA_FLUSH};
+    exit.hypercall_number == EXCHANGE && matches!(exit.arg2 as u32, DATA_READ | DATA_WRITE | DATA_FLUSH)
+}
+
 pub fn handles(number: u64) -> bool {
-    (SUBMIT..=REPORT).contains(&number) || (DEFER..=RESUME).contains(&number)
+    (DECIDE..=REPORT).contains(&number) || (DEFER..=RESUME).contains(&number)
         || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
@@ -529,7 +534,19 @@ impl Volume {
                 }
                 Some(())
             }
-            SUBMIT if caller == self.system => self.submit(guests, run, exit),
+            super::ea_disk::EXCHANGE if caller == self.system => {
+                let length = exit.arg2 >> 32;
+                let operation = match exit.arg2 as u32 {
+                    super::ea_disk::DATA_READ => READ,
+                    super::ea_disk::DATA_WRITE => WRITE,
+                    super::ea_disk::DATA_FLUSH if length == 0 && exit.arg0 == 0 && exit.arg1 == 0 => FLUSH,
+                    _ => return None,
+                };
+                if operation != FLUSH && (length == 0 || length > 4096 || length % 512 != 0) {
+                    return None;
+                }
+                self.submit(guests, run, VmExit { arg2: (u64::from(operation) << 32) | length / 512, ..exit })
+            }
             FETCH if caller == self.adapter && self.channel.running() => Some(()),
             REPORT if caller == self.adapter && self.claimed && exit.arg1 <= 1 => {
                 #[cfg(feature = "ea-data-replay-test")]
