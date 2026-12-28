@@ -7,6 +7,7 @@ use mboot::VmExit;
 
 #[cfg(feature = "ea-data-replay-test")]
 mod replay;
+mod directory;
 
 pub const SUBMIT: u64 = 0x4541_0120;
 const DECIDE: u64 = 0x4541_0121;
@@ -22,12 +23,12 @@ const TEST_FILE: u64 = 0x4541_0136;
 
 pub fn is_request(exit: VmExit) -> bool {
     use super::ea_disk::{EXCHANGE, DATA_READ, DATA_WRITE, DATA_FLUSH};
-    exit.hypercall_number == EXCHANGE && matches!(exit.arg2 as u32, DATA_READ | DATA_WRITE | DATA_FLUSH)
+    exit.hypercall_number == EXCHANGE && matches!(exit.arg2 as u32, DATA_READ | DATA_WRITE | DATA_FLUSH | directory::EPOCH | directory::SUBMIT)
 }
 
 pub fn handles(number: u64) -> bool {
     (DECIDE..=REPORT).contains(&number) || (DEFER..=RESUME).contains(&number)
-        || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE)
+        || matches!(number, FILE_WRITE | FILE_READ | FILE_REJECTED | MEASURE_WRITE | directory::REPLY)
         || (cfg!(feature = "ea-data-file-test") && number == TEST_FILE)
 }
 
@@ -52,6 +53,7 @@ pub struct Volume {
     decisions: Decisions,
     pending_metadata: Metadata<'static>,
     buffer: Option<EffectGuestRange>,
+    directory_reply: Option<EffectGuestRange>,
     checking_report: bool,
     pub accepted: bool,
     pub claimed: bool,
@@ -77,6 +79,7 @@ impl Volume {
             decisions: Decisions::new(epoch),
             pending_metadata,
             buffer: None,
+            directory_reply: None,
             checking_report: false,
             accepted: false,
             claimed: false,
@@ -533,6 +536,13 @@ impl Volume {
                     return Some(Outcome::TransferFailed);
                 }
                 Some(())
+            }
+            directory::REPLY if caller == self.monitor => {
+                self.return_directory(guests, run, exit)
+            }
+            super::ea_disk::EXCHANGE if caller == self.system
+                && matches!(exit.arg2 as u32, directory::EPOCH | directory::SUBMIT) => {
+                self.request_directory(guests, run, exit)
             }
             super::ea_disk::EXCHANGE if caller == self.system => {
                 let length = exit.arg2 >> 32;

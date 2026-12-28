@@ -454,6 +454,12 @@ impl Channel {
         Some(Request { serial, ..request }.frame(Some(valid)))
     }
 
+    /// 管理情報の照合や通常転送の途中で専用の受付を開始しない。
+    pub fn directory_ready(&self) -> bool {
+        self.reserved_sectors == DIRECTORY_SECTORS && self.phase == Phase::Idle
+            && !self.deferred() && !self.file
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.phase, Phase::Running(_))
     }
@@ -599,11 +605,14 @@ mod tests {
         let policy = Metadata::authenticate(&file, key).unwrap();
         assert_eq!(policy.system_sectors(), SECTORS - 8);
         let mut channel = Channel::new(policy);
+        assert!(channel.directory_ready());
+        assert!(!Channel::default().directory_ready());
         let end = policy.system_sectors();
         assert!(channel.submit(end, 1, READ).is_none());
         assert!(channel.submit(end - 1, 2, WRITE).is_none());
         assert!(channel.submit(u64::MAX, 1, READ).is_none());
         assert!(channel.submit(end - 8, 8, WRITE).is_some());
+        assert!(!channel.directory_ready());
         assert_eq!(Metadata::default().system_sectors(), SECTORS);
         assert!(Metadata::authenticate(&encode(DIRECTORY_DOMAIN, 0x83), key).is_none());
         assert!(Metadata::authenticate(&encode(reserved, 3), key).is_none());
