@@ -1953,6 +1953,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime_domains[ipm].domain.state() == DomainState::Running
         });
         #[cfg(feature = "ea-protected")]
+        if let (Some(template), Some(ipm)) = (&mut application, ipm_index) {
+            template.observe_exit(&mut runtime_domains, &mut runnable, ipm, &mut mailboxes);
+        }
+        #[cfg(feature = "ea-protected")]
         let window_time = if lease.is_some() || deadline.is_some() { timer::now() } else { 0 };
         #[cfg(feature = "ea-protected")]
         let expired = isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), window_time);
@@ -2785,6 +2789,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 }
             }
             let runtime = &mut runtime_domains[index];
+            // 先行する送信は上で完了させる。保留中の受信本文は次の待機までキューに残す。
+            if monitor && application.as_mut().is_some_and(ea_process::Template::take_exit) {
+                runtime.pending_result = ea_process::APPLICATION_EXIT;
+                continue;
+            }
             let ready = runtime.waiting.wait_for_mailbox(ports, send || receive, |port| {
                 mailboxes.control.pending(ea_mailbox::Endpoint { domain, port })
                     || event_channels.peer(domain, port).is_none()
@@ -2823,6 +2832,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || matches!(vm_exit.hypercall_number, ea_mailbox::SEND | ea_mailbox::RECEIVE | ea_stream::NOTIFY)
         {
             let tracked = ea_mailbox::tracked_call(vm_exit.hypercall_number);
+            // 終了通知を IPM が読む前でも、未公開の本文を新たに引き渡せない。受領票は回収可能。
+            if matches!(vm_exit.hypercall_number, ea_mailbox::TRACKED_SEND | ea_mailbox::TIMED_SEND)
+                && application.as_ref().is_some_and(ea_process::Template::delivery_closed)
+            {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
             if tracked && (ipm_index != Some(index) || !runtime.ready || runtime.restart_count != 0
                 || vm_exit.arg2 != control_epoch.get() || block_access.is_some())
             {

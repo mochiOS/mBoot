@@ -177,13 +177,18 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
     exit 0
 fi
 
-if [[ ${2:-} == system-process-ipc-cancel-test ]]; then
+if [[ ${2:-} == system-process-ipc-cancel-test || ${2:-} == system-process-ipc-exit-test ]]; then
     process_test=2
+    marker='[mBoot] Application 3 terminated'
+    if [[ $2 == system-process-ipc-exit-test ]]; then
+        process_test=3
+        marker='[mBoot] Application 3 completed'
+    fi
     sign_module process
     MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
-    awk '
+    awk -v marker="$marker" '
         index($0, "[Domain 1] IPM application message received") { exit 1 }
-        index($0, "[mBoot] Application 3 terminated") { ended++ }
+        index($0, marker) { ended++ }
         index($0, "[Domain 4] IPM queued application message cancelled") { if (ended != 1) exit 1; cancelled++ }
         index($0, "[Domain 4] IPM application record retired") { if (cancelled != 1) exit 1; retired++ }
         index($0, "[Domain 1] [BOOT] init registered") { if (retired != 1) exit 1; started++ }

@@ -12,6 +12,8 @@ const START: u64 = 0x4541_0147;
 const SUSPEND: u64 = 0x4541_0148;
 const TERMINATE: u64 = 0x4541_0149;
 const CONFIRM_STOP: u64 = 0x4541_014a;
+// 通常のポート集合と配達長の組み合わせでは表せない待機解除理由。
+pub const APPLICATION_EXIT: u64 = 1 << 63;
 
 pub fn guest_call(exit: VmExit, connected: bool) -> bool {
     let number = exit.hypercall_number;
@@ -31,6 +33,7 @@ enum Control {
     Enabled,
     Suspended,
     Terminated,
+    Exited,
 }
 
 pub fn terminating(call: u64) -> bool {
@@ -48,6 +51,7 @@ pub struct Template {
     stack: u64,
     digest: [u8; 32],
     described: bool,
+    exit_pending: bool,
     control: Control,
     budget: Option<(u8, u8)>,
     share: Option<mboot::memory::MappingBacking>,
@@ -77,11 +81,53 @@ impl Template {
         };
         let budget = manifest.application_budget();
         let control = if manifest.process_control() { Control::Enabled } else { Control::Disabled };
-        Some(Self { index, epoch, entry, stack, digest, described: false, control, budget, share })
+        Some(Self { index, epoch, entry, stack, digest, described: false, exit_pending: false, control, budget, share })
     }
 
     pub fn index(&self) -> usize {
         self.index
+    }
+
+    // 自発終了と障害隔離では、停止を申請する親がいなくても IPM に終了を通知する。
+    pub fn observe_exit(
+        &mut self,
+        domains: &mut [RuntimeDomain],
+        runnable: &mut [bool],
+        ipm: usize,
+        mailboxes: &mut super::DomainMailboxes,
+    ) {
+        let app = &domains[self.index];
+        if runnable[self.index] || !matches!(self.control, Control::Disabled | Control::Enabled)
+            || !app.started || app.restart_count != 0
+            || !matches!(app.domain.state(), DomainState::Stopped | DomainState::Crashed)
+        {
+            return;
+        }
+
+        self.control = Control::Exited;
+        if self.delivery_closed() {
+            mailboxes.control.withdraw_pending();
+        }
+
+        // 既に受信した本文を上書きしない。処理中なら次の待機で通知する。
+        let monitor = &mut domains[ipm];
+        self.exit_pending = true;
+        if monitor.domain.state() == DomainState::Running
+            && matches!(monitor.waiting, super::WaitState::Mailbox { .. })
+        {
+            monitor.waiting = super::WaitState::Running;
+            monitor.pending_result = APPLICATION_EXIT;
+            runnable[ipm] = true;
+            self.exit_pending = false;
+        }
+    }
+
+    pub fn take_exit(&mut self) -> bool {
+        core::mem::take(&mut self.exit_pending)
+    }
+
+    pub fn delivery_closed(&self) -> bool {
+        self.budget.is_some() && matches!(self.control, Control::Terminated | Control::Exited)
     }
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
@@ -124,6 +170,10 @@ impl Template {
     fn stop(&mut self, app: &mut RuntimeDomain, runnable: &mut bool, call: u64) -> Option<u64> {
         if !app.started || app.restart_count != 0 || self.control == Control::Disabled {
             return None;
+        }
+        if self.control == Control::Exited {
+            return (call == CONFIRM_STOP && !*runnable &&
+                matches!(app.domain.state(), DomainState::Stopped | DomainState::Crashed)).then_some(0);
         }
         if self.control == Control::Enabled && matches!(call, SUSPEND | TERMINATE) {
             app.domain.stop().ok()?;

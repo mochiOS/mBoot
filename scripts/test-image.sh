@@ -743,7 +743,7 @@ if [[ $PROTECTED == 1 ]]; then
         if [[ $("$ROOT/scripts/config-value.pl" "$CONFIG" process_create) == 3 ]]; then
             readiness='[mBoot] IPM ready; protected dispatch enabled'
             control=$("$ROOT/scripts/config-value.pl" "$CONFIG" process_control)
-            awk -v control="$control" '
+            awk -v control="$control" -v process_test="${HV_TEST_SYSTEM_PROCESS:-0}" '
                 index($0, "[mBoot] EA process manifest verified") { signed++ }
                 index($0, "[mBoot] Application 3 created, execution held") { if (signed != 1) exit 1; created++ }
                 index($0, "[mBoot] Application 3 initial thread admitted") { if (created != 1) exit 1; admitted++ }
@@ -751,11 +751,16 @@ if [[ $PROTECTED == 1 ]]; then
                 index($0, "[Domain 1] IPM initial thread committed") { if (admitted != 1) exit 1; confirmed++ }
                 index($0, "[mBoot] Application 3 execution stopped") { if (admitted != 1) exit 1; stopped++ }
                 index($0, "[mBoot] Application 3 terminated") { if (stopped != 1) exit 1; ended++ }
-                index($0, "[Domain 4] IPM application record retired") { if (ended != 1) exit 1; retired++ }
+                index($0, "[Domain 4] IPM application record retired") {
+                    if ((process_test == 3 ? completed : ended) != 1) exit 1
+                    retired++
+                }
                 index($0, "[Domain 1] IPM process control committed") { if (retired != 1) exit 1; committed++ }
                 END {
                     if (signed != 1 || created != 1 || admitted != 1 || confirmed != 1) exit 1
-                    if (control == 3) {
+                    if (process_test == 3) {
+                        if (control != 3 || completed != 1 || stopped || ended || retired != 1 || committed != 1) exit 1
+                    } else if (control == 3) {
                         if (completed || stopped != 1 || ended != 1 || retired != 1 || committed != 1) exit 1
                     } else if (completed != 1 || stopped || ended || retired || committed) exit 1
                 }
