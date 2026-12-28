@@ -613,6 +613,14 @@ if [[ $mode == modules* || $mode == memory-transfer* || $renewal == true ]]; the
         fi
     fi
 
+    if $mixed_renewal; then
+        eac compile --module ::ipm --version 1.0.0 --idl "$ipm/tests/boot_requester.idl" \
+            --source "$ipm/tests/boot_requester.c" --output "$work/requester.unsigned"
+        eac sign --input "$work/requester.unsigned" --key "$work/seed" --output "$work/requester.eam"
+        catalog+=(--module "$work/requester.eam" "$work/key")
+        files=("$work/provider.eam" "$work/requester.eam" "$work/boot.eam")
+    fi
+
     if [[ $mode == modules-alias-import* ]]; then
         case $mode in
             modules-alias-import-owner) ledger_idl=boot_ledger_owner.idl ;;
@@ -1205,6 +1213,7 @@ passed() {
                 grep -Fq '[Domain 4] IPM: only original stop and status principals confirmed retirement' "$log" || return 1
             fi
             if [[ $mode == ipc-async-generation-read ]]; then
+                grep -Fq '[Domain 1] EA IPC: signed constraint denied first renewal' "$log" || return 1
                 grep -Fq '[Domain 3] EA IPC: successor send confirmed twice' "$log" || return 1
                 grep -Fq '[Domain 1] EA IPC: successor rejected old receive grant and delivered new bytes once' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: recipient retirement retained the original delivery' "$log" || return 1
