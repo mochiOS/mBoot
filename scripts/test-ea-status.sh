@@ -31,7 +31,7 @@ case $mode in
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
     modules-recovery-issued|recovery-batch-issued) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
     execute-loss|recovery-batch-unknown|modules-recovery-unknown) fixture=execute-loss; features=ea-execute-loss-test; default_log=ea-$mode.log ;;
-    recovery|recovery-batch|recovery-batch-budget|recovery-next|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty) fixture=publish-close; features=ea-register-failure-test; default_log=ea-$mode.log ;;
+    recovery|recovery-batch|recovery-batch-budget|recovery-next|recovery-unmap|recovery-batch-unmap|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty) fixture=publish-close; features=ea-register-failure-test; default_log=ea-$mode.log ;;
     modules-recovery-seal) fixture=publish-close; features=ea-seal-backing-test; default_log=ea-$mode.log ;;
     modules-recovery-publication) fixture=publish-close; features=ea-publication-backing-test; default_log=ea-$mode.log ;;
     modules-recovery-backing) fixture=publish-close; features=ea-recovery-backing-test; default_log=ea-$mode.log ;;
@@ -54,7 +54,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [memory-share|memory-share-map|memory-unmap|window-unmap|multi-window-unmap|multi-unmap|multi-unmap-early|multi-unmap-rights|multi-unmap-all|modules-unmap|modules-unmap-reject|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [memory-share|memory-share-map|memory-unmap|window-unmap|multi-window-unmap|multi-unmap|multi-unmap-early|multi-unmap-rights|multi-unmap-all|modules-unmap|modules-unmap-reject|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-unmap|recovery-batch-unmap|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -269,15 +269,18 @@ if $recovery; then
     { echo 'recovery = "mapping-result-unavailable@2"'; cat "$config"; } > "$work/recovery.toml"
     config="$work/recovery.toml"
     rule_args+=("-DIPM_RECOVERY=mapping-result-unavailable@2")
+    if [[ $mode == recovery-unmap || $mode == recovery-batch-unmap ]]; then
+        rule_args+=("-DIPM_TEST_RECOVERY_UNMAP=ON")
+    fi
     case $mode in
-        recovery-next|modules-recovery|recovery-batch|modules-recovery-batch|modules-recovery-issued|recovery-batch-issued)
+        recovery-next|recovery-unmap|recovery-batch-unmap|modules-recovery|recovery-batch|modules-recovery-batch|modules-recovery-issued|recovery-batch-issued)
             rule_args+=("-DIPM_TEST_RETIRED_MAPPING=ON")
             check_retired=true ;;
     esac
     if [[ $mode == modules-recovery-issued || $mode == recovery-batch-issued ]]; then
         rule_args+=("-DIPM_TEST_HANDOFF_RECOVERY=ON")
     fi
-    if [[ $mode == recovery-next || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
+    if [[ $mode == recovery-next || $mode == recovery-unmap || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued || $mode == modules-recovery-unknown ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON")
     elif [[ $mode == modules-recovery-publication || $mode == modules-recovery-seal ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON" "-DIPM_TEST_RESUME_CLOSE=ON" "-DIPM_TEST_PUBLICATION_BACKING=ON")
@@ -729,7 +732,7 @@ scenario_ids() {
         recovery-close) echo 'T08 T38 T46 T60' ;;
         modules-recovery-dirty) echo 'T24 T27 T45 T60' ;;
         modules-recovery-retired) echo 'T15 T21 T27 T60' ;;
-        recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget|modules-recovery-issued|modules-recovery-unknown|modules-recovery-changed|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal) echo 'T27 T46 T60' ;;
+        recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-unmap|recovery-batch-unmap|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-budget|modules-recovery-issued|modules-recovery-unknown|modules-recovery-changed|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal) echo 'T27 T46 T60' ;;
         revision-stop-first|revision-publish-first) echo 'T38 T46 T58' ;;
         multi-prepare-close|multi-handoff-status) echo 'T52' ;;
         prepare-close|handoff-status) echo 'T07 T08 T46 T52' ;;
@@ -1116,6 +1119,9 @@ passed() {
             return
         fi
         if $recovery; then
+            if [[ $mode == recovery-unmap || $mode == recovery-batch-unmap ]]; then
+                grep -Fq '[Domain 1] EA recovery: stale unmap denied; successor restored before parent stop' "$log" || return 1
+            fi
             if $check_retired; then
                 local stages
                 stages=$(awk '/^\[Domain 4\] EA recovery: retired requests denied; new permit / { sub(/\r$/, ""); print $NF }' "$log")
@@ -1152,7 +1158,7 @@ passed() {
                     grep -Fq 'EA recovery: request verified; access denied; mapping remains blocked' "$log" &&
                         ! grep -Fq 'EA recovery: new plan required' "$log" &&
                         grep -Fq '[Domain 1] EA recovery: signed reserve retained; both mappings stopped' "$log"
-                elif [[ $mode == recovery-batch || $mode == recovery-batch-issued || $mode == modules-recovery-batch ]]; then
+                elif [[ $mode == recovery-batch || $mode == recovery-batch-unmap || $mode == recovery-batch-issued || $mode == modules-recovery-batch ]]; then
                     grep -Fq 'EA recovery: new plan required; mapping remains blocked' "$log" &&
                         grep -Fq '[Domain 1] EA recovery: only second mapping retried and revoked' "$log"
                 else
@@ -1235,7 +1241,7 @@ passed() {
                     grep -Fq 'EA MAP: handoff unresolved after stop; private backing retained' "$log"
                 return
             fi
-            if [[ $mode == recovery-next || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued ]]; then
+            if [[ $mode == recovery-next || $mode == recovery-unmap || $mode == recovery-source || $mode == recovery-replay || $mode == modules-recovery || $mode == modules-recovery-issued ]]; then
                 if [[ $mode == modules-recovery-issued ]]; then
                     [[ $(grep -Fc 'EA recovery: EXECUTE' "$log") == 2 ]] &&
                         grep -Fq 'EA recovery: LOST_HANDOFF_STATUS' "$log" &&
