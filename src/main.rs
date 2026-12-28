@@ -4750,6 +4750,12 @@ fn handle_console_write(
             serial::print(format_args!("[Domain 4] IPM queued application message cancelled\n"));
         }
         #[cfg(feature = "ea-process-share-test")]
+        if domain_id.get() == 1 && allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM application mapping reference verified once\n"
+        {
+            serial::print(format_args!("[Domain 1] IPM application mapping reference verified once\n"));
+        }
+        #[cfg(feature = "ea-process-share-test")]
         if domain_id.get() == 3 && detail == 0 && bytes == b"Application share limits verified\n" {
             serial::print(format_args!("[Domain 3] Application share limits verified\n"));
         }
