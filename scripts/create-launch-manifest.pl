@@ -51,6 +51,7 @@ my $header = pack(
     $header_size + $entry_size * $domain_count + $channel_entry_size * $channel_count
         + $device_entry_size * $device_count,
     $channel_count, $channel_entry_size, $device_count, $device_entry_size,
+    ($config->{application_messages} << 16) | ($config->{application_bytes} << 24) |
     ($config->{mapping_limit} - 1) | ($config->{memory_transfer} ? 0x100 :
         $config->{memory_allocate} ? 0x200 : $config->{process_control} ? 0x1c00 : $config->{process_create} ? 0xc00 : 0),
 );

@@ -275,7 +275,8 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00)
+            || !matches!((read_u16(bytes, 28)?, bytes[30], bytes[31]),
+                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00, 0, 0) | (0x1c00, 1.., 1..))
         {
             return Err(Error::InvalidManifest);
         }
@@ -428,16 +429,34 @@ impl<'a> LaunchManifest<'a> {
         self.bytes[29] == 28
     }
 
+    pub fn application_budget(self) -> Option<(u8, u8)> {
+        (self.bytes[30] != 0).then_some((self.bytes[30], self.bytes[31]))
+    }
+
     // アプリのコードと初期権限は署名対象。起動前のアプリには通信経路を持たせない。
     fn check_process_template(self) -> Result<(), Error> {
         if read_u16(self.bytes, 8)? != MANIFEST_VERSION || self.domain_count != 3
-            || self.device_count != 0 || self.event_channel_count != 1
+            || self.device_count != 0
         {
             return Err(Error::InvalidManifest);
         }
-        let channel = self.event_channel(0)?;
-        if !endpoint_matches(1, 20, channel) || !endpoint_matches(4, 20, channel) {
+        let endpoints: &[(u32, u32)] = if self.application_budget().is_some() {
+            &[(1, 20), (1, 11), (3, 12)]
+        } else {
+            &[(1, 20)]
+        };
+        if self.event_channel_count != endpoints.len() {
             return Err(Error::InvalidManifest);
+        }
+        for &(domain, port) in endpoints {
+            let mut found = false;
+            for index in 0..self.event_channel_count {
+                let channel = self.event_channel(index)?;
+                found |= endpoint_matches(domain, port, channel) && endpoint_matches(4, port, channel);
+            }
+            if !found {
+                return Err(Error::InvalidManifest);
+            }
         }
 
         for index in 0..self.domain_count {

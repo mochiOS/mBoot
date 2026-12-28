@@ -742,7 +742,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
                     || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process) }
-                    || manifest.event_channel_count() != if block_adapter { 3 } else { usize::from(system_channel) }))
+                    || manifest.event_channel_count() != if block_adapter { 3 } else if manifest.application_budget().is_some() { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
             || (role == DomainRole::Hardware
@@ -1408,7 +1408,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         let mut prepared = prepared;
         #[cfg(feature = "ea-protected")]
-        if system_channel && prepared.role == DomainRole::System {
+        if (system_channel && prepared.role == DomainRole::System)
+            || (manifest.application_budget().is_some() && prepared.role == DomainRole::Application)
+        {
             // 移転時は通信ページから固定領域の末尾までを空ける。
             let last_page = if window_only {
                 ea_publication::MAPPING_PAGE + ea_publication::MAPPING_WINDOW - 4096
@@ -1431,6 +1433,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             match image::native_code(&prepared.images.image) {
                 Ok(code) if prepared.role == DomainRole::Ipm && image::ipm_code_allowed(code) => Some(code),
                 Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
+                    || (prepared.role == DomainRole::Application && manifest.application_budget().is_some()
+                        && code.start() >= ea_mailbox::PAGE + 4096)
                     || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
                         && (!system_channel || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
                 Ok(_) => halt_with_error("EA code overlaps mailbox", mboot::Error::InvalidPage),
@@ -1911,7 +1915,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
     let mut application = if process {
-        Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest.process_control())
+        Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest.process_control(), manifest.application_budget())
             .unwrap_or_else(|| halt_with_error("Application template", mboot::Error::InvalidImage)))
     } else {
         None
@@ -2492,7 +2496,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // 専用のアプリには共有・機器・通信の権限を付与しない。
         #[cfg(feature = "ea-protected")]
         if application.as_ref().is_some_and(|app| app.index() == index)
-            && !ea_process::guest_call(vm_exit.hypercall_number)
+            && !ea_process::guest_call(vm_exit, manifest.application_budget().is_some())
         {
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
             continue;
@@ -2983,6 +2987,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if ea_process::handles(vm_exit.hypercall_number) {
             let result = application.as_mut().and_then(|template|
                 template.handle(&mut runtime_domains, &mut runnable, index, vm_exit));
+            if result == Some(0) && ea_process::terminating(vm_exit.hypercall_number) {
+                mailboxes.control.disconnect(ea_mailbox::APPLICATION.domain);
+            }
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
         }
@@ -4684,6 +4691,11 @@ fn handle_console_write(
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
     if !SERIAL_DIAGNOSTICS {
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM application message received\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM application message received\n", domain_id.get()));
+        }
         if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application record retired\n" {
             serial::print(format_args!("[Domain 4] IPM application record retired\n"));
         }

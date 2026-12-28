@@ -161,6 +161,15 @@ if [[ ${2:-} == system-transfer-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-ipc-test || ${2:-} == system-process-ipc-limits-test ]]; then
+    process_test=0
+    if [[ $2 == system-process-ipc-limits-test ]]; then process_test=1; fi
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
+    grep -Fq '[Domain 1] IPM application message received' "$evidence/qemu-system-process-ipc.toml-0-0.log"
+    echo 'System application IPC: PASS'
+    exit 0
+fi
 if [[ ${2:-} == system-process-control-test || ${2:-} == system-process-control-limits-test ]]; then
     process_test=0
     if [[ $2 == system-process-control-limits-test ]]; then process_test=1; fi

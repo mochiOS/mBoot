@@ -89,6 +89,18 @@ is($controlled->{process_control}, 3, 'control follows the signed application');
 rejects("process_control = 4\n" . $profile, qr/must name application/);
 rejects("process_control = 3\n" . $source, qr/control requires the created application/);
 
+my $ipc_path = "$FindBin::Bin/../config/qemu-system-process-ipc.toml";
+my $ipc = read_mboot_config($ipc_path);
+is($ipc->{application_messages}, 1, 'one message');
+is($ipc->{application_bytes}, 8, 'eight bytes');
+open my $ipc_file, '<', $ipc_path or die "$ipc_path: $!\n";
+my $ipc_text = do { local $/; <$ipc_file> };
+close $ipc_file;
+rejects($ipc_text =~ s/^application_bytes = 8\n//mr, qr/requires control and both budgets/);
+rejects($ipc_text =~ s/^process_control = 3\n//mr, qr/requires control and both budgets/);
+rejects($ipc_text =~ s/application_messages = 1/application_messages = 256/r, qr/between 1 and 255/);
+rejects($ipc_text =~ s/domain_a = 3/domain_a = 1/r, qr/incorrect IPM peer/);
+
 my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
 my $system_transfer = read_mboot_config($system_path);
 is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');

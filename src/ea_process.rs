@@ -13,7 +13,13 @@ const SUSPEND: u64 = 0x4541_0148;
 const TERMINATE: u64 = 0x4541_0149;
 const CONFIRM_STOP: u64 = 0x4541_014a;
 
-pub fn guest_call(number: u64) -> bool {
+pub fn guest_call(exit: VmExit, connected: bool) -> bool {
+    let number = exit.hypercall_number;
+    if connected && exit.arg0 == u64::from(super::ea_mailbox::APPLICATION.port)
+        && matches!(number, super::ea_mailbox::SEND_WAIT | super::ea_mailbox::RECEIVE)
+    {
+        return true;
+    }
     use super::HypercallNumber;
     number == HypercallNumber::Yield as u64 || number == HypercallNumber::ConsoleWrite as u64
         || number == HypercallNumber::Shutdown as u64
@@ -25,6 +31,10 @@ enum Control {
     Enabled,
     Suspended,
     Terminated,
+}
+
+pub fn terminating(call: u64) -> bool {
+    call == TERMINATE
 }
 
 pub fn handles(call: u64) -> bool {
@@ -39,10 +49,11 @@ pub struct Template {
     digest: [u8; 32],
     described: bool,
     control: Control,
+    budget: Option<(u8, u8)>,
 }
 
 impl Template {
-    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, controlled: bool) -> Option<Self> {
+    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, controlled: bool, budget: Option<(u8, u8)>) -> Option<Self> {
         let index = domains.iter().position(|vm| vm.domain.role() == DomainRole::Application)?;
         let app = &domains[index];
         let code = image::native_code(&app.images.image).ok()?;
@@ -58,7 +69,7 @@ impl Template {
             return None;
         }
         let control = if controlled { Control::Enabled } else { Control::Disabled };
-        Some(Self { index, epoch, entry, stack, digest, described: false, control })
+        Some(Self { index, epoch, entry, stack, digest, described: false, control, budget })
     }
 
     pub fn index(&self) -> usize {
@@ -66,7 +77,7 @@ impl Template {
     }
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
-        let size = if self.control == Control::Enabled { 72 } else { 64 };
+        let size = if self.budget.is_some() { 88 } else if self.control == Control::Enabled { 72 } else { 64 };
         let address = ea_control_page(monitor, size)?;
         // IPM の制御ページはメールボックスから独立し、呼出し中の vCPU は停止している。
         let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, size as usize) };
@@ -75,8 +86,12 @@ impl Template {
         page[16..24].copy_from_slice(&self.entry.to_le_bytes());
         page[24..32].copy_from_slice(&self.stack.to_le_bytes());
         page[32..64].copy_from_slice(&self.digest);
-        if size == 72 {
-            page[64..].copy_from_slice(&(1u64 << 12).to_le_bytes());
+        if size >= 72 {
+            page[64..72].copy_from_slice(&(1u64 << 12).to_le_bytes());
+        }
+        if let Some((messages, bytes)) = self.budget {
+            page[72..80].copy_from_slice(&u64::from(messages).to_le_bytes());
+            page[80..88].copy_from_slice(&u64::from(bytes).to_le_bytes());
         }
         self.described = true;
         Some(size as u64)
