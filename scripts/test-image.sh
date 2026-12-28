@@ -69,7 +69,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
     elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-metadata || ${1:-} == --file-stale || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ||
-           ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure ]]; then
+           ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ]]; then
         if [[ $1 == --file-* ]]; then
             [[ $VERSION == 6 ]] || exit 2
         else
@@ -77,7 +77,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
         fi
         # 両試験とも書き込み完了と明示的な同期を分ける。
         data_mode=cache=writeback,werror=report
-        if [[ $1 == --flush-failure || $1 == --file-flush-failure || $1 == --file-directory-flush-failure ]]; then
+        if [[ $1 == --flush-failure || $1 == --file-flush-failure || $1 == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ]]; then
             [[ -f ${HV_DATA_VOLUME%/*}/flush-error.conf ]] || exit 2
             data_backend="blkdebug:${HV_DATA_VOLUME%/*}/flush-error.conf:$HV_DATA_VOLUME"
         fi
@@ -596,13 +596,15 @@ if [[ ${1:-} == --file-metadata ]]; then
 fi
 
 if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart ||
-      ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure ]]; then
+      ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ]]; then
     wait_for_quarantine
     awk -v mode="$1" '
         BEGIN {
             directory = (mode ~ /^--file-directory-/)
             restart = (mode == "--file-restart" || mode == "--file-directory-restart")
             ranges = directory ? 4 : 2
+            unlink_failure = (mode == "--file-directory-unlink-failure")
+            flush_serial = ranges + 4 + (unlink_failure ? 4 : 0)
         }
         function step(n) { if (++order != n) bad=1 }
         { sub(/\r$/, "") }
@@ -615,6 +617,12 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
             if (directory && ($6 != ++approved || approved > 6 || order != 1)) bad=1
         }
         /IPM confirmed Data operation 1$/ { if (order != 1 || verified != 1) bad=1; reads++ }
+        /Data directory epoch requested$/ { if (++epochs != 1 || requests || order != 1) bad=1 }
+        /Data directory submitted$/ { if (epochs != 1 || order != 1) bad=1; requests++ }
+        /Data write lba=262136 sectors=8$/ {
+            if (directory && (order != 1 || requests != (writes ? 4 : 2))) bad=1
+            writes++
+        }
         /PCI DMA detached before reset:/ {
             if (verified != 1 || $NF != 1 || reads + 0 != (mode == "--file-moved" ? 0 : 1)) bad=1
             step(2)
@@ -625,13 +633,17 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         /Data delivery withheld/ {
             if (mode == "--file-moved") {
                 if ($(NF-1) != "serial=3" || $NF != "operation=1") bad=1
-            } else if (restart || $(NF-1) != "serial=" (ranges + 4) || $NF != "operation=4") bad=1
+            } else if (restart || $(NF-1) != "serial=" flush_serial || $NF != "operation=4") bad=1
             step(5)
         }
         /IPM quarantined Data volume/ { step(restart ? 5 : 6) }
         /IPM confirmed device quarantine/ { step(restart ? 6 : 7) }
         /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
-        END { if (bad || (directory && approved != 6) || order != (restart ? 6 : 7)) exit 1 }
+        END {
+            if (bad || order != (restart ? 6 : 7)) exit 1
+            if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : 2) ||
+                writes + 0 != (restart ? 0 : unlink_failure ? 2 : 1))) exit 1
+        }
     ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
     exit 0
 fi

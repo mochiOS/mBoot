@@ -711,15 +711,26 @@ check_directory_page() {
 
 # 初回起動の前に専用領域を分岐し、同期失敗時の媒体を正常系に持ち込まない。
 directory_flush_failure() {
-    local HV_DATA_VOLUME="$work/directory-failure.img"
-    printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
-    run_boot directory-failure --file-directory-flush-failure
-    # 同期要求だけが失敗し、作成候補が丸ごと残った場合の再起動を検査する。
-    check_directory_page created
-    finish_boot PASS
-    echo 'Data directory: PASS (flush failure quarantined before publication)'
+    local trial=$1 page=$2 restart=$3 mode=$4
+    cp --sparse=always "$HV_DATA_VOLUME" "$work/$trial.img"
+    local HV_DATA_VOLUME="$work/$trial.img"
 
-    directory_restart unconfirmed
+    # 削除の試験では作成の同期を通し、次の同期でだけエラーを返す。
+    {
+        if [[ $page == deleted ]]; then
+            printf '%s\n' '[set-state]' 'event = "flush_to_disk"' 'state = "1"' 'new_state = "2"' ''
+        fi
+        printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"'
+        if [[ $page == deleted ]]; then
+            printf '%s\n' 'state = "2"'
+        fi
+    } >"$work/flush-error.conf"
+    run_boot "$trial" "$mode"
+    check_directory_page "$page"
+    finish_boot PASS
+    echo "Data directory: PASS ($trial quarantined before publication)"
+
+    directory_restart "$restart"
 }
 
 directory_restart() {
@@ -732,9 +743,9 @@ directory_restart() {
 }
 
 if [[ $suite == data-directory-update ]]; then
-    cp --sparse=always "$HV_DATA_VOLUME" "$work/directory-failure.img"
     boot_digest=$(sha256sum "$HV_DISK_IMAGE")
-    directory_flush_failure
+    directory_flush_failure directory-failure created unconfirmed --file-directory-flush-failure
+    directory_flush_failure unlink-failure deleted unconfirmed-unlink --file-directory-unlink-failure
 fi
 
 boot_options=()
