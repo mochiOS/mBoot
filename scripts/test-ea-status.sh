@@ -26,7 +26,7 @@ case $mode in
     ipm-text-write|ipm-data-execute) fixture=service; default_log=ea-$mode.log ;;
     service) fixture=service; default_log=ea-ipm-service.log ;;
     modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing) fixture=modules-query; default_log=ea-$mode.log ;;
-    network|network-replay|ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-read|ipc-retire|ipc-replay|query-range) fixture=query; default_log=ea-$mode.log ;;
+    network|network-replay|ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-generation-missing|ipc-async-generation-reject|ipc-async-read|ipc-retire|ipc-replay|query-range) fixture=query; default_log=ea-$mode.log ;;
     query|modules-query) fixture=$mode; default_log=ea-$mode.log ;;
     reply-loss) fixture=service; features=ea-reply-loss-test; default_log=ea-reply-loss.log ;;
     modules-recovery-issued|recovery-batch-issued) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
@@ -54,7 +54,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [network|network-replay|memory-share|memory-share-map|memory-share-write|memory-share-execute|memory-unmap|memory-transfer|memory-transfer-dirty|memory-transfer-reload|modules-transfer|modules-transfer-reject|modules-transfer-boot|modules-transfer-unsigned|modules-transfer-invalid|modules-transfer-rule-invalid|window-unmap|multi-window-unmap|recovery-window-unmap|recovery-batch-window-unmap|multi-unmap|multi-unmap-early|multi-unmap-rights|multi-unmap-all|multi-unmap-loss|modules-unmap|modules-unmap-reject|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-unmap|recovery-batch-unmap|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-destroy|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [network|network-replay|memory-share|memory-share-map|memory-share-write|memory-share-execute|memory-unmap|memory-transfer|memory-transfer-dirty|memory-transfer-reload|modules-transfer|modules-transfer-reject|modules-transfer-boot|modules-transfer-unsigned|modules-transfer-invalid|modules-transfer-rule-invalid|window-unmap|multi-window-unmap|recovery-window-unmap|recovery-batch-window-unmap|multi-unmap|multi-unmap-early|multi-unmap-rights|multi-unmap-all|multi-unmap-loss|modules-unmap|modules-unmap-reject|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-generation-missing|ipc-async-generation-reject|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-unmap|recovery-batch-unmap|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-destroy|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -135,8 +135,12 @@ if [[ $mode == ipm-text-write || $mode == ipm-data-execute ]]; then
     rule_args+=("-DIPM_TEST_LAYOUT=${mode#ipm-}")
 fi
 if [[ $mode == ipc-async ]]; then rule_args+=("-DIPM_TEST_IPC_ASYNC=ON"); fi
-if [[ $mode == ipc-async-stop || $mode == ipc-async-generation ]]; then rule_args+=("-DIPM_TEST_IPC_STOP=ON"); fi
-if [[ $mode == ipc-async-generation || $mode == ipc-async-generation-read ]]; then rule_args+=("-DIPM_TEST_IPC_GENERATION=ON"); fi
+renewal=false
+if [[ $mode == ipc-async-generation* ]]; then
+    renewal=true
+    rule_args+=("-DIPM_TEST_IPC_GENERATION=ON")
+fi
+if [[ $mode == ipc-async-stop || ( $renewal == true && $mode != ipc-async-generation-read ) ]]; then rule_args+=("-DIPM_TEST_IPC_STOP=ON"); fi
 if [[ $mode == ipc-async-read || $mode == ipc-async-generation-read ]]; then rule_args+=("-DIPM_TEST_IPC_READ=ON"); fi
 if [[ $mode == ipc-retire || $mode == ipc-replay ]]; then
     rule_args+=("-DIPM_TEST_IPC_RETIRE=ON")
@@ -283,7 +287,7 @@ if [[ $mode == recovery-* || $mode == recovery || $mode == recovery-next || $mod
 fi
 
 config="$root/config/qemu-ea-status.toml"
-if [[ $mode == modules* || $mode == memory-transfer* ]]; then
+if [[ $mode == modules* || $mode == memory-transfer* || $renewal == true ]]; then
     config="$root/config/qemu-ea-modules.toml"
 fi
 if $recovery; then
@@ -322,6 +326,16 @@ if $recovery; then
     elif [[ $mode == modules-recovery-budget ]]; then
         rule_args+=("-DIPM_TEST_SECOND_USE=ON" "-DIPM_TEST_RESUME_DENIED=ON")
     fi
+fi
+if $renewal && [[ $mode != ipc-async-generation-missing ]]; then
+    holder=1
+    if [[ $mode == ipc-async-generation-reject ]]; then holder=3; fi
+    objects="::contract::RenewalService@32=20,::contract::RenewalGeneration@33=1"
+    objects+=",::contract::RenewalHolder@34=$holder,::contract::RenewalAuthority@35=22"
+    { printf 'external_objects = "%s"\n' "$objects"; cat "$config"; } > "$work/renewal.toml"
+    config="$work/renewal.toml"
+    external=$("$root/scripts/config-value.pl" "$config" external_objects)
+    rule_args+=("-DIPM_EXTERNAL_OBJECTS=$external")
 fi
 if [[ $fixture == modules-query ]]; then
     if [[ $mode == modules-query ]]; then rule_args+=("-DIPM_TEST_QUERY_RECEIPT=ON"); fi
@@ -442,10 +456,15 @@ if $recovery || $logical_notice; then
     cp "$work/ipm/domain/RECOVERY.ELF" "$work/"
     modules=(--image "recovery=$work/RECOVERY.ELF")
 fi
-if [[ $mode == modules* || $mode == memory-transfer* ]]; then
+if [[ $mode == modules* || $mode == memory-transfer* || $renewal == true ]]; then
     module=::boot
     idl=boot.idl
     source=boot_pass.c
+    if $renewal; then
+        module=::contract
+        idl=boot_renewal.idl
+        source=boot_renewal.c
+    fi
     [[ $mode != modules-reject ]] || source=boot_reject.c
     [[ $mode != modules-initial-limit ]] || source=boot_initial_limit.c
     if [[ $mode == modules-budget* || $mode == modules-multi-reserve || $mode == modules-recovery-budget || $mode == modules-recovery-batch-reserve ]]; then
@@ -759,7 +778,7 @@ scenario_ids() {
         network|network-replay) echo 'T44' ;;
         query) echo 'T04 T05 T17 T23' ;;
         ipc-retire|ipc-replay) echo 'T05 T07 T17 T46' ;;
-        ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-read) echo 'T05 T07 T17' ;;
+        ipc|ipc-async|ipc-async-stop|ipc-async-generation|ipc-async-generation-read|ipc-async-generation-missing|ipc-async-generation-reject|ipc-async-read) echo 'T05 T07 T17' ;;
         query-range) echo 'T04 T05 T17' ;;
         modules-effect-timed|modules-query-timed) echo 'T05 T42 T53' ;;
         modules-lifetime) echo 'T02 T21' ;;
@@ -850,7 +869,7 @@ if [[ -n $evidence ]]; then
                 record_hash rule.der "$MBOOT_CODE_RULE_KEY"
             fi
         fi
-        if [[ $mode == modules* || $mode == memory-transfer* ]]; then
+        if [[ $mode == modules* || $mode == memory-transfer* || $renewal == true ]]; then
             # 一時鍵が異なる試行間でも、署名前の規則を比較できるようにする。
             if [[ $mode != modules-replaced && -f $work/unsigned.eam ]]; then
                 record_hash unsigned.eam "$work/unsigned.eam"
@@ -1549,6 +1568,7 @@ case $mode in
     modules-import-reject|modules-seal-disabled|modules-reject|modules-initial-limit|\
     modules-alias-missing|modules-alias-import-reject|modules-state-range|\
     modules-query-objects-reject|modules-query-objects-unknown|\
+    ipc-async-generation-missing|ipc-async-generation-reject|\
     modules-repair-missing|modules-query-missing) registration_failure=1 ;;
 esac
 
@@ -1775,7 +1795,7 @@ for ((attempt = 0; attempt < ${HV_TIMEOUT_SECONDS:-45} * 10; ++attempt)); do
         if [[ $mode == code-rule ]]; then
             grep -F '[Domain 4] IPM code rule checked' "$log" || break
         fi
-        if [[ $mode == modules* || $mode == memory-transfer* ]]; then
+        if [[ $mode == modules* || $mode == memory-transfer* || $renewal == true ]]; then
             grep -F "IPM boot modules verified: ${#files[@]}" "$log" || break
         fi
         grep -E 'EA recovery:|EAP1 STATUS:|EA (PUBLISH|MAP):|EA01 (SUBMIT|CONTROL):|Domain [134] stopped: reason=0 |Domain 1 crashed and was isolated:' "$log"
