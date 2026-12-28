@@ -1252,6 +1252,7 @@ passed() {
                 grep -Fq '[Domain 4] IPM: revoked and unread datagrams discarded' "$log" || return 1
                 grep -Fq '[Domain 3] EA network: peer verified one UDP envelope and payload' "$log" || return 1
                 grep -Fq '[Domain 3] EA network: peer confirmed three arrivals and five rejections' "$log" || return 1
+                grep -Fq '[Domain 4] IPM: UDP input aliases and changed bindings refused without charge' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: one UDP handoff, late receipt matched once' "$log" || return 1
             fi
             if [[ $mode == query-range ]]; then
