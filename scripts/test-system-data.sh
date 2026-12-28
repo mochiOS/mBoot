@@ -70,7 +70,14 @@ run_boot() {
     HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
 }
 
-# 開発用 GPT の第3区画を一度だけ複製し、原本は読み取り専用で使う。
+# 署名、証跡、再起動で同じディスクを使う。並行ビルドによる原本の更新を持ち込まない。
+[[ -f $MBOOT_SYSTEM_DISK ]]
+cp --reflink=auto --sparse=always -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
+cmp -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
+chmod 400 "$work/system.img"
+export MBOOT_SYSTEM_DISK="$work/system.img"
+
+# 書き込み先は固定した GPT の第3区画から取り出した試験用 Data に限る。
 export HV_DATA_VOLUME="$work/data.img"
 partition=$(sgdisk -i 3 "$MBOOT_SYSTEM_DISK")
 grep -q '^Partition GUID code: 6D6F6368-694F-5300-8000-6D5061727402 ' <<< "$partition"
