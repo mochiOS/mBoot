@@ -974,6 +974,12 @@ passed() {
         grep -Fq '[Domain 3] EA01 SUBMIT: foreign scope denied' "$log" || return 1
         if [[ -n $transfer ]]; then
             grep -Fq '[mBoot] EA transfer manifest verified' "$log" || return 1
+            awk '
+                /EA transfer: mapping reference verified before release/ { if (++phase != 1) exit 1 }
+                /EA01 SUBMIT: mapped page observed; replay and STATUS match/ { if (++phase != 2) exit 1 }
+                /EA unmap: wrong generation denied; private pages restored before forced stop/ { if (++phase != 3) exit 1 }
+                END { if (phase != 3) exit 1 }
+            ' "$log" || return 1
             grep -Fq '[Domain 1] EA transfer: stale recipient denied; replay retained private pages' "$log" || return 1
         fi
         if [[ $mode == modules-transfer-reject ]]; then
