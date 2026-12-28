@@ -170,8 +170,11 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
         index($0, "[mBoot] Application 3 created, execution held") { created++ }
         index($0, "[mBoot] Application 3 private share window verified and zeroed") { if (created != 1) exit 1; checked++ }
         index($0, "[mBoot] Application 3 initial thread admitted") { if (checked != 1) exit 1; started++ }
-        index($0, "[Domain 4] IPM application record retired") { if (started != 1) exit 1; retired++ }
-        END { if (created != 1 || checked != 1 || started != 1 || retired != 1) exit 1 }
+        index($0, "[Domain 3] Application share limits verified") { if (started != 1) exit 1; verified++ }
+        index($0, "[Domain 4] IPM application offer cancelled") { if (verified != 1) exit 1; cancelled++ }
+        index($0, "[mBoot] Application 3 execution stopped") { if (cancelled != 1) exit 1; stopped++ }
+        index($0, "[Domain 4] IPM application record retired") { if (stopped != 1) exit 1; retired++ }
+        END { if (created != 1 || checked != 1 || started != 1 || verified != 1 || cancelled != 1 || stopped != 1 || retired != 1) exit 1 }
     ' "$log"
     echo 'System application private layout: PASS'
     exit 0

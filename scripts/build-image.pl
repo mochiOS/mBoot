@@ -176,6 +176,10 @@ if ($process_test eq '1') {
         or die "process test requires a source-built System and an application template\n";
     $system_feature .= ',system-process-test';
     $probe_feature = 'domain-ipc-test' if $config->{application_messages};
+    if ($config->{application_share}) {
+        $probe_feature = 'domain-share-test';
+        $features .= ',ea-process-share-test';
+    }
 }
 if (($ENV{MBOOT_TEST_SYSTEM_ALLOCATION} // '0') eq '1') {
     $config->{memory_allocate} && !length($prebuilt_system // '')

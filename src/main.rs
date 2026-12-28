@@ -2497,10 +2497,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         runtime.resume_kind = ResumeKind::Hypercall;
-        // 専用のアプリには共有・機器・通信の権限を付与しない。
+        // アプリの申請は署名設定で有効な IPM 専用ポートに限る。
         #[cfg(feature = "ea-protected")]
         if application.as_ref().is_some_and(|app| app.index() == index)
-            && !ea_process::guest_call(vm_exit, manifest.application_budget().is_some())
+            && !ea_process::guest_call(vm_exit, manifest.application_channel())
         {
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
             continue;
@@ -4721,6 +4721,14 @@ fn handle_console_write(
         }
         if domain_id.get() == 4 && detail == 0 && bytes == b"IPM queued application message cancelled\n" {
             serial::print(format_args!("[Domain 4] IPM queued application message cancelled\n"));
+        }
+        #[cfg(feature = "ea-process-share-test")]
+        if domain_id.get() == 3 && detail == 0 && bytes == b"Application share limits verified\n" {
+            serial::print(format_args!("[Domain 3] Application share limits verified\n"));
+        }
+        #[cfg(feature = "ea-process-share-test")]
+        if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application offer cancelled\n" {
+            serial::print(format_args!("[Domain 4] IPM application offer cancelled\n"));
         }
         if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application record retired\n" {
             serial::print(format_args!("[Domain 4] IPM application record retired\n"));
