@@ -412,7 +412,7 @@ impl Publication {
         confirm: impl FnOnce(MappingBacking, EffectGuestRange) -> bool,
     ) -> Option<()> {
         if owner != self.binding.endpoint.ipm || boot != self.binding.boot_epoch.get()
-            || epoch != self.binding.issue_epoch.get() || self.backing_lost || self.recovery
+            || epoch != self.binding.issue_epoch.get() || self.backing_lost || self.retired.is_some()
             || self.mapping_limit < 2 || index >= self.mapping_limit as u64
             || index >= self.sealed.as_ref()?.count as u64
         {
