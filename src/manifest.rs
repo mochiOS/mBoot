@@ -275,7 +275,7 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100)
+            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200)
         {
             return Err(Error::InvalidManifest);
         }
@@ -382,7 +382,10 @@ impl<'a> LaunchManifest<'a> {
             }
         }
         let recovery = manifest.recovery_port()?;
-        if manifest.memory_transfer() {
+        if manifest.memory_allocate() && !manifest.system_window_only() {
+            return Err(Error::InvalidManifest);
+        }
+        if manifest.signed_window() {
             let monitor = manifest.domain_by_id(4).ok_or(Error::InvalidManifest)?;
             if isolated || display || recovery.is_some() || device_count != 0
                 || monitor.initramfs_path != Some(r"\EFI\MBOOT\IPM.EAM")
@@ -390,7 +393,7 @@ impl<'a> LaunchManifest<'a> {
                 return Err(Error::InvalidManifest);
             }
         }
-        if manifest.mapping_limit() > 1 || manifest.memory_transfer() {
+        if manifest.mapping_limit() > 1 || manifest.signed_window() {
             let mut connected = false;
             for index in 0..event_channel_count {
                 let channel = manifest.event_channel(index)?;
@@ -412,6 +415,14 @@ impl<'a> LaunchManifest<'a> {
     /// ヘッダー末尾には追加枠数を格納する。従来のゼロは一件のまま。
     pub fn mapping_limit(self) -> usize {
         usize::from(self.bytes[28]) + 1
+    }
+
+    pub fn signed_window(self) -> bool {
+        self.memory_transfer() || self.memory_allocate()
+    }
+
+    pub fn memory_allocate(self) -> bool {
+        self.bytes[29] == 2
     }
 
     pub fn memory_transfer(self) -> bool {
@@ -608,11 +619,11 @@ impl<'a> LaunchManifest<'a> {
 
     /// 通常の System と IPM の間に照会専用の経路だけがある構成を識別する。
     pub fn system_query_only(self) -> bool {
-        !self.memory_transfer() && self.system_channel_only(17)
+        !self.signed_window() && self.system_channel_only(17)
     }
 
-    pub fn system_transfer_only(self) -> bool {
-        self.memory_transfer() && self.system_channel_only(11)
+    pub fn system_window_only(self) -> bool {
+        self.signed_window() && self.system_channel_only(11)
     }
 
     fn system_channel_only(self, port: u32) -> bool {
@@ -1050,12 +1061,26 @@ mod tests {
         memory[port + 4] = 11;
         memory[port + 12] = 11;
         let transfer = |data: &[u8]| {
-            LaunchManifest::parse(data, Sha256::digest(data).into()).unwrap().system_transfer_only()
+            LaunchManifest::parse(data, Sha256::digest(data).into()).unwrap().system_window_only()
         };
         assert!(!transfer(&memory));
         memory[29] = 1;
         assert!(transfer(&memory));
         assert!(!allowed(&memory));
+
+        memory[29] = 2;
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).map(|entry| entry.memory_allocate())
+        };
+        assert_eq!(parse(&memory), Ok(true));
+        memory[29] = 3;
+        assert_eq!(parse(&memory), Err(Error::InvalidManifest));
+        memory[29] = 2;
+        memory[28] = 1;
+        assert_eq!(parse(&memory), Err(Error::InvalidManifest));
+        memory[28] = 0;
+        memory[port + 4] = 17;
+        assert_eq!(parse(&memory), Err(Error::InvalidManifest));
 
         bytes[ipm + 74] = 0;
         bytes[ipm + 192..ipm + 272].fill(0);

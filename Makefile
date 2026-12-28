@@ -92,8 +92,8 @@ system-data-file-stale-test system-data-file-metadata-test system-data-file-rena
 		MDRIVER_INITRAMFS="$(CURDIR)/mdriver/output/artifacts/initramfs.cpio" \
 		IPM_DIR="$(IPM_DIR)" bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
 
-.PHONY: system-operations-test system-transfer-test
-system-operations-test system-transfer-test:
+.PHONY: system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test
+system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test:
 	+@IPM_DIR="$(IPM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		bash scripts/test-system-operations.sh "$(MAKE)" "$@"
 
@@ -129,6 +129,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
 bootstrap_test := $(if $(and $(findstring command line,$(origin TEST_QEMU_BOOTSTRAP)),$(filter 1,$(TEST_QEMU_BOOTSTRAP))),1,0)
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
+allocation_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_ALLOCATION)),$(filter 1,$(TEST_SYSTEM_ALLOCATION))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
 exec_replay := $(if $(findstring command line,$(origin TEST_EXEC_REPLAY)),$(filter source replay,$(TEST_EXEC_REPLAY)))
 window_replay := $(if $(findstring command line,$(origin TEST_WINDOW_REPLAY)),$(filter source replay,$(TEST_WINDOW_REPLAY)))
@@ -175,7 +176,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$${MBOOT_TRANSFER_KEY:-}$${MBOOT_TRANSFER_SIGNATURE:-}" || test "$${MBOOT_DEVELOPMENT_TRANSFER:-0}" = 1; then \
 		transfer=sign; \
 	fi; \
-	signature="v12 $$transfer $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
+	signature="v13 $$transfer $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
 	if test "$$transfer" = none && test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -185,7 +186,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 		echo 'mochiOS system repository was not found; set MOCHIOS_SYSTEM_DIR=/path/to/mochiOS' >&2; exit 1; \
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
-	MBOOT_TEST_FILE_SECTOR="$(file_sector)" MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
+	MBOOT_TEST_SYSTEM_ALLOCATION="$(allocation_test)" MBOOT_TEST_FILE_SECTOR="$(file_sector)" MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
 	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_READONLY="$(data_readonly)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_QUARANTINE_EPOCH="$(quarantine_epoch)" MBOOT_TEST_NVME_STOP="$(nvme_stop)" MBOOT_TEST_NVME_PENDING="$(nvme_pending)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_TEST_WINDOW_MOVED="$(window_moved)" MBOOT_DATA_DIGEST="$$data" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \

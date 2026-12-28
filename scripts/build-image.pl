@@ -146,8 +146,14 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
-my $system_feature = $config->{memory_transfer} ? 'system-transfer' :
+my $system_feature = $config->{memory_allocate} ? 'system-allocate' :
+    $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
+if (($ENV{MBOOT_TEST_SYSTEM_ALLOCATION} // '0') eq '1') {
+    $config->{memory_allocate} && !length($prebuilt_system // '')
+        or die "allocation test requires a source-built System and a dedicated window\n";
+    $system_feature = 'system-allocate-test';
+}
 my $query_test = ($ENV{MBOOT_TEST_SYSTEM_QUERY} // '0') eq '1';
 my $effect_test = ($ENV{MBOOT_TEST_SYSTEM_EFFECT} // '0') eq '1';
 die "select one System test\n" if $query_test && $effect_test;
@@ -341,6 +347,7 @@ if ($protected) {
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
+        '-DIPM_MEMORY_ALLOCATE=' . $config->{memory_allocate},
         '-DIPM_MEMORY_TRANSFER=' . $config->{memory_transfer},
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
         '-DIPM_REPAIR_ARGUMENTS=' . ($config->{repair_arguments} // ''),
@@ -408,7 +415,7 @@ run(
 );
 
 # 確定した全イメージのハッシュを含む起動設定に署名する。
-if ($config->{memory_transfer}) {
+if ($config->{memory_transfer} || $config->{memory_allocate}) {
     my $key = $ENV{MBOOT_TRANSFER_KEY} // '';
     my $signature = $ENV{MBOOT_TRANSFER_SIGNATURE} // '';
     if (($ENV{MBOOT_DEVELOPMENT_TRANSFER} // '') eq '1') {

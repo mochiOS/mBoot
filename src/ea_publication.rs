@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 pub const IPM_DOMAIN: u32 = 4;
 pub const RELEASE_MAPPING: u64 = 0x4541_0141;
 pub const CLEAR_MAPPING: u64 = 0x4541_0142;
+pub const ALLOCATE_WINDOW: u64 = 0x4541_0144;
 pub const TRANSFER_READY: u64 = 0x4541_0143;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
@@ -78,6 +79,7 @@ pub struct Publication {
     backing: Option<MappingBacking>,
     backing_lost: bool,
     transfer: bool,
+    allocate: bool,
     cleared: bool,
     #[cfg(feature = "ea-recovery-backing-test")]
     pub(crate) recovery_observed: bool,
@@ -100,7 +102,7 @@ impl Publication {
         NonZeroU64::new(epoch).expect("invalid EA boot epoch")
     }
 
-    pub fn new(entropy: &[u8; 32], recovery: bool, mapping_limit: usize, transfer: bool) -> Self {
+    pub fn new(entropy: &[u8; 32], recovery: bool, mapping_limit: usize, transfer: bool, allocate: bool) -> Self {
         let boot_epoch = Self::boot_epoch(entropy);
         #[cfg(feature = "ea-boot-replay-test")]
         let boot_epoch = {
@@ -153,6 +155,7 @@ impl Publication {
             backing: None,
             backing_lost: false,
             transfer,
+            allocate,
             cleared: false,
             #[cfg(feature = "ea-recovery-backing-test")]
             recovery_observed: false,
@@ -287,7 +290,7 @@ impl Publication {
     pub fn seal(&mut self, owner: DomainGeneration, source: &[u8]) -> Option<&FrozenCandidate> {
         if owner.domain != DomainId::new(IPM_DOMAIN)
             || owner.generation != NonZeroU64::MIN
-            || !self.gate_open()
+            || self.allocate || !self.gate_open()
             || self.retired.is_some()
             || self.sealed.as_ref().is_some_and(|old| old.count >= self.mapping_limit)
         {
@@ -406,6 +409,26 @@ impl Publication {
 
     pub fn close(&mut self) {
         self.scope.block();
+    }
+
+    pub fn reserve_window(&mut self, backing: MappingBacking) {
+        self.backing = Some(backing);
+    }
+
+    // 予約窓は割り当て専用。公開表への登録や共有を一度も許可しない。
+    pub fn take_reserved_window(
+        &mut self, owner: DomainGeneration, boot: u64, resource: u64, generation: u64,
+        current: Option<MappingBacking>,
+    ) -> Option<MappingBacking> {
+        if !self.allocate || self.transfer || self.cleared || self.recovery || self.mapping_limit != 1
+            || owner != self.binding.endpoint.ipm || boot != self.binding.boot_epoch.get()
+            || (resource, generation) != (1, 1) || !self.gate_open() || self.sealed.is_some()
+            || self.scope.live_mappings().next().is_some() || !self.check_backing(current, false)
+        {
+            return None;
+        }
+        self.cleared = true;
+        current
     }
 
     pub fn transfer_ready(&self, owner: DomainGeneration, boot: u64) -> bool {

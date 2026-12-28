@@ -80,6 +80,10 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
+        if ($key eq 'memory_allocate') {
+            $current == \%root && $raw =~ /\A(["'])system-exclusive-once\1\z/
+                or die "$path:$line_number: memory_allocate must be the root system-exclusive-once contract\n";
+        }
         if ($key eq 'memory_transfer') {
             $current == \%root && $raw =~ /\A(["'])system-to-ipm-once\1\z/
                 or die "$path:$line_number: memory_transfer must be the root system-to-ipm-once contract\n";
@@ -297,13 +301,21 @@ sub read_mboot_config {
 
     $root{mapping_limit} //= 1;
     $root{memory_transfer} //= '';
-    if ($root{memory_transfer}) {
+    $root{memory_allocate} //= '';
+    my $window = $root{memory_transfer} || $root{memory_allocate};
+    if ($root{memory_allocate}) {
+        !$root{memory_transfer} && @domains == 2 && @channels == 1
+            && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
+            && (grep { $_->{id} == 1 && $_->{image} eq 'mochios-system' && exists $_->{initramfs} } @domains)
+            or die "$path: allocation requires an exclusive System channel\n";
+    }
+    if ($window) {
         $root{version} == 6 && $root{mapping_limit} == 1 && !@devices && !$root{recovery}
             && (grep { $_->{id} == 4 && $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam'
                        && $_->{initramfs_path} eq '\EFI\MBOOT\IPM.EAM' } @domains)
             or die "$path: memory transfer requires a dedicated signed IPM window\n";
     }
-    if ($root{mapping_limit} > 1 || $root{memory_transfer}) {
+    if ($root{mapping_limit} > 1 || $window) {
         my $connected = grep {
             $_->{port_a} == 11 && $_->{port_b} == 11 &&
                 (($_->{domain_a} == 1 && $_->{domain_b} == 4) ||
@@ -439,7 +451,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $root{memory_transfer}) ? 1 : 0);
+            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -448,7 +460,7 @@ sub read_mboot_config {
                 or die "$path: IPM requires System 1 and Application 3\n";
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
-        $receivers{11} = 1 if $root{memory_transfer};
+        $receivers{11} = 1 if $window;
         $receivers{17} = 1 if $queries;
         $receivers{$recovery_port} = 6 if $recovery_port;
         if (@devices && !$isolated && !$data_volume) {

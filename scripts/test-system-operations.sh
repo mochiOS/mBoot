@@ -15,7 +15,7 @@ trap 'exit 1' HUP INT TERM
 sign_module() {
     local source="$IPM_DIR/tests/boot_$1"
     local idl="$source.idl"
-    if [[ $1 == transfer ]]; then idl="$IPM_DIR/tests/boot_mapping.idl"; fi
+    if [[ $1 == transfer || $1 == allocate ]]; then idl="$IPM_DIR/tests/boot_mapping.idl"; fi
     eac compile --module ::ipm --version 1.0.0 --idl "$idl" \
         --source "$source.c" --output "$work/$1.unsigned"
     openssl genpkey -algorithm ED25519 -out "$work/test.pem"
@@ -66,6 +66,7 @@ boot() {
     local log="$evidence/$(basename "$config")-$query-$effect.log"
     local first=$log prior=
     local -a options=()
+    if [[ $role == allocate ]]; then options=("TEST_SYSTEM_ALLOCATION=$allocation_test"); fi
     if [[ ${5:-} == replay ]]; then
         prior=$(awk '/^\[mBoot\] System test epoch / { sub(/\r$/, ""); print $NF }' "$first")
         [[ $prior =~ ^[1-9][0-9]*$ ]]
@@ -104,6 +105,14 @@ boot() {
     done
 
     # 同じ設定で試験用 System を外したとき、IPM は同一で System と起動記録は変わる。
+    if [[ $role == allocate ]]; then
+        local limits
+        limits=$(grep -Fc '[Domain 1] IPM allocation limits verified' "$log" || :)
+        (( limits == allocation_test )) || return 1
+        grep -Fq '[Domain 1] IPM memory allocation committed' "$log"
+        echo 'System allocation: PASS'
+        return
+    fi
     if [[ $role == transfer ]]; then
         grep -Fq '[Domain 1] IPM memory transfer committed' "$log"
         echo 'System transfer: PASS'
@@ -128,6 +137,14 @@ boot() {
         echo "System $role image separation: PASS"
     fi
 }
+
+if [[ ${2:-} == system-allocate-test || ${2:-} == system-allocate-limits-test ]]; then
+    allocation_test=0
+    if [[ $2 == system-allocate-limits-test ]]; then allocation_test=1; fi
+    sign_module allocate
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot allocate 0 0
+    exit 0
+fi
 
 if [[ ${2:-} == system-transfer-test ]]; then
     sign_module transfer

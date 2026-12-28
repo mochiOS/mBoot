@@ -63,6 +63,16 @@ print {$transfer_profile} $transfer, $signed_source;
 close $transfer_profile;
 is(read_mboot_config($transfer_profile->filename)->{memory_transfer}, 'system-to-ipm-once',
     'one transfer to the IPM with a signed module');
+my $allocation_path = "$FindBin::Bin/../config/qemu-system-allocate.toml";
+is(read_mboot_config($allocation_path)->{memory_allocate}, 'system-exclusive-once', 'exclusive System allocation');
+open my $allocation_input, '<', $allocation_path or die "$allocation_path: $!\n";
+my $allocation = do { local $/; <$allocation_input> };
+close $allocation_input;
+rejects($transfer . $allocation, qr/exclusive System channel/);
+rejects("mapping_limit = 2\n" . $allocation, qr/dedicated signed IPM window/);
+rejects(qq{mnu_queries = "::ipm::Queries::count"\n} . $allocation, qr/exclusive System channel/);
+rejects($allocation =~ s/system-exclusive-once/system-to-ipm-once/r, qr/memory_allocate must be/);
+
 my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
 my $system_transfer = read_mboot_config($system_path);
 is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');

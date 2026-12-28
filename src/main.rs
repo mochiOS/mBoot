@@ -538,14 +538,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     };
-    if manifest.memory_transfer() {
+    if manifest.signed_window() {
         if !cfg!(feature = "ea-protected") || mboot::effect::verify_transfer_manifest(
             TRANSFER_KEY, &manifest_bytes, TRANSFER_SIGNATURE,
         ).is_err() {
             serial::print(format_args!("[mBoot] EA transfer manifest signature rejected\n"));
             return Status::SECURITY_VIOLATION;
         }
-        serial::print(format_args!("[mBoot] EA transfer manifest verified\n"));
+        if manifest.memory_allocate() {
+            serial::print(format_args!("[mBoot] EA allocation manifest verified\n"));
+        } else {
+            serial::print(format_args!("[mBoot] EA transfer manifest verified\n"));
+        }
     }
     if backend == BackendKind::AmdSvm
         && manifest.domain_count() >= features.address_space_ids as usize
@@ -609,8 +613,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(not(feature = "ea-protected"))]
     let data_disk = false;
     let query_only = ipm_index.is_some() && manifest.system_query_only();
-    let transfer_only = ipm_index.is_some() && manifest.system_transfer_only();
-    let system_channel = query_only || transfer_only;
+    let window_only = ipm_index.is_some() && manifest.system_window_only();
+    let system_channel = query_only || window_only;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
@@ -1398,7 +1402,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if system_channel && prepared.role == DomainRole::System {
             // 移転時は通信ページから固定領域の末尾までを空ける。
-            let last_page = if transfer_only {
+            let last_page = if window_only {
                 ea_publication::MAPPING_PAGE + ea_publication::MAPPING_WINDOW - 4096
             } else {
                 ea_mailbox::PAGE
@@ -1802,7 +1806,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         manifest.recovery_channel().unwrap_or(false),
         manifest.mapping_limit(),
         manifest.memory_transfer(),
+        manifest.memory_allocate(),
     );
+    #[cfg(feature = "ea-protected")]
+    if manifest.memory_allocate() {
+        let Some(index) = ipm_index else { return Status::SECURITY_VIOLATION };
+        let Some(backing) = mapping_backing(&runtime_domains, index) else { return Status::SECURITY_VIOLATION };
+        ea_publication.reserve_window(backing);
+    }
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
         let channel = match manifest.event_channel(index) {
@@ -2945,6 +2956,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let approved = caller.domain.role() == DomainRole::Ipm && caller.restart_count == 0
                 && ea_publication.transfer_ready(ea_owner(caller), vm_exit.arg0);
             runtime_domains[index].pending_result = u64::from(approved);
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::ALLOCATE_WINDOW {
+            let caller = &runtime_domains[index];
+            let mut result = HYPERCALL_INVALID_ARGUMENT;
+            if caller.domain.role() == DomainRole::Ipm && caller.restart_count == 0 {
+                result = initialize_reserved_window(&mut ea_publication, &runtime_domains, index, vm_exit);
+            }
+            runtime_domains[index].pending_result = result;
             continue;
         }
         #[cfg(feature = "ea-protected")]
@@ -4619,6 +4640,16 @@ fn handle_console_write(
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
     if !SERIAL_DIAGNOSTICS {
         if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM allocation limits verified\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM allocation limits verified\n", domain_id.get()));
+        }
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM memory allocation committed\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM memory allocation committed\n", domain_id.get()));
+        }
+        if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM memory transfer committed\n"
         {
             serial::print(format_args!("[Domain {}] IPM memory transfer committed\n", domain_id.get()));
@@ -5572,6 +5603,24 @@ fn confirm_mapping_flush(
     if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, ticket, verified) {
         halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
     }
+}
+
+#[cfg(feature = "ea-protected")]
+fn initialize_reserved_window(
+    publication: &mut ea_publication::Publication,
+    domains: &[RuntimeDomain],
+    index: usize,
+    exit: mboot::VmExit,
+) -> u64 {
+    let Some(backing) = publication.take_reserved_window(
+        ea_owner(&domains[index]), exit.arg0, exit.arg1, exit.arg2, mapping_backing(domains, index),
+    ) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+    // 全 vCPU が停止し、起動時に確認した専用の実ページを IPM だけが保持する。
+    unsafe { backing.clear_source() };
+    serial::print(format_args!("[mBoot] EA reserved window initialized\n"));
+    0
 }
 
 #[cfg(feature = "ea-protected")]

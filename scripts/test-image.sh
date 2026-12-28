@@ -740,12 +740,20 @@ if [[ $PROTECTED == 1 ]]; then
     readiness='[mBoot] IPM ready; protected dispatch enabled'
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         readiness='[mBoot] IPM ready; device dispatch disabled'
-        if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" memory_transfer) ]]; then
+        window_operation=
+        if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" memory_allocate) ]]; then
+            window_operation=allocation
+            window_event='EA reserved window initialized'
+        elif [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" memory_transfer) ]]; then
+            window_operation=transfer
+            window_event='EA transfer window cleared'
+        fi
+        if [[ -n $window_operation ]]; then
             readiness='[mBoot] IPM ready; protected dispatch enabled'
-            awk '
-                /\[mBoot\] EA transfer manifest verified/ { signed++ }
-                /\[mBoot\] EA transfer window cleared/ { if (signed != 1) exit 1; cleared++ }
-                /\[Domain 1\] IPM memory transfer committed/ { if (cleared != 1) exit 1; committed++ }
+            awk -v op="$window_operation" -v event="$window_event" '
+                index($0, "[mBoot] EA " op " manifest verified") { signed++ }
+                index($0, "[mBoot] " event) { if (signed != 1) exit 1; cleared++ }
+                index($0, "[Domain 1] IPM memory " op " committed") { if (cleared != 1) exit 1; committed++ }
                 END { if (signed != 1 || cleared != 1 || committed != 1) exit 1 }
             ' "$SERIAL_LOG"
         fi
