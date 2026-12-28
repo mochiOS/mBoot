@@ -313,6 +313,9 @@ if ($protected) {
         die "Data trace requires signed ranges\n" unless $config->{data_metadata};
         $features .= ',ea-data-trace';
     }
+    my $directory_stop = ($ENV{MBOOT_TEST_DIRECTORY_STOP} // '0') eq '1';
+    die "directory stop requires signed Data trace\n"
+        if $directory_stop && (!$config->{data_metadata} || ($ENV{MBOOT_TEST_DATA_TRACE} // '0') ne '1');
     my $sector = $ENV{MBOOT_TEST_FILE_SECTOR} // '';
     my $metadata = '';
     if ($sector =~ s/\@([0-9a-f.,]+)\z//) {
@@ -414,6 +417,7 @@ if ($protected) {
         '-DIPM_TEST_CODE_EPOCH=' . ($code_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_QUARANTINE_EPOCH=' . ($quarantine_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
+        '-DIPM_TEST_DIRECTORY_STOP=' . ($directory_stop ? 'ON' : 'OFF'),
         "-DIPM_TEST_FILE_SECTOR=$sector",
         "-DIPM_TEST_OBSERVED_SECTOR=$observed",
         "-DIPM_TEST_OBSERVED_NAME=$name",
