@@ -1,5 +1,7 @@
 //! 署名した実行イメージから予約したアプリ用 VM。System のポインタは受け取らない。
 
+mod share;
+
 use core::num::NonZeroU64;
 use mboot::{image, memory::ShareWindow, VmExit};
 use sha2::{Digest, Sha256};
@@ -14,6 +16,8 @@ const TERMINATE: u64 = 0x4541_0149;
 const CONFIRM_STOP: u64 = 0x4541_014a;
 const RESERVE_SHARE: u64 = 0x4541_014b;
 const CLOSE_SHARE: u64 = 0x4541_014c;
+const INSPECT_SHARE: u64 = 0x4541_014d;
+const PUBLISH_SHARE: u64 = 0x4541_014e;
 // 通常のポート集合と配達長の組み合わせでは表せない待機解除理由。
 pub const APPLICATION_EXIT: u64 = 1 << 63;
 
@@ -44,7 +48,7 @@ pub fn terminating(call: u64) -> bool {
 
 pub fn handles(call: u64) -> bool {
     matches!(call, DESCRIBE | CREATE | START | SUSPEND | TERMINATE | CONFIRM_STOP
-        | RESERVE_SHARE | CLOSE_SHARE)
+        | RESERVE_SHARE | CLOSE_SHARE | INSPECT_SHARE | PUBLISH_SHARE)
 }
 
 // 受け手の末尾を入れ替えた観測値で本体の検査を通し、拒否後も元の申請だけを扱う。
@@ -160,39 +164,6 @@ impl Template {
         unsafe { backing.source_zeroed() }
     }
 
-    fn update_share(&mut self, domains: &[RuntimeDomain], runnable: &[bool], exit: VmExit) -> Option<u64> {
-        let serial = NonZeroU64::new(exit.arg2)?;
-        let app = &domains[self.index];
-        let window = self.share.as_mut()?;
-        if !app.started || app.restart_count != 0 || app.domain.id() != super::ea_mailbox::APPLICATION.domain {
-            return None;
-        }
-
-        // 申請元は専用ポートへの送信と同時に停止し、IPM の応答まで再入場できない。
-        if exit.hypercall_number == RESERVE_SHARE {
-            let wait = super::WaitState::Mailbox { ports: 1 << super::ea_mailbox::APPLICATION.port, deliver: true };
-            if self.control != Control::Enabled || app.domain.state() != DomainState::Running
-                || runnable[self.index] || app.waiting != wait || self.exit_pending
-            {
-                return None;
-            }
-        }
-
-        #[cfg(feature = "ea-process-share-test")]
-        check_moved_pages(window, domains, self.index, serial, exit.hypercall_number)?;
-
-        let current = super::mapping_backing(domains, self.index);
-        match exit.hypercall_number {
-            RESERVE_SHARE => window.reserve(serial, current),
-            CLOSE_SHARE => window.close(serial, current),
-            _ => return None,
-        }.ok()?;
-        #[cfg(feature = "ea-process-share-test")]
-        serial::print(format_args!("[mBoot] Application share {} serial={}\n",
-            if exit.hypercall_number == RESERVE_SHARE { "reserved" } else { "closed" }, serial));
-        Some(0)
-    }
-
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
         let size = match (self.share.is_some(), self.budget, &self.control) {
             (true, None, Control::Enabled) => 112,
@@ -258,7 +229,7 @@ impl Template {
         (call == CONFIRM_STOP && self.control == Control::Terminated).then_some(0)
     }
 
-    pub fn handle(&mut self, domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize, exit: VmExit) -> Option<u64> {
+    pub fn handle(&mut self, domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize, scratch: u64, exit: VmExit) -> Option<u64> {
         let monitor = &domains[caller];
         if monitor.domain.role() != DomainRole::Ipm || monitor.restart_count != 0
             || monitor.domain.id().get() != 4 || exit.arg0 != self.epoch.get()
@@ -266,11 +237,11 @@ impl Template {
         {
             return None;
         }
-        if matches!(exit.hypercall_number, RESERVE_SHARE | CLOSE_SHARE) {
+        if matches!(exit.hypercall_number, RESERVE_SHARE | CLOSE_SHARE | INSPECT_SHARE | PUBLISH_SHARE) {
             if !self.described || !monitor.ready {
                 return None;
             }
-            return self.update_share(domains, runnable, exit);
+            return self.update_share(domains, runnable, caller, scratch, exit);
         }
         if exit.arg2 != 1 {
             return None;

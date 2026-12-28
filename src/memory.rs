@@ -185,6 +185,46 @@ impl MappingBacking {
         Some((self.source + offset, self.target + offset))
     }
 
+    /// 予約した範囲だけを読み取り専用・実行不可で公開する。変更前の不一致は未発行。
+    ///
+    /// # Safety
+    /// 両側の vCPU と表の更新を止める。変更後は変換を無効化し、エラー時は再入場させない。
+    pub unsafe fn install_readonly(
+        self, source: &NestedPageTable, target: &NestedPageTable, range: EffectGuestRange,
+    ) -> Result<bool, Error> {
+        let Ok(pages) = u32::try_from(range.length() / PAGE_SIZE) else {
+            return Ok(false);
+        };
+        let observed = unsafe { Self::inspect(source, target, range) };
+        let Some(host) = observed.ok().and_then(|part| self.source_for(part)) else {
+            return Ok(false);
+        };
+
+        unsafe { self.install_checked(target, range, host, pages)? };
+        Ok(true)
+    }
+
+    unsafe fn install_checked(
+        self, target: &NestedPageTable, range: EffectGuestRange, host: u64, pages: u32,
+    ) -> Result<(), Error> {
+        unsafe {
+            target.map_shared_range(range.start, host, pages, false)?;
+            self.verify_revocation(target, range, host)
+        }
+    }
+
+    /// # Safety
+    /// 旧アクセスの停止と変換の無効化を確認するまで、対象を再入場させない。
+    pub unsafe fn remove_readonly(
+        self, target: &NestedPageTable, range: EffectGuestRange, source: u64,
+    ) -> Result<(), Error> {
+        let pages = u32::try_from(range.length() / PAGE_SIZE).map_err(|_| Error::InvalidPage)?;
+        unsafe {
+            self.verify_revocation(target, range, source)?;
+            target.restore_owned_range(range.start, pages)
+        }
+    }
+
     /// 解除対象と復元先の両方を、発行時に固定した実ページと照合する。
     ///
     /// # Safety
@@ -1644,18 +1684,23 @@ mod tests {
             }
             let a = MappingBacking::inspect(&source, &left, window).unwrap();
             let b = MappingBacking::inspect(&source, &right, window).unwrap();
-            left.map_shared_range(part.start, host, 1, false).unwrap();
-            right.map_shared_range(part.start, host, 1, false).unwrap();
+            assert!(!a.install_readonly(&source, &right, part).unwrap());
+            assert!(!a.install_readonly(&source, &left, outside).unwrap());
+            assert!(a.install_readonly(&source, &left, part).unwrap());
+            assert!(!a.install_readonly(&source, &left, part).unwrap());
+            assert!(b.install_readonly(&source, &right, part).unwrap());
+            assert!(a.remove_readonly(&right, part, host).is_err());
+            assert!(a.remove_readonly(&left, part, host - PAGE_SIZE).is_err());
             assert!(a.verify_revocation(&right, part, host).is_err());
             assert!(a.verify_revocation(&left, part, host - PAGE_SIZE).is_err());
             a.verify_revocation(&left, part, host).unwrap();
-            left.restore_owned_range(part.start, 1).unwrap();
+            a.remove_readonly(&left, part, host).unwrap();
             a.verify_restored(&left, part).unwrap();
             assert!(a.verify_restored(&left, outside).is_err());
             assert!(b.verify_restored(&left, part).is_err());
             assert!(b.verify_restored(&right, part).is_err());
             b.verify_revocation(&right, part, host).unwrap();
-            right.restore_owned_range(part.start, 1).unwrap();
+            b.remove_readonly(&right, part, host).unwrap();
             b.verify_restored(&right, part).unwrap();
             assert!(a.verify_restored(&right, part).is_err());
         }

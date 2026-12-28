@@ -1992,6 +1992,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 })
             });
         #[cfg(feature = "ea-protected")]
+        if let Some(template) = &mut application {
+            template.stop_invalid_share(&mut runtime_domains, flush_pages, interrupted || !monitor_running);
+        }
+        #[cfg(feature = "ea-protected")]
         if interrupted || !monitor_running {
             ea_publication.close();
         }
@@ -3002,7 +3006,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if ea_process::handles(vm_exit.hypercall_number) {
             let result = application.as_mut().and_then(|template|
-                template.handle(&mut runtime_domains, &mut runnable, index, vm_exit));
+                template.handle(&mut runtime_domains, &mut runnable, index, flush_pages, vm_exit));
             if result == Some(0) && ea_process::terminating(vm_exit.hypercall_number) {
                 mailboxes.control.disconnect(ea_mailbox::APPLICATION.domain);
             }
@@ -4726,7 +4730,6 @@ fn handle_console_write(
         if domain_id.get() == 3 && detail == 0 && bytes == b"Application share limits verified\n" {
             serial::print(format_args!("[Domain 3] Application share limits verified\n"));
         }
-        #[cfg(feature = "ea-process-share-test")]
         if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application offer cancelled\n" {
             serial::print(format_args!("[Domain 4] IPM application offer cancelled\n"));
         }
@@ -5614,9 +5617,6 @@ fn handle_ea_mapping(
     use mboot::effect::Handoff;
     use ea_publication::{IPM_DOMAIN, MAPPING_DOMAIN};
 
-    let Ok(pages) = u32::try_from(range.length() / 4096) else {
-        return Handoff::NotIssued;
-    };
     let end = range.start() + range.length();
 
     let caller = &domains[caller_index].domain;
@@ -5643,20 +5643,16 @@ fn handle_ea_mapping(
     if end > device_window_start(memory) {
         return Handoff::NotIssued;
     }
-    // 両側が停止中のため、照合した私有ページをそのまま引き渡せる。
-    let observed = unsafe { mboot::memory::MappingBacking::inspect(source, memory, range) };
-    let Some(host_page) = observed.ok().and_then(|part| backing.source_for(part)) else {
-        return Handoff::NotIssued;
-    };
+    // 全 vCPU の停止中に、実ページと読み取り専用の権限を変更前後で照合する。
+    match unsafe { backing.install_readonly(source, memory, range) } {
+        Ok(false) => return Handoff::NotIssued,
+        Err(error) => halt_with_error("EA mapping verification", error),
+        Ok(true) => {}
+    }
+
     let target = &mut domains[index];
     let memory = target.domain.nested_pages();
-
-    // SAFETY: Both domains have one vCPU and only the dispatch loop can
-    // enter them. The fixed pages sit in private, device-free guest RAM.
     unsafe {
-        if let Err(error) = memory.map_shared_range(range.start(), host_page, pages, false) {
-            halt_with_error("EA diagnostic mapping", error);
-        }
         if let Err(error) = target.virtualization.flush_nested(memory.hardware_root()) {
             halt_with_error("EA diagnostic mapping flush", error);
         }
@@ -5796,10 +5792,6 @@ fn revoke_ea_mapping(
 ) {
     use ea_publication::MAPPING_DOMAIN;
 
-    let Ok(pages) = u32::try_from(range.length() / 4096) else {
-        halt_with_error("EA diagnostic range", mboot::Error::InvalidPage);
-    };
-
     let Some(source) = domains.iter()
         .find(|item| item.domain.id().get() == ea_publication::IPM_DOMAIN)
         .and_then(|item| item.domain.nested_pages().guest_host_address(range.start(), range.length()))
@@ -5816,11 +5808,8 @@ fn revoke_ea_mapping(
     // 元の実ページを復元し、次の入場に向けて変換を無効化するまで全 vCPU を停止する。
     unsafe {
         // 旧割当の不一致を上書きして停止済みと報告してはならない。
-        if let Err(error) = backing.verify_revocation(memory, range, source) {
+        if let Err(error) = backing.remove_readonly(memory, range, source) {
             halt_with_error("EA revocation mapping mismatch", error);
-        }
-        if let Err(error) = memory.restore_owned_range(range.start(), pages) {
-            halt_with_error("EA diagnostic revocation", error);
         }
         if let Err(error) = target.virtualization.flush_nested(memory.hardware_root()) {
             halt_with_error("EA diagnostic revocation flush", error);

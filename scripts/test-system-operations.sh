@@ -161,6 +161,17 @@ if [[ ${2:-} == system-transfer-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-share-test ]]; then
+    process_test=0
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-share.toml
+    log="$evidence/qemu-system-process-share.toml-0-0.log"
+    grep -Fq '[Domain 4] IPM application offer cancelled' "$log"
+    grep -Fq '[Domain 1] IPM process control committed' "$log"
+    echo 'System application share: PASS'
+    exit 0
+fi
+
 if [[ ${2:-} == system-process-share-layout-test ]]; then
     process_test=1
     sign_module process
@@ -174,16 +185,17 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
         index($0, "[mBoot] Application share moved pages rejected") { if (started != 1) exit 1; moved++ }
         index($0, "[mBoot] Application share reserved serial=") { if (moved != 1 || $NF != "serial=5") exit 1; reserved++ }
         index($0, "[Domain 3] Application share limits verified") { if (reserved != 1) exit 1; verified++ }
-        index($0, "[mBoot] Application share closed serial=") { if (verified != 1 || moved != 2 || $NF != "serial=5") exit 1; closed++ }
+        index($0, "[mBoot] Application share published serial=") { if (reserved != 1 || $NF != "serial=5") exit 1; published++ }
+        index($0, "[mBoot] Application share closed serial=") { if (published != 1 || verified != 1 || moved != 2 || $NF != "serial=5") exit 1; closed++ }
         index($0, "[Domain 4] IPM application offer cancelled") { if (closed != 1) exit 1; cancelled++ }
         index($0, "[mBoot] Application 3 execution stopped") { if (cancelled != 1) exit 1; stopped++ }
         index($0, "[Domain 4] IPM application record retired") { if (stopped != 1) exit 1; retired++ }
         END {
             if (created != 1 || checked != 1 || started != 1 || reserved != 1 || verified != 1 ||
-                moved != 2 || closed != 1 || cancelled != 1 || stopped != 1 || retired != 1) exit 1
+                published != 1 || moved != 2 || closed != 1 || cancelled != 1 || stopped != 1 || retired != 1) exit 1
         }
     ' "$log"
-    echo 'System application private layout: PASS'
+    echo 'System application read-only mapping and restoration: PASS'
     exit 0
 fi
 
