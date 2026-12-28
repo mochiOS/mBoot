@@ -5560,7 +5560,8 @@ fn check_resume_backing(
     publication.check_backing(mapping_backing(domains, index), false)
 }
 
-#[cfg(any(feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test"))]
+#[cfg(any(feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test",
+          feature = "ea-process-share-test"))]
 fn inspect_recovery_move(domains: &[RuntimeDomain], index: usize) -> Option<mboot::memory::MappingBacking> {
     use ea_publication::{MAPPING_PAGE, MAPPING_WINDOW};
     use mboot::memory::{EffectGuestRange, MappingBacking};

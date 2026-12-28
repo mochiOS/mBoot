@@ -2,7 +2,9 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 
 use crate::{BackendKind, Error};
 
+mod offer;
 mod staging;
+pub use offer::ShareWindow;
 pub use staging::{CodeStaging, CodeTarget, PublishedCode};
 
 const PAGE_SIZE: u64 = 4096;
@@ -76,7 +78,8 @@ impl MappingBacking {
     ///
     /// # Safety
     /// 退避から復元の確認まで、両ドメインの全 vCPU とページテーブルの更新を止める。
-    #[cfg(any(test, feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test"))]
+    #[cfg(any(test, feature = "ea-recovery-backing-test", feature = "ea-publication-backing-test", feature = "ea-seal-backing-test",
+              feature = "ea-process-share-test"))]
     pub unsafe fn inspect_moved_tail(
         source: &NestedPageTable,
         target: &NestedPageTable,

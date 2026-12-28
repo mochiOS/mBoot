@@ -1,7 +1,7 @@
 //! 署名した実行イメージから予約したアプリ用 VM。System のポインタは受け取らない。
 
 use core::num::NonZeroU64;
-use mboot::{image, VmExit};
+use mboot::{image, memory::ShareWindow, VmExit};
 use sha2::{Digest, Sha256};
 
 use super::{domain_stack_pointer, ea_control_page, serial, DomainRole, DomainState, RuntimeDomain};
@@ -12,6 +12,8 @@ const START: u64 = 0x4541_0147;
 const SUSPEND: u64 = 0x4541_0148;
 const TERMINATE: u64 = 0x4541_0149;
 const CONFIRM_STOP: u64 = 0x4541_014a;
+const RESERVE_SHARE: u64 = 0x4541_014b;
+const CLOSE_SHARE: u64 = 0x4541_014c;
 // 通常のポート集合と配達長の組み合わせでは表せない待機解除理由。
 pub const APPLICATION_EXIT: u64 = 1 << 63;
 
@@ -41,7 +43,25 @@ pub fn terminating(call: u64) -> bool {
 }
 
 pub fn handles(call: u64) -> bool {
-    matches!(call, DESCRIBE | CREATE | START | SUSPEND | TERMINATE | CONFIRM_STOP)
+    matches!(call, DESCRIBE | CREATE | START | SUSPEND | TERMINATE | CONFIRM_STOP
+        | RESERVE_SHARE | CLOSE_SHARE)
+}
+
+// 受け手の末尾を入れ替えた観測値で本体の検査を通し、拒否後も元の申請だけを扱う。
+#[cfg(feature = "ea-process-share-test")]
+fn check_moved_pages(window: &mut ShareWindow, domains: &[RuntimeDomain], index: usize,
+                     serial: NonZeroU64, number: u64) -> Option<()> {
+    let moved = super::inspect_recovery_move(domains, index);
+    let result = match number {
+        RESERVE_SHARE => window.reserve(serial, moved),
+        CLOSE_SHARE => window.close(serial, moved),
+        _ => return None,
+    };
+    if result.is_ok() {
+        return None;
+    }
+    serial::print(format_args!("[mBoot] Application share moved pages rejected\n"));
+    Some(())
 }
 
 pub struct Template {
@@ -54,7 +74,7 @@ pub struct Template {
     exit_pending: bool,
     control: Control,
     budget: Option<(u8, u8)>,
-    share: Option<mboot::memory::MappingBacking>,
+    share: Option<ShareWindow>,
 }
 
 impl Template {
@@ -75,7 +95,7 @@ impl Template {
         }
         // 共有前の両側は独立した私有ページで、機器領域にも実行イメージにも含まれない。
         let share = if manifest.application_share() {
-            Some(super::mapping_backing(domains, index)?)
+            Some(ShareWindow::new(super::mapping_backing(domains, index)?))
         } else {
             None
         };
@@ -131,12 +151,46 @@ impl Template {
     }
 
     fn share_ready(&self, domains: &[RuntimeDomain]) -> bool {
-        let Some(backing) = self.share else { return true };
+        let Some(window) = &self.share else { return true };
+        let backing = window.backing();
         if domains[self.index].started || super::mapping_backing(domains, self.index) != Some(backing) {
             return false;
         }
         // 初回実行前の専有 RAM。アプリに機器の割り当てはなく、System 側とは重ならない。
         unsafe { backing.source_zeroed() }
+    }
+
+    fn update_share(&mut self, domains: &[RuntimeDomain], runnable: &[bool], exit: VmExit) -> Option<u64> {
+        let serial = NonZeroU64::new(exit.arg2)?;
+        let app = &domains[self.index];
+        let window = self.share.as_mut()?;
+        if !app.started || app.restart_count != 0 || app.domain.id() != super::ea_mailbox::APPLICATION.domain {
+            return None;
+        }
+
+        // 申請元は専用ポートへの送信と同時に停止し、IPM の応答まで再入場できない。
+        if exit.hypercall_number == RESERVE_SHARE {
+            let wait = super::WaitState::Mailbox { ports: 1 << super::ea_mailbox::APPLICATION.port, deliver: true };
+            if self.control != Control::Enabled || app.domain.state() != DomainState::Running
+                || runnable[self.index] || app.waiting != wait || self.exit_pending
+            {
+                return None;
+            }
+        }
+
+        #[cfg(feature = "ea-process-share-test")]
+        check_moved_pages(window, domains, self.index, serial, exit.hypercall_number)?;
+
+        let current = super::mapping_backing(domains, self.index);
+        match exit.hypercall_number {
+            RESERVE_SHARE => window.reserve(serial, current),
+            CLOSE_SHARE => window.close(serial, current),
+            _ => return None,
+        }.ok()?;
+        #[cfg(feature = "ea-process-share-test")]
+        serial::print(format_args!("[mBoot] Application share {} serial={}\n",
+            if exit.hypercall_number == RESERVE_SHARE { "reserved" } else { "closed" }, serial));
+        Some(0)
     }
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
@@ -208,8 +262,17 @@ impl Template {
         let monitor = &domains[caller];
         if monitor.domain.role() != DomainRole::Ipm || monitor.restart_count != 0
             || monitor.domain.id().get() != 4 || exit.arg0 != self.epoch.get()
-            || exit.arg1 != 3 || exit.arg2 != 1
+            || exit.arg1 != 3
         {
+            return None;
+        }
+        if matches!(exit.hypercall_number, RESERVE_SHARE | CLOSE_SHARE) {
+            if !self.described || !monitor.ready {
+                return None;
+            }
+            return self.update_share(domains, runnable, exit);
+        }
+        if exit.arg2 != 1 {
             return None;
         }
         if exit.hypercall_number == DESCRIBE && !monitor.ready && !self.described {
