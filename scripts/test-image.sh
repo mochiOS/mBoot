@@ -605,18 +605,21 @@ if [[ ${1:-} == --file-metadata ]]; then
 fi
 
 if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart ||
+      ${1:-} == --file-directory-readback-mismatch || ${1:-} == --file-directory-disclosure-mismatch ||
       ${1:-} == --file-directory-restart || -n $directory_fault ]]; then
     wait_for_quarantine
     awk -v mode="$1" '
         BEGIN {
             directory = (mode ~ /^--file-directory-/)
             restart = (mode == "--file-restart" || mode == "--file-directory-restart")
+            mismatch = (mode == "--file-directory-readback-mismatch" || mode == "--file-directory-disclosure-mismatch")
+            rejected_contents = restart || mismatch
             ranges = directory ? 4 : 2
             unlink_failure = (mode == "--file-directory-unlink-failure")
             bind_failure = (mode == "--file-directory-bind-failure")
             readback = (mode == "--file-directory-readback-failure")
-            disclosure = (mode == "--file-directory-disclosure-failure")
-            content_failure = (mode == "--file-directory-content-failure" || readback || disclosure)
+            disclosure = (mode == "--file-directory-disclosure-failure" || mode == "--file-directory-disclosure-mismatch")
+            content_failure = (mode == "--file-directory-content-failure" || readback || disclosure || mismatch)
             flush_serial = ranges + 4 + (unlink_failure ? 4 : content_failure ? 6 : bind_failure ? 3 : 0)
         }
         function step(n) { if (++order != n) bad=1 }
@@ -647,8 +650,8 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
             step(2)
         }
         /PCI requester 0018 retired until reboot/ { step(3) }
-        /IPM rejected Data completion/ { if (restart) bad=1; step(4) }
-        /IPM rejected Data file contents/ { if (!restart) bad=1; step(4) }
+        /IPM rejected Data completion/ { if (rejected_contents) bad=1; step(4) }
+        /IPM rejected Data file contents/ { if (!rejected_contents) bad=1; step(4) }
         /Data delivery withheld/ {
             if (readback || disclosure) {
                 if ($(NF-1) != "serial=" (disclosure ? 16 : 15) || $NF != "operation=1") bad=1
@@ -657,11 +660,11 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
             } else if (restart || $(NF-1) != "serial=" flush_serial || $NF != "operation=4") bad=1
             step(5)
         }
-        /IPM quarantined Data volume/ { step(restart ? 5 : 6) }
-        /IPM confirmed device quarantine/ { step(restart ? 6 : 7) }
+        /IPM quarantined Data volume/ { step(rejected_contents ? 5 : 6) }
+        /IPM confirmed device quarantine/ { step(rejected_contents ? 6 : 7) }
         /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
         END {
-            if (bad || order != (restart ? 6 : 7)) exit 1
+            if (bad || order != (rejected_contents ? 6 : 7)) exit 1
             if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : disclosure ? 12 : content_failure ? 8 : bind_failure ? 5 : 2) ||
                 bindings + 0 != (bind_failure || content_failure) || updates + 0 != content_failure ||
                 writes + 0 != (restart ? 0 : unlink_failure ? 2 : 1))) exit 1

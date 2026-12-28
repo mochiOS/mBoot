@@ -82,9 +82,9 @@ development-image:
 data-file-policy-test:
 	@bash scripts/test-data-file-policy.sh
 
-.PHONY: system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test system-data-policy-mask-test system-data-directory-unbound-test system-data-directory-reserved-test system-data-directory-update-test system-data-directory-extent-test system-data-directory-content-test
+.PHONY: system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test system-data-policy-mask-test system-data-directory-unbound-test system-data-directory-reserved-test system-data-directory-update-test system-data-directory-extent-test system-data-directory-content-test system-data-directory-readback-test system-data-directory-disclosure-test
 .PHONY: system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-pci-start-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test
-system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test system-data-policy-mask-test system-data-directory-unbound-test system-data-directory-reserved-test system-data-directory-update-test system-data-directory-extent-test system-data-directory-content-test \
+system-data-policy-test system-data-policy-stale-test system-data-policy-moved-test system-data-policy-mask-test system-data-directory-unbound-test system-data-directory-reserved-test system-data-directory-update-test system-data-directory-extent-test system-data-directory-content-test system-data-directory-readback-test system-data-directory-disclosure-test \
 system-data-file-stale-test system-data-file-metadata-test system-data-file-renamed-test system-data-file-moved-test system-data-file-failure-test system-data-file-test system-data-readonly-test system-late-event-test system-window-replay-test system-data-replay-test system-data-frame-replay-test system-data-slot-test system-pci-start-test system-window-event-test system-display-test system-input-test system-input-failure-test system-peer-failure-test system-window-timeout-test system-window-idle-test system-window-stall-test system-window-moved-test system-input-desktop-test system-objects-desktop-test system-display-failure-test system-login-test system-data-flush-test system-data-flush-failure-test system-desktop-test system-profile-reject-test system-input-profile-reject-test:
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		MDRIVER_KERNEL="$(CURDIR)/mdriver/output/artifacts/vmlinux" \
@@ -136,6 +136,7 @@ window_replay := $(if $(findstring command line,$(origin TEST_WINDOW_REPLAY)),$(
 data_replay := $(if $(findstring command line,$(origin TEST_DATA_REPLAY)),$(filter source replay,$(TEST_DATA_REPLAY)))
 file_sector := $(if $(findstring command line,$(origin TEST_FILE_SECTOR)),$(TEST_FILE_SECTOR))
 data_readonly := $(if $(and $(findstring command line,$(origin TEST_DATA_READONLY)),$(filter 1,$(TEST_DATA_READONLY))),1,0)
+data_response := $(if $(findstring command line,$(origin TEST_DATA_RESPONSE)),$(filter readback disclosure,$(TEST_DATA_RESPONSE)))
 data_trace := $(if $(and $(findstring command line,$(origin TEST_DATA_TRACE)),$(filter 1,$(TEST_DATA_TRACE))),1,0)
 data_slot := $(if $(findstring command line,$(origin TEST_DATA_SLOT)),$(filter 1 late-event pci-start,$(TEST_DATA_SLOT)),0)
 window_event := $(if $(and $(findstring command line,$(origin TEST_WINDOW_EVENT)),$(filter 1,$(TEST_WINDOW_EVENT))),1,0)
@@ -177,7 +178,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$${MBOOT_TRANSFER_KEY:-}$${MBOOT_TRANSFER_SIGNATURE:-}" || test "$${MBOOT_DEVELOPMENT_TRANSFER:-0}" = 1; then \
 		transfer=sign; \
 	fi; \
-	signature="v14 $$transfer $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
+	signature="v14 $$transfer $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_response) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
 	if test "$$transfer" = none && test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -188,7 +189,7 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_PROCESS="$(process_test)" MBOOT_TEST_SYSTEM_ALLOCATION="$(allocation_test)" MBOOT_TEST_FILE_SECTOR="$(file_sector)" MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_READONLY="$(data_readonly)" MBOOT_TEST_DATA_TRACE="$(data_trace)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_QUARANTINE_EPOCH="$(quarantine_epoch)" MBOOT_TEST_NVME_STOP="$(nvme_stop)" MBOOT_TEST_NVME_PENDING="$(nvme_pending)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_TEST_WINDOW_MOVED="$(window_moved)" MBOOT_DATA_DIGEST="$$data" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_READONLY="$(data_readonly)" MBOOT_TEST_DATA_RESPONSE="$(data_response)" MBOOT_TEST_DATA_TRACE="$(data_trace)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_QUARANTINE_EPOCH="$(quarantine_epoch)" MBOOT_TEST_NVME_STOP="$(nvme_stop)" MBOOT_TEST_NVME_PENDING="$(nvme_pending)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_TEST_WINDOW_MOVED="$(window_moved)" MBOOT_DATA_DIGEST="$$data" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \

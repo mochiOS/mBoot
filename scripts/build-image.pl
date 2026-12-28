@@ -257,12 +257,24 @@ my @native_images = grep {
     defined $domain_images{$_}->{bin} && $_ ne 'mochios-system'
 } sort keys %required_images;
 if (@native_images) {
+    # 内容照合の試験用 VM は通常の block-adapter の出力先に置かない。
+    my @output;
+    my $response = $ENV{MBOOT_TEST_DATA_RESPONSE} // '';
+    if (length $response) {
+        die "invalid Data response fixture\n"
+            unless $response =~ /\A(?:readback|disclosure)\z/ && $config->{version} == 6
+                && @native_images == 1 && $native_images[0] eq 'block-adapter'
+                && !length($ENV{MBOOT_EXEC_PAGES} // '');
+        $probe_feature = "domain-$response-test";
+        @output = ('--target-dir', "$output_dir/adapter-test");
+        $domain_images{'block-adapter'}->{path} = "$output_dir/adapter-test/x86_64-unknown-none/release/block-adapter";
+    }
     my @bins = map { ('--bin', $domain_images{$_}->{bin}) } @native_images;
     run_env(
         { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', $probe_feature, @bins,
+        '--no-default-features', '--features', $probe_feature, @output, @bins,
         @mnu_patches,
     );
 }

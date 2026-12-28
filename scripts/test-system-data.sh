@@ -211,7 +211,14 @@ reject_stale_policy() {
 previous=$(access_time)
 profile=${2:-data}
 content=false
-if [[ $suite == data-directory-content ]]; then content=true; fi
+response=
+case $suite in
+    data-directory-content) content=true ;;
+    data-directory-readback|data-directory-disclosure)
+        response=${suite#data-directory-}
+        profile=data-directory-content
+        content=true ;;
+esac
 reserved=false
 if [[ $suite == data-directory-reserved || $suite == data-directory-update || $suite == data-directory-extent || $content == true ]]; then
     reserved=true
@@ -293,9 +300,13 @@ if [[ $suite == objects-desktop ]]; then
 fi
 build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
 if [[ $suite == objects-desktop ]]; then build+=(IPM_MODULES="$work/objects.eam"); fi
-"${build[@]}" MOCHIOS_SYSTEM_ELF=
+"${build[@]}" MOCHIOS_SYSTEM_ELF= TEST_DATA_RESPONSE="$response"
 bin="$MOCHIOS_SYSTEM_DIR/target/x86_64-unknown-none/release"
 export MOCHIOS_SYSTEM_ELF="$bin/mochios-system" MBOOT_DATA_ADAPTER="$bin/block-adapter"
+if [[ -n $response ]]; then
+    MBOOT_DATA_ADAPTER="$work/adapter-test/x86_64-unknown-none/release/block-adapter"
+    [[ -s $MBOOT_DATA_ADAPTER ]]
+fi
 export MBOOT_EXEC_IMAGES=
 for name in logger capability signature package service-manager filesystem posix drivers mboot-agent input; do
     MBOOT_EXEC_IMAGES+="${MBOOT_EXEC_IMAGES:+:}$MBOOT_SERVICE_DIR/$name.service"
@@ -578,7 +589,7 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
     case $suite in
-        data-policy-mask|data-directory-unbound|data-directory-update|data-directory-content|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
+        data-policy-mask|data-directory-unbound|data-directory-update|data-directory-content|data-directory-readback|data-directory-disclosure|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
     esac
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
@@ -796,6 +807,15 @@ directory_restart() {
     finish_boot PASS
     echo "Data directory: PASS ($1 quarantined, Data unchanged)"
 }
+
+if [[ -n $response ]]; then
+    run_boot "$response-mismatch" "--file-directory-$response-mismatch"
+    check_directory_page created
+    check_body content
+    finish_boot PASS
+    echo "Data directory: PASS ($response mismatch quarantined, medium intact)"
+    exit 0
+fi
 
 if [[ $suite == data-directory-update ]]; then
     boot_digest=$(sha256sum "$HV_DISK_IMAGE")
