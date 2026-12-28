@@ -29,6 +29,8 @@ impl Volume {
         let address = unsafe { memory.verified_private_range(range).ok()? };
         let epoch = self.decisions.boot_epoch();
         if exit.arg2 as u32 == EPOCH && exit.arg0 == 0 && length == 8 {
+            #[cfg(feature = "ea-data-trace")]
+            super::super::serial::print(format_args!("[mBoot] Data directory epoch requested\n"));
             unsafe { (address as *mut [u8; 8]).write(epoch.to_le_bytes()) };
             return Some(());
         }
@@ -42,6 +44,8 @@ impl Volume {
             (page as *mut [u8; 4]).write((length as u32).to_le_bytes());
             core::ptr::copy_nonoverlapping(address as *const u8, page.add(4), length);
         }
+        #[cfg(feature = "ea-data-trace")]
+        super::super::serial::print(format_args!("[mBoot] Data directory submitted\n"));
         self.directory_reply = Some(range);
         run[self.system] = false;
         guests[self.monitor].pending_result = REQUEST;

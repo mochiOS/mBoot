@@ -562,7 +562,9 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     } > "$work/policy.toml"
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
-    if [[ $suite == data-policy-mask || $suite == data-directory-unbound ]]; then build+=(TEST_DATA_TRACE=1); fi
+    case $suite in
+        data-policy-mask|data-directory-unbound|data-directory-update) build+=(TEST_DATA_TRACE=1) ;;
+    esac
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
@@ -694,13 +696,30 @@ if [[ ${2:-} == display-failure || ${2:-} == input-failure ]]; then
     exit 0
 fi
 
+# 形式 1、内容版、親 3、ファイル 20、System 1、名前 a。余白を含む全ページを比較する。
+check_directory_page() {
+    local version
+    case $1 in
+        created) version='\x01' ;;
+        deleted) version='\x02' ;;
+        *) return 1 ;;
+    esac
+    printf '\x86\x01%b\x82\x03\x01\x82\x14\x01\x82\x01\x01\x61a' "$version" > "$work/expected-page"
+    truncate -s 4096 "$work/expected-page"
+    tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/expected-page"
+}
+
 # 初回起動の前に専用領域を分岐し、同期失敗時の媒体を正常系に持ち込まない。
 directory_flush_failure() {
     local HV_DATA_VOLUME="$work/directory-failure.img"
     printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
     run_boot directory-failure --file-directory-flush-failure
+    # 同期要求だけが失敗し、作成候補が丸ごと残った場合の再起動を検査する。
+    check_directory_page created
     finish_boot PASS
     echo 'Data directory: PASS (flush failure quarantined before publication)'
+
+    directory_restart unconfirmed
 }
 
 directory_restart() {
@@ -804,10 +823,18 @@ for boot in 1 2; do
         check_policy_ranges
     fi
     if [[ $suite == data-directory-update ]]; then
-        # 形式 1、削除済みの版 2、親 3、ファイル 20、System 1、名前 a。余白も照合する。
-        printf '\x86\x01\x02\x82\x03\x01\x82\x14\x01\x82\x01\x01\x61a' > "$work/deleted"
-        truncate -s 4096 "$work/deleted"
-        tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/deleted"
+        # 再送や拒否を含む 5 件の申請で、専用領域へ書き込むのは作成と削除だけ。
+        awk '
+            { sub(/\r$/, "") }
+            /Data directory epoch requested$/ { if (++epochs != 1 || requests) bad=1 }
+            /Data directory submitted$/ { if (epochs != 1) bad=1; requests++ }
+            /Data write lba=262136 sectors=8$/ {
+                if (requests != (writes ? 4 : 2)) bad=1
+                writes++
+            }
+            END { if (bad || epochs != 1 || requests != 5 || writes != 2) exit 1 }
+        ' "$HV_SERIAL_LOG"
+        check_directory_page deleted
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
         echo 'Data directory: PASS (filesystem create, replay, unlink and reuse rejection)'
