@@ -765,6 +765,29 @@ directory_flush_failure() {
     directory_restart "$restart"
 }
 
+# 3回目の同期後、最初の読み取りは確定前の照合、次は開示前の照合。
+directory_read_failure() {
+    local phase=$1 state
+    cp --sparse=always "$HV_DATA_VOLUME" "$work/$phase.img"
+    local HV_DATA_VOLUME="$work/$phase.img"
+    {
+        for state in 1 2 3; do
+            printf '[set-state]\nevent = "flush_to_disk"\nstate = "%d"\nnew_state = "%d"\n\n' "$state" "$((state+1))"
+        done
+        state=4
+        if [[ $phase == disclosure ]]; then
+            printf '[set-state]\nevent = "read_aio"\nstate = "4"\nnew_state = "5"\n\n'
+            state=5
+        fi
+        printf '[inject-error]\nevent = "read_aio"\nsector = "262128"\nerrno = "5"\nstate = "%d"\n' "$state"
+    } >"$work/read-error.conf"
+    run_boot "$phase-failure" "--file-directory-$phase-failure"
+    check_directory_page created
+    check_body content
+    finish_boot PASS
+    echo "Data directory: PASS ($phase failed, delivery withheld)"
+}
+
 directory_restart() {
     local before
     before=$(sha256sum "$HV_DATA_VOLUME")
@@ -781,6 +804,8 @@ if [[ $suite == data-directory-update ]]; then
 elif [[ $content == true ]]; then
     directory_flush_failure bind-failure created unconfirmed-bind --file-directory-bind-failure
     directory_flush_failure content-failure created unconfirmed-content --file-directory-content-failure
+    directory_read_failure readback
+    directory_read_failure disclosure
 fi
 
 boot_options=()

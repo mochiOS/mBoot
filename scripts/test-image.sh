@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+directory_fault=
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 IMAGE=${HV_DISK_IMAGE:?HV_DISK_IMAGE is required}
 CONFIG=${HV_CONFIG:?HV_CONFIG is required}
@@ -59,6 +61,12 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
     if [[ $VERSION == 8 || $VERSION == 9 ]]; then
         iommu+=,intremap=on
     fi
+    case ${1:-} in
+        --file-directory-flush-failure|--file-directory-unlink-failure|--file-directory-bind-failure|--file-directory-content-failure)
+            directory_fault=flush-error.conf ;;
+        --file-directory-readback-failure|--file-directory-disclosure-failure)
+            directory_fault=read-error.conf ;;
+    esac
     # 書き込み不能な媒体では Data VM が通常の初期化で停止する。
     data_backend=$HV_DATA_VOLUME
     data_mode=cache=writethrough
@@ -69,8 +77,7 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
         [[ $VERSION == 9 && -f ${HV_DATA_VOLUME%/*}/write-error.conf ]] || exit 2
         data_backend="blkdebug:${HV_DATA_VOLUME%/*}/write-error.conf:$HV_DATA_VOLUME"
     elif [[ ${1:-} == --flush || ${1:-} == --flush-failure || ${1:-} == --file-metadata || ${1:-} == --file-stale || ${1:-} == --file-moved || ${1:-} == --file-restart || ${1:-} == --file-flush || ${1:-} == --file-flush-failure ||
-           ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ||
-           ${1:-} == --file-directory-bind-failure || ${1:-} == --file-directory-content-failure ]]; then
+           ${1:-} == --file-directory-restart || -n $directory_fault ]]; then
         if [[ $1 == --file-* ]]; then
             [[ $VERSION == 6 ]] || exit 2
         else
@@ -78,10 +85,10 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
         fi
         # 両試験とも書き込み完了と明示的な同期を分ける。
         data_mode=cache=writeback,werror=report
-        if [[ $1 == --flush-failure || $1 == --file-flush-failure || $1 == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ||
-           ${1:-} == --file-directory-bind-failure || ${1:-} == --file-directory-content-failure ]]; then
-            [[ -f ${HV_DATA_VOLUME%/*}/flush-error.conf ]] || exit 2
-            data_backend="blkdebug:${HV_DATA_VOLUME%/*}/flush-error.conf:$HV_DATA_VOLUME"
+        if [[ $1 == --flush-failure || $1 == --file-flush-failure || -n $directory_fault ]]; then
+            fault_file=${HV_DATA_VOLUME%/*}/${directory_fault:-flush-error.conf}
+            [[ -f $fault_file ]] || exit 2
+            data_backend="blkdebug:$fault_file:$HV_DATA_VOLUME"
         fi
     fi
     # 同一の署名設定で atime 上位バイトの保護対象外と対象内を順に変化させる。
@@ -598,8 +605,7 @@ if [[ ${1:-} == --file-metadata ]]; then
 fi
 
 if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --file-restart ||
-      ${1:-} == --file-directory-restart || ${1:-} == --file-directory-flush-failure || ${1:-} == --file-directory-unlink-failure ||
-           ${1:-} == --file-directory-bind-failure || ${1:-} == --file-directory-content-failure ]]; then
+      ${1:-} == --file-directory-restart || -n $directory_fault ]]; then
     wait_for_quarantine
     awk -v mode="$1" '
         BEGIN {
@@ -608,7 +614,9 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
             ranges = directory ? 4 : 2
             unlink_failure = (mode == "--file-directory-unlink-failure")
             bind_failure = (mode == "--file-directory-bind-failure")
-            content_failure = (mode == "--file-directory-content-failure")
+            readback = (mode == "--file-directory-readback-failure")
+            disclosure = (mode == "--file-directory-disclosure-failure")
+            content_failure = (mode == "--file-directory-content-failure" || readback || disclosure)
             flush_serial = ranges + 4 + (unlink_failure ? 4 : content_failure ? 6 : bind_failure ? 3 : 0)
         }
         function step(n) { if (++order != n) bad=1 }
@@ -642,7 +650,9 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         /IPM rejected Data completion/ { if (restart) bad=1; step(4) }
         /IPM rejected Data file contents/ { if (!restart) bad=1; step(4) }
         /Data delivery withheld/ {
-            if (mode == "--file-moved") {
+            if (readback || disclosure) {
+                if ($(NF-1) != "serial=" (disclosure ? 16 : 15) || $NF != "operation=1") bad=1
+            } else if (mode == "--file-moved") {
                 if ($(NF-1) != "serial=3" || $NF != "operation=1") bad=1
             } else if (restart || $(NF-1) != "serial=" flush_serial || $NF != "operation=4") bad=1
             step(5)
@@ -652,7 +662,7 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
         END {
             if (bad || order != (restart ? 6 : 7)) exit 1
-            if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : content_failure ? 8 : bind_failure ? 5 : 2) ||
+            if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : disclosure ? 12 : content_failure ? 8 : bind_failure ? 5 : 2) ||
                 bindings + 0 != (bind_failure || content_failure) || updates + 0 != content_failure ||
                 writes + 0 != (restart ? 0 : unlink_failure ? 2 : 1))) exit 1
         }
