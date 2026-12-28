@@ -15,7 +15,7 @@ suite=${2:-data}
 
 # 専用領域は内容を保存せず、試験に使ったサービスとページ全体の測定値を残す。
 directory_hash() {
-    if [[ $content == true ]]; then
+    if [[ $suite == data-directory-extent || $content == true ]]; then
         dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none |
             sha256sum | awk -v label="body-${1#directory-}" '{print $1 "  " label}'
     fi
@@ -33,7 +33,7 @@ finish_boot() {
         verdict=FAIL
     fi
     sha256sum < "$HV_DATA_VOLUME" | awk '{ print $1 "  data-after" }' >> "$evidence/sha256"
-    if [[ $suite == data-directory-update || $content == true ]]; then
+    if [[ $suite == data-directory-update || $suite == data-directory-extent || $content == true ]]; then
         directory_hash directory-after >> "$evidence/sha256"
     fi
     printf '%s\n' "$verdict" > "$evidence/result"
@@ -80,7 +80,7 @@ run_boot() {
         printf 'suite=%s\ntrial=%s\nrelated_scenarios=%s\n' "$suite" "$trial" "$related" > "$evidence/environment"
     fi
     local initial=
-    if [[ -n $evidence && ( $suite == data-directory-update || $content == true ) ]]; then
+    if [[ -n $evidence && ( $suite == data-directory-update || $suite == data-directory-extent || $content == true ) ]]; then
         initial=$(directory_hash directory-before)
     fi
     HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
@@ -948,6 +948,15 @@ for boot in 1 2; do
         else
             echo 'Data extent: PASS (range rejection, initialization and replay)'
         fi
+
+        # 同期まで成功しても、次の起動では最新版の証明がない。名前と本体を上書きさせない。
+        boot_digest=$(sha256sum "$HV_DISK_IMAGE")
+        if [[ $content == true ]]; then
+            directory_restart committed-content
+        else
+            directory_restart committed-extent
+        fi
+        [[ $(sha256sum "$HV_DISK_IMAGE") == "$boot_digest" ]]
         exit 0
     fi
     if [[ $suite == data-directory-update ]]; then
