@@ -10,19 +10,10 @@ pub const RESERVED_FLAG: u8 = 0x80;
 pub const METADATA_RECORD: usize = 40;
 
 pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let content = body.starts_with(CONTENT_DOMAIN);
-    let extent = content || body.starts_with(EXTENT_DOMAIN);
-    let reserved = extent || body.starts_with(RESERVED_DOMAIN);
-    let (payload, length) = if let Some(payload) = body.strip_prefix(METADATA_DOMAIN) {
+    let (domain, payload) = body.split_at_checked(METADATA_DOMAIN.len())?;
+    let (payload, length) = if domain == METADATA_DOMAIN {
         (payload, 0)
     } else {
-        let domain = match (content, extent, reserved) {
-            (true, _, _) => CONTENT_DOMAIN,
-            (_, true, _) => EXTENT_DOMAIN,
-            (_, _, true) => RESERVED_DOMAIN,
-            _ => DIRECTORY_DOMAIN,
-        };
-        let payload = body.strip_prefix(domain)?;
         let (data, trailer) = payload.split_at(payload.len().checked_sub(2)?);
         let length = u16::from_le_bytes(trailer.try_into().ok()?) as usize;
         if !(14..=268).contains(&length) {
@@ -40,14 +31,22 @@ pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     if rows.is_empty() || rows.len() % METADATA_RECORD != 0 {
         return None;
     }
-    // 旧形式の署名で専用領域を有効にしない。
-    if rule.get(12).is_some_and(|flags| flags & RESERVED_FLAG != 0) != reserved {
-        return None;
-    }
-    let flags = rule.get(12).copied().unwrap_or_default();
-    let expected = RESERVED_FLAG | BIND_FLAG | 1 | if content { 0x30 } else { 0 };
-    if (flags & BIND_FLAG != 0) != extent || (flags & 0x30 != 0) != content || (extent && flags != expected) {
-        return None;
+
+    // 署名形式ごとに許された組み合わせを列挙し、未定義の権限を持ち越さない。
+    const CREATE: u8 = 1;
+    const UNLINK: u8 = 2;
+    const FIRST_RESERVED: u8 = RESERVED_FLAG | CREATE;
+    const LAST_RESERVED: u8 = RESERVED_FLAG | CREATE | UNLINK;
+    const EXTENT: u8 = FIRST_RESERVED | BIND_FLAG;
+    const CONTENT: u8 = EXTENT | 0x30;
+
+    match (domain, rule.get(12).copied()) {
+        (METADATA_DOMAIN, None) => {}
+        (DIRECTORY_DOMAIN, Some(1..=3)) => {}
+        (RESERVED_DOMAIN, Some(FIRST_RESERVED..=LAST_RESERVED)) => {}
+        (EXTENT_DOMAIN, Some(EXTENT)) => {}
+        (CONTENT_DOMAIN, Some(CONTENT)) => {}
+        _ => return None,
     }
     Some((device, rows, rule))
 }

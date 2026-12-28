@@ -595,6 +595,29 @@ mod tests {
     }
 
     #[test]
+    fn directory_flags_are_specific_to_each_format() {
+        use super::data_format::{CONTENT_DOMAIN, EXTENT_DOMAIN, RESERVED_DOMAIN};
+
+        for (domain, allowed) in [
+            (DIRECTORY_DOMAIN, 1..=3),
+            (RESERVED_DOMAIN, 0x81..=0x83),
+            (EXTENT_DOMAIN, 0xc1..=0xc1),
+            (CONTENT_DOMAIN, 0xf1..=0xf1),
+        ] {
+            let mut body = domain.to_vec();
+            body.extend([0; 12 + METADATA_RECORD]);
+            body.extend([1, 0, 0, 0, 3, 0, 0, 0, 20, 0, 0, 0]);
+            let index = body.len();
+            body.extend([0, b'a', 14, 0]);
+
+            for flags in 0..=u8::MAX {
+                body[index] = flags;
+                assert_eq!(data_format::split(&body).is_some(), allowed.contains(&flags));
+            }
+        }
+    }
+
+    #[test]
     fn reserved_directory_requires_its_own_signed_layout() {
         let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
         let encode = |domain: &[u8], flags: u8| signed_metadata(4, |body| {
@@ -604,6 +627,10 @@ mod tests {
         });
 
         let reserved = data_format::RESERVED_DOMAIN;
+        assert!(Metadata::authenticate(&encode(DIRECTORY_DOMAIN, 0x04), key).is_none());
+        assert!(Metadata::authenticate(&encode(reserved, 0x80), key).is_none());
+        assert!(Metadata::authenticate(&encode(reserved, 0x89), key).is_none());
+
         let extent = data_format::EXTENT_DOMAIN;
         assert!(Metadata::authenticate(&encode(reserved, 0xc1), key).is_none());
         assert!(Metadata::authenticate(&encode(extent, 0x81), key).is_none());
