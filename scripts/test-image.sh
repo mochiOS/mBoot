@@ -756,12 +756,14 @@ if [[ ${1:-} == --display-failure ]]; then
     exit 0
 fi
 
-if [[ ${1:-} == --reject-profile ]]; then
-    case ${2:-display}:$VERSION in
-        display:8|input:9) ;;
+if [[ ${1:-} == --reject-profile || ${1:-} == --reject-window-size ]]; then
+    case "$1:${2:-display}:$VERSION" in
+        --reject-profile:display:8|--reject-profile:input:9)
+            marker='[mBoot] PCI contract rejected: UnsupportedDomainConfig' ;;
+        --reject-window-size:input:9)
+            marker='[mBoot] PCI contract rejected: InvalidManifest' ;;
         *) exit 2 ;;
     esac
-    marker='[mBoot] PCI contract rejected: UnsupportedDomainConfig'
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
         grep -Fq "$marker" "$SERIAL_LOG" && break
         kill -0 "$QEMU_PID" 2>/dev/null || break

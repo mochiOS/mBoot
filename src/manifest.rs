@@ -9,6 +9,7 @@ const ISOLATED_VERSION: u16 = 7;
 const DISPLAY_VERSION: u16 = 8;
 const INPUT_VERSION: u16 = 9;
 pub const ISOLATED_DMA_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEVICE_WINDOW_BYTES: u64 = 256 * 1024;
 const ISOLATED_COMMAND: &str =
     "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1";
 pub const MANIFEST_HEADER_SIZE: usize = 32;

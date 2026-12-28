@@ -2,6 +2,7 @@
 
 use super::boot::verify_signature;
 use super::isolated::{Access, OFFER_BYTES};
+use crate::manifest::{DEVICE_WINDOW_BYTES, ISOLATED_DMA_BYTES};
 use crate::pci::RequesterGroups;
 
 pub const DISPLAY_PROFILE: u8 = 4;
@@ -110,8 +111,8 @@ impl Window {
             interrupts: policy[41],
             mmio_offset: u32::from_le_bytes(policy[44..48].try_into().ok()?),
         };
-        if access.dma_bytes == 0
-            || access.mmio_bytes == 0
+        if !(1..=ISOLATED_DMA_BYTES).contains(&access.dma_bytes)
+            || !(1..=DEVICE_WINDOW_BYTES).contains(&access.mmio_bytes)
             || access.bar >= 6
             || !(1..=mnu_abi::hypervisor::PCI_DEVICE_INTERRUPT_COUNT)
                 .contains(&usize::from(access.interrupts))
@@ -258,6 +259,24 @@ mod tests {
         file[TAG.len() + 40] ^= 1;
         assert!(Window::authenticate(&file, key).is_err());
         assert!(Window::authenticate(&signed(DISPLAY_PROFILE, 6).0, key).is_err());
+    }
+
+    #[test]
+    fn device_windows_fit_the_reserved_pages() {
+        for profile in [DISPLAY_PROFILE, INPUT_PROFILE] {
+            let (file, _) = signed(profile, 2);
+            let mut policy = [0; OFFER_BYTES];
+            policy.copy_from_slice(&file[TAG.len()..TAG.len() + OFFER_BYTES]);
+            policy[24..32].copy_from_slice(&ISOLATED_DMA_BYTES.to_le_bytes());
+            policy[32..40].copy_from_slice(&DEVICE_WINDOW_BYTES.to_le_bytes());
+            assert!(Window::decode(policy).is_some());
+
+            let mut oversized = policy;
+            oversized[24..32].copy_from_slice(&(ISOLATED_DMA_BYTES + 4096).to_le_bytes());
+            assert!(Window::decode(oversized).is_none());
+            policy[32..40].copy_from_slice(&(DEVICE_WINDOW_BYTES + 4096).to_le_bytes());
+            assert!(Window::decode(policy).is_none());
+        }
     }
 
     #[test]

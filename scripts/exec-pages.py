@@ -98,7 +98,8 @@ def manifest(system, module, mode):
     disk = b""
     adapter = b""
     if mode in ("system-disk-data", "system-disk-display", "system-disk-input",
-                "system-disk-profile-reject", "system-disk-input-profile-reject"):
+                "system-disk-profile-reject", "system-disk-input-profile-reject",
+                "system-disk-input-dma-reject", "system-disk-input-mmio-reject"):
         adapter = sha256(Path(os.environ["MBOOT_DATA_ADAPTER"]).read_bytes()).digest()
     if mode.startswith("system-disk"):
         disk = system_disk(Path(os.environ["MBOOT_SYSTEM_DISK"]),

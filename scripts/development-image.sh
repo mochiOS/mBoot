@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -28,8 +28,12 @@ prepare_rule() {
         export MBOOT_EXEC_PAGES="$WORK/pages"
         if [[ $mode == system-disk* || $mode == system-pages || $mode == nvme-pages-reject ]]; then
             local options=(--pages-only)
-            if [[ $mode == *-profile-reject ]]; then options+=(--unregistered-profile); fi
-            if [[ $mode == system-disk-input || $mode == system-disk-input-profile-reject ]]; then
+            case "$mode" in
+                *-profile-reject) options+=(--unregistered-profile) ;;
+                system-disk-input-dma-reject) options+=(--oversized-window dma) ;;
+                system-disk-input-mmio-reject) options+=(--oversized-window mmio) ;;
+            esac
+            if [[ $mode == system-disk-input || $mode == system-disk-input-*-reject ]]; then
                 options+=(--window "${HV_CONFIG:-$ROOT/config/qemu-system-input.toml}")
                 export MBOOT_PCI_WINDOW="$WORK/windows"
             elif [[ $mode == system-disk-display || $mode == system-disk-profile-reject ]]; then
