@@ -177,6 +177,22 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-ipc-disconnect-test ]]; then
+    process_test=5
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
+    awk '
+        index($0, "[Domain 1] IPM application message received") { exit 1 }
+        index($0, "[mBoot] Application 3 initial thread admitted") { started++ }
+        index($0, "[Domain 4] IPM queued application message cancelled") { if (started != 1) exit 1; cancelled++ }
+        index($0, "[mBoot] Application 3 execution stopped") { if (cancelled != 1) exit 1; stopped++ }
+        index($0, "[Domain 4] IPM application record retired") { if (stopped != 1) exit 1; retired++ }
+        END { if (started != 1 || cancelled != 1 || stopped != 1 || retired != 1) exit 1 }
+    ' "$evidence/qemu-system-process-ipc.toml-0-0.log"
+    echo 'System application IPC disconnect: PASS'
+    exit 0
+fi
+
 if [[ ${2:-} == system-process-ipc-@(cancel|exit|fault)-test ]]; then
     case $2 in
         system-process-ipc-cancel-test) process_test=2; marker='[mBoot] Application 3 terminated' ;;

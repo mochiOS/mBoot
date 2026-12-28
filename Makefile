@@ -92,8 +92,8 @@ system-data-file-stale-test system-data-file-metadata-test system-data-file-rena
 		MDRIVER_INITRAMFS="$(CURDIR)/mdriver/output/artifacts/initramfs.cpio" \
 		IPM_DIR="$(IPM_DIR)" bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
 
-.PHONY: system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test system-process-test system-process-limits-test system-process-control-test system-process-control-limits-test system-process-ipc-test system-process-ipc-limits-test system-process-ipc-cancel-test system-process-ipc-exit-test system-process-ipc-fault-test system-process-share-layout-test
-system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test system-process-test system-process-limits-test system-process-control-test system-process-control-limits-test system-process-ipc-test system-process-ipc-limits-test system-process-ipc-cancel-test system-process-ipc-exit-test system-process-ipc-fault-test system-process-share-layout-test:
+.PHONY: system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test system-process-test system-process-limits-test system-process-control-test system-process-control-limits-test system-process-ipc-test system-process-ipc-limits-test system-process-ipc-cancel-test system-process-ipc-exit-test system-process-ipc-fault-test system-process-ipc-disconnect-test system-process-share-layout-test
+system-operations-test system-transfer-test system-allocate-test system-allocate-limits-test system-process-test system-process-limits-test system-process-control-test system-process-control-limits-test system-process-ipc-test system-process-ipc-limits-test system-process-ipc-cancel-test system-process-ipc-exit-test system-process-ipc-fault-test system-process-ipc-disconnect-test system-process-share-layout-test:
 	+@IPM_DIR="$(IPM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		bash scripts/test-system-operations.sh "$(MAKE)" "$@"
 
@@ -129,7 +129,7 @@ RULE_STAMP := $(IMAGE).code-rule-key
 # 試験ターゲットから明示した場合だけ有効にする。環境変数は引き継がない。
 bootstrap_test := $(if $(and $(findstring command line,$(origin TEST_QEMU_BOOTSTRAP)),$(filter 1,$(TEST_QEMU_BOOTSTRAP))),1,0)
 effect_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_EFFECT)),$(filter 1,$(TEST_SYSTEM_EFFECT))),1,0)
-process_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_PROCESS)),$(filter 1 2 3 4,$(TEST_SYSTEM_PROCESS))),$(TEST_SYSTEM_PROCESS),0)
+process_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_PROCESS)),$(filter 1 2 3 4 5,$(TEST_SYSTEM_PROCESS))),$(TEST_SYSTEM_PROCESS),0)
 allocation_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_ALLOCATION)),$(filter 1,$(TEST_SYSTEM_ALLOCATION))),1,0)
 query_test := $(if $(and $(findstring command line,$(origin TEST_SYSTEM_QUERY)),$(filter 1,$(TEST_SYSTEM_QUERY))),1,0)
 exec_replay := $(if $(findstring command line,$(origin TEST_EXEC_REPLAY)),$(filter source replay,$(TEST_EXEC_REPLAY)))

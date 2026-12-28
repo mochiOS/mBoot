@@ -157,11 +157,15 @@ my $system_feature = $config->{application_share} ? 'system-process-share' :
     $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
 my $process_test = $ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0';
-if ($process_test =~ /\A[234]\z/) {
+if ($process_test =~ /\A[2345]\z/) {
     $config->{application_messages} && !length($prebuilt_system // '')
         or die "process cancellation requires a source-built IPC application profile\n";
     $system_feature = $process_test eq '2' ? 'system-process-ipc-cancel' : 'system-process-ipc-exit';
     $probe_feature = 'domain-ipc-exit' if $process_test eq '3';
+    if ($process_test eq '5') {
+        $probe_feature = 'domain-ipc-disconnect';
+        $system_feature = 'system-process-ipc-disconnect';
+    }
     if ($process_test eq '4') {
         $probe_feature = 'domain-ipc-fault';
         $features .= ',ea-process-fault-test';
