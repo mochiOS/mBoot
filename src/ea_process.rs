@@ -1,0 +1,98 @@
+//! 署名した実行イメージから予約したアプリ用 VM。System のポインタは受け取らない。
+
+use core::num::NonZeroU64;
+use mboot::{image, VmExit};
+use sha2::{Digest, Sha256};
+
+use super::{domain_stack_pointer, ea_control_page, serial, DomainRole, DomainState, RuntimeDomain};
+
+const DESCRIBE: u64 = 0x4541_0145;
+const CREATE: u64 = 0x4541_0146;
+const START: u64 = 0x4541_0147;
+
+pub fn handles(call: u64) -> bool {
+    matches!(call, DESCRIBE | CREATE | START)
+}
+
+pub struct Template {
+    index: usize,
+    epoch: NonZeroU64,
+    entry: u64,
+    stack: u64,
+    digest: [u8; 32],
+    described: bool,
+}
+
+impl Template {
+    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64) -> Option<Self> {
+        let index = domains.iter().position(|vm| vm.domain.role() == DomainRole::Application)?;
+        let app = &domains[index];
+        let code = image::native_code(&app.images.image).ok()?;
+        let entry = app.guest.entry;
+        let stack = domain_stack_pointer(app.domain.nested_pages());
+        let digest: [u8; 32] = Sha256::digest(&app.images.image).into();
+        if app.domain.id().get() != 3 || app.domain.capabilities() != 0
+            || app.domain.state() != DomainState::Created || app.started || app.restart_count != 0
+            || entry.wrapping_sub(code.start()) >= code.length() || app.guest.stack != stack
+            || stack < 4096 || app.boot_ram.start > super::domain_stack_bottom(app.domain.nested_pages())
+            || digest != app.images.image_digest
+        {
+            return None;
+        }
+        Some(Self { index, epoch, entry, stack, digest, described: false })
+    }
+
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
+        let address = ea_control_page(monitor, 64)?;
+        // IPM の制御ページはメールボックスから独立し、呼出し中の vCPU は停止している。
+        let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 64) };
+        page[..8].copy_from_slice(&self.epoch.get().to_le_bytes());
+        page[8..16].copy_from_slice(&3u64.to_le_bytes());
+        page[16..24].copy_from_slice(&self.entry.to_le_bytes());
+        page[24..32].copy_from_slice(&self.stack.to_le_bytes());
+        page[32..].copy_from_slice(&self.digest);
+        self.described = true;
+        Some(64)
+    }
+
+    pub fn handle(&mut self, domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize, exit: VmExit) -> Option<u64> {
+        let monitor = &domains[caller];
+        if monitor.domain.role() != DomainRole::Ipm || monitor.restart_count != 0
+            || monitor.domain.id().get() != 4 || exit.arg0 != self.epoch.get()
+            || exit.arg1 != 3 || exit.arg2 != 1
+        {
+            return None;
+        }
+        if exit.hypercall_number == DESCRIBE && !monitor.ready && !self.described {
+            return self.describe(monitor);
+        }
+        if !self.described || !monitor.ready {
+            return None;
+        }
+
+        let app = &mut domains[self.index];
+        if app.started || app.restart_count != 0 || app.guest.entry != self.entry
+            || app.guest.stack != self.stack || app.images.image_digest != self.digest
+            || runnable[self.index]
+        {
+            return None;
+        }
+        match exit.hypercall_number {
+            CREATE if app.domain.state() == DomainState::Created => {
+                app.domain.mark_ready().ok()?;
+                serial::print(format_args!("[mBoot] Application 3 created, execution held\n"));
+            }
+            START if app.domain.state() == DomainState::Ready => {
+                app.domain.start().ok()?;
+                runnable[self.index] = true;
+                serial::print(format_args!("[mBoot] Application 3 initial thread admitted\n"));
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}

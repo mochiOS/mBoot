@@ -275,7 +275,7 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200)
+            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200 | 0xc00)
         {
             return Err(Error::InvalidManifest);
         }
@@ -381,6 +381,9 @@ impl<'a> LaunchManifest<'a> {
                 }
             }
         }
+        if manifest.process_create() {
+            manifest.check_process_template()?;
+        }
         let recovery = manifest.recovery_port()?;
         if manifest.memory_allocate() && !manifest.system_window_only() {
             return Err(Error::InvalidManifest);
@@ -415,6 +418,42 @@ impl<'a> LaunchManifest<'a> {
     /// ヘッダー末尾には追加枠数を格納する。従来のゼロは一件のまま。
     pub fn mapping_limit(self) -> usize {
         usize::from(self.bytes[28]) + 1
+    }
+
+    pub fn process_create(self) -> bool {
+        self.bytes[29] == 12
+    }
+
+    // アプリのコードと初期権限は署名対象。起動前のアプリには通信経路を持たせない。
+    fn check_process_template(self) -> Result<(), Error> {
+        if read_u16(self.bytes, 8)? != MANIFEST_VERSION || self.domain_count != 3
+            || self.device_count != 0 || self.event_channel_count != 1
+        {
+            return Err(Error::InvalidManifest);
+        }
+        let channel = self.event_channel(0)?;
+        if !endpoint_matches(1, 20, channel) || !endpoint_matches(4, 20, channel) {
+            return Err(Error::InvalidManifest);
+        }
+
+        for index in 0..self.domain_count {
+            let domain = self.domain(index)?;
+            if domain.capabilities != 0 || domain.vcpu_count != 1 || !domain.is_required()
+                || domain.restart_policy != ManifestRestartPolicy::Never
+                || domain.image_format != ManifestImageFormat::NativeElf
+                || domain.image_sha256 == [0; 32] || domain.auto_starts() == (domain.id == 3)
+            {
+                return Err(Error::InvalidManifest);
+            }
+            match (domain.id, domain.role) {
+                (1, ManifestDomainRole::System) if domain.initramfs_path.is_some() => {}
+                (4, ManifestDomainRole::Ipm) if domain.initramfs_path == Some(r"\EFI\MBOOT\IPM.EAM") => {}
+                (3, ManifestDomainRole::Application) if domain.image_path == r"\EFI\MBOOT\APP.ELF"
+                    && domain.memory_size == 40 * 1024 * 1024 && domain.initramfs_path.is_none() => {}
+                _ => return Err(Error::InvalidManifest),
+            }
+        }
+        Ok(())
     }
 
     pub fn signed_window(self) -> bool {

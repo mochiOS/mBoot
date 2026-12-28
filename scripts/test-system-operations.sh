@@ -66,6 +66,7 @@ boot() {
     local log="$evidence/$(basename "$config")-$query-$effect.log"
     local first=$log prior=
     local -a options=()
+    if [[ $role == process ]]; then options=("TEST_SYSTEM_PROCESS=$process_test"); fi
     if [[ $role == allocate ]]; then options=("TEST_SYSTEM_ALLOCATION=$allocation_test"); fi
     if [[ ${5:-} == replay ]]; then
         prior=$(awk '/^\[mBoot\] System test epoch / { sub(/\r$/, ""); print $NF }' "$first")
@@ -113,6 +114,14 @@ boot() {
         echo 'System allocation: PASS'
         return
     fi
+    if [[ $role == process ]]; then
+        local verified
+        verified=$(grep -Fc '[Domain 1] IPM process limits verified' "$log" || :)
+        (( verified == process_test )) || return 1
+        mtype -i "$work/output/mochiOS.img@@1048576" "::/EFI/MBOOT/APP.ELF" | cmp - "$files/APP.ELF"
+        echo 'System process: PASS'
+        return
+    fi
     if [[ $role == transfer ]]; then
         grep -Fq '[Domain 1] IPM memory transfer committed' "$log"
         echo 'System transfer: PASS'
@@ -149,6 +158,14 @@ fi
 if [[ ${2:-} == system-transfer-test ]]; then
     sign_module transfer
     MBOOT_DEVELOPMENT_TRANSFER=1 boot transfer 0 0
+    exit 0
+fi
+
+if [[ ${2:-} == system-process-test || ${2:-} == system-process-limits-test ]]; then
+    process_test=0
+    if [[ $2 == system-process-limits-test ]]; then process_test=1; fi
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0
     exit 0
 fi
 

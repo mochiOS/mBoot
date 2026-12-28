@@ -40,6 +40,7 @@ impl Admission {
         domains: &[RuntimeDomain],
         system_change: bool,
         system_channel: bool,
+        process: bool,
         drivers: &[usize],
         data: bool,
         pages: Vec<u64>,
@@ -61,7 +62,7 @@ impl Admission {
             return Ok(admission);
         }
         // 起動マニフェストと IOMMU の所有者照合を済ませた専用 VM だけを追加する。
-        if domains.len() != 2 + drivers.len() + usize::from(data)
+        if domains.len() != 2 + drivers.len() + usize::from(data) + usize::from(process)
             || drivers
                 .iter()
                 .any(|&i| domains[i].domain.role() != DomainRole::Driver)

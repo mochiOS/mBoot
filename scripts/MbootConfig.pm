@@ -80,6 +80,10 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
+        if ($key eq 'process_create' || $key eq 'thread_create') {
+            $current == \%root && $raw eq '3'
+                or die "$path:$line_number: $key must name application domain 3\n";
+        }
         if ($key eq 'memory_allocate') {
             $current == \%root && $raw =~ /\A(["'])system-exclusive-once\1\z/
                 or die "$path:$line_number: memory_allocate must be the root system-exclusive-once contract\n";
@@ -195,7 +199,7 @@ sub read_mboot_config {
         elsif (grep { exists $domain->{$_} } qw(initramfs initramfs_path command_line)) {
             die "$path: only System and IPM Domains may define a native boot module\n";
         }
-        $domain->{autostart}
+        $domain->{autostart} || ($root{process_create} && $domain->{id} == $root{process_create})
             or die "$path: current bootstrap requires autostart Domains\n";
         $domain->{restart} =~ /^(?:never|on-failure|always)$/
             or die "$path: invalid Domain restart policy\n";
@@ -299,10 +303,26 @@ sub read_mboot_config {
         }
     }
 
+    $root{process_create} //= 0;
+    $root{thread_create} //= 0;
+    $root{process_create} == $root{thread_create}
+        or die "$path: process and first thread must name the same application\n";
     $root{mapping_limit} //= 1;
     $root{memory_transfer} //= '';
     $root{memory_allocate} //= '';
     my $window = $root{memory_transfer} || $root{memory_allocate};
+    if ($root{process_create}) {
+        my ($app) = grep { $_->{id} == $root{process_create} } @domains;
+        !$window && $root{protected} && $root{version} == 6 && $root{mapping_limit} == 1
+            && @domains == 3 && @channels == 1 && !@devices && !$root{recovery}
+            && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
+            && $app && $app->{role} eq 'application' && !$app->{autostart}
+            && $app->{memory_mib} == 40 && $app->{format} eq 'native-elf' && $app->{path} eq '\EFI\MBOOT\APP.ELF'
+            && !(grep { $_->{capabilities} || !$_->{required} } @domains)
+            && (grep { $_->{id} == 1 && $_->{image} eq 'mochios-system' && exists $_->{initramfs} } @domains)
+            && (grep { $_->{id} == 4 && $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)
+            or die "$path: expected a signed and initially stopped application\n";
+    }
     if ($root{memory_allocate}) {
         !$root{memory_transfer} && @domains == 2 && @channels == 1
             && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
@@ -451,7 +471,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
+            my ($guests, $ports) = $root{process_create} ? (3, 1) : $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -461,6 +481,7 @@ sub read_mboot_config {
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
         $receivers{11} = 1 if $window;
+        $receivers{20} = 1 if $root{process_create};
         $receivers{17} = 1 if $queries;
         $receivers{$recovery_port} = 6 if $recovery_port;
         if (@devices && !$isolated && !$data_volume) {

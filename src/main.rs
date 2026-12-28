@@ -23,6 +23,8 @@ mod ea_shared;
 #[cfg(feature = "ea-protected")]
 mod ea_exec;
 #[cfg(feature = "ea-protected")]
+mod ea_process;
+#[cfg(feature = "ea-protected")]
 use mboot::ea_mailbox;
 #[cfg(feature = "ea-protected")]
 mod ea_publication;
@@ -267,6 +269,9 @@ fn prepare_entry(
     runtime: &mut RuntimeDomain,
     #[cfg(feature = "ea-protected")] publication: &ea_publication::Publication,
 ) -> smp::Entry {
+    if runtime.domain.state() != DomainState::Running {
+        halt_with_error("Inactive Domain entry", mboot::Error::InvalidState);
+    }
     let now = timer::now();
     #[cfg(feature = "ea-protected")]
     if let Some(clock) = runtime.clock.as_mut() {
@@ -538,14 +543,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     };
-    if manifest.signed_window() {
+    if manifest.signed_window() || manifest.process_create() {
         if !cfg!(feature = "ea-protected") || mboot::effect::verify_transfer_manifest(
             TRANSFER_KEY, &manifest_bytes, TRANSFER_SIGNATURE,
         ).is_err() {
             serial::print(format_args!("[mBoot] EA transfer manifest signature rejected\n"));
             return Status::SECURITY_VIOLATION;
         }
-        if manifest.memory_allocate() {
+        if manifest.process_create() {
+            serial::print(format_args!("[mBoot] EA process manifest verified\n"));
+        } else if manifest.memory_allocate() {
             serial::print(format_args!("[mBoot] EA allocation manifest verified\n"));
         } else {
             serial::print(format_args!("[mBoot] EA transfer manifest verified\n"));
@@ -614,7 +621,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let data_disk = false;
     let query_only = ipm_index.is_some() && manifest.system_query_only();
     let window_only = ipm_index.is_some() && manifest.system_window_only();
-    let system_channel = query_only || window_only;
+    let process = manifest.process_create();
+    let system_channel = query_only || window_only || process;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
@@ -733,7 +741,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
-                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) }
+                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process) }
                     || manifest.event_channel_count() != if block_adapter { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
@@ -750,7 +758,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             log!("invalid protected guest image, device authority or restart policy");
             return Status::UNSUPPORTED;
         }
-        if !config.auto_starts()
+        if (!config.auto_starts() && !(process && role == DomainRole::Application))
             || config.vcpu_count != 1
             || !(MIN_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES + 16..=MAX_GUEST_MEMORY_PAGES)
                 .contains(&guest_pages)
@@ -1600,8 +1608,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             virtualization.kind(),
             nested,
         );
-        if let Err(error) = domain.mark_ready() {
-            halt_with_error("Domain", error);
+        let deferred_application = process && prepared.role == DomainRole::Application;
+        if !deferred_application {
+            domain.mark_ready().unwrap_or_else(|error| halt_with_error("Domain", error));
         }
         let backend_id = match domain.backend() {
             BackendKind::IntelVmx => HYPERVISOR_BACKEND_INTEL_VMX,
@@ -1661,8 +1670,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 1,
             )
         };
-        if let Err(error) = domain.start() {
-            halt_with_error("Domain start", error);
+        if !deferred_application {
+            domain.start().unwrap_or_else(|error| halt_with_error("Domain start", error));
         }
         log!(
             "Domain {} ready: role={:?} capabilities={:#x} backend={:?} nested-root={:#x} guest-memory={:#x}+{} KiB",
@@ -1847,13 +1856,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let ports = ea_mailbox::SystemPorts {
             memory: connected(system, ea_mailbox::MEMORY_PORT),
             operations: connected(system, ea_mailbox::OPERATIONS_PORT),
+            process: connected(system, ea_mailbox::PROCESS_PORT),
         };
         #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
         serial::print(format_args!("[mBoot] System test epoch {}\n", control_epoch));
 
         let app = ea_mailbox::APPLICATION;
         let clients = [
-            (system, DomainRole::System, ports.memory || ports.operations),
+            (system, DomainRole::System, ports.memory || ports.operations || ports.process),
             (app.domain, DomainRole::Application, connected(app.domain, app.port)),
         ];
         for (id, role, active) in clients {
@@ -1896,9 +1906,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let system_change = false;
     #[cfg(feature = "ea-protected")]
     let mut exec = ea_exec::Admission::new(
-        &runtime_domains, system_change, system_channel, &direct_indices, data_disk, exec_pages, control_epoch,
+        &runtime_domains, system_change, system_channel, process, &direct_indices, data_disk, exec_pages, control_epoch,
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
+    #[cfg(feature = "ea-protected")]
+    let mut application = if process {
+        Some(ea_process::Template::reserve(&runtime_domains, control_epoch)
+            .unwrap_or_else(|| halt_with_error("Application template", mboot::Error::InvalidImage)))
+    } else {
+        None
+    };
     let mut scheduler = CooperativeScheduler::new();
     let mut owners = [None; mboot::manifest::MAX_DOMAIN_COUNT];
     for (slot, runtime) in owners.iter_mut().zip(&runtime_domains) {
@@ -2951,6 +2968,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if ea_process::handles(vm_exit.hypercall_number) {
+            let result = application.as_mut().and_then(|template|
+                template.handle(&mut runtime_domains, &mut runnable, index, vm_exit));
+            runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::TRANSFER_READY {
             let caller = &runtime_domains[index];
             let approved = caller.domain.role() == DomainRole::Ipm && caller.restart_count == 0
@@ -3442,6 +3466,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::Shutdown as u64 {
+            if process && runtime.domain.role() == DomainRole::Application && runtime.started
+                && vm_exit.arg0 == ShutdownReason::Completed as u64 && vm_exit.arg1 == 0 && vm_exit.arg2 == 0
+            {
+                serial::print(format_args!("[mBoot] Application 3 completed\n"));
+            }
             // A panic report can surrender only the caller's own resources.
             // It is not evidence that the device has stopped.
             if runtime.domain.role() == DomainRole::Driver
@@ -3958,7 +3987,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             || data.as_ref().is_some_and(|volume| !volume.offered)
                             || block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
                             || assignments.iter().any(|access| access.phase() != Phase::Offered)
-                            || !ea_publication.activate(has_clients && !query_only)
+                            || !ea_publication.activate(has_clients && !query_only && !process)
                         {
                             runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                             continue;
@@ -4011,6 +4040,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     if runtime.domain.role() == DomainRole::Ipm {
                         // Only the measured IPM could run before this point.
                         runnable.fill(true);
+                        #[cfg(feature = "ea-protected")]
+                        if let Some(template) = &application {
+                            runnable[template.index()] = false;
+                        }
                         #[cfg(feature = "ea-protected")]
                         exec.hold_drivers(&mut runnable, &direct_indices);
                         // Without any clients there is no mailbox work. Keep IPM
@@ -4639,6 +4672,16 @@ fn handle_console_write(
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
     if !SERIAL_DIAGNOSTICS {
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM process limits verified\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM process limits verified\n", domain_id.get()));
+        }
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM initial thread committed\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM initial thread committed\n", domain_id.get()));
+        }
         if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM allocation limits verified\n"
         {

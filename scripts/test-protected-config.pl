@@ -73,6 +73,16 @@ rejects("mapping_limit = 2\n" . $allocation, qr/dedicated signed IPM window/);
 rejects(qq{mnu_queries = "::ipm::Queries::count"\n} . $allocation, qr/exclusive System channel/);
 rejects($allocation =~ s/system-exclusive-once/system-to-ipm-once/r, qr/memory_allocate must be/);
 
+my $process_path = "$FindBin::Bin/../config/qemu-system-process.toml";
+my $process = read_mboot_config($process_path);
+is($process->{thread_create}, 3, 'signed initial thread');
+open my $app, '<', $process_path or die "$process_path: $!\n";
+my $profile = do { local $/; <$app> };
+close $app;
+rejects($profile =~ s/^thread_create = 3\n//mr, qr/first thread must name/);
+rejects($profile =~ s/thread_create = 3/thread_create = 4/r, qr/must name application/);
+rejects($profile =~ s/autostart = false/autostart = true/r, qr/initially stopped application/);
+
 my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
 my $system_transfer = read_mboot_config($system_path);
 is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');

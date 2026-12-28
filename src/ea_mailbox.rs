@@ -25,11 +25,13 @@ pub const PREFIX: usize = 16;
 pub const MEMORY_PORT: u32 = 11;
 pub const APPLICATION: Endpoint = Endpoint { domain: DomainId::new(3), port: 12 };
 pub const OPERATIONS_PORT: u32 = 17;
+pub const PROCESS_PORT: u32 = 20;
 
 #[derive(Clone, Copy)]
 pub struct SystemPorts {
     pub memory: bool,
     pub operations: bool,
+    pub process: bool,
 }
 
 impl SystemPorts {
@@ -37,6 +39,7 @@ impl SystemPorts {
         match port {
             MEMORY_PORT => self.memory,
             OPERATIONS_PORT => self.operations,
+            PROCESS_PORT => self.process,
             _ => false,
         }
     }
@@ -286,7 +289,7 @@ mod tests {
     use crate::effect::ClockSample;
 
     const IPM: DomainId = DomainId::new(4);
-    const OPERATIONS: SystemPorts = SystemPorts { memory: false, operations: true };
+    const OPERATIONS: SystemPorts = SystemPorts { memory: false, operations: true, process: false };
     const SYSTEM: Endpoint = Endpoint { domain: DomainId::new(1), port: 17 };
     const OTHER: Endpoint = Endpoint { domain: DomainId::new(1), port: 11 };
 
@@ -315,7 +318,7 @@ mod tests {
     #[test]
     fn memory_requests_require_the_current_session_on_the_bound_port_only() {
         let mut queue = Mailbox::<8, 2>::new();
-        let ports = SystemPorts { memory: true, operations: false };
+        let ports = SystemPorts { memory: true, operations: false, process: false };
         let mut bytes = [0; PREFIX + 4];
         bytes[..PREFIX].copy_from_slice(&queue.bind_system(ports, 12.try_into().unwrap()));
         bytes[PREFIX..].copy_from_slice(b"EA01");

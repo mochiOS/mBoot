@@ -740,6 +740,17 @@ if [[ $PROTECTED == 1 ]]; then
     readiness='[mBoot] IPM ready; protected dispatch enabled'
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         readiness='[mBoot] IPM ready; device dispatch disabled'
+        if [[ $("$ROOT/scripts/config-value.pl" "$CONFIG" process_create) == 3 ]]; then
+            readiness='[mBoot] IPM ready; protected dispatch enabled'
+            awk '
+                index($0, "[mBoot] EA process manifest verified") { signed++ }
+                index($0, "[mBoot] Application 3 created, execution held") { if (signed != 1) exit 1; created++ }
+                index($0, "[mBoot] Application 3 initial thread admitted") { if (created != 1) exit 1; admitted++ }
+                index($0, "[mBoot] Application 3 completed") { if (admitted != 1) exit 1; completed++ }
+                index($0, "[Domain 1] IPM initial thread committed") { if (admitted != 1) exit 1; confirmed++ }
+                END { if (signed != 1 || created != 1 || admitted != 1 || completed != 1 || confirmed != 1) exit 1 }
+            ' "$SERIAL_LOG"
+        fi
         window_operation=
         if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" memory_allocate) ]]; then
             window_operation=allocation

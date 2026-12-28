@@ -146,9 +146,15 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
-my $system_feature = $config->{memory_allocate} ? 'system-allocate' :
+my $system_feature = $config->{process_create} ? 'system-process' :
+    $config->{memory_allocate} ? 'system-allocate' :
     $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
+if (($ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0') eq '1') {
+    $config->{process_create} && !length($prebuilt_system // '')
+        or die "process test requires a source-built System and an application template\n";
+    $system_feature = 'system-process-test';
+}
 if (($ENV{MBOOT_TEST_SYSTEM_ALLOCATION} // '0') eq '1') {
     $config->{memory_allocate} && !length($prebuilt_system // '')
         or die "allocation test requires a source-built System and a dedicated window\n";
@@ -215,6 +221,32 @@ for my $name (keys %required_initramfs) {
     defined $initramfs_images{$name} && length $initramfs_images{$name}
         or die "boot module '$name' is required but no image path was supplied\n";
     $initramfs_images{$name} = absolute_existing($initramfs_images{$name});
+}
+# 署名した Data VM の実体をそのまま格納する。再コンパイルで測定値を変えない。
+if ($required_images{'block-adapter'} && length($ENV{MBOOT_EXEC_PAGES} // '')
+        && length($ENV{MBOOT_DATA_ADAPTER} // '')) {
+    $domain_images{'block-adapter'} = { path => absolute_existing($ENV{MBOOT_DATA_ADAPTER}) };
+}
+my @native_images = grep {
+    defined $domain_images{$_}->{bin} && $_ ne 'mochios-system'
+} sort keys %required_images;
+if (@native_images) {
+    my @bins = map { ('--bin', $domain_images{$_}->{bin}) } @native_images;
+    run_env(
+        { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
+        $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
+        '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
+        '--no-default-features', '--features', 'domain-probes', @bins,
+        @mnu_patches,
+    );
+}
+my $inputs = File::Temp->newdir('inputs-XXXXXXXX', DIR => $work);
+my $process_image = '';
+if ($config->{process_create}) {
+    my ($app) = grep { $_->{role} eq 'application' } @{$config->{domains}};
+    my $image = $domain_images{$app->{image}};
+    $process_image = stage_input($image->{path}, "$inputs/application.elf");
+    $image->{path} = $process_image;
 }
 if ($protected) {
     my $ipm = $ENV{IPM_DIR} // "$mboot_dir/../ipm";
@@ -347,6 +379,7 @@ if ($protected) {
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
+        "-DIPM_PROCESS_IMAGE=$process_image",
         '-DIPM_MEMORY_ALLOCATE=' . $config->{memory_allocate},
         '-DIPM_MEMORY_TRANSFER=' . $config->{memory_transfer},
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
@@ -356,24 +389,6 @@ if ($protected) {
         '-DIPM_MNU_EFFECTS=' . ($config->{mnu_effects} // ''),
         '-DIPM_MNU_QUERIES=' . ($config->{mnu_queries} // ''));
     run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');
-}
-# 署名した Data VM の実体をそのまま格納する。再コンパイルで測定値を変えない。
-if ($required_images{'block-adapter'} && length($ENV{MBOOT_EXEC_PAGES} // '')
-        && length($ENV{MBOOT_DATA_ADAPTER} // '')) {
-    $domain_images{'block-adapter'} = { path => absolute_existing($ENV{MBOOT_DATA_ADAPTER}) };
-}
-my @native_images = grep {
-    defined $domain_images{$_}->{bin} && $_ ne 'mochios-system'
-} sort keys %required_images;
-if (@native_images) {
-    my @bins = map { ('--bin', $domain_images{$_}->{bin}) } @native_images;
-    run_env(
-        { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
-        $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
-        '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', 'domain-probes', @bins,
-        @mnu_patches,
-    );
 }
 if ($required_images{'mochios-system'} && !(defined $prebuilt_system && length $prebuilt_system)) {
     run_env(
@@ -396,7 +411,6 @@ if ($required_images{'mochios'}) {
     );
 }
 # 並行ビルドで元のパスが差し替わっても、起動マニフェストと全媒体に同じ内容を使う。
-my $inputs = File::Temp->newdir('inputs-XXXXXXXX', DIR => $work);
 for my $name (sort keys %required_images) {
     my $path = $domain_images{$name}->{path};
     -s $path or die "Domain image was not produced: $path\n";
@@ -415,7 +429,7 @@ run(
 );
 
 # 確定した全イメージのハッシュを含む起動設定に署名する。
-if ($config->{memory_transfer} || $config->{memory_allocate}) {
+if ($config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create}) {
     my $key = $ENV{MBOOT_TRANSFER_KEY} // '';
     my $signature = $ENV{MBOOT_TRANSFER_SIGNATURE} // '';
     if (($ENV{MBOOT_DEVELOPMENT_TRANSFER} // '') eq '1') {
