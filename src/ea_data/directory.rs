@@ -8,6 +8,7 @@ const REQUEST: u64 = 0x4541_013d;
 pub(super) const REPLY: u64 = 0x4541_013e;
 const MAX_FRAME: usize = 512;
 const MAX_REPLY: usize = 60;
+const MAX_REFERENCE_REPLY: usize = 78;
 
 impl Volume {
     pub(super) fn request_directory(
@@ -46,7 +47,7 @@ impl Volume {
         }
         #[cfg(feature = "ea-data-trace")]
         super::super::serial::print(format_args!("[mBoot] Data directory submitted\n"));
-        let limit = if length == MAX_FRAME { MAX_REPLY + 256 } else { MAX_REPLY };
+        let limit = if length == MAX_FRAME { MAX_REPLY + 256 } else { length.min(MAX_REFERENCE_REPLY) };
         self.directory_reply = Some((range, limit));
         run[self.system] = false;
         guests[self.monitor].pending_result = REQUEST;
