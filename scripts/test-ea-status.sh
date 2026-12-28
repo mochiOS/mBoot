@@ -1162,6 +1162,9 @@ passed() {
                 grep -Fq '[Domain 3] EA IPC: channel reference disclosed once' "$log" || return 1
                 grep -Fq '[Domain 3] EA IPC: stale buffer version rejected' "$log" || return 1
             fi
+            if [[ $mode == ipc-async-generation || $mode == ipc-async-generation-read ]]; then
+                grep -Fq '[Domain 4] IPM: only original stop and status principals confirmed retirement' "$log" || return 1
+            fi
             if [[ $mode == ipc-async-generation-read ]]; then
                 grep -Fq '[Domain 4] IPM: recipient retirement retained the original delivery' "$log" || return 1
             elif [[ $mode == ipc-async-generation ]]; then
