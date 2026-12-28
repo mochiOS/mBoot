@@ -171,8 +171,12 @@ $(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$(IPM_MODULES)"; then \
 		modules=$$(sha256sum < "$(IPM_MODULES)"); modules=$${modules%% *}; \
 	fi; \
-	signature="v11 $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
-	if test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
+	transfer=none; \
+	if test -n "$${MBOOT_TRANSFER_KEY:-}$${MBOOT_TRANSFER_SIGNATURE:-}" || test "$${MBOOT_DEVELOPMENT_TRANSFER:-0}" = 1; then \
+		transfer=sign; \
+	fi; \
+	signature="v12 $$transfer $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$window $$data $${profile%% *} $$modules"; \
+	if test "$$transfer" = none && test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
 		echo 'mnu repository was not found; set MNU_DIR=/path/to/mnu' >&2; exit 1; \

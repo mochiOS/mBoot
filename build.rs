@@ -117,12 +117,21 @@ fn main() {
         assert_eq!(actual, expected, "Data policy changed");
     }
 
+    let transfer_key = transfer_input("MBOOT_TRANSFER_KEY", 44);
+    let transfer_signature = transfer_input("MBOOT_TRANSFER_SIGNATURE", 64);
+    assert_eq!(transfer_key.is_empty(), transfer_signature.is_empty(), "incomplete transfer signature");
+    if !transfer_key.is_empty() {
+        assert!(transfer_key.starts_with(&[0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0]),
+            "expected Ed25519 SubjectPublicKeyInfo");
+    }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     fs::write(
         output,
         format!(
             "pub const EMBEDDED_LAUNCH_MANIFEST_SHA256: [u8; 32] = {digest:?};\n\
+             pub const TRANSFER_KEY: &[u8] = &{transfer_key:?};\n\
+             pub const TRANSFER_SIGNATURE: &[u8] = &{transfer_signature:?};\n\
              pub const CODE_RULE_KEY: Option<[u8; 32]> = {key:?};\n\
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
              pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
@@ -131,6 +140,18 @@ fn main() {
         ),
     )
     .expect("failed to write the embedded Launch Manifest digest");
+}
+
+fn transfer_input(name: &str, size: usize) -> Vec<u8> {
+    println!("cargo:rerun-if-env-changed={name}");
+    let Some(path) = env::var_os(name).filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let path = PathBuf::from(path);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = fs::read(path).expect("cannot read transfer authorization");
+    assert_eq!(bytes.len(), size, "invalid {name}");
+    bytes
 }
 
 fn build_boot_logo() {

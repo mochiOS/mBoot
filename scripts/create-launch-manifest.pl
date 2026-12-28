@@ -51,7 +51,7 @@ my $header = pack(
     $header_size + $entry_size * $domain_count + $channel_entry_size * $channel_count
         + $device_entry_size * $device_count,
     $channel_count, $channel_entry_size, $device_count, $device_entry_size,
-    $config->{mapping_limit} - 1,
+    ($config->{mapping_limit} - 1) | ($config->{memory_transfer} ? 0x100 : 0),
 );
 
 my %image_bytes;

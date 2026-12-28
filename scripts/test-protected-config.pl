@@ -55,6 +55,20 @@ is(read_mboot_config($multiple->filename)->{mapping_limit}, 3, 'multiple mapping
 open my $signed_input, '<', "$FindBin::Bin/../config/qemu-ea-modules.toml" or die "$!\n";
 my $signed_source = do { local $/; <$signed_input> };
 close $signed_input;
+
+my $transfer = qq{memory_transfer = "system-to-ipm-once"\n};
+is(read_mboot_config($config)->{memory_transfer}, '', 'transfer disabled by default');
+my $transfer_profile = File::Temp->new();
+print {$transfer_profile} $transfer, $signed_source;
+close $transfer_profile;
+is(read_mboot_config($transfer_profile->filename)->{memory_transfer}, 'system-to-ipm-once',
+    'one transfer to the IPM with a signed module');
+rejects($transfer . $source, qr/dedicated signed IPM window/);
+rejects($transfer . "mapping_limit = 2\n" . $signed_source, qr/dedicated signed IPM window/);
+rejects($transfer . $recovery . $signed_source, qr/dedicated signed IPM window/);
+rejects("memory_transfer = true\n" . $signed_source, qr/memory_transfer must be/);
+rejects($signed_source . "\n" . $transfer, qr/memory_transfer must be/);
+
 my $signed_profile = File::Temp->new();
 print {$signed_profile} $recovery, $signed_source;
 close $signed_profile;

@@ -340,6 +340,7 @@ if ($protected) {
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
+        '-DIPM_MEMORY_TRANSFER=' . $config->{memory_transfer},
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),
         '-DIPM_REPAIR_ARGUMENTS=' . ($config->{repair_arguments} // ''),
         '-DIPM_REPAIR_EFFECT=' . ($config->{repair_effect} // ''),
@@ -404,6 +405,35 @@ run(
     map({ ('--initramfs', "$_=$initramfs_images{$_}") } sort keys %required_initramfs),
     '--output', $manifest,
 );
+
+# 確定した全イメージのハッシュを含む起動設定に署名する。
+if ($config->{memory_transfer}) {
+    my $key = $ENV{MBOOT_TRANSFER_KEY} // '';
+    my $signature = $ENV{MBOOT_TRANSFER_SIGNATURE} // '';
+    if (($ENV{MBOOT_DEVELOPMENT_TRANSFER} // '') eq '1') {
+        die "development and external transfer keys cannot be mixed\n" if length($key) || length($signature);
+        my $private = "$inputs/transfer.pem";
+        $key = "$inputs/transfer.der";
+        $signature = "$inputs/transfer.sig";
+        run('openssl', 'genpkey', '-algorithm', 'ED25519', '-out', $private);
+        run('openssl', 'pkey', '-in', $private, '-pubout', '-outform', 'DER', '-out', $key);
+        run('openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', $private, '-in', $manifest, '-out', $signature);
+        unlink $private or die "cannot remove development transfer key: $!\n";
+    }
+    else {
+        die "sign $manifest and supply MBOOT_TRANSFER_KEY and MBOOT_TRANSFER_SIGNATURE\n"
+            unless length($key) && length($signature);
+        $key = stage_input($key, "$inputs/transfer.der");
+        $signature = stage_input($signature, "$inputs/transfer.sig");
+    }
+    run('openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER', '-inkey', $key,
+        '-in', $manifest, '-sigfile', $signature);
+    $ENV{MBOOT_TRANSFER_KEY} = $key;
+    $ENV{MBOOT_TRANSFER_SIGNATURE} = $signature;
+}
+else {
+    delete @ENV{qw(MBOOT_TRANSFER_KEY MBOOT_TRANSFER_SIGNATURE)};
+}
 
 my $launch_manifest_path = '\\EFI\\MBOOT\\LAUNCH.MF';
 my @network_files = ({ path => $launch_manifest_path, source => $manifest });

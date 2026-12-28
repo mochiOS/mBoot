@@ -275,7 +275,7 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || read_u32(bytes, 28)? > 2
+            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100)
         {
             return Err(Error::InvalidManifest);
         }
@@ -382,7 +382,15 @@ impl<'a> LaunchManifest<'a> {
             }
         }
         let recovery = manifest.recovery_port()?;
-        if manifest.mapping_limit() > 1 {
+        if manifest.memory_transfer() {
+            let monitor = manifest.domain_by_id(4).ok_or(Error::InvalidManifest)?;
+            if isolated || display || recovery.is_some() || device_count != 0
+                || monitor.initramfs_path != Some(r"\EFI\MBOOT\IPM.EAM")
+            {
+                return Err(Error::InvalidManifest);
+            }
+        }
+        if manifest.mapping_limit() > 1 || manifest.memory_transfer() {
             let mut connected = false;
             for index in 0..event_channel_count {
                 let channel = manifest.event_channel(index)?;
@@ -404,6 +412,10 @@ impl<'a> LaunchManifest<'a> {
     /// ヘッダー末尾には追加枠数を格納する。従来のゼロは一件のまま。
     pub fn mapping_limit(self) -> usize {
         usize::from(self.bytes[28]) + 1
+    }
+
+    pub fn memory_transfer(self) -> bool {
+        self.bytes[29] == 1
     }
 
     /// メモリ再発行の申請経路。論理停止の通知では有効にしない。
@@ -971,6 +983,20 @@ mod tests {
         bytes[16..20].copy_from_slice(&size.to_le_bytes());
         bytes[20] = 1;
         assert_eq!(parse(&bytes), Ok(2));
+
+        // 移転と追加枠は排他。移転には IPM の規則も必要。
+        let mut transfer = bytes.clone();
+        transfer[29] = 1;
+        assert_eq!(parse(&transfer), Err(Error::InvalidManifest));
+        transfer[28] = 0;
+        assert_eq!(parse(&transfer), Err(Error::InvalidManifest));
+        let eam = br"\EFI\MBOOT\IPM.EAM";
+        transfer[ipm + 74] = eam.len() as u8;
+        transfer[ipm + 192..ipm + 192 + eam.len()].copy_from_slice(eam);
+        assert_eq!(parse(&transfer), Ok(1));
+        transfer[port + 4] = 12;
+        assert_eq!(parse(&transfer), Err(Error::InvalidManifest));
+
         let digest = Sha256::digest(&bytes).into();
         bytes[28] = 2;
         assert!(matches!(LaunchManifest::parse(&bytes, digest), Err(Error::ManifestDigestMismatch)));

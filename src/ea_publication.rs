@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 pub const IPM_DOMAIN: u32 = 4;
 pub const RELEASE_MAPPING: u64 = 0x4541_0141;
 pub const CLEAR_MAPPING: u64 = 0x4541_0142;
+pub const TRANSFER_READY: u64 = 0x4541_0143;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
@@ -76,6 +77,7 @@ pub struct Publication {
     sealed: Option<Registration>,
     backing: Option<MappingBacking>,
     backing_lost: bool,
+    transfer: bool,
     cleared: bool,
     #[cfg(feature = "ea-recovery-backing-test")]
     pub(crate) recovery_observed: bool,
@@ -98,7 +100,7 @@ impl Publication {
         NonZeroU64::new(epoch).expect("invalid EA boot epoch")
     }
 
-    pub fn new(entropy: &[u8; 32], recovery: bool, mapping_limit: usize) -> Self {
+    pub fn new(entropy: &[u8; 32], recovery: bool, mapping_limit: usize, transfer: bool) -> Self {
         let boot_epoch = Self::boot_epoch(entropy);
         #[cfg(feature = "ea-boot-replay-test")]
         let boot_epoch = {
@@ -150,6 +152,7 @@ impl Publication {
             sealed: None,
             backing: None,
             backing_lost: false,
+            transfer,
             cleared: false,
             #[cfg(feature = "ea-recovery-backing-test")]
             recovery_observed: false,
@@ -405,12 +408,16 @@ impl Publication {
         self.scope.block();
     }
 
+    pub fn transfer_ready(&self, owner: DomainGeneration, boot: u64) -> bool {
+        self.transfer && !self.cleared && !self.recovery && self.mapping_limit == 1
+            && self.binding.endpoint.ipm == owner && self.binding.boot_epoch.get() == boot
+    }
+
     pub fn take_stopped_window(
         &mut self, owner: DomainGeneration, boot: u64, target: u64, generation: u64,
         current: Option<MappingBacking>,
     ) -> Option<MappingBacking> {
-        if self.cleared || self.recovery || self.mapping_limit != 1 || !self.stopped()
-            || self.binding.endpoint.ipm != owner || self.binding.boot_epoch.get() != boot
+        if !self.transfer_ready(owner, boot) || !self.stopped()
             || target != self.binding.target.id.get() || generation != self.binding.target.generation.get()
             || self.sealed.is_none() || self.scope.live_mappings().next().is_some()
         {

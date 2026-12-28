@@ -538,6 +538,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     };
+    if manifest.memory_transfer() {
+        if !cfg!(feature = "ea-protected") || mboot::effect::verify_transfer_manifest(
+            TRANSFER_KEY, &manifest_bytes, TRANSFER_SIGNATURE,
+        ).is_err() {
+            serial::print(format_args!("[mBoot] EA transfer manifest signature rejected\n"));
+            return Status::SECURITY_VIOLATION;
+        }
+        serial::print(format_args!("[mBoot] EA transfer manifest verified\n"));
+    }
     if backend == BackendKind::AmdSvm
         && manifest.domain_count() >= features.address_space_ids as usize
     {
@@ -1784,6 +1793,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         &runtime_domains[0].entropy_root,
         manifest.recovery_channel().unwrap_or(false),
         manifest.mapping_limit(),
+        manifest.memory_transfer(),
     );
     let mut grants = GrantTable::new();
     for index in 0..manifest.event_channel_count() {
@@ -2919,6 +2929,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             } else {
                 0
             };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::TRANSFER_READY {
+            let caller = &runtime_domains[index];
+            let approved = caller.domain.role() == DomainRole::Ipm && caller.restart_count == 0
+                && ea_publication.transfer_ready(ea_owner(caller), vm_exit.arg0);
+            runtime_domains[index].pending_result = u64::from(approved);
             continue;
         }
         #[cfg(feature = "ea-protected")]

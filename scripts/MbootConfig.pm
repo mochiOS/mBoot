@@ -80,6 +80,10 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
+        if ($key eq 'memory_transfer') {
+            $current == \%root && $raw =~ /\A(["'])system-to-ipm-once\1\z/
+                or die "$path:$line_number: memory_transfer must be the root system-to-ipm-once contract\n";
+        }
         if ($key eq 'mapping_limit') {
             $current == \%root && $raw =~ /^[123]$/
                 or die "$path:$line_number: mapping_limit must be a root integer from 1 to 3\n";
@@ -292,7 +296,14 @@ sub read_mboot_config {
     }
 
     $root{mapping_limit} //= 1;
-    if ($root{mapping_limit} > 1) {
+    $root{memory_transfer} //= '';
+    if ($root{memory_transfer}) {
+        $root{version} == 6 && $root{mapping_limit} == 1 && !@devices && !$root{recovery}
+            && (grep { $_->{id} == 4 && $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam'
+                       && $_->{initramfs_path} eq '\EFI\MBOOT\IPM.EAM' } @domains)
+            or die "$path: memory transfer requires a dedicated signed IPM window\n";
+    }
+    if ($root{mapping_limit} > 1 || $root{memory_transfer}) {
         my $connected = grep {
             $_->{port_a} == 11 && $_->{port_b} == 11 &&
                 (($_->{domain_a} == 1 && $_->{domain_b} == 4) ||

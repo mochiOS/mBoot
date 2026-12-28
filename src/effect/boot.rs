@@ -296,6 +296,14 @@ fn valid_module_name(name: &str) -> bool {
     })
 }
 
+/// 起動時に固定した公開鍵で、領域移転の指定と全成果物のハッシュを一緒に検証する。
+pub fn verify_transfer_manifest(key: &[u8], manifest: &[u8], signature: &[u8]) -> Result<()> {
+    let prefix = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+    let raw = key.strip_prefix(&prefix).and_then(|bytes| bytes.try_into().ok())
+        .ok_or(BootAuthorizationError::UntrustedKey)?;
+    verify_signature(raw, manifest, signature)
+}
+
 pub(super) fn verify_signature(public_key: [u8; 32], message: &[u8], signature: &[u8]) -> Result<()> {
     let key = VerifyingKey::from_bytes(&public_key).map_err(|_| BootAuthorizationError::UntrustedKey)?;
     if key.is_weak() || key.to_edwards().compress().to_bytes() != public_key {
