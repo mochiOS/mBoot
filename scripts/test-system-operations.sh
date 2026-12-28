@@ -185,7 +185,8 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
         index($0, "[mBoot] Application share moved pages rejected") { if (started != 1) exit 1; moved++ }
         index($0, "[mBoot] Application share reserved serial=") { if (moved != 1 || $NF != "serial=5") exit 1; reserved++ }
         index($0, "[Domain 3] Application share limits verified") { if (reserved != 1) exit 1; verified++ }
-        index($0, "[mBoot] Application share published serial=") { if (reserved != 1 || $NF != "serial=5") exit 1; published++ }
+        index($0, "[mBoot] Application share measurement mismatch injected") { if (reserved != 1 || published) exit 1; mismatch++ }
+        index($0, "[mBoot] Application share published serial=") { if (mismatch != 1 || reserved != 1 || $NF != "serial=5") exit 1; published++ }
         index($0, "[mBoot] Application share closed serial=") { if (published != 1 || verified != 1 || moved != 2 || $NF != "serial=5") exit 1; closed++ }
         index($0, "[Domain 4] IPM application offer cancelled") { if (closed != 1) exit 1; cancelled++ }
         index($0, "[mBoot] Application 3 execution stopped") { if (cancelled != 1) exit 1; stopped++ }

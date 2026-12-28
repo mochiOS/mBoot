@@ -32,6 +32,18 @@ fn measure(window: &ShareWindow, destination: u64) {
     }
 }
 
+// 試験時の最初の再測定だけ、IPM に渡す写しの末尾を変える。共有元には触れない。
+#[cfg(feature = "ea-process-share-test")]
+fn reject_first_measurement(page: u64) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    if FIRST.swap(false, Ordering::Relaxed) {
+        unsafe { *((page + 31) as *mut u8) ^= 1 };
+        serial::print(format_args!("[mBoot] Application share measurement mismatch injected
+"));
+    }
+}
+
 fn waiting(vm: &RuntimeDomain, runnable: bool, port: u32) -> bool {
     let state = WaitState::Mailbox { ports: 1 << port, deliver: true };
     !runnable && vm.waiting == state && vm.domain.state() == DomainState::Running
@@ -85,7 +97,11 @@ impl Template {
         }
         verify(window, domains, index);
         match exit.hypercall_number {
-            INSPECT_SHARE => measure(window, page),
+            INSPECT_SHARE => {
+                measure(window, page);
+                #[cfg(feature = "ea-process-share-test")]
+                reject_first_measurement(page);
+            }
             PUBLISH_SHARE => {
                 unsafe { checked(window.publish(domains[target].domain.nested_pages(), serial)) };
                 flush(&mut domains[target], scratch);
