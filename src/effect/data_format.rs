@@ -4,17 +4,24 @@ pub const METADATA_DOMAIN: &[u8] = b"mBoot-Data-Metadata-1\0";
 pub const DIRECTORY_DOMAIN: &[u8] = b"mBoot-Data-Metadata-2\0";
 pub const RESERVED_DOMAIN: &[u8] = b"mBoot-Data-Metadata-3\0";
 pub const EXTENT_DOMAIN: &[u8] = b"mBoot-Data-Metadata-4\0";
+pub const CONTENT_DOMAIN: &[u8] = b"mBoot-Data-Metadata-5\0";
 pub const BIND_FLAG: u8 = 0x40;
 pub const RESERVED_FLAG: u8 = 0x80;
 pub const METADATA_RECORD: usize = 40;
 
 pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let extent = body.starts_with(EXTENT_DOMAIN);
+    let content = body.starts_with(CONTENT_DOMAIN);
+    let extent = content || body.starts_with(EXTENT_DOMAIN);
     let reserved = extent || body.starts_with(RESERVED_DOMAIN);
     let (payload, length) = if let Some(payload) = body.strip_prefix(METADATA_DOMAIN) {
         (payload, 0)
     } else {
-        let domain = if extent { EXTENT_DOMAIN } else if reserved { RESERVED_DOMAIN } else { DIRECTORY_DOMAIN };
+        let domain = match (content, extent, reserved) {
+            (true, _, _) => CONTENT_DOMAIN,
+            (_, true, _) => EXTENT_DOMAIN,
+            (_, _, true) => RESERVED_DOMAIN,
+            _ => DIRECTORY_DOMAIN,
+        };
         let payload = body.strip_prefix(domain)?;
         let (data, trailer) = payload.split_at(payload.len().checked_sub(2)?);
         let length = u16::from_le_bytes(trailer.try_into().ok()?) as usize;
@@ -38,7 +45,8 @@ pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
         return None;
     }
     let flags = rule.get(12).copied().unwrap_or_default();
-    if (flags & BIND_FLAG != 0) != extent || (extent && flags != (RESERVED_FLAG | BIND_FLAG | 1)) {
+    let expected = RESERVED_FLAG | BIND_FLAG | 1 | if content { 0x30 } else { 0 };
+    if (flags & BIND_FLAG != 0) != extent || (flags & 0x30 != 0) != content || (extent && flags != expected) {
         return None;
     }
     Some((device, rows, rule))

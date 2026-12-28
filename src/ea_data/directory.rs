@@ -46,7 +46,8 @@ impl Volume {
         }
         #[cfg(feature = "ea-data-trace")]
         super::super::serial::print(format_args!("[mBoot] Data directory submitted\n"));
-        self.directory_reply = Some(range);
+        let limit = if length == MAX_FRAME { MAX_REPLY + 256 } else { MAX_REPLY };
+        self.directory_reply = Some((range, limit));
         run[self.system] = false;
         guests[self.monitor].pending_result = REQUEST;
         run[self.monitor] = true;
@@ -59,14 +60,15 @@ impl Volume {
         run: &mut [bool],
         exit: VmExit,
     ) -> Option<()> {
+        let (range, limit) = self.directory_reply?;
         if !self.channel.directory_ready() || !self.decisions.current(exit.arg1, exit.arg2)
-            || exit.arg0 > MAX_REPLY as u64 || run[self.system] || run[self.adapter]
+            || exit.arg0 > limit as u64 || run[self.system] || run[self.adapter]
         {
             return None;
         }
 
         // 返信先は要求時のゲスト領域に固定し、送出直前に再検査する。
-        let destination = Self::transfer_page(guests, run, self.system, self.adapter, self.directory_reply)?;
+        let destination = Self::transfer_page(guests, run, self.system, self.adapter, Some(range))?;
         let page = ea_control_page(&guests[self.monitor], 4096)? as *const u8;
         if exit.arg0 != 0 {
             unsafe { core::ptr::copy_nonoverlapping(page.add(4), destination as *mut u8, exit.arg0 as usize) };

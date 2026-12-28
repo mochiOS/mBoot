@@ -12,14 +12,15 @@ our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
 sub directory_rule {
     my ($setting) = @_;
     my ($parent, $file, $actions, $hex, $reserved) = $setting =~
-        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink|create,bind):((?:[0-9a-f]{2}){1,255})(:reserved)?\z/;
+        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink|create,bind|create,bind,write,read):((?:[0-9a-f]{2}){1,255})(:reserved)?\z/;
     defined $hex && $parent != $file or die "invalid Data directory rule\n";
 
     my $name = pack("H*", $hex);
     decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
     $name !~ m{[\0/]} && $name ne '.' && $name ne '..' or die "invalid Data directory name\n";
-    my %rights = (create => 1, unlink => 2, 'create,unlink' => 3, 'create,bind' => 0x41);
-    $actions eq 'create,bind' && !defined $reserved and die "bind requires reserved Data extent\n";
+    my %rights = (create => 1, unlink => 2, 'create,unlink' => 3, 'create,bind' => 0x41,
+                  'create,bind,write,read' => 0x71);
+    ($rights{$actions} & 0x40) && !defined $reserved and die "bind requires reserved Data extent\n";
     my $flags = $rights{$actions} | (defined $reserved ? 0x80 : 0);
     return pack("V3C", 1, $parent, $file, $flags) . $name;
 }
@@ -71,6 +72,7 @@ sub data_policy_body {
     $reserved && $end > (262144 - 8 * $pages) * 512 and die "Data metadata overlaps reserved directory\n";
     check_directory_layout($pages, @ranges) if $reserved;
     my $version = $reserved ? 2 + $pages : 2;
+    $version = 5 if ord(substr($rule, 12, 1)) & 0x30;
     substr($body, 0, length("mBoot-Data-Metadata-1\0")) = "mBoot-Data-Metadata-$version\0";
     return $body . $rule . pack("v", length($rule));
 }

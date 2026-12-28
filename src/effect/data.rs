@@ -608,6 +608,12 @@ mod tests {
         assert!(Metadata::authenticate(&encode(reserved, 0xc1), key).is_none());
         assert!(Metadata::authenticate(&encode(extent, 0x81), key).is_none());
         assert!(Metadata::authenticate(&encode(extent, 0xc3), key).is_none());
+        let content = data_format::CONTENT_DOMAIN;
+        assert!(Metadata::authenticate(&encode(extent, 0xf1), key).is_none());
+        assert!(Metadata::authenticate(&encode(content, 0xc1), key).is_none());
+        assert!(Metadata::authenticate(&encode(content, 0xe1), key).is_none());
+        assert!(Metadata::authenticate(&encode(content, 0xf1), key).is_some());
+
         let bound = encode(extent, 0xc1);
         let policy = Metadata::authenticate(&bound, key).unwrap();
         assert_eq!(policy.system_sectors(), SECTORS - 16);

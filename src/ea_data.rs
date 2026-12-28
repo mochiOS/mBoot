@@ -53,7 +53,7 @@ pub struct Volume {
     decisions: Decisions,
     pending_metadata: Metadata<'static>,
     buffer: Option<EffectGuestRange>,
-    directory_reply: Option<EffectGuestRange>,
+    directory_reply: Option<(EffectGuestRange, usize)>,
     checking_report: bool,
     pub accepted: bool,
     pub claimed: bool,

@@ -356,6 +356,10 @@ close $data_input;
     my $extent = '3:20:create,bind:61:reserved';
     my $short = $layout;
     substr($short, 7, 64) = sha256_hex(pack('V', 32766));
+    my $content = data_policy_body({%$volume, data_directory => '3:20:create,bind,write,read:61:reserved',
+                                    data_metadata => $short});
+    like($content, qr/^mBoot-Data-Metadata-5\0/, 'content rights require a distinct signature');
+    is(substr($content, -16), pack("V3CCv", 1, 3, 20, 0xf1, 0x61, 14), 'one write and read');
     my $bound = data_policy_body({%$volume, data_directory => $extent, data_metadata => $short});
     like($bound, qr/^mBoot-Data-Metadata-4\0/, 'binding requires its own signature domain');
     is(substr($bound, -16), pack("V3CCv", 1, 3, 20, 0xc1, 0x61, 14), 'exact binding rights');

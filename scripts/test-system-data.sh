@@ -206,15 +206,17 @@ reject_stale_policy() {
 
 previous=$(access_time)
 profile=${2:-data}
+content=false
+if [[ $suite == data-directory-content ]]; then content=true; fi
 reserved=false
-if [[ $suite == data-directory-reserved || $suite == data-directory-update || $suite == data-directory-extent ]]; then
+if [[ $suite == data-directory-reserved || $suite == data-directory-update || $suite == data-directory-extent || $content == true ]]; then
     reserved=true
 fi
 if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-extent|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-content|data-directory-extent|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -526,10 +528,10 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
         [[ $(od -An -tu4 -j 1028 -N 4 "$HV_DATA_VOLUME" | tr -d ' ') == 32768 ]]
         cp --sparse=always "$HV_DATA_VOLUME" "$work/overlap.img"
         blocks=32767
-        if [[ $suite == data-directory-extent ]]; then blocks=32766; fi
+        if [[ $suite == data-directory-extent || $content == true ]]; then blocks=32766; fi
         resize2fs "$HV_DATA_VOLUME" "$blocks"
         truncate -s 128M "$HV_DATA_VOLUME"
-        if [[ $suite == data-directory-extent ]]; then
+        if [[ $suite == data-directory-extent || $content == true ]]; then
             dd if=/dev/urandom of="$HV_DATA_VOLUME" bs=4096 seek=32766 count=1 conv=notrunc status=none
         fi
         dd if=/dev/zero of="$HV_DATA_VOLUME" bs=4096 seek=32767 count=1 conv=notrunc status=none
@@ -557,7 +559,9 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     fi
     IFS=, read -ra ranges <<< "$range"
     {
-        if [[ $suite == data-directory-extent ]]; then
+        if [[ $content == true ]]; then
+            printf 'data_directory = "3:20:create,bind,write,read:61:reserved"\n'
+        elif [[ $suite == data-directory-extent ]]; then
             printf 'data_directory = "3:20:create,bind:61:reserved"\n'
         elif [[ $reserved == true ]]; then
             printf 'data_directory = "3:20:create,unlink:61:reserved"\n'
@@ -570,7 +574,7 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
     case $suite in
-        data-policy-mask|data-directory-unbound|data-directory-update|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
+        data-policy-mask|data-directory-unbound|data-directory-update|data-directory-content|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
     esac
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
@@ -840,19 +844,30 @@ for boot in 1 2; do
         ' "$HV_SERIAL_LOG"
         check_policy_ranges
     fi
-    if [[ $suite == data-directory-extent ]]; then
-        awk '
+    if [[ $suite == data-directory-extent || $content == true ]]; then
+        awk -v content="$content" '
             { sub(/\r$/, "") }
             /Data directory submitted$/ { requests++ }
             /Data write lba=262136 sectors=8$/ { if (requests != 2 || ++names != 1) bad=1 }
             /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
-            END { if (bad || requests != 6 || names != 1 || writes != 1) exit 1 }
+            /Data write lba=262128 sectors=1$/ { if (requests != 8 || ++updates != 1) bad=1 }
+            END { if (bad || requests != (content == "true" ? 14 : 6) || names != 1 || writes != 1 ||
+                      updates != (content == "true" ? 1 : 0)) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
-        dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp -n 4096 - /dev/zero
+        if [[ $content == true ]]; then
+            python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)).ljust(4096, bytes(1)))' > "$work/content"
+            dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp - "$work/content"
+        else
+            dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp -n 4096 - /dev/zero
+        fi
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
-        echo 'Data extent: PASS (range rejection, initialization and replay)'
+        if [[ $content == true ]]; then
+            echo 'Data content: PASS (single write, verified read, replay and reuse checks)'
+        else
+            echo 'Data extent: PASS (range rejection, initialization and replay)'
+        fi
         exit 0
     fi
     if [[ $suite == data-directory-update ]]; then
