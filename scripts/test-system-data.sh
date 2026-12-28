@@ -188,7 +188,7 @@ if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-mask|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -225,6 +225,11 @@ esac
 export HV_MEMORY_MIB=${HV_MEMORY_MIB:-$memory} HV_TIMEOUT_SECONDS=${HV_TIMEOUT_SECONDS:-90}
 export HV_CONFIG="config/qemu-system-$profile.toml" HV_DISK_IMAGE="$work/mochiOS.img"
 export HV_DESKTOP_MARKER='IPM approved executable slot 11 count='
+
+# Data 単体の構成はネイティブのストレージ VM だけを使う。
+case "$profile" in
+    display|input) "$make" -C mdriver build ;;
+esac
 
 # 入力用の標準構成を維持し、操作の入口を持たない二つの不変条件だけを署名する。
 prepare_external_objects() {
@@ -484,11 +489,22 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
-if [[ $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-moved ]]; then
+if [[ $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
     bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
     [[ $bytes =~ ^(1024|2048|4096)$ ]]
     if [[ $suite == data-policy-moved ]]; then
         prepare_policy_files
+    elif [[ $suite == data-policy-mask ]]; then
+        # ext4 の i_atime 上位バイトは初期値 0x41、更新時は 0x6d と 0x70。
+        debugfs -w -R 'set_inode_field /var/lib/packages atime 1104537600' "$HV_DATA_VOLUME"
+        read -r table position < <(debugfs -R 'imap /var/lib/packages' "$HV_DATA_VOLUME" 2>/dev/null |
+            awk '/located at block/ {sub(/,/, "", $4); print $4, $6}')
+        [[ $table =~ ^[1-9][0-9]*$ && $position =~ ^0x[0-9a-f]+$ ]]
+        start=$((table * bytes + position + 11))
+        [[ $(od -An -tx1 -j "$start" -N 1 "$HV_DATA_VOLUME" | tr -d ' ') == 41 ]]
+        digest=$(printf '\0' | sha256sum)
+        range="$start:1:${digest%% *}:10"
+        e2fsck -fn "$HV_DATA_VOLUME"
     else
         # 起動設定だけでルートディレクトリの先頭ブロックを保護する。
         root=$(debugfs -R 'bmap / 0' "$HV_DATA_VOLUME" 2>/dev/null)
@@ -497,11 +513,15 @@ if [[ $suite == data-policy || $suite == data-policy-stale || $suite == data-pol
     fi
     IFS=, read -ra ranges <<< "$range"
     {
+        if [[ $suite == data-directory-unbound ]]; then
+            printf 'data_directory = "3:20:create,unlink:61"\n'
+        fi
         printf 'data_metadata = "%s"\n' "$range"
         cat "$HV_CONFIG"
     } > "$work/policy.toml"
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
+    if [[ $suite == data-policy-mask || $suite == data-directory-unbound ]]; then build+=(TEST_DATA_TRACE=1); fi
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
 
@@ -516,6 +536,30 @@ elif [[ $suite == data-policy-stale ]]; then
 fi
 if [[ $suite == data-file-stale || $suite == data-policy-stale ]]; then
     reject_stale_policy "$suite"
+    exit 0
+fi
+
+if [[ $suite == data-directory-unbound ]]; then
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    run_boot unbound --directory-unbound
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo 'Data directory: PASS (unbound parent rejected, Data unchanged)'
+    exit 0
+fi
+
+if [[ $suite == data-policy-mask ]]; then
+    boot_digest=$(sha256sum "$HV_DISK_IMAGE")
+    cp --sparse=always "$HV_DATA_VOLUME" "$work/initial.img"
+    dd if="$HV_DATA_VOLUME" bs=512 skip="$((start / 512))" count=1 status=none > "$work/initial.sector"
+    run_boot allowed --mask-allow
+    bash scripts/check-data-mask.sh "$HV_DATA_VOLUME" "$start" allowed "$work" "$HV_SERIAL_LOG"
+    finish_boot PASS
+    [[ $(sha256sum "$HV_DISK_IMAGE") == "$boot_digest" ]]
+    mv "$work/initial.img" "$HV_DATA_VOLUME"
+    run_boot denied --mask-deny
+    bash scripts/check-data-mask.sh "$HV_DATA_VOLUME" "$start" denied "$work" "$HV_SERIAL_LOG"
+    finish_boot PASS
     exit 0
 fi
 

@@ -10,38 +10,38 @@ pub const WRITE: u32 = 2;
 pub const FLUSH: u32 = 4;
 pub const FRAME_SIZE: usize = 56;
 
-const METADATA_DOMAIN: &[u8] = b"mBoot-Data-Metadata-1\0";
-const METADATA_RECORD: usize = 40;
-const MAX_RECORDS: usize = (4096 - 288) / METADATA_RECORD;
+#[path = "data_format.rs"]
+mod data_format;
+use data_format::METADATA_RECORD;
 
 /// 起動時に署名と媒体を照合する。範囲の妥当性と内容の判定は IPM が行う。
 #[derive(Clone, Copy, Default)]
-pub struct Metadata<'a>(&'a [u8]);
+pub struct Metadata<'a> {
+    rows: &'a [u8],
+    rule: &'a [u8],
+}
 
 impl<'a> Metadata<'a> {
     pub fn authenticate(file: &'a [u8], key: [u8; 32]) -> Option<Self> {
         let (body, signature) = file.split_at(file.len().checked_sub(64)?);
-        let header = body.strip_prefix(METADATA_DOMAIN)?;
-        let fields = [u32::from(REQUESTER), 2, SECTORS as u32];
-        let mut rows = header;
-        for value in fields {
-            rows = rows.strip_prefix(&value.to_le_bytes())?;
+        let (mut device, rows, rule) = data_format::split(body)?;
+        for value in [u32::from(REQUESTER), 2, SECTORS as u32] {
+            device = device.strip_prefix(&value.to_le_bytes())?;
         }
-
-        if rows.is_empty() || rows.len() > MAX_RECORDS * METADATA_RECORD || rows.len() % METADATA_RECORD != 0 {
-            return None;
-        }
-
         super::boot::verify_signature(key, body, signature).ok()?;
-        Some(Self(rows))
+        Some(Self { rows, rule })
     }
 
     pub fn rows(self) -> &'a [u8] {
-        self.0
+        self.rows
+    }
+
+    pub fn directory_rule(self) -> &'a [u8] {
+        self.rule
     }
 
     pub fn count(self) -> u64 {
-        (self.0.len() / METADATA_RECORD) as u64
+        (self.rows.len() / METADATA_RECORD) as u64
     }
 
     pub fn matches(self, serial: u64, span: u64) -> bool {
@@ -49,7 +49,7 @@ impl<'a> Metadata<'a> {
             return false;
         }
         let start = (serial as usize - 1) * METADATA_RECORD;
-        self.0[start..start + 8] == span.to_le_bytes()
+        self.rows[start..start + 8] == span.to_le_bytes()
     }
 }
 
@@ -500,6 +500,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use super::data_format::{METADATA_DOMAIN, DIRECTORY_DOMAIN};
     use ed25519_dalek::{Signer, SigningKey};
     use std::vec::Vec;
 
@@ -532,6 +533,34 @@ mod tests {
         assert!(!metadata.matches(0, 0));
         assert!(!metadata.matches(u64::MAX, 0));
         assert_eq!(Metadata::default().count(), 0);
+    }
+
+    #[test]
+    fn directory_rule_and_ranges_share_one_signature() {
+        let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let rule = [1, 0, 0, 0, 3, 0, 0, 0, 20, 0, 0, 0, 3, b'a'];
+        let encode = |count, length: u16| signed_metadata(count, |body| {
+            body[..METADATA_DOMAIN.len()].copy_from_slice(DIRECTORY_DOMAIN);
+            body.extend(rule);
+            body.extend(length.to_le_bytes());
+        });
+
+        let mut file = encode(94, 14);
+        let metadata = Metadata::authenticate(&file, key).unwrap();
+        assert_eq!(metadata.count(), 94);
+        assert_eq!(metadata.directory_rule(), rule);
+        assert!(!metadata.matches(95, 0));
+
+        for offset in [0, 4, 8, 12, 13] {
+            let index = file.len() - 64 - 2 - rule.len() + offset;
+            file[index] ^= 1;
+            assert!(Metadata::authenticate(&file, key).is_none());
+            file[index] ^= 1;
+        }
+        assert!(Metadata::authenticate(&encode(95, 14), key).is_none());
+        for length in [0, 13, 15, 54, u16::MAX] {
+            assert!(Metadata::authenticate(&encode(1, length), key).is_none());
+        }
     }
 
     #[test]

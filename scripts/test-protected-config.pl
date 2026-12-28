@@ -337,6 +337,21 @@ close $data_input;
        pack("V2H*", 134217727, 1, $hash), 'Data metadata signature body');
     is(data_policy_body($volume), '', 'no implicit metadata ranges');
 
+    my $directory = qq{data_directory = "3:20:create,unlink:61"\n};
+    my $named = File::Temp->new();
+    print {$named} $directory, $setting, $data_config;
+    close $named;
+    my $expected = $body;
+    $expected =~ s/Metadata-1/Metadata-2/;
+    is(data_policy_body(read_mboot_config($named->filename)),
+       $expected . pack("V3CCv", 1, 3, 20, 3, 0x61, 14), 'signed System directory operations');
+    rejects($directory . $data_config, qr/requires signed Data metadata/);
+    rejects($setting . $data_config . "\n$directory", qr/data_directory must be/);
+    for my $bad ('3:3:create:61', '3:20:create:00', '3:20:unlink:2e2e', '3:20:create:2f',
+                 '3:20:write:61', '0:20:create:61', '3:20:create:', '3:20:create:' . ('61' x 256)) {
+        rejects(qq{data_directory = "$bad"\n$setting$data_config}, qr/invalid Data directory/);
+    }
+
     my $masked = {%$volume, data_metadata => "12:1:${hash}:81"};
     is(data_policy_body($masked), "mBoot-Data-Metadata-1\0" . pack("V3", 0x18, 2, 262144) .
        pack("V2H*", 12, 0x81000001, $hash), 'allocation mask is signed');

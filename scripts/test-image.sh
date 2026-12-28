@@ -81,9 +81,15 @@ if [[ -n ${HV_DATA_VOLUME:-} ]]; then
             data_backend="blkdebug:${HV_DATA_VOLUME%/*}/flush-error.conf:$HV_DATA_VOLUME"
         fi
     fi
+    # 同一の署名設定で atime 上位バイトの保護対象外と対象内を順に変化させる。
+    rtc=utc
+    case ${1:-} in
+        --mask-allow) rtc=2028-01-01T00:00:00 ;;
+        --mask-deny) rtc=2030-01-01T00:00:00 ;;
+    esac
     SYSTEM_ARGS=(
         -drive "if=none,id=system,format=raw,readonly=on,file=$MBOOT_SYSTEM_DISK"
-        -rtc base=utc
+        -rtc "base=$rtc"
         -device virtio-blk-pci,drive=system,addr=0x4
         -drive "if=none,id=data,format=raw,$data_mode,file=$data_backend"
         -device virtio-blk-pci,drive=data,addr=0x3,disable-legacy=on,iommu_platform=on,ioeventfd=off
@@ -535,6 +541,35 @@ if [[ ${1:-} == --file-stale ]]; then
         END { if (bad || order != 6) exit 1 }
     ' "$SERIAL_LOG" || { tail -40 "$SERIAL_LOG"; exit 1; }
     exit 0
+fi
+
+if [[ ${1:-} == --directory-unbound ]]; then
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq 'stopped at Protected device peer unavailable' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    awk '
+        function step(n) { if (++order != n) bad=1 }
+        /PCI bus masters disabled before protected dispatch/ { step(1) }
+        /DMA remapping: AmdVi/ { step(2) }
+        /IPM refused unbound Data directory/ { step(3) }
+        /protected peer 4 Stopped/ { step(4) }
+        /stopped at Protected device peer unavailable/ { step(5) }
+        /IPM ready|System Domain 1 ready|PCI requester 0018 active|IPM confirmed Data operation/ { bad=1 }
+        END { if (bad || order != 5) exit 1 }
+    ' "$SERIAL_LOG" || { tail -30 "$SERIAL_LOG"; exit 1; }
+    exit 0
+fi
+
+if [[ ${1:-} == --mask-deny ]]; then
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] IPM denied Data request before issue' "$SERIAL_LOG" && exit 0
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    tail -40 "$SERIAL_LOG"
+    exit 1
 fi
 
 if [[ ${1:-} == --file-metadata ]]; then

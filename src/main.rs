@@ -3505,6 +3505,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::Shutdown as u64 {
+            #[cfg(feature = "ea-data-trace")]
+            if ipm_index == Some(index) && vm_exit.arg0 == 142 && vm_exit.arg1 == 0 && vm_exit.arg2 == 0 {
+                serial::print(format_args!("[mBoot] IPM refused unbound Data directory\n"));
+            }
             if process && runtime.domain.role() == DomainRole::Application && runtime.started
                 && vm_exit.arg0 == ShutdownReason::Completed as u64 && vm_exit.arg1 == 0 && vm_exit.arg2 == 0
             {

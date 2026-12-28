@@ -805,6 +805,11 @@ if [[ -n $evidence ]]; then
         printf 'machine=q35\naccelerator=%s\ncpu=%s\nvcpus=%s\nram_mib=512\n' \
             "${HV_ACCEL:-kvm}" "${HV_CPU:-host}" "${HV_CPUS:-1}"
         printf 'related_scenarios=%s\n' "$(scenario_ids)"
+        source "$root/scripts/source-evidence.sh"
+        record_source_revision mboot "$root"
+        record_source_revision ipm "$ipm"
+        record_source_revision abi "$abi"
+        record_source_revision bootui "$bootui"
         date -u '+utc=%FT%TZ'
         uname -srmo
         "$qemu" --version
@@ -816,6 +821,7 @@ if [[ -n $evidence ]]; then
             record_hash RECOVERY.ELF "$work/RECOVERY.ELF"
         fi
         record_hash test-ea-status.sh "${BASH_SOURCE[0]}"
+        record_hash source-evidence.sh "$root/scripts/source-evidence.sh"
         if [[ -f $evidence/first.log ]]; then record_hash first.log "$evidence/first.log"; fi
         record_hash mboot.efi "$target/x86_64-unknown-uefi/release/mboot.efi"
         record_hash OVMF_CODE.fd "${OVMF_CODE:-"$root/firmware/OVMF_CODE_4M.fd"}"

@@ -3,11 +3,27 @@ package MbootConfig;
 use strict;
 use warnings;
 use Exporter 'import';
+use Encode qw(decode FB_CROAK LEAVE_SRC);
 
 our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
 
 # 同じ設定を開発署名とイメージ生成の両方で使う。管理領域はバイト単位で指定する。
+sub directory_rule {
+    my ($setting) = @_;
+    my ($parent, $file, $actions, $hex) = $setting =~
+        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink):((?:[0-9a-f]{2}){1,255})\z/;
+    defined $hex && $parent != $file or die "invalid Data directory rule\n";
+
+    my $name = pack("H*", $hex);
+    decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
+    $name !~ m{[\0/]} && $name ne '.' && $name ne '..' or die "invalid Data directory name\n";
+    my %rights = (create => 1, unlink => 2, 'create,unlink' => 3);
+    return pack("V3C", 1, $parent, $file, $rights{$actions}) . $name;
+}
+
 sub data_policy_body {
+    exists $_[0]->{data_directory} && !exists $_[0]->{data_metadata}
+        and die "data_directory requires signed Data metadata\n";
     my ($config) = @_;
     return '' unless exists $config->{data_metadata};
     my @ranges = split /,/, $config->{data_metadata}, -1;
@@ -29,7 +45,13 @@ sub data_policy_body {
         $body .= pack("V2H*", $start, $encoded, $digest);
         $end = $start + $length;
     }
-    return $body;
+    return $body unless exists $config->{data_directory};
+
+    # 旧形式と署名の用途を分け、範囲表と名前を一つの署名で拘束する。
+    my $rule = directory_rule($config->{data_directory});
+    @ranges * 40 + length($rule) <= 4096 - 288 or die "Data directory rule exceeds control page\n";
+    substr($body, 0, length("mBoot-Data-Metadata-1\0")) = "mBoot-Data-Metadata-2\0";
+    return $body . $rule . pack("v", length($rule));
 }
 
 sub validate_window {
@@ -81,6 +103,10 @@ sub read_mboot_config {
         my ($key, $raw) = ($1, $2);
         if (($key eq 'repair_effect' || $key eq 'repair_arguments' || $key eq 'external_objects') && $current != \%root) {
             die "$path:$line_number: $key must be a root setting\n";
+        }
+        if ($key eq 'data_directory') {
+            $current == \%root && $raw =~ /\A(["'])[0-9a-z:,]+\1\z/
+                or die "$path:$line_number: data_directory must be a root string\n";
         }
         if ($key eq 'data_metadata') {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
@@ -596,7 +622,7 @@ sub read_mboot_config {
     $root{domains} = \@domains;
     $root{channels} = \@channels;
     $root{devices} = \@devices;
-    if (exists $root{data_metadata}) {
+    if (exists $root{data_metadata} || exists $root{data_directory}) {
         $data_volume or die "$path: data_metadata requires a protected Data volume\n";
         data_policy_body(\%root);
     }

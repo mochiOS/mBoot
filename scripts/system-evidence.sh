@@ -25,6 +25,7 @@ record_system_boot() {
         printf 'timeout_seconds=%s\nsystem_lba=%s\nsystem_sectors=%s\n' \
             "$TIMEOUT_SECONDS" "$MBOOT_SYSTEM_LBA" "$MBOOT_SYSTEM_SECTORS"
         printf 'iommu=%s\ndata_mode=%s\nversion=%s\n' "$iommu" "$data_mode" "$VERSION"
+        printf 'rtc=%s\n' "$rtc"
         for item in "${SYSTEM_ARGS[@]}"; do
             if [[ $item == *-pci,* || $item == qemu-xhci,* || $item == usb-* ]]; then
                 printf 'device=%s\n' "$item"
@@ -33,10 +34,22 @@ record_system_boot() {
         awk -F ': ' '/^model name/ {print "host_cpu=" $2; exit}' /proc/cpuinfo
         uname -srmo
         "$QEMU" --version
-        for item in "$ROOT" "$ROOT/../ipm" "$MOCHIOS_SYSTEM_DIR"; do
-            printf '%s_revision=' "${item##*/}"
-            git -C "$item" rev-parse HEAD 2>/dev/null || echo unknown
-        done
+        source "$ROOT/scripts/source-evidence.sh"
+        record_source_revision mboot "$ROOT"
+        record_source_revision ipm "${IPM_DIR:-$ROOT/../ipm}"
+        record_source_revision boot "$MOCHIOS_SYSTEM_DIR"
+
+        # 秘密鍵や実データは記録せず、署名対象の範囲数と照合方法を残す。
+        perl -I"$ROOT/scripts" -MMbootConfig=read_mboot_config -e '
+            my $config = read_mboot_config(shift);
+            if (exists $config->{data_directory}) {
+                my (undef, undef, $actions) = split /:/, $config->{data_directory};
+                print "data_directory_actions=$actions\n";
+            }
+            my @rows = split /,/, ($config->{data_metadata} // "");
+            my $masked = grep { (tr/:/:/) == 3 } @rows;
+            printf "data_metadata_ranges=%d\ndata_masked_ranges=%d\n", scalar(@rows), $masked;
+        ' "$CONFIG"
         if mdir -i "$esp" ::/EFI/MBOOT/IPM.EAM >/dev/null 2>&1; then
             files+=(MBOOT/IPM.EAM)
             echo 'external_eam=IPM.EAM'
@@ -57,7 +70,7 @@ record_system_boot() {
             fault=${fault%%:*}
             system_hash "${fault##*/}" "$fault"
         fi
-        for name in test-image.sh test-system-data.sh system-evidence.sh data-file-policy.py; do
+        for name in test-image.sh test-system-data.sh system-evidence.sh source-evidence.sh MbootConfig.pm data-file-policy.py check-data-mask.sh; do
             system_hash "$name" "$ROOT/scripts/$name"
         done
         # EFI 区画から読み出す。開発用秘密鍵やディスク本体は保存しない。

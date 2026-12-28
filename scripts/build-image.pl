@@ -297,6 +297,10 @@ if ($protected) {
     my $nvme_stall = ($ENV{MBOOT_TEST_NVME_STALL} // '0') eq '1';
     die "quarantine stall requires isolated NVMe\n" if $nvme_stall && $config->{version} != 7;
     my $stall = ($ENV{MBOOT_TEST_WINDOW_STALL} // '0') eq '1';
+    if (($ENV{MBOOT_TEST_DATA_TRACE} // '0') eq '1') {
+        die "Data trace requires signed ranges\n" unless $config->{data_metadata};
+        $features .= ',ea-data-trace';
+    }
     my $sector = $ENV{MBOOT_TEST_FILE_SECTOR} // '';
     my $metadata = '';
     if ($sector =~ s/\@([0-9a-f.,]+)\z//) {

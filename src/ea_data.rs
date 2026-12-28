@@ -110,7 +110,8 @@ impl Volume {
         )?;
         // 機器一覧の直後に署名済みの範囲を置く。未指定なら従来の応答を保つ。
         let rows = self.pending_metadata.rows();
-        let total = size.checked_add(rows.len())?;
+        let rule = self.pending_metadata.directory_rule();
+        let total = size.checked_add(rows.len())?.checked_add(rule.len())?;
         if total > 4096 {
             return None;
         }
@@ -119,9 +120,12 @@ impl Volume {
         // 停止中の IPM 専用ページに、確認済みの長さだけ書き込む。
         let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, total) };
         page[..size].copy_from_slice(&bytes[..size]);
-        page[size..].copy_from_slice(rows);
+        let (ranges, directory) = page[size..].split_at_mut(rows.len());
+        ranges.copy_from_slice(rows);
+        directory.copy_from_slice(rule);
         self.offered = true;
-        Some((self.pending_metadata.count() << 32) | size as u64)
+        // 旧 IPM は上位ビットを過大な件数として拒否する。
+        Some(((rule.len() as u64) << 48) | (self.pending_metadata.count() << 32) | size as u64)
     }
 
     pub fn claim(&mut self, index: usize, requester: u16) -> bool {
@@ -160,7 +164,7 @@ impl Volume {
         if !self.accepted || run[self.monitor] || run[self.adapter] || self.channel.running() {
             return None;
         }
-        #[cfg(feature = "ea-data-file-test")]
+        #[cfg(feature = "ea-data-trace")]
         if (exit.arg2 >> 32) as u32 == WRITE {
             super::serial::print(format_args!("[mBoot] System write lba={} sectors={}\n", exit.arg0, exit.arg2 as u32));
         }
@@ -224,8 +228,12 @@ impl Volume {
         let page = unsafe { core::slice::from_raw_parts(source as *const u8, 4096) };
         let digest = self.channel.measure_write(&self.decisions, exit.arg1, exit.arg2, exit.arg0, page)?;
         unsafe { (destination as *mut [u8; 32]).write(digest) };
-        #[cfg(feature = "ea-data-file-test")]
-        super::serial::print(format_args!("[mBoot] measured Data metadata bytes={}\n", exit.arg0 >> 32));
+        #[cfg(feature = "ea-data-trace")]
+        {
+            let size = (exit.arg0 >> 32) & 0x00ff_ffff;
+            let mask = exit.arg0 >> 56;
+            super::serial::print(format_args!("[mBoot] measured Data metadata bytes={} mask={}\n", size, mask));
+        }
         Some(())
     }
 
@@ -241,7 +249,7 @@ impl Volume {
         }
         let page = Self::adapter_page(guests, self.adapter, 0x31000)?;
         let data = Self::adapter_page(guests, self.adapter, 0x30000)?;
-        #[cfg(feature = "ea-data-file-test")]
+        #[cfg(feature = "ea-data-trace")]
         if request.operation == WRITE {
             super::serial::print(format_args!("[mBoot] Data write lba={} sectors={}\n", request.lba, request.sectors));
         }
@@ -579,7 +587,7 @@ impl Volume {
         } else if let Some(request) = self.channel.authorize(approved) {
             self.start(guests, run, request)
         } else if !approved {
-            #[cfg(feature = "ea-data-file-test")]
+            #[cfg(feature = "ea-data-trace")]
             super::serial::print(format_args!("[mBoot] IPM denied Data request before issue\n"));
             self.buffer = None;
             guests[self.system].pending_result = HYPERCALL_INVALID_ARGUMENT;

@@ -4,7 +4,11 @@ use std::fs;
 use std::fs::File;
 use std::path::PathBuf;
 
+#[path = "src/effect/data_format.rs"]
+mod data_format;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/effect/data_format.rs");
     build_boot_logo();
 
     println!("cargo:rerun-if-env-changed=MBOOT_LAUNCH_MANIFEST");
@@ -104,9 +108,8 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_DATA_POLICY");
-        let fixed = b"mBoot-Data-Metadata-1\0".len() + 12 + 64;
-        assert!((fixed + 40..=fixed + 95 * 40).contains(&bytes.len()) && (bytes.len() - fixed) % 40 == 0,
-            "invalid signed Data policy size");
+        let body = bytes.get(..bytes.len().checked_sub(64).expect("missing Data policy signature"));
+        assert!(body.and_then(data_format::split).is_some(), "invalid signed Data policy format");
         bytes
     }).unwrap_or_default();
 
