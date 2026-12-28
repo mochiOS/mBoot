@@ -940,7 +940,7 @@ for boot in 1 2; do
             /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
             /Data write lba=262128 sectors=1$/ { if (requests != 8 || ++updates != 1) bad=1 }
             /Data directory content reply lost$/ { if (requests != 13 || ++lost != 1) bad=1 }
-            END { if (bad || requests != (content == "true" ? 15 : 6) || names != 1 || writes != 1 ||
+            END { if (bad || requests != (content == "true" ? 18 : 6) || names != 1 || writes != 1 ||
                       updates != (content == "true" ? 1 : 0) || lost + 0 != (suite == "data-directory-loss")) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
