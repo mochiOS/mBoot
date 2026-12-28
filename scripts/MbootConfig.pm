@@ -3,6 +3,7 @@ package MbootConfig;
 use strict;
 use warnings;
 use Exporter 'import';
+use Digest::SHA qw(sha256_hex);
 use Encode qw(decode FB_CROAK LEAVE_SRC);
 
 our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
@@ -10,15 +11,28 @@ our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
 # 同じ設定を開発署名とイメージ生成の両方で使う。管理領域はバイト単位で指定する。
 sub directory_rule {
     my ($setting) = @_;
-    my ($parent, $file, $actions, $hex) = $setting =~
-        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink):((?:[0-9a-f]{2}){1,255})\z/;
+    my ($parent, $file, $actions, $hex, $reserved) = $setting =~
+        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink):((?:[0-9a-f]{2}){1,255})(:reserved)?\z/;
     defined $hex && $parent != $file or die "invalid Data directory rule\n";
 
     my $name = pack("H*", $hex);
     decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
     $name !~ m{[\0/]} && $name ne '.' && $name ne '..' or die "invalid Data directory name\n";
     my %rights = (create => 1, unlink => 2, 'create,unlink' => 3);
-    return pack("V3C", 1, $parent, $file, $rights{$actions}) . $name;
+    my $flags = $rights{$actions} | (defined $reserved ? 0x80 : 0);
+    return pack("V3C", 1, $parent, $file, $flags) . $name;
+}
+
+# 開発用 Data の ext4 は 4 KiB × 32767 ブロック。残り一ページを通常の割当から外す。
+sub check_directory_layout {
+    my %required = (1028 => pack("V", 32767), 1048 => pack("V", 2),
+                    1080 => pack("v", 0xef53), 1360 => pack("V", 0));
+    my %ranges = map { $_ => 1 } @_;
+    for my $offset (keys %required) {
+        my $bytes = $required{$offset};
+        $ranges{join(':', $offset, length($bytes), sha256_hex($bytes))}
+            or die "missing signed Data directory layout\n";
+    }
 }
 
 sub data_policy_body {
@@ -50,7 +64,11 @@ sub data_policy_body {
     # 旧形式と署名の用途を分け、範囲表と名前を一つの署名で拘束する。
     my $rule = directory_rule($config->{data_directory});
     @ranges * 40 + length($rule) <= 4096 - 288 or die "Data directory rule exceeds control page\n";
-    substr($body, 0, length("mBoot-Data-Metadata-1\0")) = "mBoot-Data-Metadata-2\0";
+    my $reserved = ord(substr($rule, 12, 1)) & 0x80;
+    $reserved && $end > (262144 - 8) * 512 and die "Data metadata overlaps reserved directory\n";
+    check_directory_layout(@ranges) if $reserved;
+    my $version = $reserved ? 3 : 2;
+    substr($body, 0, length("mBoot-Data-Metadata-1\0")) = "mBoot-Data-Metadata-$version\0";
     return $body . $rule . pack("v", length($rule));
 }
 

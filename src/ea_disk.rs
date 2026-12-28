@@ -144,14 +144,14 @@ impl Image {
         Some(())
     }
 
-    pub fn dispatch(&mut self, caller: &RuntimeDomain, exit: VmExit) -> Option<u64> {
+    pub fn dispatch(&mut self, caller: &RuntimeDomain, exit: VmExit, data_sectors: u64) -> Option<u64> {
         let len = exit.arg2 >> 32;
         match exit.arg2 as u32 {
             0 if exit.arg0 | exit.arg1 | len == 0 => return Some(1),
             DESCRIBE if exit.arg0 | exit.arg1 | len == 0 => {
                 return Some(self.layout.sectors | (u64::from(self.layout.adapter.is_some()) << 32));
             }
-            6 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(mboot::effect::data::SECTORS),
+            6 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(data_sectors),
             7 if exit.arg0 | exit.arg1 | len == 0 => return Some(self.layout.first),
             8 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => {
                 return self.layout.first.checked_add(self.layout.sectors);

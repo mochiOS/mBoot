@@ -2,13 +2,17 @@
 
 pub const METADATA_DOMAIN: &[u8] = b"mBoot-Data-Metadata-1\0";
 pub const DIRECTORY_DOMAIN: &[u8] = b"mBoot-Data-Metadata-2\0";
+pub const RESERVED_DOMAIN: &[u8] = b"mBoot-Data-Metadata-3\0";
+pub const RESERVED_FLAG: u8 = 0x80;
 pub const METADATA_RECORD: usize = 40;
 
 pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let reserved = body.starts_with(RESERVED_DOMAIN);
     let (payload, length) = if let Some(payload) = body.strip_prefix(METADATA_DOMAIN) {
         (payload, 0)
     } else {
-        let payload = body.strip_prefix(DIRECTORY_DOMAIN)?;
+        let domain = if reserved { RESERVED_DOMAIN } else { DIRECTORY_DOMAIN };
+        let payload = body.strip_prefix(domain)?;
         let (data, trailer) = payload.split_at(payload.len().checked_sub(2)?);
         let length = u16::from_le_bytes(trailer.try_into().ok()?) as usize;
         if !(14..=268).contains(&length) {
@@ -24,6 +28,10 @@ pub fn split(body: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     }
     let (rows, rule) = records.split_at(records.len().checked_sub(length)?);
     if rows.is_empty() || rows.len() % METADATA_RECORD != 0 {
+        return None;
+    }
+    // 旧形式の署名で専用領域を有効にしない。
+    if rule.get(12).is_some_and(|flags| flags & RESERVED_FLAG != 0) != reserved {
         return None;
     }
     Some((device, rows, rule))

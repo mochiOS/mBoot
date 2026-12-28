@@ -7,6 +7,7 @@ use FindBin;
 use lib $FindBin::Bin;
 use MbootConfig qw(read_mboot_config data_policy_body);
 use Test::More;
+use Digest::SHA qw(sha256_hex);
 
 my $config = "$FindBin::Bin/../config/qemu-protected.toml";
 open my $input, '<', $config or die "$config: $!\n";
@@ -345,6 +346,16 @@ close $data_input;
     $expected =~ s/Metadata-1/Metadata-2/;
     is(data_policy_body(read_mboot_config($named->filename)),
        $expected . pack("V3CCv", 1, 3, 20, 3, 0x61, 14), 'signed System directory operations');
+    my $reserved = qq{data_directory = "3:20:create,unlink:61:reserved"\n};
+    my $layout = join(',', '1028:4:' . sha256_hex(pack('V', 32767)), '1048:4:' . sha256_hex(pack('V', 2)),
+        '1080:2:' . sha256_hex(pack('v', 0xef53)), '1360:4:' . sha256_hex(pack('V', 0)));
+    my $fixed = data_policy_body({%$volume, data_directory => '3:20:create,unlink:61:reserved',
+                                  data_metadata => $layout});
+    like($fixed, qr/^mBoot-Data-Metadata-3\0/, 'reserved directory has a distinct signature domain');
+    is(substr($fixed, -16), pack("V3CCv", 1, 3, 20, 0x83, 0x61, 14), 'reservation is signed');
+    rejects($reserved . $setting . $data_config, qr/overlaps reserved directory/);
+    rejects($reserved . qq{data_metadata = "0:1:$hash"\n} . $data_config, qr/missing signed Data directory layout/);
+
     rejects($directory . $data_config, qr/requires signed Data metadata/);
     rejects($setting . $data_config . "\n$directory", qr/data_directory must be/);
     for my $bad ('3:3:create:61', '3:20:create:00', '3:20:unlink:2e2e', '3:20:create:2f',

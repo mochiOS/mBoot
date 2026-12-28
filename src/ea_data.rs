@@ -73,7 +73,7 @@ impl Volume {
             system,
             adapter,
             monitor,
-            channel: Channel::default(),
+            channel: Channel::new(pending_metadata),
             decisions: Decisions::new(epoch),
             pending_metadata,
             buffer: None,

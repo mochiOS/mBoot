@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 // 専用媒体の割り当てと再検査には、起動構成で固定した同じ PCI 機能を使う。
 pub const REQUESTER: u16 = 0x18;
 pub const SECTORS: u64 = 262144;
+pub const DIRECTORY_SECTORS: u64 = 8;
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 pub const FLUSH: u32 = 4;
@@ -38,6 +39,14 @@ impl<'a> Metadata<'a> {
 
     pub fn directory_rule(self) -> &'a [u8] {
         self.rule
+    }
+
+    /// 専用 VM は媒体全体を扱う。System の通常入出力からは署名された末尾を除く。
+    pub fn system_sectors(self) -> u64 {
+        if self.rule.get(12).is_some_and(|flags| flags & data_format::RESERVED_FLAG != 0) {
+            return SECTORS - DIRECTORY_SECTORS;
+        }
+        SECTORS
     }
 
     pub fn count(self) -> u64 {
@@ -189,6 +198,7 @@ impl Measurement {
 
 #[derive(Default)]
 pub struct Channel {
+    reserved_sectors: u64,
     phase: Phase,
     issued: u64,
     file: bool,
@@ -199,6 +209,11 @@ pub struct Channel {
 }
 
 impl Channel {
+    // 初回照合が終わっても、通常入出力の境界は起動時のまま保持する。
+    pub fn new(metadata: Metadata<'_>) -> Self {
+        Self { reserved_sectors: SECTORS - metadata.system_sectors(), ..Self::default() }
+    }
+
     /// 未発行の初回申請だけを保留する。元の判定番号は消費し、再審査には使わない。
     pub fn defer(&mut self, decisions: &mut Decisions, count: u64, epoch: u64, sequence: u64) -> bool {
         let Phase::Checking(request) = self.phase else { return false };
@@ -274,7 +289,7 @@ impl Channel {
             return None;
         }
 
-        self.submit(extent & 0xffff_ffff, (extent >> 32) as u32, WRITE)?;
+        self.transfer(extent & 0xffff_ffff, (extent >> 32) as u32, WRITE)?;
         self.file = true;
         self.authorize(true)
     }
@@ -292,7 +307,7 @@ impl Channel {
         {
             return None;
         }
-        self.submit(extent & 0xffff_ffff, (extent >> 32) as u32, READ)?;
+        self.transfer(extent & 0xffff_ffff, (extent >> 32) as u32, READ)?;
         self.file = true;
         self.authorize(true)
     }
@@ -336,6 +351,13 @@ impl Channel {
     }
 
     pub fn submit(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
+        if lba.checked_add(u64::from(sectors))? > SECTORS - self.reserved_sectors {
+            return None;
+        }
+        self.transfer(lba, sectors, operation)
+    }
+
+    fn transfer(&mut self, lba: u64, sectors: u32, operation: u32) -> Option<[u8; 40]> {
         if self.deferred() {
             return None;
         }
@@ -561,6 +583,30 @@ mod tests {
         for length in [0, 13, 15, 54, u16::MAX] {
             assert!(Metadata::authenticate(&encode(1, length), key).is_none());
         }
+    }
+
+    #[test]
+    fn reserved_directory_requires_its_own_signed_layout() {
+        let key = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let encode = |domain: &[u8], flags: u8| signed_metadata(4, |body| {
+            body[..METADATA_DOMAIN.len()].copy_from_slice(domain);
+            body.extend([1, 0, 0, 0, 3, 0, 0, 0, 20, 0, 0, 0, flags, b'a']);
+            body.extend(14u16.to_le_bytes());
+        });
+
+        let reserved = data_format::RESERVED_DOMAIN;
+        let file = encode(reserved, 0x83);
+        let policy = Metadata::authenticate(&file, key).unwrap();
+        assert_eq!(policy.system_sectors(), SECTORS - 8);
+        let mut channel = Channel::new(policy);
+        let end = policy.system_sectors();
+        assert!(channel.submit(end, 1, READ).is_none());
+        assert!(channel.submit(end - 1, 2, WRITE).is_none());
+        assert!(channel.submit(u64::MAX, 1, READ).is_none());
+        assert!(channel.submit(end - 8, 8, WRITE).is_some());
+        assert_eq!(Metadata::default().system_sectors(), SECTORS);
+        assert!(Metadata::authenticate(&encode(DIRECTORY_DOMAIN, 0x83), key).is_none());
+        assert!(Metadata::authenticate(&encode(reserved, 3), key).is_none());
     }
 
     #[test]

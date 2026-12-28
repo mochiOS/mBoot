@@ -195,7 +195,7 @@ if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-policy-mask|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -496,10 +496,20 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
-if [[ $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
+if [[ $suite == data-directory-reserved || $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
     bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
     [[ $bytes =~ ^(1024|2048|4096)$ ]]
-    if [[ $suite == data-policy-moved ]]; then
+    if [[ $suite == data-directory-reserved ]]; then
+        # 試験用コピーだけを縮小する。媒体の容量は変えず末尾の 4 KiB を分離する。
+        [[ $bytes == 4096 ]]
+        e2fsck -fp "$HV_DATA_VOLUME"
+        resize2fs "$HV_DATA_VOLUME" 32767
+        truncate -s 128M "$HV_DATA_VOLUME"
+        dd if=/dev/zero of="$HV_DATA_VOLUME" bs=4096 seek=32767 count=1 conv=notrunc status=none
+        e2fsck -fn "$HV_DATA_VOLUME"
+        range="$(metadata_range 1028 4 :),$(metadata_range 1048 4 :)"
+        range+=",$(metadata_range 1080 2 :),$(metadata_range 1360 4 :)"
+    elif [[ $suite == data-policy-moved ]]; then
         prepare_policy_files
     elif [[ $suite == data-policy-mask ]]; then
         # ext4 の i_atime 上位バイトは初期値 0x41、更新時は 0x6d と 0x70。
@@ -520,7 +530,9 @@ if [[ $suite == data-directory-unbound || $suite == data-policy || $suite == dat
     fi
     IFS=, read -ra ranges <<< "$range"
     {
-        if [[ $suite == data-directory-unbound ]]; then
+        if [[ $suite == data-directory-reserved ]]; then
+            printf 'data_directory = "3:20:create,unlink:61:reserved"\n'
+        elif [[ $suite == data-directory-unbound ]]; then
             printf 'data_directory = "3:20:create,unlink:61"\n'
         fi
         printf 'data_metadata = "%s"\n' "$range"
@@ -711,7 +723,10 @@ for boot in 1 2; do
         echo 'Data file restart: PASS (unexpected contents quarantined, Data unchanged)'
         exit 0
     fi
-    if [[ $suite == data-policy || $suite == data-policy-moved ]]; then
+    if [[ $suite == data-directory-reserved ]]; then
+        tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+    fi
+    if [[ $suite == data-directory-reserved || $suite == data-policy || $suite == data-policy-moved ]]; then
         awk -v expected="${#ranges[@]}" '
             /IPM verified Data metadata/ {
                 sub(/\r$/, "")
@@ -747,4 +762,29 @@ for boot in 1 2; do
         exit 0
     fi
     previous=$current
+    if [[ $suite == data-directory-reserved && $boot == 1 ]]; then
+        # 同期前に VM が停止したときは、未検査の ext4 を読み取り専用で再起動する。
+        state=$(od -An -tu2 -j 1082 -N 2 "$HV_DATA_VOLUME")
+        echo "Data ext4 state: $state"
+        if ((state == 0)); then
+            before=$(sha256sum "$HV_DATA_VOLUME")
+            run_boot unclean
+            awk -v expected="$expected_slots" '
+                /IPM verified Data metadata ranges=4[[:space:]]*$/ { verified++ }
+                /IPM confirmed Data operation 1[[:space:]]*$/ { reads++ }
+                /IPM confirmed Data operation [24]|IPM denied/ { bad=1 }
+                /IPM approved executable slot/ { if ($6 != ++approved) bad=1 }
+                END { if (bad || verified != 1 || !reads || approved != expected) exit 1 }
+            ' "$HV_SERIAL_LOG"
+            [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+            finish_boot PASS
+            echo 'Data unclean reboot: PASS (Data unchanged)'
+            # 終了値 1 は修復済み。再起動要求や未修復を含む終了値は失敗とする。
+            e2fsck -fp "$HV_DATA_VOLUME" || [[ $? == 1 ]]
+            e2fsck -fn "$HV_DATA_VOLUME"
+            [[ $(access_time) == "$previous" ]]
+            check_policy_ranges
+            tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+        fi
+    fi
 done

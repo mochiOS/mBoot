@@ -2549,7 +2549,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         {
             runtime.pending_result = match &mut system_disk {
                 Some(image) if exec.published_for(index) => {
-                    image.dispatch(runtime, vm_exit).unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+                    image.dispatch(runtime, vm_exit, data_metadata.system_sectors())
+                        .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
                 }
                 Some(_) => HYPERCALL_INVALID_ARGUMENT,
                 None => HYPERCALL_UNSUPPORTED,
