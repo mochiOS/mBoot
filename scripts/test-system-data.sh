@@ -503,6 +503,9 @@ if [[ $suite == data-directory-reserved || $suite == data-directory-unbound || $
         # 試験用コピーだけを縮小する。媒体の容量は変えず末尾の 4 KiB を分離する。
         [[ $bytes == 4096 ]]
         e2fsck -fp "$HV_DATA_VOLUME"
+        # 縮小前の正しい ext4 も、専用領域と重なるため同じ署名では使えない。
+        [[ $(od -An -tu4 -j 1028 -N 4 "$HV_DATA_VOLUME" | tr -d ' ') == 32768 ]]
+        cp --sparse=always "$HV_DATA_VOLUME" "$work/overlap.img"
         resize2fs "$HV_DATA_VOLUME" 32767
         truncate -s 128M "$HV_DATA_VOLUME"
         dd if=/dev/zero of="$HV_DATA_VOLUME" bs=4096 seek=32767 count=1 conv=notrunc status=none
@@ -556,6 +559,13 @@ fi
 if [[ $suite == data-file-stale || $suite == data-policy-stale ]]; then
     reject_stale_policy "$suite"
     exit 0
+fi
+
+if [[ $suite == data-directory-reserved ]]; then
+    # 署名済みの起動イメージを固定し、媒体だけを替えて隔離と無変更を確認する。
+    boot_digest=$(sha256sum "$HV_DISK_IMAGE")
+    HV_DATA_VOLUME="$work/overlap.img" reject_stale_policy overlap
+    [[ $(sha256sum "$HV_DISK_IMAGE") == "$boot_digest" ]]
 fi
 
 if [[ $suite == data-directory-unbound ]]; then
