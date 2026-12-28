@@ -154,7 +154,13 @@ my $system_feature = $config->{application_messages} ? 'system-process-ipc' :
     $config->{memory_allocate} ? 'system-allocate' :
     $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
-if (($ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0') eq '1') {
+my $process_test = $ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0';
+if ($process_test eq '2') {
+    $config->{application_messages} && !length($prebuilt_system // '')
+        or die "process cancellation requires a source-built IPC application profile\n";
+    $system_feature = 'system-process-ipc-cancel';
+}
+if ($process_test eq '1') {
     $config->{process_create} && !length($prebuilt_system // '')
         or die "process test requires a source-built System and an application template\n";
     $system_feature .= ',system-process-test';

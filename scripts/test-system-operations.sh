@@ -117,7 +117,7 @@ boot() {
     if [[ $role == process ]]; then
         local verified
         verified=$(grep -Fc '[Domain 1] IPM process limits verified' "$log" || :)
-        (( verified == process_test )) || return 1
+        (( verified == (process_test == 1) )) || return 1
         mtype -i "$work/output/mochiOS.img@@1048576" "::/EFI/MBOOT/APP.ELF" | cmp - "$files/APP.ELF"
         echo 'System process: PASS'
         return
@@ -161,6 +161,21 @@ if [[ ${2:-} == system-transfer-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-ipc-cancel-test ]]; then
+    process_test=2
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
+    awk '
+        index($0, "[Domain 1] IPM application message received") { exit 1 }
+        index($0, "[mBoot] Application 3 terminated") { ended++ }
+        index($0, "[Domain 4] IPM queued application message cancelled") { if (ended != 1) exit 1; cancelled++ }
+        index($0, "[Domain 4] IPM application record retired") { if (cancelled != 1) exit 1; retired++ }
+        index($0, "[Domain 1] [BOOT] init registered") { if (retired != 1) exit 1; started++ }
+        END { if (ended != 1 || cancelled != 1 || retired != 1 || started != 1) exit 1 }
+    ' "$evidence/qemu-system-process-ipc.toml-0-0.log"
+    echo 'System application IPC cancellation: PASS'
+    exit 0
+fi
 if [[ ${2:-} == system-process-ipc-test || ${2:-} == system-process-ipc-limits-test ]]; then
     process_test=0
     if [[ $2 == system-process-ipc-limits-test ]]; then process_test=1; fi

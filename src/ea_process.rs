@@ -106,8 +106,7 @@ impl Template {
             app.domain.stop().ok()?;
             *runnable = false;
             self.control = Control::Suspended;
-            serial::print(format_args!("[mBoot] Application 3 execution stopped
-"));
+            serial::print(format_args!("[mBoot] Application 3 execution stopped\n"));
             if call == SUSPEND {
                 return Some(0);
             }
@@ -117,8 +116,7 @@ impl Template {
         }
         if call == TERMINATE && self.control == Control::Suspended {
             self.control = Control::Terminated;
-            serial::print(format_args!("[mBoot] Application 3 terminated
-"));
+            serial::print(format_args!("[mBoot] Application 3 terminated\n"));
             return Some(0);
         }
         (call == CONFIRM_STOP && self.control == Control::Terminated).then_some(0)
