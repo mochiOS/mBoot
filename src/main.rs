@@ -742,7 +742,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
                     || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process) }
-                    || manifest.event_channel_count() != if block_adapter { 3 } else if manifest.application_budget().is_some() { 3 } else { usize::from(system_channel) }))
+                    || manifest.event_channel_count() != if block_adapter || manifest.application_channel() { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
             || (role == DomainRole::Hardware
@@ -1409,10 +1409,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let mut prepared = prepared;
         #[cfg(feature = "ea-protected")]
         if (system_channel && prepared.role == DomainRole::System)
-            || (manifest.application_budget().is_some() && prepared.role == DomainRole::Application)
+            || (manifest.application_channel() && prepared.role == DomainRole::Application)
         {
             // 移転時は通信ページから固定領域の末尾までを空ける。
-            let last_page = if window_only {
+            let last_page = if window_only || manifest.application_share() {
                 ea_publication::MAPPING_PAGE + ea_publication::MAPPING_WINDOW - 4096
             } else {
                 ea_mailbox::PAGE
@@ -1433,7 +1433,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             match image::native_code(&prepared.images.image) {
                 Ok(code) if prepared.role == DomainRole::Ipm && image::ipm_code_allowed(code) => Some(code),
                 Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
-                    || (prepared.role == DomainRole::Application && manifest.application_budget().is_some()
+                    || (prepared.role == DomainRole::Application && manifest.application_channel()
                         && code.start() >= ea_mailbox::PAGE + 4096)
                     || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
                         && (!system_channel || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
@@ -1915,7 +1915,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
     let mut application = if process {
-        Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest.process_control(), manifest.application_budget())
+        Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest)
             .unwrap_or_else(|| halt_with_error("Application template", mboot::Error::InvalidImage)))
     } else {
         None

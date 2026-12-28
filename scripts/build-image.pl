@@ -146,9 +146,11 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
-my $probe_feature = $config->{application_messages} ? 'domain-ipc' :
+my $probe_feature = $config->{application_share} ? 'domain-share' :
+    $config->{application_messages} ? 'domain-ipc' :
     $config->{process_control} ? 'domain-resident' : 'domain-probes';
-my $system_feature = $config->{application_messages} ? 'system-process-ipc' :
+my $system_feature = $config->{application_share} ? 'system-process-share' :
+    $config->{application_messages} ? 'system-process-ipc' :
     $config->{process_control} ? 'system-process-control' :
     $config->{process_create} ? 'system-process' :
     $config->{memory_allocate} ? 'system-allocate' :

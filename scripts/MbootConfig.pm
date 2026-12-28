@@ -80,6 +80,10 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
+        if ($key eq 'application_share') {
+            $current == \%root && $raw =~ /\A(["'])application-to-system-readonly-once\1\z/
+                or die "$path:$line_number: application_share must be the fixed read-only contract\n";
+        }
         if ($key eq 'application_messages' || $key eq 'application_bytes') {
             $current == \%root && $raw =~ /\A[1-9][0-9]{0,2}\z/ && $raw <= 255
                 or die "$path:$line_number: $key must be between 1 and 255\n";
@@ -312,6 +316,10 @@ sub read_mboot_config {
     my $app_ipc = $root{application_messages} || $root{application_bytes};
     !$app_ipc || ($root{application_messages} && $root{application_bytes} && $root{process_control})
         or die "$path: application IPC requires control and both budgets\n";
+    $root{application_share} //= '';
+    !$root{application_share} || (!$app_ipc && $root{process_control})
+        or die "$path: application sharing requires dedicated channels and control\n";
+    my $app_channels = $app_ipc || $root{application_share};
     $root{process_create} //= 0;
     $root{thread_create} //= 0;
     $root{process_control} //= 0;
@@ -326,7 +334,7 @@ sub read_mboot_config {
     if ($root{process_create}) {
         my ($app) = grep { $_->{id} == $root{process_create} } @domains;
         !$window && $root{protected} && $root{version} == 6 && $root{mapping_limit} == 1
-            && @domains == 3 && @channels == ($app_ipc ? 3 : 1) && !@devices && !$root{recovery}
+            && @domains == 3 && @channels == ($app_channels ? 3 : 1) && !@devices && !$root{recovery}
             && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
             && $app && $app->{image} eq 'bootstrap' && $app->{role} eq 'application' && !$app->{autostart}
             && $app->{memory_mib} == 40 && $app->{format} eq 'native-elf' && $app->{path} eq '\EFI\MBOOT\APP.ELF'
@@ -483,7 +491,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $root{process_create} ? (3, $app_ipc ? 3 : 1) : $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
+            my ($guests, $ports) = $root{process_create} ? (3, $app_channels ? 3 : 1) : $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -492,8 +500,8 @@ sub read_mboot_config {
                 or die "$path: IPM requires System 1 and Application 3\n";
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
-        $receivers{11} = 1 if $window || $app_ipc;
-        $receivers{12} = 3 if $app_ipc;
+        $receivers{11} = 1 if $window || $app_channels;
+        $receivers{12} = 3 if $app_channels;
         $receivers{20} = 1 if $root{process_create};
         $receivers{17} = 1 if $queries;
         $receivers{$recovery_port} = 6 if $recovery_port;

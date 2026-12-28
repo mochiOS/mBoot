@@ -50,10 +50,11 @@ pub struct Template {
     described: bool,
     control: Control,
     budget: Option<(u8, u8)>,
+    share: Option<mboot::memory::MappingBacking>,
 }
 
 impl Template {
-    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, controlled: bool, budget: Option<(u8, u8)>) -> Option<Self> {
+    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, manifest: super::LaunchManifest<'_>) -> Option<Self> {
         let index = domains.iter().position(|vm| vm.domain.role() == DomainRole::Application)?;
         let app = &domains[index];
         let code = image::native_code(&app.images.image).ok()?;
@@ -68,8 +69,15 @@ impl Template {
         {
             return None;
         }
-        let control = if controlled { Control::Enabled } else { Control::Disabled };
-        Some(Self { index, epoch, entry, stack, digest, described: false, control, budget })
+        // 共有前の両側は独立した私有ページで、機器領域にも実行イメージにも含まれない。
+        let share = if manifest.application_share() {
+            Some(super::mapping_backing(domains, index)?)
+        } else {
+            None
+        };
+        let budget = manifest.application_budget();
+        let control = if manifest.process_control() { Control::Enabled } else { Control::Disabled };
+        Some(Self { index, epoch, entry, stack, digest, described: false, control, budget, share })
     }
 
     pub fn index(&self) -> usize {
@@ -77,7 +85,13 @@ impl Template {
     }
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
-        let size = if self.budget.is_some() { 88 } else if self.control == Control::Enabled { 72 } else { 64 };
+        let size = match (self.share.is_some(), self.budget, &self.control) {
+            (true, None, Control::Enabled) => 112,
+            (false, Some(_), Control::Enabled) => 88,
+            (false, None, Control::Enabled) => 72,
+            (false, None, Control::Disabled) => 64,
+            _ => return None,
+        };
         let address = ea_control_page(monitor, size)?;
         // IPM の制御ページはメールボックスから独立し、呼出し中の vCPU は停止している。
         let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, size as usize) };
@@ -92,6 +106,15 @@ impl Template {
         if let Some((messages, bytes)) = self.budget {
             page[72..80].copy_from_slice(&u64::from(messages).to_le_bytes());
             page[80..88].copy_from_slice(&u64::from(bytes).to_le_bytes());
+        }
+        if self.share.is_some() {
+            use super::ea_publication::{MAPPING_DOMAIN, MAPPING_PAGE, MAPPING_WINDOW};
+
+            // 送信元はこのテンプレート。受信先、範囲、READ、回数を固定し、物理アドレスは渡さない。
+            let grant = [u64::from(MAPPING_DOMAIN), MAPPING_PAGE, MAPPING_WINDOW, 1, 1];
+            for (slot, value) in page[72..].chunks_exact_mut(8).zip(grant) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
         }
         self.described = true;
         Some(size as u64)
@@ -137,6 +160,13 @@ impl Template {
             return None;
         }
 
+        // 予約した私有領域と実行開始時の対応が一致しなければ、実行権を渡さない。
+        if exit.hypercall_number == START && self.share.is_some()
+            && super::mapping_backing(domains, self.index) != self.share
+        {
+            return None;
+        }
+
         let app = &mut domains[self.index];
         if matches!(exit.hypercall_number, SUSPEND | TERMINATE | CONFIRM_STOP) {
             return self.stop(app, &mut runnable[self.index], exit.hypercall_number);
@@ -154,6 +184,9 @@ impl Template {
             }
             START if app.domain.state() == DomainState::Ready => {
                 app.domain.start().ok()?;
+                if self.share.is_some() {
+                    serial::print(format_args!("[mBoot] Application 3 private share window verified\n"));
+                }
                 runnable[self.index] = true;
                 serial::print(format_args!("[mBoot] Application 3 initial thread admitted\n"));
             }

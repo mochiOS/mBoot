@@ -101,6 +101,24 @@ rejects($ipc_text =~ s/^process_control = 3\n//mr, qr/requires control and both 
 rejects($ipc_text =~ s/application_messages = 1/application_messages = 256/r, qr/between 1 and 255/);
 rejects($ipc_text =~ s/domain_a = 3/domain_a = 1/r, qr/incorrect IPM peer/);
 
+my $application_share = qq{application_share = "application-to-system-readonly-once"\n};
+rejects($application_share . $ipc_text, qr/dedicated channels and control/);
+rejects($application_share . $profile, qr/dedicated channels and control/);
+rejects("application_share = true\n" . $profile, qr/fixed read-only contract/);
+rejects(qq{application_share = "system-to-application"\n} . $profile, qr/fixed read-only contract/);
+
+my $shared_path = "$FindBin::Bin/../config/qemu-system-process-share.toml";
+my $shared = read_mboot_config($shared_path);
+open my $shared_file, '<', $shared_path or die "$shared_path: $!\n";
+my $shared_profile = do { local $/; <$shared_file> };
+close $shared_file;
+is($shared->{application_share}, 'application-to-system-readonly-once', 'one fixed application region');
+is($shared->{application_messages}, 0, 'sharing does not enable messages');
+is($shared->{application_bytes}, 0, 'sharing has no IPC budget');
+rejects($shared_profile =~ s/domain_a = 3/domain_a = 1/r, qr/incorrect IPM peer/);
+rejects($shared_profile =~ s/port_a = 12/port_a = 13/r, qr/incorrect peer port/);
+rejects($shared_profile =~ s/port_b = 12/port_b = 13/r, qr/missing IPM receive channel/);
+
 my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
 my $system_transfer = read_mboot_config($system_path);
 is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');

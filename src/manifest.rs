@@ -276,7 +276,7 @@ impl<'a> LaunchManifest<'a> {
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
             || !matches!((read_u16(bytes, 28)?, bytes[30], bytes[31]),
-                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00, 0, 0) | (0x1c00, 1.., 1..))
+                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00 | 0x3c00, 0, 0) | (0x1c00, 1.., 1..))
         {
             return Err(Error::InvalidManifest);
         }
@@ -422,25 +422,34 @@ impl<'a> LaunchManifest<'a> {
     }
 
     pub fn process_create(self) -> bool {
-        matches!(self.bytes[29], 12 | 28)
+        self.bytes[29] == 0x0c || self.process_control()
     }
 
     pub fn process_control(self) -> bool {
-        self.bytes[29] == 28
+        self.bytes[29] == 0x1c || self.application_share()
+    }
+
+    /// 共有の申請とメッセージ送信は別の契約。送信予算を共有に流用しない。
+    pub fn application_share(self) -> bool {
+        self.bytes[29] == 0x3c
+    }
+
+    pub fn application_channel(self) -> bool {
+        self.application_share() || self.application_budget().is_some()
     }
 
     pub fn application_budget(self) -> Option<(u8, u8)> {
         (self.bytes[30] != 0).then_some((self.bytes[30], self.bytes[31]))
     }
 
-    // アプリのコードと初期権限は署名対象。起動前のアプリには通信経路を持たせない。
+    // 制御用の端点と、共有または送受信用の端点だけを IPM に接続する。
     fn check_process_template(self) -> Result<(), Error> {
         if read_u16(self.bytes, 8)? != MANIFEST_VERSION || self.domain_count != 3
             || self.device_count != 0
         {
             return Err(Error::InvalidManifest);
         }
-        let endpoints: &[(u32, u32)] = if self.application_budget().is_some() {
+        let endpoints: &[(u32, u32)] = if self.application_channel() {
             &[(1, 20), (1, 11), (3, 12)]
         } else {
             &[(1, 20)]
@@ -956,6 +965,88 @@ mod tests {
         bytes[16..20].copy_from_slice(&total_size.to_le_bytes());
         bytes[24..26].copy_from_slice(&1_u16.to_le_bytes());
         bytes
+    }
+
+    fn process_manifest() -> Vec<u8> {
+        let mut bytes = manifest().to_vec();
+        let system = MANIFEST_HEADER_SIZE;
+        let ipm = system + DOMAIN_ENTRY_SIZE;
+        let app = ipm + DOMAIN_ENTRY_SIZE;
+        let channels = app + DOMAIN_ENTRY_SIZE;
+        bytes[system + 40] = 1;
+        bytes.extend_from_within(system..ipm);
+        bytes.extend_from_within(system..ipm);
+
+        bytes[ipm] = 4;
+        bytes[ipm + 4] = ManifestDomainRole::Ipm as u8;
+        bytes[app] = 3;
+        bytes[app + 4] = ManifestDomainRole::Application as u8;
+        bytes[app + 6..app + 8].copy_from_slice(&DOMAIN_FLAG_REQUIRED.to_le_bytes());
+        bytes[app + 8..app + 16].copy_from_slice(&(40_u64 * 1024 * 1024).to_le_bytes());
+        let path = br"\EFI\MBOOT\APP.ELF";
+        bytes[app + 112..app + 112 + path.len()].copy_from_slice(path);
+
+        for (offset, module) in [(system, r"\EFI\MBOOT\INITFS.IMG"), (ipm, r"\EFI\MBOOT\IPM.EAM")] {
+            bytes[offset + 74] = module.len() as u8;
+            bytes[offset + 80] = 1;
+            bytes[offset + 192..offset + 192 + module.len()].copy_from_slice(module.as_bytes());
+        }
+        bytes.resize(channels + 3 * EVENT_CHANNEL_ENTRY_SIZE, 0);
+        let size = bytes.len() as u32;
+        bytes[14] = 3;
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20] = 3;
+        bytes[29..32].copy_from_slice(&[28, 1, 8]);
+        for (index, (owner, port)) in [(1, 20), (1, 11), (3, 12)].into_iter().enumerate() {
+            let at = channels + index * EVENT_CHANNEL_ENTRY_SIZE;
+            bytes[at] = owner;
+            bytes[at + 4] = port;
+            bytes[at + 8] = 4;
+            bytes[at + 12] = port;
+        }
+        bytes
+    }
+
+    #[test]
+    fn process_budgets_require_the_exact_application_and_monitor_endpoints() {
+        let bytes = process_manifest();
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).map(|m| m.application_budget())
+        };
+        assert_eq!(parse(&bytes), Ok(Some((1, 8))));
+        let app = MANIFEST_HEADER_SIZE + 2 * DOMAIN_ENTRY_SIZE;
+        let port = app + DOMAIN_ENTRY_SIZE + 2 * EVENT_CHANNEL_ENTRY_SIZE;
+        // 再署名しても部分的な予算や別の通信先、先行起動を受け入れない。
+        for (index, value) in [
+            (29, 12), (30, 0), (31, 0), (port, 1), (port + 4, 13),
+            (port + 8, 1), (port + 12, 13), (app + 40, 0),
+            (app + 6, (DOMAIN_FLAG_REQUIRED | DOMAIN_FLAG_AUTO_START) as u8),
+        ] {
+            let mut changed = bytes.clone();
+            changed[index] = value;
+            assert_eq!(parse(&changed), Err(Error::InvalidManifest), "offset {index}");
+        }
+    }
+
+    #[test]
+    fn application_share_is_exclusive_and_only_connects_through_ipm() {
+        let mut bytes = process_manifest();
+        let parse = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).map(|m| {
+                (m.process_create(), m.process_control(), m.application_share(), m.application_budget())
+            })
+        };
+        bytes[29] = 0x3c;
+        assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+        bytes[30..32].fill(0);
+        assert_eq!(parse(&bytes), Ok((true, true, true, None)));
+
+        let port = MANIFEST_HEADER_SIZE + 3 * DOMAIN_ENTRY_SIZE + 2 * EVENT_CHANNEL_ENTRY_SIZE;
+        for (index, value) in [(29, 0x1c), (29, 0x2c), (port, 1), (port + 8, 1), (port + 12, 13)] {
+            let mut changed = bytes.clone();
+            changed[index] = value;
+            assert_eq!(parse(&changed), Err(Error::InvalidManifest), "offset {index}");
+        }
     }
 
     #[test]

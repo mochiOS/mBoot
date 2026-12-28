@@ -161,6 +161,22 @@ if [[ ${2:-} == system-transfer-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-share-layout-test ]]; then
+    process_test=1
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-share.toml
+    log="$evidence/qemu-system-process-share.toml-0-0.log"
+    awk '
+        index($0, "[mBoot] Application 3 created, execution held") { created++ }
+        index($0, "[mBoot] Application 3 private share window verified") { if (created != 1) exit 1; checked++ }
+        index($0, "[mBoot] Application 3 initial thread admitted") { if (checked != 1) exit 1; started++ }
+        index($0, "[Domain 4] IPM application record retired") { if (started != 1) exit 1; retired++ }
+        END { if (created != 1 || checked != 1 || started != 1 || retired != 1) exit 1 }
+    ' "$log"
+    echo 'System application private layout: PASS'
+    exit 0
+fi
+
 if [[ ${2:-} == system-process-ipc-cancel-test ]]; then
     process_test=2
     sign_module process
