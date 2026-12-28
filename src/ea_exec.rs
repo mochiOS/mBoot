@@ -24,7 +24,7 @@ pub fn handles(number: u64) -> bool {
 
 pub struct Admission {
     system: usize,
-    query: bool,
+    system_channel: bool,
     catalog: ExecCatalog<'static>,
     slot: usize,
     issued: u64,
@@ -39,7 +39,7 @@ impl Admission {
     pub fn new(
         domains: &[RuntimeDomain],
         system_change: bool,
-        query: bool,
+        system_channel: bool,
         drivers: &[usize],
         data: bool,
         pages: Vec<u64>,
@@ -47,7 +47,7 @@ impl Admission {
     ) -> Result<Self, Error> {
         let mut admission = Self {
             system: 0,
-            query,
+            system_channel,
             catalog: ExecCatalog::default(),
             slot: 0,
             issued: 0,
@@ -65,7 +65,7 @@ impl Admission {
             || drivers
                 .iter()
                 .any(|&i| domains[i].domain.role() != DomainRole::Driver)
-            || (!drivers.is_empty() && (query || system_change))
+            || (!drivers.is_empty() && (system_channel || system_change))
             || !domains
                 .iter()
                 .any(|item| item.domain.role() == DomainRole::Ipm)
@@ -95,7 +95,7 @@ impl Admission {
         .map_err(|_| Error::InvalidImage)?;
         admission.system = index;
 
-        if admission.catalog.additional() && (query || (!drivers.is_empty() && !data)) {
+        if admission.catalog.additional() && (system_channel || (!drivers.is_empty() && !data)) {
             return Err(Error::InvalidState);
         }
         admission.entries = admission.catalog.initial;
@@ -393,7 +393,7 @@ impl Admission {
                             runnable[driver] = true;
                         }
                     }
-                    runnable[ipm] = self.query;
+                    runnable[ipm] = self.system_channel;
                     Some(0)
                 }
                 _ => None,
@@ -411,7 +411,7 @@ impl Admission {
                 Some(self.start() | self.count() as u64)
             }
             SUBMIT => {
-                if self.query && !matches!(domains[ipm].waiting, super::WaitState::Mailbox { .. }) {
+                if self.system_channel && !matches!(domains[ipm].waiting, super::WaitState::Mailbox { .. }) {
                     return None;
                 }
                 self.submit(&mut domains[self.system], scratch, exit)?;

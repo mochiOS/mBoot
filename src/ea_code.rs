@@ -246,7 +246,7 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
 
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
-    ipm: Option<usize>, assignments: &[Assignment], query_only: bool,
+    ipm: Option<usize>, assignments: &[Assignment], system_channel: bool,
     epoch: NonZeroU64, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
@@ -276,7 +276,7 @@ pub fn dispatch(
                 let result = decide(&mut domains[driver], exit.arg0)?;
                 domains[driver].pending_result = result;
                 runnable[driver] = true;
-                runnable[ipm] = system && query_only;
+                runnable[ipm] = system && system_channel;
                 return Some(0);
             }
             _ => return None,

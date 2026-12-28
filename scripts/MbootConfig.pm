@@ -439,7 +439,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, $queries ? 1 : 0);
+            my ($guests, $ports) = $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $root{memory_transfer}) ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";
@@ -448,6 +448,7 @@ sub read_mboot_config {
                 or die "$path: IPM requires System 1 and Application 3\n";
         }
         my %receivers = $desktop ? () : (11 => 1, 12 => 3);
+        $receivers{11} = 1 if $root{memory_transfer};
         $receivers{17} = 1 if $queries;
         $receivers{$recovery_port} = 6 if $recovery_port;
         if (@devices && !$isolated && !$data_volume) {

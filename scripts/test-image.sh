@@ -740,6 +740,15 @@ if [[ $PROTECTED == 1 ]]; then
     readiness='[mBoot] IPM ready; protected dispatch enabled'
     if [[ $SYSTEM_IMAGE == mochios-system ]]; then
         readiness='[mBoot] IPM ready; device dispatch disabled'
+        if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" memory_transfer) ]]; then
+            readiness='[mBoot] IPM ready; protected dispatch enabled'
+            awk '
+                /\[mBoot\] EA transfer manifest verified/ { signed++ }
+                /\[mBoot\] EA transfer window cleared/ { if (signed != 1) exit 1; cleared++ }
+                /\[Domain 1\] IPM memory transfer committed/ { if (cleared != 1) exit 1; committed++ }
+                END { if (signed != 1 || cleared != 1 || committed != 1) exit 1 }
+            ' "$SERIAL_LOG"
+        fi
         if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" mnu_queries) ||
               -n $("$ROOT/scripts/config-value.pl" "$CONFIG" mnu_effects) ]]; then
             grep -Fq '[mBoot] IPM query port 17 ready; memory dispatch disabled' "$SERIAL_LOG"

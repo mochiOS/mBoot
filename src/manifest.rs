@@ -608,11 +608,19 @@ impl<'a> LaunchManifest<'a> {
 
     /// 通常の System と IPM の間に照会専用の経路だけがある構成を識別する。
     pub fn system_query_only(self) -> bool {
+        !self.memory_transfer() && self.system_channel_only(17)
+    }
+
+    pub fn system_transfer_only(self) -> bool {
+        self.memory_transfer() && self.system_channel_only(11)
+    }
+
+    fn system_channel_only(self, port: u32) -> bool {
         if self.domain_count != 2 || self.event_channel_count != 1 || self.device_count != 0 {
             return false;
         }
         let Ok(channel) = self.event_channel(0) else { return false };
-        if (channel.domain_a, channel.port_a, channel.domain_b, channel.port_b) != (1, 17, 4, 17) {
+        if (channel.domain_a, channel.port_a, channel.domain_b, channel.port_b) != (1, port, 4, port) {
             return false;
         }
 
@@ -1038,6 +1046,17 @@ mod tests {
             assert!(!allowed(&bytes));
             bytes[offset] = 17;
         }
+        let mut memory = bytes.clone();
+        memory[port + 4] = 11;
+        memory[port + 12] = 11;
+        let transfer = |data: &[u8]| {
+            LaunchManifest::parse(data, Sha256::digest(data).into()).unwrap().system_transfer_only()
+        };
+        assert!(!transfer(&memory));
+        memory[29] = 1;
+        assert!(transfer(&memory));
+        assert!(!allowed(&memory));
+
         bytes[ipm + 74] = 0;
         bytes[ipm + 192..ipm + 272].fill(0);
         assert!(!allowed(&bytes));

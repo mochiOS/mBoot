@@ -14,7 +14,9 @@ trap 'exit 1' HUP INT TERM
 # 秘密鍵は署名処理の間だけ保持し、起動イメージの作業領域に置かない。
 sign_module() {
     local source="$IPM_DIR/tests/boot_$1"
-    eac compile --module ::ipm --version 1.0.0 --idl "$source.idl" \
+    local idl="$source.idl"
+    if [[ $1 == transfer ]]; then idl="$IPM_DIR/tests/boot_mapping.idl"; fi
+    eac compile --module ::ipm --version 1.0.0 --idl "$idl" \
         --source "$source.c" --output "$work/$1.unsigned"
     openssl genpkey -algorithm ED25519 -out "$work/test.pem"
     openssl pkey -in "$work/test.pem" -outform DER | tail -c 32 > "$work/seed"
@@ -102,6 +104,11 @@ boot() {
     done
 
     # 同じ設定で試験用 System を外したとき、IPM は同一で System と起動記録は変わる。
+    if [[ $role == transfer ]]; then
+        grep -Fq '[Domain 1] IPM memory transfer committed' "$log"
+        echo 'System transfer: PASS'
+        return
+    fi
     local baseline="$work/$role.test"
     if [[ -n $prior ]]; then
         cmp "$baseline/IPM.ELF" "$files/IPM.ELF"
@@ -121,6 +128,12 @@ boot() {
         echo "System $role image separation: PASS"
     fi
 }
+
+if [[ ${2:-} == system-transfer-test ]]; then
+    sign_module transfer
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot transfer 0 0
+    exit 0
+fi
 
 # 同じ出力先で通常起動に戻し、試験用の要求が残らないことも確認する。
 sign_module query

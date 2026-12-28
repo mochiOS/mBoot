@@ -92,10 +92,10 @@ system-data-file-stale-test system-data-file-metadata-test system-data-file-rena
 		MDRIVER_INITRAMFS="$(CURDIR)/mdriver/output/artifacts/initramfs.cpio" \
 		IPM_DIR="$(IPM_DIR)" bash scripts/test-system-data.sh "$(MAKE)" $(patsubst system-%-test,%,$@)
 
-.PHONY: system-operations-test
-system-operations-test:
+.PHONY: system-operations-test system-transfer-test
+system-operations-test system-transfer-test:
 	+@IPM_DIR="$(IPM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
-		bash scripts/test-system-operations.sh "$(MAKE)"
+		bash scripts/test-system-operations.sh "$(MAKE)" "$@"
 
 .PHONY: system-data-test
 system-data-test:

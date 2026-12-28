@@ -146,7 +146,8 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
-my $system_feature = ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
+my $system_feature = $config->{memory_transfer} ? 'system-transfer' :
+    ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
 my $query_test = ($ENV{MBOOT_TEST_SYSTEM_QUERY} // '0') eq '1';
 my $effect_test = ($ENV{MBOOT_TEST_SYSTEM_EFFECT} // '0') eq '1';
 die "select one System test\n" if $query_test && $effect_test;

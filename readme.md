@@ -122,6 +122,10 @@ make device-io-test MNU_DIR=/path/to/mnu
 `scripts/test-ea-status.sh multi-two` と `multi` はそれぞれ2件と3件の発行・一括遮断を、
 `multi-loss` は3件の応答喪失時に発行を繰り返さないことを検証します。
 
+`make system-transfer-test MOCHIOS_INITFS=/path/to/initfs.img` は一時鍵で起動設定と規則に署名し、
+SystemからIPMへの移転を1回だけ確認します。`config/qemu-system-transfer.toml` 専用の構成です。
+mBootが旧アクセスを止めて3ページ全体を消去し、IPMが確認した後にSystemがカーネル初期化へ進みます。
+
 固定メモリの保護試験では、起動設定に recovery = "mapping-result-unavailable@2" を指定すると、
 対象2の停止を確認した後に専用の非特権VMが再開を申請します。
 発行済みの場合は、旧操作の引き渡し記録と実メモリの解除証拠の両方が必要です。

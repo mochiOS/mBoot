@@ -63,6 +63,17 @@ print {$transfer_profile} $transfer, $signed_source;
 close $transfer_profile;
 is(read_mboot_config($transfer_profile->filename)->{memory_transfer}, 'system-to-ipm-once',
     'one transfer to the IPM with a signed module');
+my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
+my $system_transfer = read_mboot_config($system_path);
+is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');
+is_deeply($system_transfer->{channels}, [{ domain_a => 1, port_a => 11, domain_b => 4, port_b => 11 }],
+    'only the System memory channel is present');
+open my $system_input, '<', $system_path or die "$system_path: $!\n";
+my $system_text = do { local $/; <$system_input> };
+close $system_input;
+rejects(qq{mnu_queries = "::ipm::Queries::count"\n} . $system_text, qr/unexpected protected System topology/);
+$system_text =~ s/^memory_transfer = .*\n//m or die "missing transfer contract";
+rejects($system_text, qr/unexpected protected System topology/);
 rejects($transfer . $source, qr/dedicated signed IPM window/);
 rejects($transfer . "mapping_limit = 2\n" . $signed_source, qr/dedicated signed IPM window/);
 rejects($transfer . $recovery . $signed_source, qr/dedicated signed IPM window/);

@@ -609,6 +609,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(not(feature = "ea-protected"))]
     let data_disk = false;
     let query_only = ipm_index.is_some() && manifest.system_query_only();
+    let transfer_only = ipm_index.is_some() && manifest.system_transfer_only();
+    let system_channel = query_only || transfer_only;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
@@ -728,7 +730,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
                     || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) }
-                    || manifest.event_channel_count() != if block_adapter { 3 } else { usize::from(query_only) }))
+                    || manifest.event_channel_count() != if block_adapter { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
             || (role == DomainRole::Hardware
@@ -1394,8 +1396,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         let mut prepared = prepared;
         #[cfg(feature = "ea-protected")]
-        if query_only && prepared.role == DomainRole::System {
-            if let Err(error) = image::check_system_mailbox(&prepared.images.image, ea_mailbox::PAGE) {
+        if system_channel && prepared.role == DomainRole::System {
+            // 移転時は通信ページから固定領域の末尾までを空ける。
+            let last_page = if transfer_only {
+                ea_publication::MAPPING_PAGE + ea_publication::MAPPING_WINDOW - 4096
+            } else {
+                ea_mailbox::PAGE
+            };
+            if let Err(error) = image::check_system_mailbox(&prepared.images.image, last_page) {
                 halt_with_error("System mailbox overlaps image", error);
             }
         }
@@ -1412,7 +1420,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Ok(code) if prepared.role == DomainRole::Ipm && image::ipm_code_allowed(code) => Some(code),
                 Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
                     || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
-                        && (!query_only || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
+                        && (!system_channel || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
                 Ok(_) => halt_with_error("EA code overlaps mailbox", mboot::Error::InvalidPage),
                 Err(error) => halt_with_error("EA executable range", error),
             }
@@ -1877,7 +1885,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let system_change = false;
     #[cfg(feature = "ea-protected")]
     let mut exec = ea_exec::Admission::new(
-        &runtime_domains, system_change, query_only, &direct_indices, data_disk, exec_pages, control_epoch,
+        &runtime_domains, system_change, system_channel, &direct_indices, data_disk, exec_pages, control_epoch,
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     let mut scheduler = CooperativeScheduler::new();
@@ -2686,7 +2694,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if ea_code::handles(vm_exit.hypercall_number) {
             let result = ea_code::dispatch(
-                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, query_only, control_epoch, vm_exit,
+                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, system_channel, control_epoch, vm_exit,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -4611,6 +4619,11 @@ fn handle_console_write(
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
     if !SERIAL_DIAGNOSTICS {
         if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM memory transfer committed\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM memory transfer committed\n", domain_id.get()));
+        }
+        if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM query channel verified\n"
         {
             serial::print(format_args!("[Domain {}] IPM query channel verified\n", domain_id.get()));
@@ -5580,6 +5593,7 @@ fn clear_ea_mapping(
 
     // 全 vCPU が停止中。照合済みの IPM 私有領域に限り、未共有の部分も含めて消去する。
     unsafe { backing.clear_source() };
+    serial::print(format_args!("[mBoot] EA transfer window cleared\n"));
     0
 }
 
