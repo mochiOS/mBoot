@@ -7,6 +7,7 @@ pub(super) const SUBMIT: u32 = 10;
 const REQUEST: u64 = 0x4541_013d;
 pub(super) const REPLY: u64 = 0x4541_013e;
 const MAX_FRAME: usize = 512;
+const EXCHANGE_BYTES: usize = 4 + MAX_FRAME;
 const MAX_REPLY: usize = 60;
 const MAX_REFERENCE_REPLY: usize = 78;
 
@@ -83,9 +84,16 @@ impl Volume {
         if length != 0 {
             unsafe { core::ptr::copy_nonoverlapping(page.add(4), destination as *mut u8, length) };
         }
-        // IPM の返信ページを再利用するときに、開示済みの本文を残さない。
-        if exit.arg0 > MAX_REFERENCE_REPLY as u64 {
-            unsafe { core::ptr::write_bytes(page.add(4), 0, exit.arg0 as usize) };
+        // 拒否や再送で応答が短くても、長さ欄と元の書き込み本文まで消去する。
+        unsafe { core::ptr::write_bytes(page, 0, EXCHANGE_BYTES) };
+        #[cfg(feature = "ea-data-trace")]
+        {
+            for offset in 0..EXCHANGE_BYTES {
+                if unsafe { page.add(offset).read_volatile() } != 0 {
+                    return None;
+                }
+            }
+            super::super::serial::print(format_args!("[mBoot] Data directory exchange cleared\n"));
         }
         self.directory_reply = None;
         guests[self.system].pending_result = if length == 0 { HYPERCALL_INVALID_ARGUMENT } else { exit.arg0 };

@@ -935,12 +935,13 @@ for boot in 1 2; do
     if [[ $suite == data-directory-extent || $content == true ]]; then
         awk -v content="$content" -v suite="$suite" '
             { sub(/\r$/, "") }
-            /Data directory submitted$/ { requests++ }
+            /Data directory submitted$/ { if (requests != cleared) bad=1; requests++ }
+            /Data directory exchange cleared$/ { if (++cleared != requests) bad=1 }
             /Data write lba=262136 sectors=8$/ { if (requests != 2 || ++names != 1) bad=1 }
             /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
             /Data write lba=262128 sectors=1$/ { if (requests != 8 || ++updates != 1) bad=1 }
             /Data directory content reply lost$/ { if (requests != 13 || ++lost != 1) bad=1 }
-            END { if (bad || requests != (content == "true" ? 18 : 6) || names != 1 || writes != 1 ||
+            END { if (bad || requests != cleared || requests != (content == "true" ? 18 : 6) || names != 1 || writes != 1 ||
                       updates != (content == "true" ? 1 : 0) || lost + 0 != (suite == "data-directory-loss")) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
@@ -972,12 +973,13 @@ for boot in 1 2; do
         awk '
             { sub(/\r$/, "") }
             /Data directory epoch requested$/ { if (++epochs != 1 || requests) bad=1 }
-            /Data directory submitted$/ { if (epochs != 1) bad=1; requests++ }
+            /Data directory submitted$/ { if (epochs != 1 || requests != cleared) bad=1; requests++ }
+            /Data directory exchange cleared$/ { if (++cleared != requests) bad=1 }
             /Data write lba=262136 sectors=8$/ {
                 if (requests != (writes ? 4 : 2)) bad=1
                 writes++
             }
-            END { if (bad || epochs != 1 || requests != 5 || writes != 2) exit 1 }
+            END { if (bad || epochs != 1 || requests != cleared || requests != 5 || writes != 2) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page deleted
         [[ $(access_time) != "$previous" ]]
