@@ -151,6 +151,12 @@ impl MappingBacking {
         Ok(())
     }
 
+    /// # Safety
+    /// 旧アクセス停止後に両側の対応を再検査し、消去中は全 CPU と DMA のアクセスを止める。
+    pub unsafe fn clear_source(self) {
+        unsafe { core::ptr::write_bytes(self.source as *mut u8, 0, self.range.length() as usize) };
+    }
+
     pub fn source_for(self, part: Self) -> Option<u64> {
         self.contains(part).then_some(part.source)
     }

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 pub const IPM_DOMAIN: u32 = 4;
 pub const RELEASE_MAPPING: u64 = 0x4541_0141;
+pub const CLEAR_MAPPING: u64 = 0x4541_0142;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
@@ -75,6 +76,7 @@ pub struct Publication {
     sealed: Option<Registration>,
     backing: Option<MappingBacking>,
     backing_lost: bool,
+    cleared: bool,
     #[cfg(feature = "ea-recovery-backing-test")]
     pub(crate) recovery_observed: bool,
     inspected_boot_state: bool,
@@ -148,6 +150,7 @@ impl Publication {
             sealed: None,
             backing: None,
             backing_lost: false,
+            cleared: false,
             #[cfg(feature = "ea-recovery-backing-test")]
             recovery_observed: false,
             inspected_boot_state: false,
@@ -400,6 +403,26 @@ impl Publication {
 
     pub fn close(&mut self) {
         self.scope.block();
+    }
+
+    pub fn take_stopped_window(
+        &mut self, owner: DomainGeneration, boot: u64, target: u64, generation: u64,
+        current: Option<MappingBacking>,
+    ) -> Option<MappingBacking> {
+        if self.cleared || self.recovery || self.mapping_limit != 1 || !self.stopped()
+            || self.binding.endpoint.ipm != owner || self.binding.boot_epoch.get() != boot
+            || target != self.binding.target.id.get() || generation != self.binding.target.generation.get()
+            || self.sealed.is_none() || self.scope.live_mappings().next().is_some()
+        {
+            return None;
+        }
+
+        // 停止後も、両側の全ページが登録時の私有領域に戻った場合だけ一度使える。
+        if !self.check_backing(current, false) {
+            return None;
+        }
+        self.cleared = true;
+        current
     }
 
     // IPM は発行順の位置のみ指定する。実ページと解除範囲は発行時の記録から取得する。

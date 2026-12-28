@@ -2922,6 +2922,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::CLEAR_MAPPING {
+            runtime_domains[index].pending_result = clear_ea_mapping(
+                &mut ea_publication, &runtime_domains, index, vm_exit,
+            );
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::RELEASE_MAPPING {
             runtime_domains[index].pending_result = release_ea_mapping(
                 &mut ea_publication, &mut runtime_domains, index, flush_pages, vm_exit,
@@ -5534,6 +5541,28 @@ fn confirm_mapping_flush(
     if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, ticket, verified) {
         halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
     }
+}
+
+#[cfg(feature = "ea-protected")]
+fn clear_ea_mapping(
+    publication: &mut ea_publication::Publication,
+    domains: &[RuntimeDomain],
+    index: usize,
+    exit: mboot::VmExit,
+) -> u64 {
+    let caller = &domains[index];
+    if caller.domain.role() != DomainRole::Ipm || caller.restart_count != 0 {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let Some(backing) = publication.take_stopped_window(
+        ea_owner(caller), exit.arg0, exit.arg1, exit.arg2, mapping_backing(domains, index),
+    ) else {
+        return HYPERCALL_INVALID_ARGUMENT;
+    };
+
+    // 全 vCPU が停止中。照合済みの IPM 私有領域に限り、未共有の部分も含めて消去する。
+    unsafe { backing.clear_source() };
+    0
 }
 
 #[cfg(feature = "ea-protected")]
