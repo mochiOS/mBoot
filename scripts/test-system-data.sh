@@ -679,6 +679,12 @@ boot_options=()
 if [[ $suite == data-file ]]; then boot_options+=(--file-flush); fi
 if [[ $suite == data-flush ]]; then boot_options+=(--flush); fi
 for boot in 1 2; do
+    if [[ $suite == data-directory-reserved && $boot == 2 ]]; then
+        # 全ゼロのままでは誤った消去を検出できない。試験用媒体の各セクターに異なる目印を置く。
+        python3 -c 'import sys; sys.stdout.buffer.write(b"".join(bytes([i]) * 512 for i in range(1, 9)))' > "$work/marker"
+        dd if="$work/marker" of="$HV_DATA_VOLUME" bs=4096 seek=32767 count=1 conv=notrunc status=none
+        tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/marker"
+    fi
     run_boot "boot-$boot" "${boot_options[@]}"
     if [[ $suite == objects-desktop ]]; then
         awk '
@@ -734,7 +740,12 @@ for boot in 1 2; do
         exit 0
     fi
     if [[ $suite == data-directory-reserved ]]; then
-        tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+        if [[ $boot == 1 ]]; then
+            tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+        else
+            tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/marker"
+            echo 'Data directory: PASS (all eight reserved sectors unchanged after ext4 writes)'
+        fi
     fi
     if [[ $suite == data-directory-reserved || $suite == data-policy || $suite == data-policy-moved ]]; then
         awk -v expected="${#ranges[@]}" '
