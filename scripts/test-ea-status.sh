@@ -1139,6 +1139,7 @@ passed() {
                 ' "$log" || return 1
             fi
             if [[ $mode == ipc-replay ]]; then
+                grep -Fq '[Domain 3] EA IPC: previous scope, authority and both endpoints rejected' "$log" || return 1
                 grep -Fq '[Domain 3] EA IPC: previous boot buffer update rejected' "$log" || return 1
             fi
             if [[ $mode == ipc || $mode == ipc-async* || $mode == ipc-retire || $mode == ipc-replay ]]; then
