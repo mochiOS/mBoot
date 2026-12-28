@@ -1171,6 +1171,8 @@ passed() {
                 grep -Fq '[Domain 1] EA network: fixed address and port, endpoint disclosed once' "$log" || return 1
                 grep -Fq '[Domain 1] EA network: send replay resolved after close' "$log" || return 1
                 grep -Fq '[Domain 1] EA network: inbound UDP endpoint disclosed once' "$log" || return 1
+                grep -Fq '[Domain 1] EA network: changed receive buffer generation and replay denied' "$log" || return 1
+                grep -Fq '[Domain 1] EA network: recipient change denied both close requests' "$log" || return 1
                 grep -Fq '[Domain 1] EA network: original UDP bytes received once' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: revoked and unread datagrams discarded' "$log" || return 1
                 grep -Fq '[Domain 3] EA network: peer verified one UDP envelope and payload' "$log" || return 1
