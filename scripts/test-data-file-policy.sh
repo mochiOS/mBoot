@@ -28,6 +28,20 @@ reject() {
     grep -q 'data-file-policy.py: error:' "$work/error"
 }
 
+# 媒体検査とは独立に、署名対象の集計でも重複を検出する。
+python3 - <<'PYTHON'
+import runpy
+
+check = runpy.run_path("scripts/data-file-policy.py")["checked_ranges"]
+assert check([(8192, 4096), (4096, 4096)]) == [(4096, 4096), (8192, 4096)]
+for other in [(4096, 4096), (4352, 256), (4095, 2), (8192, 0), (128 << 20, 1)]:
+    try:
+        check([(4096, 4096), other])
+    except ValueError:
+        continue
+    raise AssertionError(other)
+PYTHON
+
 before=$(sha256sum "$image")
 policy /dir/a /dir/b > "$work/config"
 policy /dir/b /dir/a /dir/a | cmp - "$work/config"

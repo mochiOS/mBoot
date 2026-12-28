@@ -121,29 +121,38 @@ def path_nodes(path):
 
 
 def collect_ranges(image, paths):
-    ranges = geometry(image)
+    ranges = list(geometry(image))
     seen = set()
     for path in paths:
         for node in path_nodes(path):
             if node in seen:
                 continue
-            ranges.update(node_ranges(image, *node))
+            ranges.extend(node_ranges(image, *node))
             seen.add(node)
             if len(ranges) > LIMIT:
                 raise ValueError("too many Data metadata ranges")
-    return sorted(ranges)
+    return checked_ranges(ranges)
+
+
+def checked_ranges(ranges):
+    # 同じパスは一度だけたどるが、別の割り当てが同じ位置を指した場合は拒否する。
+    ordered = sorted(ranges)
+    end = 0
+    for offset, size in ordered:
+        if offset < end or size <= 0 or offset + size > BLOCKS * BLOCK:
+            raise ValueError("overlapping or invalid Data range")
+        end = offset + size
+    return ordered
 
 
 def policy(image, paths):
     before = os.fstat(image.fileno())
-    end = 0
     rows = []
     for offset, size in collect_ranges(image, paths):
         data = os.pread(image.fileno(), size, offset)
-        if offset < end or len(data) != size:
-            raise ValueError("overlap or short read")
+        if len(data) != size:
+            raise ValueError("short read")
         rows.append(f"{offset}:{size}:{sha256(data).hexdigest()}")
-        end = offset + size
 
     after = os.fstat(image.fileno())
     if (before.st_ctime_ns, before.st_mtime_ns) != (after.st_ctime_ns, after.st_mtime_ns):

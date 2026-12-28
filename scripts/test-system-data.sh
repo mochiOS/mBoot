@@ -390,6 +390,15 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     debugfs -R "stat $sample" "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
     printf '%0512d' 0 > "$work/before"
     tr '0' 'B' < "$work/before" > "$work/after"
+    if [[ $suite == data-file ]]; then
+        # 次の新規 inode とセクターを共有し、隣の更新時に保護部分の再照合を発生させる。
+        next=$(debugfs -R ffi "$HV_DATA_VOLUME" 2>/dev/null | awk '/Free inode found:/ {print $4}')
+        [[ $next =~ ^[1-9][0-9]*$ ]]
+        if ((next % 2 == 0)); then
+            debugfs -R 'stat /ipm-alignment' "$HV_DATA_VOLUME" 2>&1 | grep -Fq 'File not found'
+            debugfs -w -R "write $work/before /ipm-alignment" "$HV_DATA_VOLUME"
+        fi
+    fi
     debugfs -w -R "write $work/before $sample" "$HV_DATA_VOLUME"
     debugfs -R "cat $sample" "$HV_DATA_VOLUME" 2>/dev/null | cmp - "$work/before"
     block=$(debugfs -R "bmap $sample 0" "$HV_DATA_VOLUME" 2>/dev/null)
@@ -441,6 +450,9 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     [[ $root =~ ^[1-9][0-9]*$ && $table =~ ^[1-9][0-9]*$ && $offset =~ ^0x[0-9a-f]+$ ]]
     [[ $inode_bytes =~ ^[1-9][0-9]*$ ]]
     ((offset + inode_bytes <= bytes))
+    if [[ $suite == data-file ]]; then
+        ((inode_bytes == 256 && offset % 512 == 0))
+    fi
 
     if [[ $suite == data-file-metadata ]]; then
         # 起動後にアクセス日時を更新するディレクトリのセクターも固定する。
