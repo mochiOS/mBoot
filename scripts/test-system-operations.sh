@@ -246,7 +246,9 @@ if [[ ${2:-} == system-process-ipc-test || ${2:-} == system-process-ipc-limits-t
         index($0, "[Domain 4] IPM queued application message cancelled") { exit 1 }
         index($0, "[mBoot] Application 3 terminated") { if (received != 1) exit 1; ended++ }
         index($0, "[Domain 4] IPM application record retired") { if (ended != 1) exit 1; retired++ }
-        END { if (received != 1 || ended != 1 || retired != 1) exit 1 }
+        index($0, "[Domain 1] IPM process control committed") { if (retired != 1) exit 1; confirmed++ }
+        index($0, "[Domain 1] [BOOT] init registered") { if (confirmed != 1) exit 1; started++ }
+        END { if (received != 1 || ended != 1 || retired != 1 || confirmed != 1 || started != 1) exit 1 }
     ' "$evidence/qemu-system-process-ipc.toml-0-0.log"
     echo 'System application IPC: PASS'
     exit 0
