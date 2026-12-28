@@ -65,6 +65,9 @@ record_system_boot() {
         system_hash OVMF_VARS.fd "$WORK/OVMF_VARS.fd"
         system_hash system-disk "$MBOOT_SYSTEM_DISK"
         system_hash data-before "$HV_DATA_VOLUME"
+        if [[ -n ${MBOOT_SERVICE_DIR:-} ]]; then
+            system_hash filesystem.service "$MBOOT_SERVICE_DIR/filesystem.service"
+        fi
         if [[ $data_backend == blkdebug:* ]]; then
             local fault=${data_backend#blkdebug:}
             fault=${fault%%:*}

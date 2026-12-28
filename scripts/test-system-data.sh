@@ -13,6 +13,11 @@ requested_log=${HV_SERIAL_LOG:-}
 evidence=
 suite=${2:-data}
 
+# 専用領域は内容を保存せず、試験に使ったサービスとページ全体の測定値を残す。
+directory_hash() {
+    tail -c 4096 "$HV_DATA_VOLUME" | sha256sum | awk -v label="$1" '{print $1 "  " label}'
+}
+
 # VM の終了後に行う媒体の検査も判定に含める。
 finish_boot() {
     [[ -n $evidence ]] || return 0
@@ -24,6 +29,9 @@ finish_boot() {
         verdict=FAIL
     fi
     sha256sum < "$HV_DATA_VOLUME" | awk '{ print $1 "  data-after" }' >> "$evidence/sha256"
+    if [[ $suite == data-directory-update ]]; then
+        directory_hash directory-after >> "$evidence/sha256"
+    fi
     printf '%s\n' "$verdict" > "$evidence/result"
     evidence=
     [[ $verdict == PASS ]]
@@ -67,7 +75,14 @@ run_boot() {
         esac
         printf 'suite=%s\ntrial=%s\nrelated_scenarios=%s\n' "$suite" "$trial" "$related" > "$evidence/environment"
     fi
+    local initial=
+    if [[ -n $evidence && $suite == data-directory-update ]]; then
+        initial=$(directory_hash directory-before)
+    fi
     HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
+    if [[ -n $initial ]]; then
+        printf '%s\n' "$initial" >> "$evidence/sha256"
+    fi
 }
 
 # 署名、証跡、再起動で同じディスクを使う。並行ビルドによる原本の更新を持ち込まない。
@@ -679,6 +694,30 @@ if [[ ${2:-} == display-failure || ${2:-} == input-failure ]]; then
     exit 0
 fi
 
+# 初回起動の前に専用領域を分岐し、同期失敗時の媒体を正常系に持ち込まない。
+directory_flush_failure() {
+    local HV_DATA_VOLUME="$work/directory-failure.img"
+    printf '%s\n' '[inject-error]' 'event = "flush_to_disk"' 'errno = "5"' >"$work/flush-error.conf"
+    run_boot directory-failure --file-directory-flush-failure
+    finish_boot PASS
+    echo 'Data directory: PASS (flush failure quarantined before publication)'
+}
+
+directory_restart() {
+    local before
+    before=$(sha256sum "$HV_DATA_VOLUME")
+    run_boot "$1" --file-directory-restart
+    [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
+    finish_boot PASS
+    echo "Data directory: PASS ($1 quarantined, Data unchanged)"
+}
+
+if [[ $suite == data-directory-update ]]; then
+    cp --sparse=always "$HV_DATA_VOLUME" "$work/directory-failure.img"
+    boot_digest=$(sha256sum "$HV_DISK_IMAGE")
+    directory_flush_failure
+fi
+
 boot_options=()
 if [[ $suite == data-file ]]; then boot_options+=(--file-flush); fi
 if [[ $suite == data-flush ]]; then boot_options+=(--flush); fi
@@ -772,6 +811,13 @@ for boot in 1 2; do
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
         echo 'Data directory: PASS (filesystem create, replay, unlink and reuse rejection)'
+
+        # 使用済みの版を未使用として受け付けない。末尾の一バイトだけが異なる場合も同様。
+        directory_restart deleted
+        printf '\x01' | dd of="$HV_DATA_VOLUME" bs=1 seek=$((128 * 1024 * 1024 - 1)) conv=notrunc status=none
+        dd if=/dev/zero of="$HV_DATA_VOLUME" bs=1 seek=$((32767 * 4096)) count=4095 conv=notrunc status=none
+        directory_restart partial
+        [[ $(sha256sum "$HV_DISK_IMAGE") == "$boot_digest" ]]
         exit 0
     fi
     current=$(access_time)
