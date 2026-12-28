@@ -1570,6 +1570,9 @@ passed() {
         grep -Fq '[Domain 4] EA MAP: residual byte blocked before publication' "$log" || return 1
         grep -Fq '[Domain 1] EA MAP: two pages restored; adjacent page stayed private' "$log" || return 1
     fi
+    if [[ $mode == ea01-submit ]]; then
+        grep -Fq '[Domain 1] EA01 ACK: retired and unused serials denied; stop retained' "$log" || return 1
+    fi
     if [[ $fixture == submit || $fixture == range ]]; then
         grep -Fq '[Domain 1] EA01 MAP: stale boot rejected' "$log" || return 1
         grep -Fq '[Domain 1] EA01 MAP: stale references rejected' "$log" || return 1
