@@ -920,7 +920,7 @@ for boot in 1 2; do
             /Data write lba=262136 sectors=8$/ { if (requests != 2 || ++names != 1) bad=1 }
             /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
             /Data write lba=262128 sectors=1$/ { if (requests != 8 || ++updates != 1) bad=1 }
-            END { if (bad || requests != (content == "true" ? 14 : 6) || names != 1 || writes != 1 ||
+            END { if (bad || requests != (content == "true" ? 15 : 6) || names != 1 || writes != 1 ||
                       updates != (content == "true" ? 1 : 0)) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
@@ -928,7 +928,7 @@ for boot in 1 2; do
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
         if [[ $content == true ]]; then
-            echo 'Data content: PASS (single write, verified read, replay and reuse checks)'
+            echo 'Data content: PASS (single write, separate read authority, verified read, replay and reuse checks)'
         else
             echo 'Data extent: PASS (range rejection, initialization and replay)'
         fi

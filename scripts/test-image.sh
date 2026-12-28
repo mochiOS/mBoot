@@ -665,7 +665,7 @@ if [[ ${1:-} == --file-flush-failure || ${1:-} == --file-moved || ${1:-} == --fi
         /IPM published Data test file|IPM confirmed Data operation [24]$/ { bad=1 }
         END {
             if (bad || order != (rejected_contents ? 6 : 7)) exit 1
-            if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : disclosure ? 12 : content_failure ? 8 : bind_failure ? 5 : 2) ||
+            if (directory && (approved != 6 || epochs != 1 || requests != (unlink_failure ? 4 : disclosure ? 13 : content_failure ? 8 : bind_failure ? 5 : 2) ||
                 bindings + 0 != (bind_failure || content_failure) || updates + 0 != content_failure ||
                 writes + 0 != (restart ? 0 : unlink_failure ? 2 : 1))) exit 1
         }
