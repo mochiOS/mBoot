@@ -353,6 +353,19 @@ close $data_input;
                                   data_metadata => $layout});
     like($fixed, qr/^mBoot-Data-Metadata-3\0/, 'reserved directory has a distinct signature domain');
     is(substr($fixed, -16), pack("V3CCv", 1, 3, 20, 0x83, 0x61, 14), 'reservation is signed');
+    my $extent = '3:20:create,bind:61:reserved';
+    my $short = $layout;
+    substr($short, 7, 64) = sha256_hex(pack('V', 32766));
+    my $bound = data_policy_body({%$volume, data_directory => $extent, data_metadata => $short});
+    like($bound, qr/^mBoot-Data-Metadata-4\0/, 'binding requires its own signature domain');
+    is(substr($bound, -16), pack("V3CCv", 1, 3, 20, 0xc1, 0x61, 14), 'exact binding rights');
+    rejects(qq{data_directory = "$extent"\ndata_metadata = "$layout"\n} . $data_config,
+            qr/missing signed Data directory layout/);
+    rejects(qq{data_directory = "3:20:create,bind:61"\ndata_metadata = "$short"\n} . $data_config,
+            qr/bind requires reserved Data extent/);
+    rejects(qq{data_directory = "$extent"\ndata_metadata = "$short,134209536:1:$hash"\n} . $data_config,
+            qr/overlaps reserved directory/);
+
     rejects($reserved . $setting . $data_config, qr/overlaps reserved directory/);
     rejects($reserved . qq{data_metadata = "0:1:$hash"\n} . $data_config, qr/missing signed Data directory layout/);
 

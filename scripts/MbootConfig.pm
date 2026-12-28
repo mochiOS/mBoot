@@ -12,20 +12,22 @@ our @EXPORT_OK = qw(read_mboot_config role_id data_policy_body);
 sub directory_rule {
     my ($setting) = @_;
     my ($parent, $file, $actions, $hex, $reserved) = $setting =~
-        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink):((?:[0-9a-f]{2}){1,255})(:reserved)?\z/;
+        /\A([1-9][0-9]{0,8}):([1-9][0-9]{0,8}):(create|unlink|create,unlink|create,bind):((?:[0-9a-f]{2}){1,255})(:reserved)?\z/;
     defined $hex && $parent != $file or die "invalid Data directory rule\n";
 
     my $name = pack("H*", $hex);
     decode("UTF-8", $name, FB_CROAK | LEAVE_SRC);
     $name !~ m{[\0/]} && $name ne '.' && $name ne '..' or die "invalid Data directory name\n";
-    my %rights = (create => 1, unlink => 2, 'create,unlink' => 3);
+    my %rights = (create => 1, unlink => 2, 'create,unlink' => 3, 'create,bind' => 0x41);
+    $actions eq 'create,bind' && !defined $reserved and die "bind requires reserved Data extent\n";
     my $flags = $rights{$actions} | (defined $reserved ? 0x80 : 0);
     return pack("V3C", 1, $parent, $file, $flags) . $name;
 }
 
-# 開発用 Data の ext4 は 4 KiB × 32767 ブロック。残り一ページを通常の割当から外す。
+# 開発用 Data の ext4 から名前と本体の専用ページを除く。
 sub check_directory_layout {
-    my %required = (1028 => pack("V", 32767), 1048 => pack("V", 2),
+    my $pages = shift;
+    my %required = (1028 => pack("V", 32768 - $pages), 1048 => pack("V", 2),
                     1080 => pack("v", 0xef53), 1360 => pack("V", 0));
     my %ranges = map { $_ => 1 } @_;
     for my $offset (keys %required) {
@@ -65,9 +67,10 @@ sub data_policy_body {
     my $rule = directory_rule($config->{data_directory});
     @ranges * 40 + length($rule) <= 4096 - 288 or die "Data directory rule exceeds control page\n";
     my $reserved = ord(substr($rule, 12, 1)) & 0x80;
-    $reserved && $end > (262144 - 8) * 512 and die "Data metadata overlaps reserved directory\n";
-    check_directory_layout(@ranges) if $reserved;
-    my $version = $reserved ? 3 : 2;
+    my $pages = ord(substr($rule, 12, 1)) & 0x40 ? 2 : 1;
+    $reserved && $end > (262144 - 8 * $pages) * 512 and die "Data metadata overlaps reserved directory\n";
+    check_directory_layout($pages, @ranges) if $reserved;
+    my $version = $reserved ? 2 + $pages : 2;
     substr($body, 0, length("mBoot-Data-Metadata-1\0")) = "mBoot-Data-Metadata-$version\0";
     return $body . $rule . pack("v", length($rule));
 }

@@ -43,6 +43,9 @@ impl<'a> Metadata<'a> {
 
     /// 専用 VM は媒体全体を扱う。System の通常入出力からは署名された末尾を除く。
     pub fn system_sectors(self) -> u64 {
+        if self.rule.get(12).is_some_and(|flags| flags & data_format::BIND_FLAG != 0) {
+            return SECTORS - 2 * DIRECTORY_SECTORS;
+        }
         if self.rule.get(12).is_some_and(|flags| flags & data_format::RESERVED_FLAG != 0) {
             return SECTORS - DIRECTORY_SECTORS;
         }
@@ -456,7 +459,7 @@ impl Channel {
 
     /// 管理情報の照合や通常転送の途中で専用の受付を開始しない。
     pub fn directory_ready(&self) -> bool {
-        self.reserved_sectors == DIRECTORY_SECTORS && self.phase == Phase::Idle
+        [DIRECTORY_SECTORS, 2 * DIRECTORY_SECTORS].contains(&self.reserved_sectors) && self.phase == Phase::Idle
             && !self.deferred() && !self.file
     }
 
@@ -601,6 +604,18 @@ mod tests {
         });
 
         let reserved = data_format::RESERVED_DOMAIN;
+        let extent = data_format::EXTENT_DOMAIN;
+        assert!(Metadata::authenticate(&encode(reserved, 0xc1), key).is_none());
+        assert!(Metadata::authenticate(&encode(extent, 0x81), key).is_none());
+        assert!(Metadata::authenticate(&encode(extent, 0xc3), key).is_none());
+        let bound = encode(extent, 0xc1);
+        let policy = Metadata::authenticate(&bound, key).unwrap();
+        assert_eq!(policy.system_sectors(), SECTORS - 16);
+        let mut channel = Channel::new(policy);
+        assert!(channel.directory_ready());
+        assert!(channel.submit(SECTORS - 16, 1, READ).is_none());
+        assert!(channel.submit(SECTORS - 17, 2, WRITE).is_none());
+
         let file = encode(reserved, 0x83);
         let policy = Metadata::authenticate(&file, key).unwrap();
         assert_eq!(policy.system_sectors(), SECTORS - 8);

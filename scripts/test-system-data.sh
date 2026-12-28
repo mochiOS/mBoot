@@ -207,14 +207,14 @@ reject_stale_policy() {
 previous=$(access_time)
 profile=${2:-data}
 reserved=false
-if [[ $suite == data-directory-reserved || $suite == data-directory-update ]]; then
+if [[ $suite == data-directory-reserved || $suite == data-directory-update || $suite == data-directory-extent ]]; then
     reserved=true
 fi
 if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-extent|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -525,8 +525,13 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
         # 縮小前の正しい ext4 も、専用領域と重なるため同じ署名では使えない。
         [[ $(od -An -tu4 -j 1028 -N 4 "$HV_DATA_VOLUME" | tr -d ' ') == 32768 ]]
         cp --sparse=always "$HV_DATA_VOLUME" "$work/overlap.img"
-        resize2fs "$HV_DATA_VOLUME" 32767
+        blocks=32767
+        if [[ $suite == data-directory-extent ]]; then blocks=32766; fi
+        resize2fs "$HV_DATA_VOLUME" "$blocks"
         truncate -s 128M "$HV_DATA_VOLUME"
+        if [[ $suite == data-directory-extent ]]; then
+            dd if=/dev/urandom of="$HV_DATA_VOLUME" bs=4096 seek=32766 count=1 conv=notrunc status=none
+        fi
         dd if=/dev/zero of="$HV_DATA_VOLUME" bs=4096 seek=32767 count=1 conv=notrunc status=none
         e2fsck -fn "$HV_DATA_VOLUME"
         range="$(metadata_range 1028 4 :),$(metadata_range 1048 4 :)"
@@ -552,7 +557,9 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     fi
     IFS=, read -ra ranges <<< "$range"
     {
-        if [[ $reserved == true ]]; then
+        if [[ $suite == data-directory-extent ]]; then
+            printf 'data_directory = "3:20:create,bind:61:reserved"\n'
+        elif [[ $reserved == true ]]; then
             printf 'data_directory = "3:20:create,unlink:61:reserved"\n'
         elif [[ $suite == data-directory-unbound ]]; then
             printf 'data_directory = "3:20:create,unlink:61"\n'
@@ -563,7 +570,7 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
     case $suite in
-        data-policy-mask|data-directory-unbound|data-directory-update) build+=(TEST_DATA_TRACE=1) ;;
+        data-policy-mask|data-directory-unbound|data-directory-update|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
     esac
 fi
 bash scripts/development-image.sh "system-disk-$profile" "${build[@]}"
@@ -832,6 +839,21 @@ for boot in 1 2; do
             END { if (bad || verified != 1) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_policy_ranges
+    fi
+    if [[ $suite == data-directory-extent ]]; then
+        awk '
+            { sub(/\r$/, "") }
+            /Data directory submitted$/ { requests++ }
+            /Data write lba=262136 sectors=8$/ { if (requests != 2 || ++names != 1) bad=1 }
+            /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
+            END { if (bad || requests != 6 || names != 1 || writes != 1) exit 1 }
+        ' "$HV_SERIAL_LOG"
+        check_directory_page created
+        dd if="$HV_DATA_VOLUME" bs=4096 skip=32766 count=1 status=none | cmp -n 4096 - /dev/zero
+        [[ $(access_time) != "$previous" ]]
+        finish_boot PASS
+        echo 'Data extent: PASS (range rejection, initialization and replay)'
+        exit 0
     fi
     if [[ $suite == data-directory-update ]]; then
         # 再送や拒否を含む 5 件の申請で、専用領域へ書き込むのは作成と削除だけ。
