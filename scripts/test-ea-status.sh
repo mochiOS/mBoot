@@ -1168,6 +1168,7 @@ passed() {
                 grep -Fq '[Domain 1] EA IPC: final serial acknowledged' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: final ACKs released cleared storage and retained stop evidence' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: third service generation preserved both earlier ledgers and buffers' "$log" || return 1
+                grep -Fq '[Domain 1] EA IPC: System renewed service once without borrowing receive authority' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: service routes checked both VM and port and expired on retirement' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: service registered again without prior endpoint or grants' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: only original stop and status principals confirmed retirement' "$log" || return 1
