@@ -31,7 +31,7 @@ impl Volume {
         let epoch = self.decisions.boot_epoch();
         if exit.arg2 as u32 == EPOCH && exit.arg0 == 0 && length == 8 {
             #[cfg(feature = "ea-data-trace")]
-            super::super::serial::print(format_args!("[mBoot] Data directory epoch requested\n"));
+            super::super::serial::print(format_args!("[mBoot] Data directory epoch requested\n[mBoot] Data directory generation {epoch}\n"));
             unsafe { (address as *mut [u8; 8]).write(epoch.to_le_bytes()) };
             return Some(());
         }
