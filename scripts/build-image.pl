@@ -398,6 +398,7 @@ if ($protected) {
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
         "-DIPM_PROCESS_IMAGE=$process_image",
+        '-DIPM_APPLICATION_SHARE=' . $config->{application_share},
         '-DIPM_MEMORY_ALLOCATE=' . $config->{memory_allocate},
         '-DIPM_MEMORY_TRANSFER=' . $config->{memory_transfer},
         '-DIPM_RECOVERY=' . ($config->{recovery} // ''),

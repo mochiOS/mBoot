@@ -130,6 +130,15 @@ impl Template {
         self.budget.is_some() && matches!(self.control, Control::Terminated | Control::Exited)
     }
 
+    fn share_ready(&self, domains: &[RuntimeDomain]) -> bool {
+        let Some(backing) = self.share else { return true };
+        if domains[self.index].started || super::mapping_backing(domains, self.index) != Some(backing) {
+            return false;
+        }
+        // 初回実行前の専有 RAM。アプリに機器の割り当てはなく、System 側とは重ならない。
+        unsafe { backing.source_zeroed() }
+    }
+
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
         let size = match (self.share.is_some(), self.budget, &self.control) {
             (true, None, Control::Enabled) => 112,
@@ -211,9 +220,7 @@ impl Template {
         }
 
         // 予約した私有領域と実行開始時の対応が一致しなければ、実行権を渡さない。
-        if exit.hypercall_number == START && self.share.is_some()
-            && super::mapping_backing(domains, self.index) != self.share
-        {
+        if exit.hypercall_number == START && !self.share_ready(domains) {
             return None;
         }
 
@@ -235,7 +242,7 @@ impl Template {
             START if app.domain.state() == DomainState::Ready => {
                 app.domain.start().ok()?;
                 if self.share.is_some() {
-                    serial::print(format_args!("[mBoot] Application 3 private share window verified\n"));
+                    serial::print(format_args!("[mBoot] Application 3 private share window verified and zeroed\n"));
                 }
                 runnable[self.index] = true;
                 serial::print(format_args!("[mBoot] Application 3 initial thread admitted\n"));

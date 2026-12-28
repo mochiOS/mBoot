@@ -157,6 +157,14 @@ impl MappingBacking {
         unsafe { core::ptr::write_bytes(self.source as *mut u8, 0, self.range.length() as usize) };
     }
 
+    /// # Safety
+    /// 再照合済みの共有元全体を読み出せる状態で、検査中の CPU と DMA の書き込みを止める。
+    pub unsafe fn source_zeroed(self) -> bool {
+        let words = self.range.length() as usize / core::mem::size_of::<u64>();
+        let source = unsafe { core::slice::from_raw_parts(self.source as *const u64, words) };
+        source.iter().all(|&word| word == 0)
+    }
+
     pub fn source_for(self, part: Self) -> Option<u64> {
         self.contains(part).then_some(part.source)
     }
@@ -1647,6 +1655,27 @@ mod tests {
             right.restore_owned_range(part.start, 1).unwrap();
             b.verify_restored(&right, part).unwrap();
             assert!(a.verify_restored(&right, part).is_err());
+        }
+    }
+
+    #[test]
+    fn share_source_must_be_empty_through_the_last_byte() {
+        let mut pages = [0u64; 3 * ENTRY_COUNT];
+        let backing = MappingBacking {
+            range: EffectGuestRange::new(0, 3 * PAGE_SIZE).unwrap(),
+            source: pages.as_mut_ptr() as u64,
+            target: 0,
+        };
+
+        // この試験が専有する配列だけを読み書きする。
+        unsafe {
+            assert!(backing.source_zeroed());
+            for index in [0, ENTRY_COUNT, pages.len() - 1] {
+                pages[index] = 1 << 63;
+                assert!(!backing.source_zeroed());
+                pages[index] = 0;
+            }
+            assert!(backing.source_zeroed());
         }
     }
 
