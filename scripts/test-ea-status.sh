@@ -854,13 +854,10 @@ fi
     -display none -monitor none -serial "file:$log" -net none -no-reboot -no-shutdown &
 pid=$!
 
-# The generic crash record must show the expected nested fault, GPA page, and
-# HW access type. Timeouts, guest exceptions and normal exits fail the test.
+# 例外の対象とアクセス種別を照合する。時間切れや通常終了は認めない。
+source "$root/scripts/nested-fault.sh"
 expected_page_fault() {
     local record=$1 access=${mode##*-}
-    local pattern='exit=(0x[0-9a-f]+) address=(0x[0-9a-f]+) info=(0x[0-9a-f]+)$'
-    [[ $record =~ $pattern ]] || return 1
-    local reason=${BASH_REMATCH[1]} address=${BASH_REMATCH[2]} info=${BASH_REMATCH[3]}
     local page=0x32000
     case $mode in
         clock-*) page=0x35000 ;;
@@ -869,16 +866,7 @@ expected_page_fault() {
         text-write) page=0x10000 ;;
         data-execute) page=0x34000 ;;
     esac
-    (( (address & ~0xfff) == page )) || return 1
-    case $reason:$access in
-        # AMD APM Vol. 2: protection violation (P) with W/R or I/D set.
-        0x400:write)    (( (info & 0x13) == 0x03 )) ;;
-        0x400:execute)  (( (info & 0x13) == 0x11 )) ;;
-        # Intel SDM Vol. 3C: EPT violation qualification, requested access.
-        0x30:write)     (( (info & 0x06) == 0x02 )) ;;
-        0x30:execute)   (( (info & 0x06) == 0x04 )) ;;
-        *) return 1 ;;
-    esac
+    nested_page_fault "$record" "$access" "$page"
 }
 
 read_fault_record() {

@@ -4286,6 +4286,13 @@ fn isolate_crashed_domain(
         fault_address,
         fault_info
     );
+    #[cfg(feature = "ea-process-fault-test")]
+    if !SERIAL_DIAGNOSTICS && runtime_domains[index].domain.role() == DomainRole::Application {
+        serial::print(format_args!(
+            "[mBoot] Domain {} crashed and was isolated: exit={:#x} address={:#x} info={:#x}\n",
+            domain_id.get(), raw_reason, fault_address, fault_info
+        ));
+    }
     let should_restart = runtime_domains[index].domain.role() == DomainRole::Application
         && matches!(
             runtime_domains[index].restart_policy,

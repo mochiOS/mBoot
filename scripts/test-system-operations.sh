@@ -177,13 +177,12 @@ if [[ ${2:-} == system-process-share-layout-test ]]; then
     exit 0
 fi
 
-if [[ ${2:-} == system-process-ipc-cancel-test || ${2:-} == system-process-ipc-exit-test ]]; then
-    process_test=2
-    marker='[mBoot] Application 3 terminated'
-    if [[ $2 == system-process-ipc-exit-test ]]; then
-        process_test=3
-        marker='[mBoot] Application 3 completed'
-    fi
+if [[ ${2:-} == system-process-ipc-@(cancel|exit|fault)-test ]]; then
+    case $2 in
+        system-process-ipc-cancel-test) process_test=2; marker='[mBoot] Application 3 terminated' ;;
+        system-process-ipc-exit-test) process_test=3; marker='[mBoot] Application 3 completed' ;;
+        system-process-ipc-fault-test) process_test=4; marker='[mBoot] Domain 3 crashed and was isolated:' ;;
+    esac
     sign_module process
     MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
     awk -v marker="$marker" '
