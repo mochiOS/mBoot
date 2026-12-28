@@ -61,6 +61,7 @@ pub fn sender_prefix(sender: DomainId, generation: u64) -> [u8; PREFIX] {
 #[derive(Clone, Copy)]
 pub struct Delivery<const N: usize> {
     recipient: Endpoint,
+    recipient_generation: u64,
     pub prefix: [u8; PREFIX],
     pub frame: [u8; N],
     pub size: usize,
@@ -81,13 +82,19 @@ pub enum Receipt {
     Withdrawn = 2,
 }
 
+// 閉じた端点を未登録の通常ポートとして扱わない。予約は起動中保持する。
+struct Session {
+    prefix: [u8; PREFIX],
+    retired: bool,
+}
+
 pub struct Mailbox<const N: usize, const SLOTS: usize> {
     slots: [Option<Delivery<N>>; SLOTS],
     serial: u64,
     transfer: Option<Transfer>,
     clock: BoundaryClock,
-    system_session: Option<(SystemPorts, [u8; PREFIX])>,
-    application_session: Option<[u8; PREFIX]>,
+    system_session: Option<(SystemPorts, Session)>,
+    application_session: Option<Session>,
 }
 
 impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
@@ -98,28 +105,43 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         }
     }
 
-    /// System 専用の通信路だけを起動番号に結び付ける。送信者の認証は従来どおり行う。
-    pub fn bind_system(&mut self, ports: SystemPorts, epoch: core::num::NonZeroU64) -> [u8; PREFIX] {
-        let session = sender_prefix(DomainId::new(1), epoch.get());
-        self.system_session = Some((ports, session));
-        session
+    /// 起動時の予約は一度だけ設定する。再登録には別途認可が必要。
+    pub fn bind_system(&mut self, ports: SystemPorts, epoch: core::num::NonZeroU64) -> Option<[u8; PREFIX]> {
+        if self.system_session.is_some() {
+            return None;
+        }
+        let prefix = sender_prefix(DomainId::new(1), epoch.get());
+        self.system_session = Some((ports, Session { prefix, retired: false }));
+        Some(prefix)
     }
 
-    pub fn bind_application(&mut self, epoch: core::num::NonZeroU64) -> [u8; PREFIX] {
-        let session = sender_prefix(APPLICATION.domain, epoch.get());
-        self.application_session = Some(session);
-        session
+    pub fn bind_application(&mut self, epoch: core::num::NonZeroU64) -> Option<[u8; PREFIX]> {
+        if self.application_session.is_some() {
+            return None;
+        }
+        let prefix = sender_prefix(APPLICATION.domain, epoch.get());
+        self.application_session = Some(Session { prefix, retired: false });
+        Some(prefix)
+    }
+
+    fn session(&self, endpoint: Endpoint) -> Option<&Session> {
+        match &self.system_session {
+            Some((ports, session)) if endpoint.domain.get() == 1 && ports.contains(endpoint.port) => Some(session),
+            _ if endpoint == APPLICATION => self.application_session.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// 起動時に予約した端点の利用権は、同じ番号で再起動した VM に移さない。
+    pub fn accepts_generation(&self, endpoint: Endpoint, generation: u64) -> bool {
+        generation != 0 && self.session(endpoint).is_none_or(|s| generation == 1 && !s.retired)
     }
 
     /// 直接転送と待ち行列が分岐する前に、今回の起動で作られた要求か確認する。
     pub fn outgoing<'a>(&self, sender: Endpoint, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        let session = match self.system_session {
-            Some((ports, session)) if sender.domain.get() == 1 && ports.contains(sender.port) => Some(session),
-            _ if sender == APPLICATION => self.application_session,
-            _ => None,
-        };
-        let frame = match session {
-            Some(prefix) => bytes.strip_prefix(&prefix)?,
+        let frame = match self.session(sender) {
+            Some(session) if session.retired => return None,
+            Some(session) => bytes.strip_prefix(&session.prefix)?,
             None => bytes,
         };
         (!frame.is_empty() && frame.len() <= N).then_some(frame)
@@ -129,6 +151,13 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         self.slots.iter().flatten().any(|delivery| delivery.recipient == recipient)
     }
 
+    /// 別世代の未読分は空き枠に数えず、待機解除にも使わない。
+    pub fn pending_for(&self, recipient: Endpoint, generation: u64) -> bool {
+        self.slots.iter().flatten().any(|delivery| {
+            delivery.recipient == recipient && delivery.recipient_generation == generation
+        })
+    }
+
     pub fn send(
         &mut self,
         sender: DomainId,
@@ -136,7 +165,16 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         recipient: Endpoint,
         frame: &[u8],
     ) -> bool {
-        if frame.is_empty() || frame.len() > N || self.pending(recipient) {
+        self.send_to(sender, generation, recipient, 1, frame)
+    }
+
+    pub fn send_to(
+        &mut self, sender: DomainId, generation: u64, recipient: Endpoint,
+        recipient_generation: u64, frame: &[u8],
+    ) -> bool {
+        if generation == 0 || !self.accepts_generation(recipient, recipient_generation)
+            || frame.is_empty() || frame.len() > N || self.pending(recipient)
+        {
             return false;
         }
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
@@ -147,6 +185,7 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         data[..frame.len()].copy_from_slice(frame);
         *slot = Some(Delivery {
             recipient,
+            recipient_generation,
             prefix,
             frame: data,
             size: frame.len(),
@@ -232,6 +271,15 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
 
     /// 通信路を外す前に両方向の未読分を破棄する。配達済みの証拠は変更しない。
     pub fn disconnect(&mut self, domain: DomainId) -> Option<u64> {
+        let session = match domain.get() {
+            1 => self.system_session.as_mut().map(|(_, session)| session),
+            _ if domain == APPLICATION.domain => self.application_session.as_mut(),
+            _ => None,
+        };
+        if let Some(session) = session {
+            session.retired = true;
+        }
+
         let sender = u64::from(domain.get()).to_le_bytes();
         let mut withdrawn = None;
         for slot in &mut self.slots {
@@ -262,12 +310,11 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     ) -> Option<usize> {
         let tracked = self.transfer.as_mut()
             .filter(|t| t.receipt == Receipt::Pending && t.recipient == recipient);
-        // 追跡対象は初回起動の端点だけ。再起動した受信側に旧本文を渡さない。
-        if tracked.is_some() && generation != 1 {
-            return None;
-        }
+        // 追跡の有無にかかわらず、送信時に確定した受信世代だけが本文を取り出せる。
         let delivery = self.slots.iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|e| e.recipient == recipient))?
+            .find(|slot| slot.as_ref().is_some_and(|e| {
+                e.recipient == recipient && e.recipient_generation == generation
+            }))?
             .take()?;
         // 本文を取り出した後、私有ページへの書込み直前にだけ時計を再取得する。
         let deadline = tracked.as_ref().and_then(|transfer| transfer.deadline);
@@ -298,14 +345,14 @@ mod tests {
         let mut queue = Mailbox::<8, 2>::new();
         let mut bytes = [0u8; PREFIX + 9];
         bytes[PREFIX..].fill(7);
-        bytes[..PREFIX].copy_from_slice(&queue.bind_system(OPERATIONS, 1.try_into().unwrap()));
+        bytes[..PREFIX].copy_from_slice(&queue.bind_system(OPERATIONS, 1.try_into().unwrap()).unwrap());
         assert_eq!(queue.outgoing(SYSTEM, &bytes[..PREFIX + 8]), Some(&bytes[PREFIX..PREFIX + 8]));
         assert_eq!(queue.outgoing(SYSTEM, &bytes), None);
         assert_eq!(queue.outgoing(SYSTEM, &bytes[..PREFIX]), None);
         assert_eq!(queue.outgoing(SYSTEM, b"EA01"), None);
 
         let mut next = Mailbox::<8, 2>::new();
-        let current = next.bind_system(OPERATIONS, ((1u64 << 32) | 1).try_into().unwrap());
+        let current = next.bind_system(OPERATIONS, ((1u64 << 32) | 1).try_into().unwrap()).unwrap();
         assert_eq!(next.outgoing(SYSTEM, &bytes[..PREFIX + 8]), None);
         bytes[..PREFIX].copy_from_slice(&current);
         bytes[0] = 4;
@@ -320,7 +367,7 @@ mod tests {
         let mut queue = Mailbox::<8, 2>::new();
         let ports = SystemPorts { memory: true, operations: false, process: false };
         let mut bytes = [0; PREFIX + 4];
-        bytes[..PREFIX].copy_from_slice(&queue.bind_system(ports, 12.try_into().unwrap()));
+        bytes[..PREFIX].copy_from_slice(&queue.bind_system(ports, 12.try_into().unwrap()).unwrap());
         bytes[PREFIX..].copy_from_slice(b"EA01");
         assert_eq!(queue.outgoing(OTHER, &bytes), Some(&bytes[PREFIX..]));
         assert_eq!(queue.outgoing(OTHER, b"EA01"), None);
@@ -328,7 +375,7 @@ mod tests {
 
         let mut next = Mailbox::<8, 2>::new();
         let both = SystemPorts { operations: true, ..ports };
-        let current = next.bind_system(both, 13.try_into().unwrap());
+        let current = next.bind_system(both, 13.try_into().unwrap()).unwrap();
         for sender in [OTHER, SYSTEM] {
             assert_eq!(next.outgoing(sender, &bytes), None);
         }
@@ -342,8 +389,8 @@ mod tests {
     fn application_and_system_prefixes_are_not_interchangeable() {
         let mut queue = Mailbox::<8, 2>::new();
         let epoch = 23.try_into().unwrap();
-        let system = queue.bind_system(OPERATIONS, epoch);
-        let application = queue.bind_application(epoch);
+        let system = queue.bind_system(OPERATIONS, epoch).unwrap();
+        let application = queue.bind_application(epoch).unwrap();
         let mut bytes = [0; PREFIX + 4];
         bytes[PREFIX..].copy_from_slice(b"EA01");
         bytes[..PREFIX].copy_from_slice(&system);
@@ -375,6 +422,69 @@ mod tests {
         }), Some(3));
         assert_eq!(queue.receive(SYSTEM, 1, |_, frame| assert_eq!(frame, b"kept")), Some(4));
         assert_eq!(queue.take_receipt(SYSTEM, ticket), Some(Receipt::Delivered));
+    }
+
+    #[test]
+    fn queued_messages_only_wake_the_generation_selected_at_send() {
+        let mut queue = Mailbox::<8, 2>::new();
+        assert!(!queue.send_to(IPM, 1, OTHER, 0, b"none"));
+        assert!(queue.send_to(IPM, 1, OTHER, 2, b"second"));
+        for generation in [0, 1, 3, u64::MAX] {
+            assert!(!queue.pending_for(OTHER, generation));
+            assert_eq!(queue.receive(OTHER, generation, |_, _| panic!()), None);
+            assert!(!queue.send_to(IPM, 1, OTHER, generation, b"new"));
+        }
+
+        assert!(queue.pending_for(OTHER, 2));
+        assert_eq!(queue.receive(OTHER, 2, |prefix, bytes| {
+            assert_eq!(*prefix, sender_prefix(IPM, 1));
+            assert_eq!(bytes, b"second");
+        }), Some(6));
+        assert!(!queue.pending(OTHER));
+    }
+
+    #[test]
+    fn boot_bound_ports_do_not_follow_a_restarted_domain() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let epoch = core::num::NonZeroU64::new(17).unwrap();
+        queue.bind_application(epoch).unwrap();
+        queue.bind_system(OPERATIONS, epoch).unwrap();
+        for endpoint in [APPLICATION, SYSTEM] {
+            assert!(queue.accepts_generation(endpoint, 1));
+            assert!(!queue.accepts_generation(endpoint, 2));
+            assert!(!queue.send_to(IPM, 1, endpoint, 2, b"new"));
+            assert!(!queue.pending(endpoint));
+        }
+        assert!(queue.send_to(IPM, 1, OTHER, 2, b"other"));
+        assert!(queue.pending_for(OTHER, 2));
+    }
+
+    #[test]
+    fn disconnect_keeps_the_boot_port_closed_without_affecting_other_ports() {
+        let epoch = core::num::NonZeroU64::new(17).unwrap();
+        let mut queue = Mailbox::<8, 2>::new();
+        let app = queue.bind_application(epoch).unwrap();
+        let system = queue.bind_system(OPERATIONS, epoch).unwrap();
+        assert_eq!(queue.bind_application(epoch), None);
+        assert_eq!(queue.bind_system(OPERATIONS, epoch), None);
+
+        for (port, prefix) in [(APPLICATION, app), (SYSTEM, system)] {
+            let mut bytes = [0; PREFIX + 1];
+            bytes[..PREFIX].copy_from_slice(&prefix);
+            assert_eq!(queue.outgoing(port, &bytes), Some(&bytes[PREFIX..]));
+            assert!(queue.send(IPM, 1, port, b"reply"));
+            assert_eq!(queue.disconnect(port.domain), None);
+            assert!(!queue.pending(port));
+            assert!(!queue.accepts_generation(port, 1));
+            assert!(!queue.accepts_generation(port, 2));
+            assert_eq!(queue.outgoing(port, &bytes), None);
+            assert_eq!(queue.outgoing(port, b"raw"), None);
+            assert!(!queue.send(IPM, 1, port, b"again"));
+        }
+
+        assert_eq!(queue.bind_application(epoch), None);
+        assert_eq!(queue.bind_system(OPERATIONS, epoch), None);
+        assert_eq!(queue.outgoing(OTHER, b"raw"), Some(&b"raw"[..]));
     }
 
     #[test]

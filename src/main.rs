@@ -1895,6 +1895,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 DomainRole::Application => mailboxes.control.bind_application(control_epoch),
                 _ => return Status::SECURITY_VIOLATION,
             };
+            let Some(session) = session else {
+                return Status::SECURITY_VIOLATION;
+            };
             // 各 VM の初回実行前に、実行領域と重ならない専用通信ページへ書き込む。
             unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };
         }
@@ -2812,8 +2815,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 runtime.pending_result = ea_process::APPLICATION_EXIT;
                 continue;
             }
+            let generation = u64::from(runtime.restart_count) + 1;
             let ready = runtime.waiting.wait_for_mailbox(ports, send || receive, |port| {
-                mailboxes.control.pending(ea_mailbox::Endpoint { domain, port })
+                mailboxes.control.pending_for(ea_mailbox::Endpoint { domain, port }, generation)
                     || event_channels.peer(domain, port).is_none()
             });
 
@@ -2823,7 +2827,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let mut result = ready;
             let stream_notice = matches!(runtime.stream, ea_stream::Binding::Connected(_, p) if p == port);
             if receive && ready.is_power_of_two() && (!block_adapter || stream_notice)
-                && mailboxes.control.pending(ea_mailbox::Endpoint { domain, port })
+                && mailboxes.control.pending_for(ea_mailbox::Endpoint { domain, port }, generation)
             {
                 let delivery = mboot::VmExit {
                     hypercall_number: ea_mailbox::RECEIVE,
@@ -4433,8 +4437,11 @@ fn cleanup_domain_resources(
             serial::print(format_args!("[mBoot] Domain {} stopped; unread disclosure {} withdrawn\n",
                 domain_id.get(), ticket));
         }
-        if old_reply && !mailboxes.control.pending(ea_mailbox::APPLICATION) {
-            log!("Application mailbox retired with unread reply");
+        if old_reply && !mailboxes.control.pending(ea_mailbox::APPLICATION)
+            && !mailboxes.control.accepts_generation(ea_mailbox::APPLICATION, 1)
+            && !mailboxes.control.accepts_generation(ea_mailbox::APPLICATION, 2)
+        {
+            log!("Application mailbox retired with unread reply and closed boot session");
         }
     }
     // 専用 VM の障害でも、最初の機器のリセット前に同じ構成の全機器を遮断する。
@@ -5943,6 +5950,14 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             return HYPERCALL_INVALID_ARGUMENT;
         }
         let sender = ea_mailbox::Endpoint { domain, port };
+        let generation = u64::from(caller.restart_count) + 1;
+        let recipient_generation = u64::from(domains[target].restart_count) + 1;
+        let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
+        if !mailbox.accepts_generation(sender, generation)
+            || !mailbox.accepts_generation(endpoint, recipient_generation)
+        {
+            return HYPERCALL_INVALID_ARGUMENT;
+        }
         let frame = if timed {
             if port != ea_mailbox::OPERATIONS_PORT || peer_port != ea_mailbox::OPERATIONS_PORT {
                 return HYPERCALL_INVALID_ARGUMENT;
@@ -5967,7 +5982,6 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             };
             frame
         };
-        let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let next = if let Some(access) = *block_access {
             let Some(next) = access.on_send(domain.get(), peer.get(), port, peer_port, frame) else {
                 return HYPERCALL_INVALID_ARGUMENT;
@@ -5976,7 +5990,6 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
         } else {
             None
         };
-        let generation = u64::from(caller.restart_count) + 1;
         let notify = exit.hypercall_number == ea_mailbox::SEND
             && caller.domain.role() == DomainRole::System
             && caller.stream == ea_stream::Binding::Connected(peer, port);
@@ -6024,7 +6037,7 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             // exclude aliasing, and the destination holds PREFIX + N bytes.
             unsafe { write_mailbox(destination, &prefix, frame) };
             length = frame.len() as u64;
-        } else if !mailbox.send(domain, generation, endpoint, frame) {
+        } else if !mailbox.send_to(domain, generation, endpoint, recipient_generation, frame) {
             return HYPERCALL_INVALID_ARGUMENT;
         }
 

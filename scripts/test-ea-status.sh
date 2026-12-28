@@ -1148,7 +1148,7 @@ passed() {
             if [[ $mode == ipc-retire || $mode == ipc-replay ]]; then
                 awk '
                     /EA IPC: application stopped before receiving reply/ { if (stage) exit 1; stage = 1 }
-                    /Application mailbox retired with unread reply/ { if (stage != 1) exit 1; stage = 2 }
+                    /Application mailbox retired with unread reply and closed boot session/ { if (stage != 1) exit 1; stage = 2 }
                     /Domain 3 stopped: reason=0 / { if (stage != 2) exit 1; stage = 3 }
                     /restarted|Event Channel reconnected/ { exit 1 }
                     END { if (stage != 3) exit 1 }
