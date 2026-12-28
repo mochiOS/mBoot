@@ -161,6 +161,13 @@ if [[ ${2:-} == system-transfer-test ]]; then
     exit 0
 fi
 
+if [[ ${2:-} == system-process-control-test || ${2:-} == system-process-control-limits-test ]]; then
+    process_test=0
+    if [[ $2 == system-process-control-limits-test ]]; then process_test=1; fi
+    sign_module process
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-control.toml
+    exit 0
+fi
 if [[ ${2:-} == system-process-test || ${2:-} == system-process-limits-test ]]; then
     process_test=0
     if [[ $2 == system-process-limits-test ]]; then process_test=1; fi

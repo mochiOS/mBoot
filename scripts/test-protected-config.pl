@@ -83,6 +83,12 @@ rejects($profile =~ s/^thread_create = 3\n//mr, qr/first thread must name/);
 rejects($profile =~ s/thread_create = 3/thread_create = 4/r, qr/must name application/);
 rejects($profile =~ s/autostart = false/autostart = true/r, qr/initially stopped application/);
 
+my $controlled = read_mboot_config("$FindBin::Bin/../config/qemu-system-process-control.toml");
+is($process->{process_control}, 0, 'no implicit stop permission');
+is($controlled->{process_control}, 3, 'control follows the signed application');
+rejects("process_control = 4\n" . $profile, qr/must name application/);
+rejects("process_control = 3\n" . $source, qr/control requires the created application/);
+
 my $system_path = "$FindBin::Bin/../config/qemu-system-transfer.toml";
 my $system_transfer = read_mboot_config($system_path);
 is($system_transfer->{memory_transfer}, 'system-to-ipm-once', 'System transfer contract');

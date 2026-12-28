@@ -146,14 +146,15 @@ my %initramfs_images = (
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
 my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
-my $system_feature = $config->{process_create} ? 'system-process' :
+my $system_feature = $config->{process_control} ? 'system-process-control' :
+    $config->{process_create} ? 'system-process' :
     $config->{memory_allocate} ? 'system-allocate' :
     $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
 if (($ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0') eq '1') {
     $config->{process_create} && !length($prebuilt_system // '')
         or die "process test requires a source-built System and an application template\n";
-    $system_feature = 'system-process-test';
+    $system_feature .= ',system-process-test';
 }
 if (($ENV{MBOOT_TEST_SYSTEM_ALLOCATION} // '0') eq '1') {
     $config->{memory_allocate} && !length($prebuilt_system // '')
@@ -236,7 +237,7 @@ if (@native_images) {
         { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
         $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
         '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', 'domain-probes', @bins,
+        '--no-default-features', '--features', ($config->{process_control} ? 'domain-resident' : 'domain-probes'), @bins,
         @mnu_patches,
     );
 }

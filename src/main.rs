@@ -1911,7 +1911,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
     let mut application = if process {
-        Some(ea_process::Template::reserve(&runtime_domains, control_epoch)
+        Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest.process_control())
             .unwrap_or_else(|| halt_with_error("Application template", mboot::Error::InvalidImage)))
     } else {
         None
@@ -2239,6 +2239,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             );
             let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index)
                 .filter(|_| review.is_none())
+                // IPM の停止確認時に、アプリの未処理の退出を残さない。
+                .filter(|&peer| !process || !(ipm_index == Some(index) || ipm_index == Some(peer))
+                    || (runtime_domains[index].domain.role() != DomainRole::Application
+                        && runtime_domains[peer].domain.role() != DomainRole::Application))
                 .map(|peer| {
                     let other = prepare_entry(
                         &mut runtime_domains[peer],
@@ -2485,6 +2489,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         runtime.resume_kind = ResumeKind::Hypercall;
+        // 専用のアプリには共有・機器・通信の権限を付与しない。
+        #[cfg(feature = "ea-protected")]
+        if application.as_ref().is_some_and(|app| app.index() == index)
+            && !ea_process::guest_call(vm_exit.hypercall_number)
+        {
+            runtime.pending_result = HYPERCALL_UNSUPPORTED;
+            continue;
+        }
         // Hypercalls carry Domain authority and are reserved for its kernel.
         // Reject user instructions without stopping the Domain or dispatching
         // any operation. Resume advances only the rejected instruction.
@@ -4672,6 +4684,14 @@ fn handle_console_write(
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
     if !SERIAL_DIAGNOSTICS {
+        if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application record retired\n" {
+            serial::print(format_args!("[Domain 4] IPM application record retired\n"));
+        }
+        if allow_display && !allow_device_status && detail == 0
+            && bytes == b"IPM process control committed\n"
+        {
+            serial::print(format_args!("[Domain {}] IPM process control committed\n", domain_id.get()));
+        }
         if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM process limits verified\n"
         {

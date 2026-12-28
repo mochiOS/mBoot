@@ -80,7 +80,7 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
-        if ($key eq 'process_create' || $key eq 'thread_create') {
+        if ($key eq 'process_create' || $key eq 'thread_create' || $key eq 'process_control') {
             $current == \%root && $raw eq '3'
                 or die "$path:$line_number: $key must name application domain 3\n";
         }
@@ -305,6 +305,9 @@ sub read_mboot_config {
 
     $root{process_create} //= 0;
     $root{thread_create} //= 0;
+    $root{process_control} //= 0;
+    !$root{process_control} || $root{process_control} == $root{process_create}
+        or die "$path: control requires the created application\n";
     $root{process_create} == $root{thread_create}
         or die "$path: process and first thread must name the same application\n";
     $root{mapping_limit} //= 1;
@@ -316,7 +319,7 @@ sub read_mboot_config {
         !$window && $root{protected} && $root{version} == 6 && $root{mapping_limit} == 1
             && @domains == 3 && @channels == 1 && !@devices && !$root{recovery}
             && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
-            && $app && $app->{role} eq 'application' && !$app->{autostart}
+            && $app && $app->{image} eq 'bootstrap' && $app->{role} eq 'application' && !$app->{autostart}
             && $app->{memory_mib} == 40 && $app->{format} eq 'native-elf' && $app->{path} eq '\EFI\MBOOT\APP.ELF'
             && !(grep { $_->{capabilities} || !$_->{required} } @domains)
             && (grep { $_->{id} == 1 && $_->{image} eq 'mochios-system' && exists $_->{initramfs} } @domains)

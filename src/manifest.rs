@@ -275,7 +275,7 @@ impl<'a> LaunchManifest<'a> {
             .ok_or(Error::InvalidManifest)?;
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
-            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200 | 0xc00)
+            || !matches!(read_u32(bytes, 28)?, 0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00)
         {
             return Err(Error::InvalidManifest);
         }
@@ -421,7 +421,11 @@ impl<'a> LaunchManifest<'a> {
     }
 
     pub fn process_create(self) -> bool {
-        self.bytes[29] == 12
+        matches!(self.bytes[29], 12 | 28)
+    }
+
+    pub fn process_control(self) -> bool {
+        self.bytes[29] == 28
     }
 
     // アプリのコードと初期権限は署名対象。起動前のアプリには通信経路を持たせない。

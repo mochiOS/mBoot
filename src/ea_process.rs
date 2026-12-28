@@ -9,9 +9,26 @@ use super::{domain_stack_pointer, ea_control_page, serial, DomainRole, DomainSta
 const DESCRIBE: u64 = 0x4541_0145;
 const CREATE: u64 = 0x4541_0146;
 const START: u64 = 0x4541_0147;
+const SUSPEND: u64 = 0x4541_0148;
+const TERMINATE: u64 = 0x4541_0149;
+const CONFIRM_STOP: u64 = 0x4541_014a;
+
+pub fn guest_call(number: u64) -> bool {
+    use super::HypercallNumber;
+    number == HypercallNumber::Yield as u64 || number == HypercallNumber::ConsoleWrite as u64
+        || number == HypercallNumber::Shutdown as u64
+}
+
+#[derive(PartialEq)]
+enum Control {
+    Disabled,
+    Enabled,
+    Suspended,
+    Terminated,
+}
 
 pub fn handles(call: u64) -> bool {
-    matches!(call, DESCRIBE | CREATE | START)
+    matches!(call, DESCRIBE | CREATE | START | SUSPEND | TERMINATE | CONFIRM_STOP)
 }
 
 pub struct Template {
@@ -21,10 +38,11 @@ pub struct Template {
     stack: u64,
     digest: [u8; 32],
     described: bool,
+    control: Control,
 }
 
 impl Template {
-    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64) -> Option<Self> {
+    pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, controlled: bool) -> Option<Self> {
         let index = domains.iter().position(|vm| vm.domain.role() == DomainRole::Application)?;
         let app = &domains[index];
         let code = image::native_code(&app.images.image).ok()?;
@@ -39,7 +57,8 @@ impl Template {
         {
             return None;
         }
-        Some(Self { index, epoch, entry, stack, digest, described: false })
+        let control = if controlled { Control::Enabled } else { Control::Disabled };
+        Some(Self { index, epoch, entry, stack, digest, described: false, control })
     }
 
     pub fn index(&self) -> usize {
@@ -47,16 +66,47 @@ impl Template {
     }
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
-        let address = ea_control_page(monitor, 64)?;
+        let size = if self.control == Control::Enabled { 72 } else { 64 };
+        let address = ea_control_page(monitor, size)?;
         // IPM の制御ページはメールボックスから独立し、呼出し中の vCPU は停止している。
-        let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 64) };
+        let page = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, size as usize) };
         page[..8].copy_from_slice(&self.epoch.get().to_le_bytes());
         page[8..16].copy_from_slice(&3u64.to_le_bytes());
         page[16..24].copy_from_slice(&self.entry.to_le_bytes());
         page[24..32].copy_from_slice(&self.stack.to_le_bytes());
-        page[32..].copy_from_slice(&self.digest);
+        page[32..64].copy_from_slice(&self.digest);
+        if size == 72 {
+            page[64..].copy_from_slice(&(1u64 << 12).to_le_bytes());
+        }
         self.described = true;
-        Some(64)
+        Some(size as u64)
+    }
+
+    // 退出済みの単一 vCPU だけを対象とする。停止では保存状態も所有領域も変更しない。
+    fn stop(&mut self, app: &mut RuntimeDomain, runnable: &mut bool, call: u64) -> Option<u64> {
+        if !app.started || app.restart_count != 0 || self.control == Control::Disabled {
+            return None;
+        }
+        if self.control == Control::Enabled && matches!(call, SUSPEND | TERMINATE) {
+            app.domain.stop().ok()?;
+            *runnable = false;
+            self.control = Control::Suspended;
+            serial::print(format_args!("[mBoot] Application 3 execution stopped
+"));
+            if call == SUSPEND {
+                return Some(0);
+            }
+        }
+        if *runnable || app.domain.state() != DomainState::Stopped {
+            return None;
+        }
+        if call == TERMINATE && self.control == Control::Suspended {
+            self.control = Control::Terminated;
+            serial::print(format_args!("[mBoot] Application 3 terminated
+"));
+            return Some(0);
+        }
+        (call == CONFIRM_STOP && self.control == Control::Terminated).then_some(0)
     }
 
     pub fn handle(&mut self, domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize, exit: VmExit) -> Option<u64> {
@@ -75,6 +125,9 @@ impl Template {
         }
 
         let app = &mut domains[self.index];
+        if matches!(exit.hypercall_number, SUSPEND | TERMINATE | CONFIRM_STOP) {
+            return self.stop(app, &mut runnable[self.index], exit.hypercall_number);
+        }
         if app.started || app.restart_count != 0 || app.guest.entry != self.entry
             || app.guest.stack != self.stack || app.images.image_digest != self.digest
             || runnable[self.index]
