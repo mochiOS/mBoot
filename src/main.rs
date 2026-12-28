@@ -2922,6 +2922,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::RELEASE_MAPPING {
+            runtime_domains[index].pending_result = release_ea_mapping(
+                &mut ea_publication, &mut runtime_domains, index, flush_pages, vm_exit,
+            );
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
         if matches!(
             vm_exit.hypercall_number,
             ea_publication::CONTROL | ea_publication::SEAL | ea_publication::READ_VIEW
@@ -5527,6 +5534,38 @@ fn confirm_mapping_flush(
     if target.virtualization.owner() != cpu || !publication.complete_flush(cpu, ticket, verified) {
         halt_with_error("EA revocation flush confirmation", mboot::Error::InvalidState);
     }
+}
+
+#[cfg(feature = "ea-protected")]
+fn release_ea_mapping(
+    publication: &mut ea_publication::Publication,
+    domains: &mut [RuntimeDomain],
+    index: usize,
+    scratch: u64,
+    exit: mboot::VmExit,
+) -> u64 {
+    let caller = &domains[index];
+    if caller.domain.role() != DomainRole::Ipm || caller.restart_count != 0 {
+        return HYPERCALL_INVALID_ARGUMENT;
+    }
+    let owner = ea_owner(caller);
+    let result = publication.release_mapping(owner, exit.arg0, exit.arg1, exit.arg2, |backing, range| {
+        revoke_ea_mapping(domains, backing, range);
+        let target = domains.iter_mut().find(|item| item.domain.id().get() == ea_publication::MAPPING_DOMAIN)
+            .expect("missing mapping owner");
+
+        // 全 vCPU の停止中に所有 CPU で無効化を完了し、元の私有ページを読み戻す。
+        unsafe {
+            if target.domain.backend() == BackendKind::AmdSvm {
+                target.virtualization.drain_nested(scratch, target.guest)
+                    .unwrap_or_else(|error| halt_with_error("EA individual mapping drain", error));
+            }
+            backing.verify_restored(target.domain.nested_pages(), range)
+                .unwrap_or_else(|error| halt_with_error("EA individual mapping confirmation", error));
+        }
+        true
+    });
+    if result.is_some() { 0 } else { HYPERCALL_INVALID_ARGUMENT }
 }
 
 #[cfg(feature = "ea-protected")]

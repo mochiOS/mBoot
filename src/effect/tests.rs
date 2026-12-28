@@ -2594,6 +2594,75 @@ fn mapping_flush_finishes_before_unrelated_stop_evidence() {
     assert!(!state.flush_pending());
 }
 
+fn published_pair(second: u64) -> (ControlScope<2, 64>, ControlEndpoint) {
+    let mut state = scope::<2, 64>();
+    let mut channel = channel();
+    activate(&mut state, &mut channel);
+    for (step, start) in [(1, 0x33000), (2, second)] {
+        let data = register(step, 9, u64::from(step) + 1);
+        state.register(&receive(&mut channel, &data), |candidate, plan| {
+            let mut row = validate(candidate, plan)?;
+            row.mapping = Some(crate::memory::EffectGuestRange::new(start, 4096).unwrap());
+            Some(row)
+        }).unwrap();
+    }
+    for step in 1..=2 {
+        let data = execute(step, u64::from(step) + 3);
+        state.execute(&receive(&mut channel, &data), valid_clock, Some(1), |_| Handoff::HandedOff).unwrap();
+    }
+    (state, channel)
+}
+
+#[test]
+fn individual_release_preserves_sibling_and_old_view() {
+    let (mut state, mut channel) = published_pair(0x34000);
+    let binding = state.current_binding();
+    let ranges: Vec<_> = state.live_mappings().collect();
+    let pinned = state.acquire(state.published().generation).unwrap();
+    let stale = ScopeBinding { boot_epoch: n(8), ..binding };
+    assert_eq!(state.release_mapping(stale, key(1), ranges[0], |_| unreachable!()), Err(ControlError::Denied));
+    assert_eq!(state.release_mapping(binding, key(1), ranges[1], |_| unreachable!()), Err(ControlError::Denied));
+
+    state.release_mapping(binding, key(1), ranges[0], |range| range == ranges[0]).unwrap();
+    let revision = state.published().generation;
+    state.release_mapping(binding, key(1), ranges[0], |_| unreachable!()).unwrap();
+    assert_eq!(state.published().generation, revision);
+    assert_eq!(state.stop_phase(), None);
+    assert!(state.live_mappings().eq([ranges[1]]));
+    let view = state.view(endpoint(), pinned).unwrap();
+    assert_eq!(view.plan(key(1)).unwrap().live_mapping, Some(ranges[0]));
+    state.release(pinned).unwrap();
+
+    let replay = execute(1, 6);
+    assert_eq!(state.execute(&receive(&mut channel, &replay), valid_clock, Some(1), |_| unreachable!()),
+               Err(ControlError::Conflict));
+    state.close(&receive(&mut channel, &close(7))).unwrap();
+    assert_eq!(state.residual_mapping(key(1)), None);
+    assert_eq!(state.residual_mapping(key(2)), Some(ranges[1]));
+    assert_eq!(state.revoke_residual_mappings(r(2), n(5), |plan, range| {
+        plan == key(2) && range == ranges[1]
+    }), Ok(1));
+    assert_eq!(state.stop_phase(), Some(StopPhase::Stopped));
+}
+
+#[test]
+fn incomplete_individual_release_keeps_all_stop_obligations() {
+    for second in [0x33000, 0x34000] {
+        let (mut state, _) = published_pair(second);
+        let range = state.live_mappings().next().unwrap();
+        let mut attempted = false;
+        let result = state.release_mapping(state.current_binding(), key(1), range, |_| {
+            attempted = true;
+            false
+        });
+        assert_eq!(result, Err(ControlError::Conflict));
+        assert_eq!(attempted, second != range.start());
+        assert_eq!(state.stop_phase(), Some(StopPhase::Blocked));
+        assert_eq!(state.live_mappings().count(), 2);
+        assert_eq!(state.record_stopped(r(2), n(5)), Err(ControlError::Conflict));
+    }
+}
+
 #[test]
 fn each_issued_mapping_requires_its_own_revocation() {
     use crate::memory::EffectGuestRange;

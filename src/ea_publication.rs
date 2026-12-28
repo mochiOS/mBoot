@@ -11,6 +11,7 @@ use mboot::effect::{
 use sha2::{Digest, Sha256};
 
 pub const IPM_DOMAIN: u32 = 4;
+pub const RELEASE_MAPPING: u64 = 0x4541_0141;
 pub const CONTROL: u64 = 0x4541_0102;
 pub const SEAL: u64 = 0x4541_0103;
 pub const STATUS_EXCHANGE: u64 = 0x4541_0105;
@@ -291,7 +292,10 @@ impl Publication {
         if let Some(old) = &self.sealed {
             let mut key = mapping_key(self.binding.issue_epoch);
             key.operation.id = key.operation.id.checked_add((old.count - 1) as u64)?;
-            if current.candidate != Some(old.candidate) || self.scope.status(key) != Some(PermitState::HandedOff) {
+            if current.candidate != Some(old.candidate)
+                || self.scope.status(key) != Some(PermitState::HandedOff)
+                || self.scope.live_mappings().count() != old.count
+            {
                 return None;
             }
         }
@@ -398,12 +402,41 @@ impl Publication {
         self.scope.block();
     }
 
+    // IPM は発行順の位置のみ指定する。実ページと解除範囲は発行時の記録から取得する。
+    pub fn release_mapping(
+        &mut self,
+        owner: DomainGeneration,
+        index: u64,
+        boot: u64,
+        epoch: u64,
+        confirm: impl FnOnce(MappingBacking, EffectGuestRange) -> bool,
+    ) -> Option<()> {
+        if owner != self.binding.endpoint.ipm || boot != self.binding.boot_epoch.get()
+            || epoch != self.binding.issue_epoch.get() || self.backing_lost || self.recovery
+            || self.mapping_limit < 2 || index >= self.mapping_limit as u64
+            || index >= self.sealed.as_ref()?.count as u64
+        {
+            return None;
+        }
+        let backing = self.backing?;
+        let mut key = mapping_key(self.binding.issue_epoch);
+        key.operation.id = key.operation.id.checked_add(index)?;
+        let range = self.scope.live_mapping(key)?;
+        self.scope.release_mapping(self.binding, key, range, |range| confirm(backing, range)).ok()
+    }
+
     pub fn revoke_mappings(
         &mut self,
         invalidation: &Invalidation,
         mut restore: impl FnMut(MappingBacking, EffectGuestRange),
     ) -> bool {
         if self.scope.stop_phase() != Some(StopPhase::Blocked) || self.scope.flush_pending() {
+            return false;
+        }
+        // 全件を個別解除した後の親停止では、復元済みのページを再び外さない。
+        if self.scope.live_mappings().next().is_none() {
+            self.scope.record_stopped(self.binding.target, self.binding.issue_epoch)
+                .expect("mapping stop without residual pages");
             return false;
         }
         // 再発行が禁止されていても、旧割当の解除には発行時の実体を使う。

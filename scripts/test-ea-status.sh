@@ -41,6 +41,7 @@ case $mode in
     revision-publish-first) fixture=publish-close; features=ea-last-revision-test,ea-publish-close-test; default_log=ea-$mode.log ;;
     handoff-status) fixture=publish-close; features=ea-execute-recovery-test; default_log=ea-$mode.log ;;
     multi-capacity) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
+    multi-unmap|multi-unmap-early) fixture=service; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
     multi|multi-two) fixture=service; default_log=ea-$mode.log ;;
     multi-loss|modules-multi-reserve) fixture=service; features=ea-reply-loss-test; default_log=ea-$mode.log ;;
     multi-parent-cutoff) fixture=publish-close; features=ea-boot-replay-test; default_log=ea-$mode.log ;;
@@ -53,7 +54,7 @@ case $mode in
     failure) fixture=failure; default_log=ea-ipm-failure.log ;;
     eap1-status) fixture=status; default_log=ea-eap1-status.log ;;
     ea01-submit) fixture=submit; default_log=ea-ea01-submit.log ;;
-    *) printf 'Usage: %s [memory-share|memory-share-map|memory-unmap|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s [memory-share|memory-share-map|memory-unmap|multi-unmap|multi-unmap-early|mapping|range|revoke|write|execute|clock-write|clock-execute|text-write|data-execute|ipm-text-write|ipm-data-execute|code-rule|code-rule-unpinned|code-rule-wrong-key|code-rule-wrong-image|code-rule-wrong-cpu|service|boot-source|boot-replay|handoff-proof-loss|handoff-loss-source|handoff-loss-replay|handoff-fault|timed-cpu|timed-cpu-child|timed-cpu-plan|shorten|latency|query|ipc|ipc-async|ipc-async-stop|ipc-async-read|ipc-retire|ipc-replay|query-range|modules-query|modules-lifetime|modules-effect|modules-effect-source|modules-effect-replay|modules-effect-pending|modules-repair-mixed|modules-repair-remote|modules-repair-remote-args|modules-repair-invalid-args|modules-repair-notice|modules-repair-replay|modules-repair-issue|modules-repair-resume|modules-repair-loss|modules-repair-cutoff|modules-repair-cutoff-loss|modules-effect-timed|modules-query-timed|modules-query-import|modules-query-values|modules-query-objects|modules-query-objects-live|modules-query-objects-reject|modules-query-objects-unknown|modules-query-grid|modules-query-ledger|modules-query-restricted|modules-query-busy|modules-query-cancel|modules-query-revoked|modules-query-fault|modules-query-replay|modules-query-missing|reply-loss|execute-loss|publish-close|multi|multi-two|multi-capacity|multi-loss|modules-multi-reserve|parent-cutoff|multi-parent-cutoff|multi-prepare-close|multi-handoff-status|prepare-close|handoff-status|revision-stop-first|revision-publish-first|recovery|recovery-batch|recovery-batch-issued|recovery-batch-unknown|recovery-batch-budget|recovery-next|recovery-source|recovery-replay|recovery-close|modules-recovery|modules-recovery-batch|modules-recovery-batch-reserve|modules-recovery-issued|modules-recovery-unknown|modules-recovery-budget|modules-recovery-changed|modules-recovery-retired|modules-recovery-dirty|modules-recovery-backing|modules-recovery-publication|modules-recovery-seal|modules|modules-authority|modules-alias-adjacent|modules-alias-import|modules-alias-import-owner|modules-alias-import-edge|modules-alias-import-reject|modules-alias-missing|modules-alias-change|modules-alias-request-loss|modules-alias-reply-loss|modules-alias-overlap|modules-alias-fault|modules-overlap-fault|modules-delegate|modules-delegate-source|modules-delegate-replay|modules-pair|modules-seal|modules-seal-disabled|modules-repair-load|modules-repair-missing|modules-import|modules-import-reject|modules-import-missing|modules-import-version|modules-import-hash|modules-import-file-missing|modules-import-file-extra|modules-import-file-digest|modules-import-file-key|modules-import-file-signature|modules-import-header-magic|modules-import-header-version|modules-import-header-size|modules-import-header-reserved|modules-import-header-hash|modules-reject|modules-initial-limit|modules-replaced|modules-invalid-signature|modules-budget|modules-budget-resource|modules-budget-fault|modules-budget-limit|modules-budget-stop|modules-state|modules-state-range|failure|eap1-status|ea01-submit]\n' "$0" >&2; exit 2 ;;
 esac
 result_log=${EA_STATUS_LOG:-"$root/output/$default_log"}
 work=$(mktemp -d)
@@ -109,6 +110,8 @@ if [[ -n $replay_source ]]; then
 fi
 
 rule_args=()
+if [[ $mode == multi-unmap-early ]]; then rule_args+=("-DIPM_TEST_EARLY_UNMAP=ON"); fi
+if [[ $mode == multi-unmap* ]]; then rule_args+=("-DIPM_TEST_MULTI_UNMAP=ON"); fi
 if [[ $mode == memory-unmap ]]; then rule_args+=("-DIPM_TEST_UNMAP=ON"); fi
 if [[ $mode == memory-share-map ]]; then rule_args+=("-DIPM_TEST_SHARE_MAP=ON"); fi
 if [[ $mode == memory-share ]]; then rule_args+=("-DIPM_TEST_MEMORY_SHARE=ON"); fi
@@ -689,7 +692,7 @@ scenario_ids() {
         write|execute) echo 'T26' ;;
         revoke) echo 'T14 T50 T52' ;;
         multi-capacity) echo 'T54' ;;
-        multi|multi-two) echo 'T18 T50 T52 T54' ;;
+        multi|multi-two|multi-unmap|multi-unmap-early) echo 'T18 T50 T52 T54' ;;
         modules-multi-reserve) echo 'T07 T08 T50 T51 T54' ;;
         multi-loss) echo 'T50 T51 T54' ;;
         parent-cutoff) echo 'T50' ;;
@@ -1263,8 +1266,17 @@ passed() {
                 grep -Fq '[Domain 1] EA MAP: first mapping restored; reserved and fresh children denied' "$log"
             return
         fi
+        if [[ $mode == multi-unmap-early ]]; then
+            [[ $(grep -Fc '[mBoot] EA mapping issued' "$log") == 1 ]] || return 1
+            grep -Fq '[Domain 1] EA unmap: only issued page restored before capacity' "$log"
+            return
+        fi
         if [[ $mode == multi* || $mode == modules-multi-reserve ]]; then
             grep -Fq '[Domain 1] EA CONTROL: full ledger refused admission; stop survived retirement' "$log" || return 1
+            if [[ $mode == multi-unmap ]]; then
+                [[ $(grep -Fc '[mBoot] EA mapping issued' "$log") == 3 ]] || return 1
+                grep -Fq '[Domain 1] EA unmap: second mapping restored; first and third still readable' "$log" || return 1
+            fi
             if [[ $mode == multi-capacity ]]; then
                 [[ $(grep -Fxc '[mBoot] EA mapping issued'$'\r' "$log") == 3 ]] || return 1
                 grep -Fq '[Domain 4] EA CONTROL: full plan and view slots; pre-stop ranges preserved' "$log" || return 1

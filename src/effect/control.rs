@@ -760,6 +760,11 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
     }
 
     /// 完了後も撤回が確認されるまで共有は続く。過去の読み取り用スナップショットは使わない。
+    pub fn live_mapping(&self, key: PlanKey) -> Option<EffectGuestRange> {
+        let plan = self.plans[self.find(key)?].as_ref()?;
+        plan.live_mapping(plan.permit, self.stop_phase())
+    }
+
     pub fn live_mappings(&self) -> impl Iterator<Item = EffectGuestRange> + Clone + '_ {
         let stop = self.stop_phase();
         self.plans.iter().flatten().filter_map(move |plan| plan.live_mapping(plan.permit, stop))
@@ -780,6 +785,54 @@ impl<const PLANS: usize, const BYTES: usize> ControlScope<PLANS, BYTES> {
             ScopePhase::Blocked => Some(StopPhase::Blocked),
             _ => None,
         }
+    }
+
+    /// 個別解除中は所有側が全 vCPU を止め、復元・無効化・再照合までを同期して行う。
+    /// 成功しても発行記録は消さず、同じ計画の再実行を禁止する。
+    pub fn release_mapping(
+        &mut self,
+        expected: ScopeBinding,
+        key: PlanKey,
+        range: EffectGuestRange,
+        restore_and_confirm: impl FnOnce(EffectGuestRange) -> bool,
+    ) -> Result<()> {
+        if self.binding != expected {
+            return Err(ControlError::Denied);
+        }
+        self.check_gate(expected.issue_epoch)?;
+        let index = self.find(key).ok_or(ControlError::Denied)?;
+        let plan = self.plans[index].as_ref().unwrap();
+        if plan.mapping != Some(range) || plan.permit.issue_sequence.is_none() {
+            return Err(ControlError::Denied);
+        }
+        if self.flush.pending() || plan.permit.state != PermitState::HandedOff {
+            return Err(ControlError::Conflict);
+        }
+        if plan.permit.mapping_revoked {
+            return Ok(());
+        }
+
+        // 対象外の計画が同じページを参照している場合はまとめて停止する。
+        let overlaps = self.plans.iter().flatten().any(|other| {
+            other.key != key && other.mapping.is_some_and(|item| {
+                item.start() < range.start() + range.length() && range.start() < item.start() + item.length()
+            })
+        });
+        if overlaps {
+            self.block();
+            return Err(ControlError::Conflict);
+        }
+
+        let next = self.next_revision()?;
+        if !restore_and_confirm(range) {
+            self.block();
+            return Err(ControlError::Conflict);
+        }
+        let plan = self.plans[index].as_mut().unwrap();
+        plan.preserve(self.view.as_ref());
+        plan.permit.mapping_revoked = true;
+        self.published.generation = next;
+        Ok(())
     }
 
     /// ホストが元のページを復元し、変換キャッシュを無効化した後にだけ呼ぶ。
