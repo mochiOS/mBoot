@@ -278,6 +278,7 @@ my $display_config = do { local $/; <$display_input> };
 close $display_input;
 rejects($display_config =~ s/requester = 0x28/requester = 0x18/r, qr/invalid protected display/);
 rejects($display_config =~ s/mmio_bytes = 16384/mmio_bytes = 4097/r, qr/invalid PCI window/);
+rejects($display_config =~ s/mmio_offset = 0/mmio_offset = 249856/r, qr/invalid PCI window/);
 rejects($display_config =~ s/bar = 4/bar = 6/r, qr/invalid PCI window/);
 rejects($display_config =~ s/group = 3/group = 1/r, qr/invalid PCI window/);
 rejects($display_config =~ s/interrupts = 2/interrupts = 0/r, qr/invalid PCI window/);

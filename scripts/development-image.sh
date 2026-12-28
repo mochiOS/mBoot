@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -31,6 +31,7 @@ prepare_rule() {
             case "$mode" in
                 *-profile-reject) options+=(--unregistered-profile) ;;
                 system-disk-input-dma-reject) options+=(--oversized-window dma) ;;
+                system-disk-input-offset-reject) options+=(--oversized-window offset) ;;
                 system-disk-input-mmio-reject) options+=(--oversized-window mmio) ;;
             esac
             if [[ $mode == system-disk-input || $mode == system-disk-input-*-reject ]]; then

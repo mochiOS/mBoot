@@ -112,7 +112,8 @@ impl Window {
             mmio_offset: u32::from_le_bytes(policy[44..48].try_into().ok()?),
         };
         if !(1..=ISOLATED_DMA_BYTES).contains(&access.dma_bytes)
-            || !(1..=DEVICE_WINDOW_BYTES).contains(&access.mmio_bytes)
+            || access.mmio_bytes == 0
+            || access.mmio_bytes > DEVICE_WINDOW_BYTES.checked_sub(u64::from(access.mmio_offset))?
             || access.bar >= 6
             || !(1..=mnu_abi::hypervisor::PCI_DEVICE_INTERRUPT_COUNT)
                 .contains(&usize::from(access.interrupts))
@@ -120,9 +121,6 @@ impl Window {
         {
             return None;
         }
-        access
-            .mmio_bytes
-            .checked_add(u64::from(access.mmio_offset))?;
         Some(Self {
             policy,
             requester,
@@ -274,6 +272,13 @@ mod tests {
             let mut oversized = policy;
             oversized[24..32].copy_from_slice(&(ISOLATED_DMA_BYTES + 4096).to_le_bytes());
             assert!(Window::decode(oversized).is_none());
+            policy[44..48].copy_from_slice(&4096u32.to_le_bytes());
+            assert!(Window::decode(policy).is_none());
+            policy[32..40].copy_from_slice(&(DEVICE_WINDOW_BYTES - 4096).to_le_bytes());
+            assert!(Window::decode(policy).is_some());
+            policy[44..48].copy_from_slice(&0xffff_f000u32.to_le_bytes());
+            assert!(Window::decode(policy).is_none());
+            policy[44..48].fill(0);
             policy[32..40].copy_from_slice(&(DEVICE_WINDOW_BYTES + 4096).to_le_bytes());
             assert!(Window::decode(policy).is_none());
         }

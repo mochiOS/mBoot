@@ -85,7 +85,7 @@ sub validate_window {
     }
     $window->{group} >= 2 && $window->{group} == ($window->{requester} >> 3) - 2 && $window->{bar} < 6
         && $window->{mmio_offset} <= 0xffffffff && !($window->{mmio_offset} & 4095)
-        && $window->{mmio_bytes} > 0 && $window->{mmio_bytes} <= 262144
+        && $window->{mmio_bytes} > 0 && $window->{mmio_bytes} <= 262144 - $window->{mmio_offset}
         && !($window->{mmio_bytes} & 4095) && $window->{interrupts} >= 1
         && $window->{interrupts} <= 2
         or die "$path: invalid PCI window bounds\n";

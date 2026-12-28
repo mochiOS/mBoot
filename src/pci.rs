@@ -1027,14 +1027,18 @@ impl PciDescriptor {
             return None;
         }
         let mut candidate = *self;
-        candidate.restrict_registers(access, u64::MAX)?;
+        candidate.restrict_registers(access, crate::manifest::DEVICE_WINDOW_BYTES)?;
         let window = candidate.guest_window?;
         let end = window.physical_address.checked_add(window.length)?;
+        // insert_native は非公開の BAR にもページ単位でアドレスを予約する。
+        // IPM への申請前と更新時に、同じ配置が収まることを確認する。
+        let mut remaining = crate::manifest::DEVICE_WINDOW_BYTES;
         for bar in bars {
+            let (base, length) = bar.host_page_range()?;
+            remaining = remaining.checked_sub(length)?;
             if bar.index == window.index {
                 continue;
             }
-            let (base, length) = bar.host_page_range()?;
             if base < end && window.physical_address < base.checked_add(length)? {
                 return None;
             }
@@ -2313,6 +2317,21 @@ mod tests {
         assert_eq!(device.guest_bars().len(), 1);
         assert_eq!(device.guest_bars()[0].index, 1);
         assert_eq!(device.guest_bars()[0].length, 0x2000);
+    }
+
+    #[test]
+    fn reservation_includes_unmapped_bar_pages() {
+        let half = crate::manifest::DEVICE_WINDOW_BYTES / 2;
+        let access = crate::effect::isolated::Access {
+            dma_bytes: 0x200000, mmio_bytes: 0x1000, bar: 1, interrupts: 2, mmio_offset: 0,
+        };
+        let mut full = descriptor(0x30, &[half, half]);
+        full.restrict_msix(access, 4, 0, 0x800).unwrap();
+        assert_eq!(full.guest_bars().len(), 1);
+
+        let mut excess = descriptor(0x30, &[half, half, 0x1000]);
+        assert!(excess.restrict_msix(access, 4, 0, 0x800).is_none());
+        assert!(excess.guest_window.is_none());
     }
 
     #[test]

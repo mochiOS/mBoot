@@ -63,6 +63,8 @@ def window_bodies(config, unregistered, oversized=None):
         # 拒否試験は入力側の一項目だけを 1 ページ超過させ、変更後の値に署名する。
         if kind == "usb" and oversized == "mmio":
             device = dict(device, mmio_bytes=256 * 1024 + 4096)
+        if kind == "usb" and oversized == "offset":
+            device = dict(device, mmio_offset=256 * 1024 + 4096 - device["mmio_bytes"])
         dma_bytes = driver["memory_mib"] << 20
         if kind == "usb" and oversized == "dma":
             dma_bytes = 512 * 1024 * 1024 + 4096
@@ -127,7 +129,7 @@ if __name__ == "__main__":
     args.add_argument("--window", type=Path)
     fault = args.add_mutually_exclusive_group()
     fault.add_argument("--unregistered-profile", action="store_true")
-    fault.add_argument("--oversized-window", choices=("dma", "mmio"))
+    fault.add_argument("--oversized-window", choices=("dma", "mmio", "offset"))
     options = args.parse_args()
     if options.unregistered_profile and not options.window:
         args.error("--unregistered-profile requires --window")

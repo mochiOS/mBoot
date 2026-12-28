@@ -67,7 +67,7 @@ run_boot() {
         evidence=$(mktemp -d "$EA_EVIDENCE_DIR/system-$suite.$trial.XXXXXXXX")
         printf 'EA evidence: %s\n' "$evidence"
         case $suite in
-            profile-reject|input-profile-reject|input-dma-reject|input-mmio-reject) related=T48 ;;
+            profile-reject|input-profile-reject|input-dma-reject|input-mmio-reject|input-offset-reject) related=T48 ;;
             data-flush|data-flush-failure) related=T43 ;;
             data-replay|data-frame-replay|window-replay) related='T41 T46' ;;
             late-event) related='T28 T41 T53' ;;
@@ -229,7 +229,7 @@ unset HV_ACCOUNT_SLOT
 case $profile in
     data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-content|data-directory-extent|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
-    input|input-failure|input-profile-reject|input-dma-reject|input-mmio-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
+    input|input-failure|input-profile-reject|input-dma-reject|input-mmio-reject|input-offset-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
     login|data-flush|data-flush-failure|desktop|input-desktop|objects-desktop|data-replay)
         # 開発用アカウントの初期設定だけを対象とする。実ディスクには書き込まない。
@@ -327,7 +327,7 @@ if ((expected_slots == 17)); then
 fi
 case ${2:-} in
     profile-reject|input-profile-reject) rejection=reject-profile ;;
-    input-dma-reject|input-mmio-reject) rejection=reject-window-size ;;
+    input-dma-reject|input-mmio-reject|input-offset-reject) rejection=reject-window-size ;;
     *) rejection= ;;
 esac
 if [[ -n $rejection ]]; then
