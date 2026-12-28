@@ -191,11 +191,15 @@ reject_stale_policy() {
 
 previous=$(access_time)
 profile=${2:-data}
+reserved=false
+if [[ $suite == data-directory-reserved || $suite == data-directory-update ]]; then
+    reserved=true
+fi
 if [[ $suite == data-frame-replay ]]; then profile=data-replay; fi
 expected_slots=11
 unset HV_ACCOUNT_SLOT
 case $profile in
-    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
+    data-policy|data-policy-stale|data-policy-mask|data-directory-reserved|data-directory-update|data-directory-unbound|data-policy-moved|data-file|data-file-failure|data-file-moved|data-file-renamed|data-file-metadata|data-file-stale) memory=3072; profile=data ;;
     data) memory=3072 ;;
     input|input-failure|input-profile-reject|peer-failure|window-timeout|window-idle|window-stall|window-moved|window-event|data-slot|pci-start|late-event|data-readonly|window-replay) memory=5120; expected_slots=12; profile=input ;;
     display|display-failure|profile-reject) memory=4096; expected_slots=12; profile=display ;;
@@ -496,10 +500,10 @@ if [[ $suite == data-file || $suite == data-file-failure || $suite == data-file-
     } | sort -n | paste -sd, )
     build+=("TEST_FILE_SECTOR=$sector:$observed:$name:$links@$metadata")
 fi
-if [[ $suite == data-directory-reserved || $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
+if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-policy || $suite == data-policy-stale || $suite == data-policy-mask || $suite == data-policy-moved ]]; then
     bytes=$(debugfs -R stats "$HV_DATA_VOLUME" 2>/dev/null | awk '/^Block size:/ {print $3}')
     [[ $bytes =~ ^(1024|2048|4096)$ ]]
-    if [[ $suite == data-directory-reserved ]]; then
+    if [[ $reserved == true ]]; then
         # 試験用コピーだけを縮小する。媒体の容量は変えず末尾の 4 KiB を分離する。
         [[ $bytes == 4096 ]]
         e2fsck -fp "$HV_DATA_VOLUME"
@@ -533,7 +537,7 @@ if [[ $suite == data-directory-reserved || $suite == data-directory-unbound || $
     fi
     IFS=, read -ra ranges <<< "$range"
     {
-        if [[ $suite == data-directory-reserved ]]; then
+        if [[ $reserved == true ]]; then
             printf 'data_directory = "3:20:create,unlink:61:reserved"\n'
         elif [[ $suite == data-directory-unbound ]]; then
             printf 'data_directory = "3:20:create,unlink:61"\n'
@@ -747,7 +751,7 @@ for boot in 1 2; do
             echo 'Data directory: PASS (all eight reserved sectors unchanged after ext4 writes)'
         fi
     fi
-    if [[ $suite == data-directory-reserved || $suite == data-policy || $suite == data-policy-moved ]]; then
+    if [[ $reserved == true || $suite == data-policy || $suite == data-policy-moved ]]; then
         awk -v expected="${#ranges[@]}" '
             /IPM verified Data metadata/ {
                 sub(/\r$/, "")
@@ -759,6 +763,16 @@ for boot in 1 2; do
             END { if (bad || verified != 1) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_policy_ranges
+    fi
+    if [[ $suite == data-directory-update ]]; then
+        # 形式 1、削除済みの版 2、親 3、ファイル 20、System 1、名前 a。余白も照合する。
+        printf '\x86\x01\x02\x82\x03\x01\x82\x14\x01\x82\x01\x01\x61a' > "$work/deleted"
+        truncate -s 4096 "$work/deleted"
+        tail -c 4096 "$HV_DATA_VOLUME" | cmp - "$work/deleted"
+        [[ $(access_time) != "$previous" ]]
+        finish_boot PASS
+        echo 'Data directory: PASS (filesystem create, replay, unlink and reuse rejection)'
+        exit 0
     fi
     current=$(access_time)
     [[ $current != "$previous" ]]
