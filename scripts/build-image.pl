@@ -316,6 +316,11 @@ if ($protected) {
     my $directory_stop = ($ENV{MBOOT_TEST_DIRECTORY_STOP} // '0') eq '1';
     die "directory stop requires signed Data trace\n"
         if $directory_stop && (!$config->{data_metadata} || ($ENV{MBOOT_TEST_DATA_TRACE} // '0') ne '1');
+    if (($ENV{MBOOT_TEST_DIRECTORY_LOSS} // '0') eq '1') {
+        die "directory reply loss requires signed Data trace without stop\n"
+            if $directory_stop || !$config->{data_metadata} || ($ENV{MBOOT_TEST_DATA_TRACE} // '0') ne '1';
+        $features .= ',ea-directory-loss-test';
+    }
     my $sector = $ENV{MBOOT_TEST_FILE_SECTOR} // '';
     my $metadata = '';
     if ($sector =~ s/\@([0-9a-f.,]+)\z//) {

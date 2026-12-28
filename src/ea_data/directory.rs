@@ -70,12 +70,25 @@ impl Volume {
 
         // 返信先は要求時のゲスト領域に固定し、送出直前に再検査する。
         let destination = Self::transfer_page(guests, run, self.system, self.adapter, Some(range))?;
-        let page = ea_control_page(&guests[self.monitor], 4096)? as *const u8;
-        if exit.arg0 != 0 {
-            unsafe { core::ptr::copy_nonoverlapping(page.add(4), destination as *mut u8, exit.arg0 as usize) };
+        let page = ea_control_page(&guests[self.monitor], 4096)? as *mut u8;
+        let length = exit.arg0 as usize;
+        #[cfg(feature = "ea-directory-loss-test")]
+        let length = if length > MAX_REFERENCE_REPLY {
+            super::super::serial::print(format_args!("[mBoot] Data directory content reply lost\n"));
+            0
+        } else {
+            length
+        };
+
+        if length != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(page.add(4), destination as *mut u8, length) };
+        }
+        // IPM の返信ページを再利用するときに、開示済みの本文を残さない。
+        if exit.arg0 > MAX_REFERENCE_REPLY as u64 {
+            unsafe { core::ptr::write_bytes(page.add(4), 0, exit.arg0 as usize) };
         }
         self.directory_reply = None;
-        guests[self.system].pending_result = if exit.arg0 == 0 { HYPERCALL_INVALID_ARGUMENT } else { exit.arg0 };
+        guests[self.system].pending_result = if length == 0 { HYPERCALL_INVALID_ARGUMENT } else { exit.arg0 };
         run[self.monitor] = false;
         run[self.system] = true;
         Some(())

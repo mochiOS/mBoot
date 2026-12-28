@@ -214,7 +214,7 @@ content=false
 response=
 case $suite in
     data-directory-content) content=true ;;
-    data-directory-stop) content=true; profile=data-directory-content ;;
+    data-directory-stop|data-directory-loss) content=true; profile=data-directory-content ;;
     data-directory-readback|data-directory-disclosure)
         response=${suite#data-directory-}
         profile=data-directory-content
@@ -599,6 +599,7 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
     export HV_CONFIG="$work/policy.toml"
     build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
     case $suite in
+        data-directory-loss) build+=(TEST_DATA_TRACE=1 TEST_DIRECTORY_LOSS=1) ;;
         data-directory-stop) build+=(TEST_DATA_TRACE=1 TEST_DIRECTORY_STOP=1) ;;
         data-policy-mask|data-directory-unbound|data-directory-update|data-directory-content|data-directory-readback|data-directory-disclosure|data-directory-extent) build+=(TEST_DATA_TRACE=1) ;;
     esac
@@ -839,7 +840,7 @@ if [[ $suite == data-directory-update ]]; then
     boot_digest=$(sha256sum "$HV_DISK_IMAGE")
     directory_flush_failure directory-failure created unconfirmed --file-directory-flush-failure
     directory_flush_failure unlink-failure deleted unconfirmed-unlink --file-directory-unlink-failure
-elif [[ $content == true && $suite != data-directory-stop ]]; then
+elif [[ $content == true && $suite != data-directory-stop && $suite != data-directory-loss ]]; then
     directory_flush_failure bind-failure created unconfirmed-bind --file-directory-bind-failure
     directory_flush_failure content-failure created unconfirmed-content --file-directory-content-failure
     directory_read_failure readback
@@ -932,20 +933,23 @@ for boot in 1 2; do
         check_policy_ranges
     fi
     if [[ $suite == data-directory-extent || $content == true ]]; then
-        awk -v content="$content" '
+        awk -v content="$content" -v suite="$suite" '
             { sub(/\r$/, "") }
             /Data directory submitted$/ { requests++ }
             /Data write lba=262136 sectors=8$/ { if (requests != 2 || ++names != 1) bad=1 }
             /Data write lba=262128 sectors=8$/ { if (requests != 5 || ++writes != 1) bad=1 }
             /Data write lba=262128 sectors=1$/ { if (requests != 8 || ++updates != 1) bad=1 }
+            /Data directory content reply lost$/ { if (requests != 13 || ++lost != 1) bad=1 }
             END { if (bad || requests != (content == "true" ? 15 : 6) || names != 1 || writes != 1 ||
-                      updates != (content == "true" ? 1 : 0)) exit 1 }
+                      updates != (content == "true" ? 1 : 0) || lost + 0 != (suite == "data-directory-loss")) exit 1 }
         ' "$HV_SERIAL_LOG"
         check_directory_page created
         if [[ $content == true ]]; then check_body content; else check_body empty; fi
         [[ $(access_time) != "$previous" ]]
         finish_boot PASS
-        if [[ $suite == data-directory-stop ]]; then
+        if [[ $suite == data-directory-loss ]]; then
+            echo 'Data directory: PASS (content response lost, replay returned receipt only)'
+        elif [[ $suite == data-directory-stop ]]; then
             echo 'Data directory: PASS (stop after verification, no content on first reply or replay)'
         elif [[ $content == true ]]; then
             echo 'Data content: PASS (single write, separate read authority, verified read, replay and reuse checks)'
