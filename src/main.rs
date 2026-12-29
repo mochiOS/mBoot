@@ -838,7 +838,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
         let mut code_reservation = if private_driver || system_code {
-            match ea_code::reserve(config.id, &images.image, images.image_digest) {
+            match ea_code::reserve(config.id, &images) {
                 Ok(value) => value,
                 Err(status) => return status,
             }
@@ -5320,7 +5320,9 @@ fn read_code_image(
         u64::from(item.domain.id().get()) == domain && item.restart_count == 0
             && matches!(item.domain.role(), DomainRole::System | DomainRole::Driver)
     })?;
-    let original = image::original_code_page(&target.images.image, page).ok()?;
+    let original = target.change.as_ref()
+        .and_then(|change| change.original(&target.images, page))
+        .or_else(|| image::original_code_page(&target.images.image, page).ok())?;
 
     // 検証済みの ELF のみを読む。実行中のゲスト RAM からは取得しない。
     let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };

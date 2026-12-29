@@ -273,36 +273,70 @@ pub fn native_code(image: &[u8]) -> Result<crate::memory::EffectGuestRange, Erro
 /// ファイル内に全体が存在する単一の実行ページに限る。BSS と混在する境界は拒否する。
 #[cfg(target_arch = "x86_64")]
 pub fn original_code_page(image: &[u8], page: u64) -> Result<&[u8], Error> {
-    if !page.is_multiple_of(4096) {
-        return Err(Error::InvalidPage);
-    }
-    let end = page.checked_add(4096).ok_or(Error::InvalidPage)?;
-    let header = elf_header(image)?;
-    let mut found = None;
-    for index in 0..usize::from(header.program_header_count) {
-        let segment = program_header(image, header, index)?;
-        if segment.segment_type != PT_LOAD {
-            continue;
-        }
-        let base = segment.physical_address;
-        let limit = base.checked_add(segment.memory_size).ok_or(Error::InvalidImage)?;
-        if end <= base || limit <= page {
-            continue;
-        }
-        if found.is_some() || segment.flags & PF_EXECUTE == 0 || page < base ||
-            segment.file_size > segment.memory_size || end - base > segment.file_size
-        {
-            return Err(Error::InvalidImage);
-        }
+    let span = OriginalCodeSpan::new(image, page)?;
+    image.get(span.range(page).ok_or(Error::InvalidPage)?).ok_or(Error::InvalidImage)
+}
 
-        let offset = segment.offset.checked_add(page - base).ok_or(Error::InvalidImage)?;
-        let start = usize::try_from(offset).map_err(|_| Error::InvalidImage)?;
-        found = image.get(start..).and_then(|rest| rest.get(..4096));
-        if found.is_none() {
-            return Err(Error::InvalidImage);
+/// 最初のページから、ファイルに実体のある連続した実行区間だけを記録する。
+/// ファイル位置は検査に使った不変の ELF に対してのみ有効。
+#[cfg(target_arch = "x86_64")]
+pub struct OriginalCodeSpan {
+    first: u64,
+    end: u64,
+    offset: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl OriginalCodeSpan {
+    pub fn new(image: &[u8], page: u64) -> Result<Self, Error> {
+        if !page.is_multiple_of(4096) {
+            return Err(Error::InvalidPage);
         }
+        let end = page.checked_add(4096).ok_or(Error::InvalidPage)?;
+        let header = elf_header(image)?;
+        let mut found = None;
+        let mut stop = u64::MAX;
+        for index in 0..usize::from(header.program_header_count) {
+            let segment = program_header(image, header, index)?;
+            if segment.segment_type != PT_LOAD {
+                continue;
+            }
+            let base = segment.physical_address;
+            let limit = base.checked_add(segment.memory_size).ok_or(Error::InvalidImage)?;
+            // ELF の記載順に依存せず、重なる可能性がある次の区間の直前で止める。
+            if end <= base {
+                stop = stop.min(base);
+                continue;
+            }
+            if limit <= page {
+                continue;
+            }
+            if found.is_some() || segment.flags & PF_EXECUTE == 0 || page < base ||
+                segment.file_size > segment.memory_size || end - base > segment.file_size
+            {
+                return Err(Error::InvalidImage);
+            }
+
+            let offset = segment.offset.checked_add(page - base).ok_or(Error::InvalidImage)?;
+            let start = usize::try_from(offset).map_err(|_| Error::InvalidImage)?;
+            let available = image.len().checked_sub(start).ok_or(Error::InvalidImage)?;
+            if available < 4096 {
+                return Err(Error::InvalidImage);
+            }
+            stop = stop.min(base + segment.file_size).min(page.saturating_add(available as u64));
+            found = Some(start);
+        }
+        Ok(Self { first: page, end: stop, offset: found.ok_or(Error::InvalidPage)? })
     }
-    found.ok_or(Error::InvalidPage)
+
+    pub fn range(&self, page: u64) -> Option<core::ops::Range<usize>> {
+        if !page.is_multiple_of(4096) || page.checked_add(4096)? > self.end {
+            return None;
+        }
+        let delta = usize::try_from(page.checked_sub(self.first)?).ok()?;
+        let start = self.offset.checked_add(delta)?;
+        Some(start..start.checked_add(4096)?)
+    }
 }
 
 /// Copies a native ELF into stopped guest RAM. Foreign CPUs are rejected.
@@ -833,6 +867,42 @@ mod tests {
         second.flags = 6;
         write_test_struct(&mut image, offset + size_of::<ProgramHeader>(), &second);
         assert!(original_code_page(&image, 0x10000).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn original_span_stops_at_file_and_memory_boundaries_in_either_header_order() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        let header = elf_header(&image).unwrap();
+        let first = size_of::<ElfHeader>();
+        let second = first + size_of::<ProgramHeader>();
+        let mut code = program_header(&image, header, 0).unwrap();
+        let mut data = program_header(&image, header, 1).unwrap();
+        image.resize(0x4200, 0xab);
+        code.memory_size = 0x4000;
+        code.file_size = 0x3000;
+        data.flags = 6;
+
+        for (rx, rw) in [(first, second), (second, first)] {
+            write_test_struct(&mut image, rx, &code);
+            data.physical_address = 0x14000;
+            write_test_struct(&mut image, rw, &data);
+            let span = OriginalCodeSpan::new(&image, 0x11000).unwrap();
+            assert_eq!(span.range(0x11000), Some(0x1200..0x2200));
+            assert_eq!(span.range(0x12000), Some(0x2200..0x3200));
+            for page in [0x10000, 0x11001, 0x13000, u64::MAX - 4095] {
+                assert_eq!(span.range(page), None);
+            }
+
+            let short = OriginalCodeSpan::new(&image[..0x31ff], 0x11000).unwrap();
+            assert_eq!(short.range(0x12000), None);
+            data.physical_address = 0x12fff;
+            write_test_struct(&mut image, rw, &data);
+            let overlap = OriginalCodeSpan::new(&image, 0x11000).unwrap();
+            assert_eq!(overlap.range(0x11000), Some(0x1200..0x2200));
+            assert_eq!(overlap.range(0x12000), None);
+            assert!(original_code_page(&image, 0x12000).is_err());
+        }
     }
 
     #[test]

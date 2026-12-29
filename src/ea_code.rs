@@ -1,12 +1,13 @@
 //! System と専用 Linux VM の初回コード変更。各 VM に一つだけ、再利用しない予約を持つ。
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use uefi::Status;
 use mboot::memory::{CodeStaging, PublishedCode};
 
 use super::{
-    Assignment, BOOT_CODE_RULE, CODE_RULE_KEY, DomainRole, HYPERCALL_SUCCESS, NestedPageTable,
+    Assignment, BootImages, BOOT_CODE_RULE, CODE_RULE_KEY, DomainRole, HYPERCALL_SUCCESS, NestedPageTable,
     Phase, PreparedDomain, RuntimeDomain, STAGING_START, ea_control_page, halt_with_error, serial,
 };
 use mboot::{Error, VmExit, effect::verify_code_rule, image, memory::CodeTarget};
@@ -37,6 +38,14 @@ impl Change {
     pub fn stage(&self) -> u64 {
         self.stage
     }
+
+    pub fn original<'a>(&self, images: &'a Arc<BootImages>, page: u64) -> Option<&'a [u8]> {
+        let reservation = &self.reservation;
+        if !Arc::ptr_eq(images, &reservation.images) {
+            return None;
+        }
+        images.image.get(reservation.source.range(page)?)
+    }
 }
 
 pub fn handles(call: u64) -> bool {
@@ -44,6 +53,8 @@ pub fn handles(call: u64) -> bool {
 }
 
 pub struct Reservation {
+    images: Arc<BootImages>,
+    source: image::OriginalCodeSpan,
     pub pages: Vec<u64>,
     pub tables: Vec<u64>,
     targets: Vec<CodeTarget>,
@@ -51,7 +62,7 @@ pub struct Reservation {
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
-pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reservation>, Status> {
+pub fn reserve(id: u32, images: &Arc<BootImages>) -> Result<Option<Reservation>, Status> {
     if BOOT_CODE_RULE.is_empty() {
         return Ok(None);
     }
@@ -77,6 +88,7 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
         1
     };
 
+    let mut source: Option<image::OriginalCodeSpan> = None;
     let mut pages = super::reserve_vec(count)?;
     let mut rules = super::reserve_vec(if extended { count } else { 0 })?;
     for _ in 0..count {
@@ -85,12 +97,22 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
             return Ok(None);
         }
         let page = u64::from_le_bytes(rule[80..88].try_into().unwrap());
-        if page >> 21 >= STAGING_START >> 21 || rule[16..48] != digest
+        if page >> 21 >= STAGING_START >> 21 || rule[16..48] != images.image_digest
             || pages.last().is_some_and(|last| page <= *last)
         {
             return Err(Status::SECURITY_VIOLATION);
         }
-        image::original_code_page(image, page).map_err(|_| Status::SECURITY_VIOLATION)?;
+        // 同じ実行区間内では全プログラムヘッダーを読み直さない。
+        match &source {
+            None => {
+                source = Some(image::OriginalCodeSpan::new(&images.image, page)
+                    .map_err(|_| Status::SECURITY_VIOLATION)?);
+            }
+            Some(span) if span.range(page).is_none() => {
+                image::original_code_page(&images.image, page).map_err(|_| Status::SECURITY_VIOLATION)?;
+            }
+            Some(_) => {}
+        }
         if extended {
             rules.push(rule);
         }
@@ -100,6 +122,8 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
         return Err(Status::SECURITY_VIOLATION);
     }
     Ok(Some(Reservation {
+        images: Arc::clone(images),
+        source: source.ok_or(Status::SECURITY_VIOLATION)?,
         pages,
         tables: Vec::new(),
         targets: super::reserve_vec(count)?,
