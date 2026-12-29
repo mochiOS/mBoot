@@ -315,6 +315,21 @@ pub(super) fn verify_signature(public_key: [u8; 32], message: &[u8], signature: 
     key.verify_strict(message, &signature).map_err(|_| invalid)
 }
 
+/// 対象情報と規則を同じ制御ページに返す。規則が収まらなければ分割せず別途取得させる。
+pub fn write_code_member(
+    out: &mut [u8; 4096], domain: u32, page: u64, count: u32, rule: &[u8],
+) -> usize {
+    out[..4].copy_from_slice(&domain.to_le_bytes());
+    out[4..12].copy_from_slice(&page.to_le_bytes());
+    out[12..16].copy_from_slice(&count.to_le_bytes());
+
+    if rule.len() > out.len() - 16 {
+        return 16;
+    }
+    out[16..16 + rule.len()].copy_from_slice(rule);
+    16 + rule.len()
+}
+
 /// 変更規則専用の鍵は信頼済み起動設定から受け取る。ゲストが渡した鍵は使用しない。
 /// 返した署名対象の内容と対象ページは IPM が照合する。
 pub fn verify_code_rule(file: &[u8], pinned_key: [u8; 32]) -> Result<&[u8]> {
@@ -537,6 +552,21 @@ mod tests {
     use std::{vec, vec::Vec};
 
     use super::*;
+
+    #[test]
+    fn control_page_never_returns_a_partial_code_rule() {
+        for size in [0, 102, 4080, 4081, 4096] {
+            let mut out = [0xaa; 4096];
+            let rule = vec![0x55; size];
+            let length = write_code_member(&mut out, 5, 0x1_0000_1000, 405, &rule);
+            assert_eq!(&out[..4], &5_u32.to_le_bytes());
+            assert_eq!(&out[4..12], &0x1_0000_1000_u64.to_le_bytes());
+            assert_eq!(&out[12..16], &405_u32.to_le_bytes());
+            assert_eq!(length, if size <= 4080 { 16 + size } else { 16 });
+            assert!(out[16..length].iter().all(|&byte| byte == 0x55));
+            assert!(out[length..].iter().all(|&byte| byte == 0xaa));
+        }
+    }
 
     #[test]
     fn signed_pages_bind_each_address_and_both_images() {

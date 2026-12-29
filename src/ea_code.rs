@@ -181,12 +181,14 @@ fn fetch(driver: &RuntimeDomain, monitor: &RuntimeDomain, selector: u64, index: 
     let index = usize::try_from(index).ok()?;
     let target = change.reservation.targets.get(index)?;
     match selector {
-        0 => {
-            out[..4].copy_from_slice(&driver.domain.id().get().to_le_bytes());
+        0 | 4 => {
+            let rule = if selector == 4 { *change.reservation.rules.get(index)? } else { &[] };
             let page = target.guest_page(driver.domain.nested_pages());
-            out[4..12].copy_from_slice(&page.to_le_bytes());
-            out[12..16].copy_from_slice(&(change.reservation.targets.len() as u32).to_le_bytes());
-            Some(16)
+            let count = change.reservation.targets.len() as u32;
+            let size = mboot::effect::write_code_member(
+                out.try_into().ok()?, driver.domain.id().get(), page, count, rule,
+            );
+            Some(size as u64)
         }
         1 => {
             let address = unsafe { driver.staging.as_ref()?.candidate(index).ok()? };
