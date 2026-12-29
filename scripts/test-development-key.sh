@@ -185,7 +185,7 @@ __start_static_call_sites:
 .endm
 
 .set probes,0
-.irp id,288,514,519,591,12,13,27,145,214,218,234,252,323,324,380,382,383,402,440,441,443,515,585,596,600,607,672
+.irp id,288,714,686,514,519,591,12,13,27,145,214,218,234,252,323,324,380,382,383,402,440,441,443,515,585,596,600,607,672
     probe_page \id
     .set probes,probes+1
 .endr
@@ -347,6 +347,19 @@ for cut in range(1, 8):
     items = crossing_limits([4096 - cut])
     if [entry[0] for entry in items] != [0x1000, 0x2000]:
         raise SystemExit("incomplete split user limit")
+    table = {".text": (8192, 0x5000, 0x1000, 0),
+             "runtime_ptr_USER_PTR_MAX": (4, 0x7000, 0, 0)}
+    image = struct.pack("<i", -4096 - cut)
+    rules["require_user_bounds"](image, table, items)
+    for half in items:
+        try:
+            rules["require_user_bounds"](image, table, [half])
+        except ValueError as error:
+            if str(error) != "missing signed Linux user address limit page":
+                raise
+        else:
+            raise SystemExit("accepted partial signed user limit")
+
     old = struct.pack("<Q", 0x0123456789abcdef)
     new = struct.pack("<Q", (1 << 47) - 4096)
     for item, offset, a, b in ((items[0], 4096-cut, 0, cut), (items[1], 0, cut, 8)):
@@ -359,6 +372,29 @@ if len(crossing_limits(chain)) != 3 or crossing_limits(chain, support=False):
 for index in range(3):
     if crossing_limits(chain, excluded=index):
         raise SystemExit("partial Linux code group")
+
+# 分岐先を保持する命令は、両側ともほかの変更と重ねない。
+for prefix in (b"", b"\x2e"):
+    width = 5 + len(prefix)
+    for first in range(1, width + 1):
+        offset = 4096 - first
+        image = bytearray(8192)
+        image[offset:offset + width] = prefix + struct.pack("<Bi", 0xe8, 0x1100-offset-width)
+        image += struct.pack("<i", offset-8192)
+        table = {".text": (8192, 0x1000, 0, 0), ".retpoline_sites": (4, 0x3000, 0, 8192),
+                 ".rodata": (0, 0, 0, 0)}
+        names = {"__start_static_call_sites": 0, "__stop_static_call_sites": 0,
+                 "__x86_indirect_thunk_array": 0x2100, "mboot_read_code": 0x1200}
+        links = set(rules["branch_boundaries"](image, table, names))
+        if links != ({1} if first < width else set()):
+            raise SystemExit("incorrect branch boundary")
+        for delta in (-1, 0, width-1, width):
+            index, at = divmod(0x1000 + offset + delta, 4096)
+            excluded = set()
+            changes = {index: [(at, b"a", b"b")]}
+            rules["preserve_retpolines"](image, table, names, changes, excluded, {1, 2})
+            if (1 in excluded) != (0 <= delta < width):
+                raise SystemExit("incorrect branch overlap")
 
 select = rules["select_pages"]
 required = (1, 1, bytes(10), False, True)
@@ -385,6 +421,47 @@ for feature, target in ((112, 0x2000), (297, 0x3000)):
         expected = original if (site, source) == (0x2000, 0x1000) else None
         if result != expected:
             raise SystemExit("incorrect clear_page target")
+
+padding = rules["return_buffer_padding"]
+before = b"\xeb\x29" + b"\x90" * 41
+first = bytes.fromhex("48c7c010000000e801000000cce801000000cc4883c41048ffc875eb0faee86548c7053d82827cffffffff")
+second = bytes.fromhex("9090e801000000cc4883c4080faee8")
+source = 0xffffffff837f9568
+names = {"pcpu_hot": 0x217c0}
+if padding(before, first, second, source, names) != bytes.fromhex("eb29eb27") + b"\xcc" * 39:
+    raise SystemExit("incorrect return buffer padding")
+for index, data in enumerate((before, first, second)):
+    for at in range(len(data)):
+        inputs = [before, first, second]
+        inputs[index] = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+        if padding(*inputs, source, names) is not None:
+            raise SystemExit("altered return buffer sequence accepted")
+
+for feature, old, new, expected in ((245, "9090", "0f30", "6690"),
+                                    (311, "3e0fae38", "660fae38", "3e0fae38"),
+                                    (312, "3e0fae38", "660fae30", "3e0fae38")):
+    result = rules["replacement"](feature, bytes.fromhex(old), bytes.fromhex(new), 0, 0, {})
+    if result != bytes.fromhex(expected):
+        raise SystemExit("incorrect inactive alternative")
+
+copy = rules["copy_branch"]
+symbols = {"copy_page": 0x1000, "copy_page_regs": 0x1030, "__x86_return_thunk": 0x1100}
+branch = b"\xeb\x2a"
+if copy(112, branch, b"", 0x1004, symbols) != branch or copy(112, b"\xeb\x29", b"", 0x1004, symbols):
+    raise SystemExit("incorrect copy_page branch")
+code = bytes.fromhex("eb05e9f9000000488b06488907")
+if copy(297, code, b"\xf3\xa4", 0x1000, symbols) != code[:2]:
+    raise SystemExit("missing register copy loop")
+for at in (1, 3, 12):
+    changed = bytearray(code)
+    changed[at] ^= 1
+    if copy(297, changed, b"\xf3\xa4", 0x1000, symbols) is not None:
+        raise SystemExit("invalid register copy loop")
+xrstor = bytes.fromhex("480fae2f")
+for alt in ("480fc71f", "480fc71e"):
+    result = rules["replacement"](323, xrstor, bytes.fromhex(alt), 0, 0, {})
+    if result != (xrstor if alt == "480fc71f" else None):
+        raise SystemExit("incorrect XRSTOR operand")
 
 cx16 = bytes.fromhex("65480fc70e")
 for address in (0x1000, 0x1001):
@@ -478,7 +555,7 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
                 raise SystemExit('invalid Linux return site')
             expected[:5] = bytes.fromhex('c3 cc cc cc cc')
             expected[5:13] = struct.pack('<Q', (1 << 47) - 4096)
-            expected[13:18] = bytes.fromhex('0f 1f 44 00 00' if i == 0 else 'eb 0b cc cc cc')
+            expected[13:18] = bytes.fromhex('0f 1f 44 00 00' if i < 2 else 'eb 0b cc cc cc')
             expected[27] = 0x3e
             expected[40:46] = struct.pack('<BiB', 0xe8, -(419 + i) * 4096 - 45, 0x90)
 

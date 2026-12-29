@@ -322,61 +322,8 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
     mcopy -i "$BOOT_IMAGE@@$((sector * 512))" ::/EFI/BOOT/BOOTX64.EFI "$WORK/mboot.efi"
     nm --defined-only "$kernel" > "$WORK/symbols"
     objdump -h "$kernel" > "$WORK/sections"
-    read -r expected_page expected_count < <(python3 - "$WORK" "$kernel" "$expected_page" "$ROOT" <<'CHECK'
-from hashlib import sha256
-from pathlib import Path
-import re
-import runpy
-import struct
-import sys
-
-work = Path(sys.argv[1])
-image = (work / "mboot.efi").read_bytes()
-elf = Path(sys.argv[2]).read_bytes()
-digest = sha256(elf).digest()
-dispatch = int(sys.argv[3], 16)
-rules = runpy.run_path(str(Path(sys.argv[4]) / "scripts/linux-code-list.py"))
-entries = rules["edits"](elf, rules["sections"](work / "sections"),
-                         rules["symbols"](work / "symbols"), dispatch, set())
-required = set()
-optional = []
-for page, _, body, cpu, limit in entries:
-    if cpu or limit:
-        required.add(page)
-    else:
-        optional.append((len(body), page))
-
-# EFI 内の件数を信用せず、元の ELF から必須ページと追加可能なページを確認する。
-headers = list(re.finditer(b"mBoot-CodeList-2.{8}mBoot-CodeRule-1", image, re.DOTALL))
-if len(headers) != 1:
-    raise SystemExit("missing or ambiguous Linux code list")
-start = headers[0].start()
-count, = struct.unpack_from("<I", image, start + 16)
-if not 2 <= count < 448:
-    raise SystemExit("invalid Linux page count")
-cursor = start + 20
-pages = []
-for _ in range(count):
-    size, = struct.unpack_from("<I", image, cursor)
-    rule = image[cursor + 4:cursor + 4 + size]
-    if not 102 <= size <= 4096 or len(rule) != size or rule[:48] != b"mBoot-CodeRule-1" + digest:
-        raise SystemExit("invalid Linux code rule")
-    page, domain = struct.unpack_from("<QI", rule, 80)
-    if domain != 5 or page % 4096 or (pages and page <= pages[-1]):
-        raise SystemExit("invalid Linux code target")
-    pages.append(page)
-    cursor += 4 + size
-required.add(dispatch)
-remaining = 448 * 4096 - count * 4096 - 8 - (cursor - start)
-extra = count - len(required)
-optional.sort()
-if remaining < 0 or extra < 0 or set(pages) != required | {p for _, p in optional[:extra]}:
-    raise SystemExit("incorrect Linux page selection")
-if count < 417 and (extra >= len(optional) or remaining >= 4096 + 100 + optional[extra][0]):
-    raise SystemExit("Linux list omitted a page that fits")
-print(hex(pages[0]), count)
-CHECK
-)
+    read -r expected_page expected_count < <(python3 "$ROOT/scripts/check-linux-code-list.py" \
+        "$WORK" "$kernel" "$expected_page")
 fi
 
 if [[ ${1:-} == nvme-code-alt-linux-reject ]]; then

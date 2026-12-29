@@ -38,9 +38,9 @@ PV_CALLS = (
 
 def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
-    optional = {"rep_movs_alternative", "rep_stos_alternative",
+    optional = {"copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
-                "this_cpu_cmpxchg16b_emu", "mboot_read_code",
+                "this_cpu_cmpxchg16b_emu", "mboot_read_code", "pcpu_hot",
                 "clear_page_orig", "clear_page_rep", "clear_page_erms",
                 "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
@@ -67,15 +67,42 @@ def sites(elf, section, stride):
         yield address + i + delta
 
 
-def static_calls(elf, table, names, changes, excluded, targets):
-    # 静的呼び出しは同じキーの中継先を指す元の命令だけを残す。
-    # 中継先は Linux が更新するため、この一括公開には含めない。
+def static_table(table, names):
     size, address, _, offset = table[".rodata"]
     start = names["__start_static_call_sites"]
     end = names["__stop_static_call_sites"]
     if not address <= start <= end <= address + size:
         raise ValueError("invalid static call table")
-    static = (end - start, start, 0, offset + start - address)
+    return end - start, start, 0, offset + start - address
+
+
+def branch_boundaries(elf, table, names):
+    # 直接分岐は5バイト。間接分岐では接頭辞を含めて範囲を決める。
+    size, text, _, code = table[".text"]
+    for site in sites(elf, static_table(table, names), 8):
+        if text <= site < text + size and site % PAGE + 5 > PAGE:
+            yield site // PAGE
+    for site in sites(elf, table[".retpoline_sites"], 4):
+        if text <= site < text + size and site % PAGE + 6 > PAGE:
+            width = 6 if elf[code + site - text] == 0x2e else 5
+            if site % PAGE + width > PAGE:
+                yield site // PAGE
+
+
+def overlaps_change(changes, site, width):
+    # 命令の後半だけを更新する規則も拒否する。
+    for index in range(site // PAGE, (site + width - 1) // PAGE + 1):
+        at = site - index * PAGE
+        if any(p < at + width and at < p + len(b) for p, b, _ in changes.get(index, ())):
+            return True
+    return False
+
+
+def static_calls(elf, table, names, changes, excluded, targets):
+    # 静的呼び出しは同じキーの中継先を指す元の命令だけを残す。
+    # 中継先は Linux が更新するため、この一括公開には含めない。
+    static = static_table(table, names)
+    start = static[1]
     length, text, _, code = table[".text"]
     trampolines = {}
     for symbol, target in names.items():
@@ -91,7 +118,9 @@ def static_calls(elf, table, names, changes, excluded, targets):
 
     for i, site in enumerate(sites(elf, static, 8)):
         index, at = divmod(site, PAGE)
-        if at + 6 > PAGE:
+        if at + 6 > PAGE and ("mboot_read_code" not in names or
+                              not text <= site < text + length or
+                              elf[code + site - text] not in (0xe8, 0xe9)):
             excluded.update((index, index + 1))
             continue
         if index not in targets or "mboot_keep_static_call" not in names:
@@ -107,7 +136,7 @@ def static_calls(elf, table, names, changes, excluded, targets):
         if opcode != expected or key & 2 or site + 5 + distance != trampolines.get(key & ~3):
             excluded.add(index)
             continue
-        if any(p < at + 5 and at < p + len(b) for p, b, _ in changes.get(index, ())):
+        if overlaps_change(changes, site, 5):
             excluded.add(index)
 
 
@@ -130,7 +159,7 @@ def preserve_retpolines(elf, table, names, changes, excluded, targets):
             continue
         pos = offset + site - text
         width = 6 if elf[pos] == 0x2e else 5
-        if at + width > PAGE or site + width > text + size:
+        if site + width > text + size or (at + width > PAGE and "mboot_read_code" not in names):
             excluded.update((index, index + 1))
             continue
         if index not in targets or base is None or elf[pos + width - 5] not in (0xe8, 0xe9):
@@ -141,7 +170,7 @@ def preserve_retpolines(elf, table, names, changes, excluded, targets):
         if remainder or not 0 <= reg < 16 or reg == 4 or not text <= target < text + size:
             excluded.add(index)
             continue
-        if any(p < at + width and at < p + len(b) for p, b, _ in changes.get(index, ())):
+        if overlaps_change(changes, site, width):
             excluded.add(index)
 
 
@@ -165,11 +194,14 @@ PREFETCHW = 200
 TOPOEXT = 214
 BPEXT = 218
 XCOMPACTED = 234
+USE_IBPB = 245
 ZEN = 252
 FSGSBASE = 288
 ERMS = 297
 AVX512F = 304
 SMAP = 308
+CLFLUSHOPT = 311
+CLWB = 312
 XSAVES = 323
 XFD = 324
 ZEN2 = 380
@@ -193,6 +225,10 @@ AMX_TILE = 600
 SPEC_CTRL_SSBD = 607
 LFENCE_RDTSC = 642
 AMD_LBR_PMC_FREEZE = 672
+IBPB_EXIT_TO_USER = 686
+BUG_NULL_SEG = 22 * 32 + 10
+BUG_IBPB_NO_RET = 23 * 32 + 4
+NOT_ALWAYS = (1 << 16) | ALWAYS
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
 
@@ -229,12 +265,14 @@ def direct_call(elf, table, names, site, before, source, alternative):
 # mBoot の CPUID では leaf 7 の EBX bit 0 だけが立つ。
 # Linux 6.12 x86_64 の CONFIG_X86_VMX_FEATURE_NAMES 有効時の配置に限る。
 CAPABILITY_OFFSET = 48
-PRESENT = (NX, HYPERVISOR, FSGSBASE)
+# NULL_SEL_CLR_BASE を公開しない x86_64 ゲストでは Linux が NULL_SEG を設定する。
+PRESENT = (NX, HYPERVISOR, FSGSBASE, BUG_NULL_SEG)
 # 署名する AMD family 6 の CPU 構成に限定する。XSAVE は未提供で、
 # 基本リーフの上限は 0x0b、拡張リーフは 0x80000008 まで。
 ABSENT = (
     MTRR, PGE, CLFLUSH, SELFSNOOP, PCID, XMM4_1, XSAVE, TOPOEXT, BPEXT,
     XCOMPACTED, ZEN, AVX512F, SMAP, XSAVES, XFD, ZEN2, ZEN4, ZEN1, LKGS,
+    IBPB_EXIT_TO_USER,
     AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, SHSTK, LA57, SRBDS_CTRL,
     SERIALIZE, HYBRID_CPU, ARCH_LBR, IBT, AMX_TILE, SPEC_CTRL_SSBD, AMD_LBR_PMC_FREEZE,
 )
@@ -309,6 +347,23 @@ def calls_symbol(code, address, target):
     return address + 5 + struct.unpack_from("<i", code, 1)[0] == target
 
 
+def copy_branch(feature, code, alternative, site, names):
+    # REP_GOOD と ERMS のどちらも使わない構成。元の分岐先を確認する。
+    if feature == REP_GOOD and not alternative and code[:1] == b"\xeb":
+        if len(code) < 2 or names.get("copy_page") != site - len(ENDBR):
+            return None
+        target = site + 2 + struct.unpack_from("<b", code, 1)[0]
+        return code[:2] if target == names.get("copy_page_regs") else None
+
+    if feature == ERMS and alternative == b"\xf3\xa4" and code[:3] == b"\xeb\x05\xe9":
+        if code[7:13] != b"\x48\x8b\x06\x48\x89\x07":
+            return None
+        target = site + 7 + struct.unpack_from("<i", code, 3)[0]
+        if target == names.get("__x86_return_thunk"):
+            return code[:2]
+    return None
+
+
 def replacement(feature, before, alternative, site, source, names):
     # 仮想 CPU は family 6 で ERMS も未提供。clear_page の元の呼び出しと
     # 各代替命令の行き先がそろっているときだけ変更なしと判定する。
@@ -317,6 +372,20 @@ def replacement(feature, before, alternative, site, source, names):
         if not calls_symbol(before, site, names.get("clear_page_orig")):
             return None
         return before if calls_symbol(alternative, source, names.get(name)) else None
+
+    # この固定構成は SPEC_CTRL と AMD_IBPB を公開しない。Linux の
+    # 未選択命令のパディングは optimize_nops と同じ結果に限定する。
+    if feature == USE_IBPB and before == b"\x90\x90" and alternative == b"\x0f\x30":
+        return b"\x66\x90"
+
+    if before == b"\x3e\x0f\xae\x38":
+        if feature == CLFLUSHOPT and alternative == b"\x66\x0f\xae\x38":
+            return before
+        if feature == CLWB and alternative == b"\x66\x0f\xae\x30":
+            return before
+
+    if feature == XSAVES and before == b"\x48\x0f\xae\x2f" and alternative == b"\x48\x0f\xc7\x1f":
+        return before
 
     if feature == CX16 and alternative == b"\x65\x48\x0f\xc7\x0e":
         return before if calls_symbol(before, site, names.get("this_cpu_cmpxchg16b_emu")) else None
@@ -355,6 +424,25 @@ def replacement(feature, before, alternative, site, source, names):
     if before != bytes.fromhex(expected) or target != names.get(name):
         return None
     return struct.pack("<Bi", 0xe8, target - site - 5)
+
+
+def return_buffer_padding(before, first, second, source, names):
+    # Linux 6.12 の FILL_RETURN_BUFFER。二つの候補がともに未選択のとき、
+    # 元の短い分岐を保持し、その直後の NOP 列だけを正規化する。
+    if before != b"\xeb\x29" + b"\x90" * 41:
+        return None
+    slot = bytes.fromhex("e8 01 00 00 00 cc")
+    loop = bytes.fromhex("48 c7 c0 10 00 00 00") + slot * 2
+    loop += bytes.fromhex("48 83 c4 10 48 ff c8 75 eb 0f ae e8 65 48 c7 05")
+    if len(first) != 43 or first[:-8] != loop or first[-4:] != b"\xff" * 4:
+        return None
+    if second != b"\x90\x90" + slot + bytes.fromhex("48 83 c4 08 0f ae e8"):
+        return None
+    # この構成で呼び出し深さを記録する pcpu_hot 内の位置を確認する。
+    target = (source + len(first) + struct.unpack_from("<i", first, len(loop))[0]) % (1 << 64)
+    if target - 16 != names.get("pcpu_hot"):
+        return None
+    return before[:2] + b"\xeb\x27" + b"\xcc" * 39
 
 
 def alternatives(elf, table, names, changes, excluded, targets, links):
@@ -398,6 +486,20 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             continue
         if feature == DIRECT_CALL:
             after = direct_call(elf, table, names, site, before, source, alternative)
+        elif feature in (REP_GOOD, ERMS) and n == 2:
+            offset_in_text = code + site - text
+            window = elf[offset_in_text:min(offset_in_text + 13, code + text_size)]
+            after = copy_branch(feature, window, alternative, site, names)
+        elif feature == BUG_IBPB_NO_RET and i + 28 <= size:
+            other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
+            second = base + i + 18 + repl
+            if (base + i + 14 + other != site or condition != NOT_ALWAYS or width != n
+                    or not start <= second <= second + count <= start + length):
+                excluded.add(index)
+                continue
+            at_second = data + second - start
+            after = return_buffer_padding(before, alternative, elf[at_second:at_second + count], source, names)
+            next(entries)
         elif feature == ALWAYS and i + 28 <= size:
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             if base + i + 14 + other != site or width != n or count:
@@ -526,6 +628,8 @@ def edits(elf, table, names, dispatch_page, targets):
             add_change(changes, links, site, before, after)
 
     review = targets | limits
+    if "mboot_read_code" in names:
+        links.update(branch_boundaries(elf, table, names))
     groups = list(linked_pages(links))
     for group in groups:
         if "mboot_read_code" in names and review & group:
@@ -583,6 +687,18 @@ def select_pages(choices, count, budget):
     return selected
 
 
+def require_user_bounds(elf, table, selected):
+    # 切替命令の専用規則は上限値を変更しない。通常の規則だけで両端を覆う。
+    length, virtual, physical, _ = table[".text"]
+    pages = {entry[0] for entry in selected}
+    for site in sites(elf, table["runtime_ptr_USER_PTR_MAX"], 4):
+        if not virtual <= site <= virtual + length - 8:
+            raise ValueError("Linux user address limit outside text")
+        start = physical + site - virtual
+        if start // PAGE * PAGE not in pages or (start + 7) // PAGE * PAGE not in pages:
+            raise ValueError("missing signed Linux user address limit page")
+
+
 def build(elf, table, names, dispatch, reject):
     if dispatch[:16] != b"mBoot-CodeRule-1" or dispatch[16:48] != sha256(elf).digest():
         raise ValueError("wrong dispatch image")
@@ -601,6 +717,8 @@ def build(elf, table, names, dispatch, reject):
     # 一覧ヘッダー、各規則の長さと固定部、切替命令の本文を先に確保する。
     budget = (WINDOW_PAGES - 1) * PAGE - 8 - 20 - 4 - len(dispatch)
     selected = select_pages(choices, TARGET_PAGES - 1, budget)
+    if "mboot_read_code" in names:
+        require_user_bounds(elf, table, selected)
 
     # 呼び出し方式の切替も一つの規則として、全体を物理ページ順に並べる。
     selected.append((dispatch_page, count, dispatch[96:], False, False))
