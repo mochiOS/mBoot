@@ -1215,6 +1215,9 @@ passed() {
                 grep -Fq '[Domain 4] IPM: service registered again without prior endpoint or grants' "$log" || return 1
                 grep -Fq '[Domain 4] IPM: only original stop and status principals confirmed retirement' "$log" || return 1
             fi
+            if [[ $mode == ipc-async-stop || $mode == ipc-async-read ]]; then
+                grep -Fq '[Domain 3] EA IPC: stop status confirmed receipt settlement' "$log" || return 1
+            fi
             if [[ $mode == ipc-async-generation-read ]]; then
                 grep -Fq '[Domain 1] EA IPC: signed constraint denied first renewal' "$log" || return 1
                 grep -Fq '[Domain 3] EA IPC: successor send confirmed twice' "$log" || return 1
