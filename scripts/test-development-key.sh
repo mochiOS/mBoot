@@ -101,5 +101,47 @@ rm -r -- "$work/window-test"
 if MBOOT_CODE_RULE_KEY="$work/first.der" bash "$script" nvme-code true 2>/dev/null; then exit 1; fi
 if MBOOT_CODE_RULE="$work/first.rule" bash "$script" nvme-code true 2>/dev/null; then exit 1; fi
 if bash "$script" nvme-code false; then exit 1; fi
+# 実命令の規則は ELF の仮想番地と物理番地を区別し、元命令も照合する。
+if bash "$script" nvme-code-alt true 2>/dev/null; then exit 1; fi
+as --64 -o "$work/call.o" <<'ASM'
+.text
+.global mboot_hypercall, mboot_call_slow, mboot_call_svm
+mboot_call_slow:
+    ret
+mboot_call_svm:
+    ret
+.balign 4096, 0xcc
+    .fill 16,1,0x90
+mboot_hypercall:
+    endbr64
+    jmp mboot_call_slow
+.balign 4096, 0xcc
+.section .ibt_endbr_seal,"a"
+    .long mboot_hypercall - .
+ASM
+ld -e mboot_hypercall -o "$MDRIVER_KERNEL" "$work/call.o" -T /dev/stdin <<'LD'
+SECTIONS { .text 0xffffffff81000000 : AT(0x1000000) { *(.text) } }
+LD
+bash "$script" nvme-code-alt bash -eu -c '
+    cp "$MBOOT_CODE_RULE" "$TMPDIR/call.rule"
+    cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/call.der"
+'
+head -c -64 "$work/call.rule" > "$work/body"
+tail -c 64 "$work/call.rule" > "$work/signature"
+verify call
+python3 - "$work/body" <<'CHECK'
+import struct
+import sys
+
+with open(sys.argv[1], 'rb') as body:
+    actual = body.read()[80:]
+expected = struct.pack('<QIIHHIBiIBi', 0x1001000, 5, 1, 16, 9,
+                       0xfa1e0ff3, 0xe9, -4121, 0x001f0f66, 0xe9, -4120)
+if actual != expected:
+    raise SystemExit('invalid alternative rule')
+CHECK
+objcopy --redefine-sym mboot_call_slow=tmp_call --redefine-sym mboot_call_svm=mboot_call_slow "$MDRIVER_KERNEL"
+objcopy --redefine-sym tmp_call=mboot_call_svm "$MDRIVER_KERNEL"
+if bash "$script" nvme-code-alt true 2>/dev/null; then exit 1; fi
 test -z "$(find "$work" -mindepth 1 -type d -print -quit)"
 echo 'development-key: PASS'

@@ -206,7 +206,10 @@ fn decide(driver: &mut RuntimeDomain, result: u64) -> Option<u64> {
             halt_with_error("driver original pages", error);
         }
         change.state = State::Denied;
-        serial::print(format_args!("[mBoot] IPM denied code change; {} original pages intact\n", count));
+        serial::print(format_args!(
+            "[mBoot] IPM denied code change; {} original pages intact, first={:#x}\n",
+            count, page
+        ));
         return Some(super::HYPERCALL_INVALID_ARGUMENT);
     }
     let stage = driver.staging.take()?;

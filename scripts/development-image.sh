@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -19,7 +19,7 @@ trap 'rm -rf -- "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
 prepare_rule() {
-    # 実行命令には触れず、.text の整列用トラップで埋まったページだけを使う。
+    # 通常の試験は整列領域を使い、alt だけは Linux の命令切り替えを検査する。
     kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
     if [[ $mode == system-* || $mode == nvme-*-pages || $mode == nvme-pages-reject ]]; then
         local system=${MOCHIOS_SYSTEM_ELF:?built System ELF required}
@@ -54,7 +54,11 @@ prepare_rule() {
             return
         fi
     fi
-    read -r length base offset < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6}')
+    read -r length base offset virtual < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6,$4}')
+    if [[ $mode == nvme-code-alt* ]]; then
+        nm --defined-only "$kernel" > "$WORK/symbols"
+        objdump -h "$kernel" > "$WORK/sections"
+    fi
     perl -MDigest::SHA=sha256 -e '
         open my $f, "<:raw", shift or die $!;
         local $/;
@@ -69,6 +73,55 @@ prepare_rule() {
                  0,0,0,0x20100800, 0x3024,0,0,0));
         my $count = $ARGV[3] =~ /batch/ ? 3 : 1;
         my $digest = sha256($elf);
+        if ($ARGV[3] =~ /^nvme-code-alt/) {
+            open my $symbols, "<", $ARGV[4] or die $!;
+            my %addr;
+            for (split /\n/, <$symbols>) {
+                next unless /^([0-9a-f]+) T (mboot_hypercall|mboot_call_slow|mboot_call_svm)$/;
+                die "duplicate dispatch symbol" if exists $addr{$2};
+                $addr{$2} = hex($1);
+            }
+            die "missing dispatch symbols" unless keys(%addr) == 3;
+            my $site = $addr{mboot_hypercall};
+            my $pos = $site - hex($ARGV[5]);
+            my $at = $pos % 4096;
+            my $page = $pos - $at;
+            die "invalid dispatch page" if $pos < 0 || $page + 4096 > $size;
+            my $endbr = pack("V", 0xfa1e0ff3);
+            my $has_endbr = substr($elf, $offset + $pos, 4) eq $endbr;
+            my $seal = 0;
+            if ($has_endbr) {
+                open my $sections, "<", $ARGV[6] or die $!;
+                my ($bytes, $va, $file) = map { hex($_) }
+                    (<$sections> =~ /^\s*\d+\s+\.ibt_endbr_seal\s+(\w+)\s+(\w+)\s+\w+\s+(\w+)/m);
+                die "invalid IBT seal table" unless $bytes && $bytes % 4 == 0 && $file + $bytes <= length($elf);
+                for (my $j = 0; $j < $bytes; $j += 4) {
+                    my $delta = unpack("l<", substr($elf, $file + $j, 4));
+                    $seal++ if $site - $va - $j == $delta;
+                }
+                die "duplicate IBT seal" if $seal > 1;
+                $site += 4;
+                $at += 4;
+                $pos += 4;
+            }
+            my ($before, $after) = map {
+                my $rel = $addr{$_} - $site - 5;
+                die "invalid dispatch distance" if $rel < -2147483648 || $rel > 2147483647;
+                pack("CV", 0xe9, $rel)
+            } qw(mboot_call_slow mboot_call_svm);
+            die "unexpected dispatch instruction" if $before eq $after ||
+                substr($elf, $offset + $pos, 5) ne $before;
+            $profile ^= chr(1) if $ARGV[3] =~ /reject$/;
+            if ($seal) {
+                $at -= 4;
+                $before = $endbr . $before;
+                $after = pack("V", 0x001f0f66) . $after;
+            }
+            die "dispatch crosses page" if $at + length($before) > 4096;
+            print pack("a16 a32 a32 Q< V V v v", "mBoot-CodeRule-1",
+                $digest, $profile, $base + $page, 5, 1, $at, length($before)), $before, $after;
+            exit;
+        }
         print pack("a16 V", "mBoot-CodeList-1", $count) if $count > 1;
         for my $n (1..$count) {
             my $at = 12*$n;
@@ -90,7 +143,7 @@ prepare_rule() {
             print $rule;
             $i += 4096;
         }
-    ' "$kernel" "$length" "$base" "$offset" "$mode" > "$WORK/body"
+    ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
     python3 "$ROOT/scripts/sign-development-rule.py" "$WORK"
 }
 

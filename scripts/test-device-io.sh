@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -59,7 +59,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -530,8 +530,18 @@ elif [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
 fi
 
 if [[ ${1:-} == nvme-code* ]]; then
-    awk -v mode="$1" '
+    expected_page=
+    if [[ $1 == nvme-code-alt* ]]; then
+        kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
+        read -r virtual physical < <(objdump -h "$kernel" | awk '$2 == ".text" {print $4,$5}')
+        entry=$(nm --defined-only "$kernel" | awk '$2 == "T" && $3 == "mboot_hypercall" {print $1}')
+        [[ $entry =~ ^[0-9a-f]+$ ]] || exit 1
+        printf -v expected_page '0x%x' "$(((16#$entry - 16#$virtual + 16#$physical) & ~4095))"
+    fi
+    awk -v mode="$1" -v page="$expected_page" '
         BEGIN { count = mode ~ /batch/ ? 3 : 1 }
+        /IPM approved code page/ && page && !index($0, "page " page " for Driver 5 ") { bad = 1 }
+        /IPM denied code change/ && page && $0 !~ ("first=" page "[[:space:]]*$") { bad = 1 }
         /IPM approved code page/ { approved++; if (!index($0, "count=" count)) bad = 1 }
         /IPM denied code change/ { denied++; if (!index($0, "; " count " original pages intact")) bad = 1 }
         /code mappings verified before claim/ {

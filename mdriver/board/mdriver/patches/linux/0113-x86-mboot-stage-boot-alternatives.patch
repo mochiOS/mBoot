@@ -1,0 +1,283 @@
+Subject: [PATCH] x86/mboot: stage signed boot alternatives before publication
+
+--- a/arch/x86/kernel/cpu/Makefile
++++ b/arch/x86/kernel/cpu/Makefile
+@@ -55,7 +55,7 @@
+ obj-$(CONFIG_X86_LOCAL_APIC)		+= perfctr-watchdog.o
+ 
+ obj-$(CONFIG_HYPERVISOR_GUEST)		+= vmware.o hypervisor.o mshyperv.o
+-obj-$(CONFIG_X86_MBOOT_GUEST)		+= mboot.o
++obj-$(CONFIG_X86_MBOOT_GUEST)		+= mboot.o mboot_call.o
+ obj-$(CONFIG_ACRN_GUEST)		+= acrn.o
+ 
+ obj-$(CONFIG_DEBUG_FS)			+= debugfs.o
+--- /dev/null
++++ b/arch/x86/kernel/cpu/mboot_call.S
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/linkage.h>
++#include <asm/alternative.h>
++#include <asm/cpufeatures.h>
++
++/* 他の起動時パッチと同じページを変更しない。 */
++.text
++.balign 4096, 0xcc
++SYM_FUNC_START(mboot_hypercall)
++	ALTERNATIVE "jmp mboot_call_slow", "jmp mboot_call_svm", X86_FEATURE_VMMCALL
++SYM_FUNC_END(mboot_hypercall)
++.balign 4096, 0xcc
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -2,6 +2,7 @@
+ #define pr_fmt(fmt) "SMP alternatives: " fmt
+ 
+ #include <linux/module.h>
++#include <linux/mboot_guest.h>
+ #include <linux/sched.h>
+ #include <linux/perf_event.h>
+ #include <linux/mutex.h>
+@@ -1888,6 +1889,9 @@
+ {
+ 	u64 ibt;
+ 
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	mboot_code_begin();
++#endif
+ 	int3_selftest();
+ 
+ 	/*
+@@ -1959,6 +1963,9 @@
+ #endif
+ 
+ 	restart_nmi();
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	mboot_code_finish();
++#endif
+ 	alternatives_patched = 1;
+ 
+ 	alt_reloc_selftest();
+@@ -1981,6 +1988,10 @@
+ {
+ 	unsigned long flags;
+ 
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	if (mboot_code_stage(addr, opcode, len))
++		return;
++#endif
+ 	if (boot_cpu_has(X86_FEATURE_NX) &&
+ 	    is_module_text_address((unsigned long)addr)) {
+ 		/*
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -13,6 +13,9 @@
+ int mboot_arch_irq_vector(unsigned int irq);
+ bool mboot_arch_present(void);
+ int __init mboot_arch_code_status(void);
++void __init mboot_code_begin(void);
++bool __init mboot_code_stage(void *addr, const void *opcode, size_t len);
++void __init mboot_code_finish(void);
+ bool mboot_arch_grant_window(u64 *start, u64 *size);
+ int __init mboot_arch_irq_alloc(u32 requester, unsigned int count, void *context);
+ void *__init mboot_arch_pci_data(unsigned int bus);
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -52,9 +52,25 @@
+ 	return ecx;
+ }
+ 
+-unsigned long mboot_hypercall(unsigned long number,
+-				     unsigned long arg0, unsigned long arg1,
+-				     unsigned long arg2)
++static u32 mboot_call_backend __ro_after_init;
++
++#define MBOOT_CALL_ARGS unsigned long number, unsigned long arg0, \
++			unsigned long arg1, unsigned long arg2
++
++asmlinkage unsigned long mboot_call_slow(MBOOT_CALL_ARGS);
++asmlinkage unsigned long mboot_call_svm(MBOOT_CALL_ARGS);
++
++asmlinkage unsigned long mboot_call_svm(MBOOT_CALL_ARGS)
++{
++	if (mboot_call_backend != MBOOT_BACKEND_AMD_SVM)
++		return mboot_call_slow(number, arg0, arg1, arg2);
++
++	asm volatile("vmmcall" : "+a" (number)
++		     : "D" (arg0), "S" (arg1), "d" (arg2) : "memory");
++	return number;
++}
++
++asmlinkage unsigned long mboot_call_slow(MBOOT_CALL_ARGS)
+ {
+ 	unsigned long result = number;
+ 
+@@ -159,12 +175,14 @@
+ 			return -EIO;
+ 		targets[i] = target;
+ 
+-		/* 拒否時は読み戻した元ページから候補を再現し、凍結済みの全バイトと比較する。 */
++		/* 実コードは Linux が変更する。従来の試験用整列ページだけ規則で埋める。 */
+ 		memcpy(recheck ?: candidate, __va(target), PAGE_SIZE);
+-		if (mboot_prepare_code(recheck ?: candidate, body + cursor, length))
+-			return -EINVAL;
+-		if (recheck && memcmp(recheck, candidate, PAGE_SIZE))
+-			return -EIO;
++		if (recheck || !memchr_inv(candidate, 0xcc, PAGE_SIZE)) {
++			if (mboot_prepare_code(recheck ?: candidate, body + cursor, length))
++				return -EINVAL;
++			if (recheck && memcmp(recheck, candidate, PAGE_SIZE))
++				return -EIO;
++		}
+ 		cursor += length;
+ 	}
+ 	return cursor == size ? (int)count : -EINVAL;
+@@ -182,57 +200,103 @@
+ 	return result == count ? 0 : -EIO;
+ }
+ 
+-static int __init mboot_update_code(void)
+-{
+-	unsigned long address, targets[MBOOT_CODE_PAGES];
++/* 起動 CPU だけが候補を編集する。元の命令は公開まで実行可能なまま残す。 */
++static struct {
++	unsigned long address;
++	unsigned long targets[MBOOT_CODE_PAGES];
+ 	u8 *window;
+-	int count, i, error = 0;
+-
+-	if (!mboot_arch_present())
+-		return 0;
++	int count;
++} boot_code __initdata;
++
++static int mboot_code_status __initdata = -EAGAIN;
++
++void __init mboot_code_begin(void)
++{
++	unsigned long address;
++	u8 *window;
++	int count;
++
++	if (!mboot_arch_present()) {
++		mboot_code_status = 0;
++		return;
++	}
+ 	address = mboot_hypercall(MBOOT_CODE_OFFER, 0, 0, 0);
+-	if (!address || address == ~0UL || address == ~0UL - 1)
+-		return 0;
++	if (!address || address == ~0UL || address == ~0UL - 1) {
++		mboot_code_status = 0;
++		return;
++	}
+ 	if (!PAGE_ALIGNED(address))
+-		return -EINVAL;
++		panic("mboot: invalid code window");
+ 
+ 	window = memremap(address, (MBOOT_CODE_PAGES + 1) * PAGE_SIZE, MEMREMAP_WB);
+ 	if (!window)
+-		return -ENOMEM;
+-	count = mboot_prepare_batch(window, targets, NULL);
+-	if (count < 0) {
+-		error = count;
+-		goto out;
+-	}
++		panic("mboot: code window unavailable");
++	count = mboot_prepare_batch(window, boot_code.targets, NULL);
++	if (count < 0)
++		panic("mboot: malformed code rules");
++
++	boot_code.address = address;
++	boot_code.window = window;
++	boot_code.count = count;
++}
++
++bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
++{
++	unsigned long start, target;
++	int i;
++
++	if (!boot_code.count || !len)
++		return false;
++
++	start = __pa(addr);
++	for (i = 0; i < boot_code.count; i++) {
++		target = boot_code.targets[i];
++		if (start >= target + PAGE_SIZE || (start < target && target - start >= len))
++			continue;
++		if (start < target || len > PAGE_SIZE - (start - target))
++			panic("mboot: instruction crosses code page");
++
++		memcpy(mboot_candidate(boot_code.window, i) + (start - target), opcode, len);
++		return true;
++	}
++	return false;
++}
++
++static int __init mboot_publish_code(void)
++{
++	unsigned long address = boot_code.address;
++	unsigned long *targets = boot_code.targets;
++	u8 *window = boot_code.window;
++	int i, count = boot_code.count;
++
++	if (mboot_check_originals(window, targets, count))
++		return -EINVAL;
+ 
+ 	/* 二度目の VM 退出を経て、候補全体の変換失効を確認する。 */
+-	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0)) {
+-		error = -EACCES;
+-		goto out;
+-	}
+-	if (mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0)) {
+-		error = mboot_check_originals(window, targets, count);
+-		goto out;
+-	}
++	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0))
++		return -EACCES;
++	if (mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0))
++		return mboot_check_originals(window, targets, count);
+ 
+ 	sync_core();
+ 	for (i = 0; i < count; i++) {
+ 		if (memcmp(__va(targets[i]), mboot_candidate(window, i), PAGE_SIZE))
+-			error = -EIO;
+-	}
+-out:
+-	memunmap(window);
+-	return error;
+-}
+-/* 初期化処理が未実行のときも機器取得を許可しない。 */
+-static int mboot_code_status __initdata = -EAGAIN;
+-
+-static int __init mboot_checked_update(void)
+-{
+-	mboot_code_status = mboot_update_code();
+-	return mboot_code_status;
+-}
+-early_initcall(mboot_checked_update);
++			return -EIO;
++	}
++	return 0;
++}
++
++void __init mboot_code_finish(void)
++{
++	if (!boot_code.count)
++		return;
++
++	mboot_code_status = mboot_publish_code();
++	boot_code.count = 0;
++	memunmap(boot_code.window);
++	if (mboot_code_status)
++		panic("mboot: code update failed");
++}
+ 
+ int __init mboot_arch_code_status(void)
+ {
+@@ -375,6 +439,7 @@
+ {
+ 	unsigned long tsc_khz = mboot_tsc_khz();
+ 
++	mboot_call_backend = mboot_backend();
+ 	mboot_early_console();
+ 
+ 	smp_found_config = 1;
