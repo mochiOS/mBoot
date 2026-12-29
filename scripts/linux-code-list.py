@@ -38,7 +38,9 @@ PV_CALLS = (
 
 def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
-    optional = {"copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
+    optional = {"__sw_hweight32", "__sw_hweight64", "__memcpy", "__memmove", "__memset",
+                "memcpy_orig", "memset_orig", "copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
+                "entry_untrain_ret", "retbleed_untrain_ret", "srso_untrain_ret",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
                 "this_cpu_cmpxchg16b_emu", "mboot_read_code", "mboot_saved_rules", "pcpu_hot", "warn_thunk_thunk",
                 "clear_page_orig", "clear_page_rep", "clear_page_erms",
@@ -199,6 +201,7 @@ CPB = 226
 XCOMPACTED = 234
 PTI = 235
 KERNEL_IBRS = 236
+RSB_CTXSW = 243
 USE_IBPB = 245
 SSBD = 247
 LS_CFG_SSBD = 248
@@ -218,11 +221,15 @@ XSAVEOPT = 320
 XSAVEC = 321
 XSAVES = 323
 XFD = 324
+RETPOLINE_LFENCE = 365
 RETHUNK = 366
+CALL_DEPTH = 371
 MSR_TSX_CTRL = 372
+SRSO = 376
 ZEN2 = 380
 ZEN4 = 382
 ZEN1 = 383
+FSRS = 395
 LKGS = 402
 AMD_SSBD = 440
 VIRT_SSBD = 441
@@ -237,6 +244,7 @@ OSPKE = 516
 SHSTK = 519
 LA57 = 528
 SMCA = 547
+FSRM = 580
 SRBDS_CTRL = 585
 SERIALIZE = 590
 HYBRID_CPU = 591
@@ -250,13 +258,17 @@ FAST_CPPC = 677
 IBPB_EXIT_TO_USER = 686
 BUG_11AP = 22 * 32 + 5
 BUG_FXSAVE_LEAK = 22 * 32 + 6
+BUG_CLFLUSH_MONITOR = 22 * 32 + 7
 BUG_SYSRET_SS_ATTRS = 22 * 32 + 8
 BUG_NULL_SEG = 22 * 32 + 10
+BUG_MONITOR = 22 * 32 + 12
+BUG_DIV0 = 23 * 32 + 1
 BUG_IBPB_NO_RET = 23 * 32 + 4
 NOT_APIC_MSRS_FENCE = (1 << 16) | 379
+NOT_RETPOLINE = (1 << 16) | 364
 NOT_ALWAYS = (1 << 16) | ALWAYS
-NOT_FSRS = (1 << 16) | 395
-NOT_FSRM = (1 << 16) | 580
+NOT_FSRS = (1 << 16) | FSRS
+NOT_FSRM = (1 << 16) | FSRM
 
 
 def direct_call(elf, table, names, site, before, source, alternative):
@@ -310,6 +322,7 @@ ABSENT = (
 SAVED_ABSENT = (
     APERFMPERF, RDRAND, CPB, PTI, KERNEL_IBRS, SSBD, LS_CFG_SSBD, ERMS,
     INVPCID, RDSEED, RETHUNK, MSR_TSX_CTRL, IDA, HWP, HWP_NOTIFY, HWP_HIGHEST_PERF_CHANGE, FAST_CPPC,
+    BUG_MONITOR,
 )
 
 
@@ -447,6 +460,28 @@ def replacement(feature, before, alternative, site, source, names):
                 return None
             return bytes.fromhex("0f1f440000") if feature == SMAP else before
 
+    if isolated_return(names) and feature in (FSRM, FSRS):
+        entry, target = ("__memcpy", "memcpy_orig") if feature == FSRM else ("__memset", "memset_orig")
+        if site - 4 != names.get(entry) or alternative or len(before) != 2 or before[0] != 0xeb:
+            return None
+        dest = site + 2 + struct.unpack_from("<b", before, 1)[0]
+        return before if dest == names.get(target) else None
+
+    # family 6 の AMD ゲストは Intel の MONITOR と Zen 1 の DIV0 回避処理を選択しない。
+    if isolated_return(names) and feature == BUG_CLFLUSH_MONITOR:
+        if before == b"\x90" * 3 and alternative == bytes.fromhex("0fae38"):
+            return bytes.fromhex("0f1f00")
+    if isolated_return(names) and feature == BUG_DIV0:
+        if before == b"\x90" * 2 and alternative == bytes.fromhex("f7f1"):
+            return bytes.fromhex("6690")
+
+    # この CPU では呼び出し深さの追跡は未選択。9バイトの NOP だけが残る。
+    if feature == CALL_DEPTH and before == b"\x90" * 9 and len(alternative) == 9:
+        if (alternative[:4] == bytes.fromhex("6548c13d") and alternative[-1] == 5
+                and call_depth_operand(alternative, source, 4, names)):
+            return bytes.fromhex("2e0f1f840000000000")
+        return None
+
     # 仮想 CPU は family 6 で ERMS も未提供。clear_page の元の呼び出しと
     # 各代替命令の行き先がそろっているときだけ変更なしと判定する。
     if feature in (REP_GOOD, ERMS):
@@ -509,9 +544,17 @@ def replacement(feature, before, alternative, site, source, names):
         if before[2:] == struct.pack("<Q", (1 << 47) - PAGE) and alternative == before[:2] + struct.pack("<Q", (1 << 56) - PAGE):
             return before
 
-    # POPCNT と SMAP はこの構成では無効。Linux が行う NOP の正規化も照合する。
-    if feature == POPCNT and len(before) == 5 and before[0] == 0xe8:
-        return before
+    # POPCNT は未提供。代替命令の幅に対応するソフトウェア関数への呼び出しだけを残す。
+    if feature == POPCNT:
+        if alternative == b"\xf3\x0f\xb8\xc7":
+            target = names.get("__sw_hweight32")
+        elif alternative == b"\xf3\x48\x0f\xb8\xc7":
+            target = names.get("__sw_hweight64")
+        else:
+            return None
+        return before if calls_symbol(before, site, target) else None
+
+    # SMAP が無効の場合も Linux は NOP を正規化する。
     if feature == SMAP and before == bytes.fromhex("90 90 90"):
         return bytes.fromhex("0f 1f 00")
 
@@ -528,23 +571,101 @@ def replacement(feature, before, alternative, site, source, names):
     return struct.pack("<Bi", 0xe8, target - site - 5)
 
 
-def return_buffer_padding(before, first, second, source, names):
-    # Linux 6.12 の FILL_RETURN_BUFFER。二つの候補がともに未選択のとき、
-    # 元の短い分岐を保持し、その直後の NOP 列だけを正規化する。
+def move_padding(site, before, source, first, second, fallback, names):
+    # ERMS と FSRM のどちらも未提供。元の短いコピーへの分岐は両方で一致させる。
+    if not isolated_return(names) or "__memmove" not in names or "__memset" not in names:
+        return None
+    compare = bytes.fromhex("4883fa200f82")
+    if len(before) != 20 or not before.startswith(compare) or before[10:] != b"\x90" * 10:
+        return None
+    if len(first) != 20 or not first.startswith(compare) or len(fallback) != 10:
+        return None
+    small = site + 10 + struct.unpack_from("<i", before, 6)[0]
+    if not names["__memmove"] <= site < site + 20 <= small < names["__memset"]:
+        return None
+    if small != source + 10 + struct.unpack_from("<i", first, 6)[0]:
+        return None
+    for code, origin in ((first, source), (fallback, second)):
+        if code[-10:-4] != bytes.fromhex("4889d1f3a4e9"):
+            return None
+        target = origin + len(code) + struct.unpack_from("<i", code, len(code) - 4)[0]
+        if target != names["__x86_return_thunk"]:
+            return None
+    return before[:10] + bytes.fromhex("662e0f1f840000000000")
+
+
+def indirect_return(site, before, first, second, names):
+    # この CPU では Linux が retpoline を保持する。末尾の復帰命令の変更は
+    # .return_sites から別に照合するため、ここでは元の命令列を要求する。
+    base = names.get("__x86_indirect_thunk_array")
+    if base is None or not isolated_return(names):
+        return None
+    register, offset = divmod(site - base, 32)
+    if offset or not 0 <= register < 16 or len(before) != 15:
+        return None
+
+    low = register & 7
+    store = bytes((0x48 if register < 8 else 0x4c, 0x89, 4 + low * 8, 0x24))
+    if before[:11] != bytes.fromhex("e801000000cc") + store + b"\xe9":
+        return None
+    if site + 15 + struct.unpack_from("<i", before, 11)[0] != names["__x86_return_thunk"]:
+        return None
+
+    jump = (b"" if register < 8 else b"\x41") + bytes((0xff, 0xe0 + low))
+    if first != b"\x0f\xae\xe8" + jump + b"\xcc" or second != jump:
+        return None
+    return before
+
+
+def untrain_branch(site, before, source, alternative, names):
+    # 仮想 family 6 では SRSO の置換を選ばない。両方の分岐先と NOP を照合する。
+    if not isolated_return(names) or site - 4 != names.get("entry_untrain_ret"):
+        return None
+    if len(before) != 5 or before[0] != 0xeb or before[2:] != b"\x90" * 3:
+        return None
+    if len(alternative) != 5 or alternative[0] != 0xe9:
+        return None
+    old = site + 2 + struct.unpack_from("<b", before, 1)[0]
+    new = source + 5 + struct.unpack_from("<i", alternative, 1)[0]
+    if old != names.get("retbleed_untrain_ret") or new != names.get("srso_untrain_ret"):
+        return None
+    return before[:2] + bytes.fromhex("0f1f00")
+
+
+def call_depth_operand(instruction, source, offset, names):
+    if "pcpu_hot" not in names:
+        return False
+    distance, = struct.unpack_from("<i", instruction, offset)
+    target = (source + len(instruction) + distance) % (1 << 64)
+    return target == names["pcpu_hot"] + 16
+
+
+def return_buffer_padding(before, first, second, source, names, switch_site=None):
+    # FILL_RETURN_BUFFER の二つの候補を順番に検査する。コンテキスト切替は
+    # r12、未選択の IBPB 用は rax をカウンタに使う。
     if before != b"\xeb\x29" + b"\x90" * 41:
         return None
     slot = bytes.fromhex("e8 01 00 00 00 cc")
-    loop = bytes.fromhex("48 c7 c0 10 00 00 00") + slot * 2
-    loop += bytes.fromhex("48 83 c4 10 48 ff c8 75 eb 0f ae e8 65 48 c7 05")
+    counter = "48 c7 c0" if switch_site is None else "49 c7 c4"
+    loop = bytes.fromhex(counter + " 10 00 00 00") + slot * 2
+    decrement = "48 ff c8" if switch_site is None else "49 ff cc"
+    loop += bytes.fromhex("48 83 c4 10 " + decrement + " 75 eb 0f ae e8 65 48 c7 05")
     if len(first) != 43 or first[:-8] != loop or first[-4:] != b"\xff" * 4:
         return None
     if second != b"\x90\x90" + slot + bytes.fromhex("48 83 c4 08 0f ae e8"):
         return None
     # この構成で呼び出し深さを記録する pcpu_hot 内の位置を確認する。
-    target = (source + len(first) + struct.unpack_from("<i", first, len(loop))[0]) % (1 << 64)
-    if target - 16 != names.get("pcpu_hot"):
+    if not call_depth_operand(first, source, len(loop), names):
         return None
-    return before[:2] + b"\xeb\x27" + b"\xcc" * 39
+    if switch_site is None:
+        return before[:2] + b"\xeb\x27" + b"\xcc" * 39
+
+    # retpoline を使う固定 AMD 構成では Linux が RSB_CTXSW を有効にする。
+    # ループ内の相対分岐は保存し、外部の CPU 別変数への参照だけを再配置する。
+    distance = (names["pcpu_hot"] + 16 - switch_site - len(first)) % (1 << 64)
+    if (1 << 31) <= distance < (1 << 64) - (1 << 31):
+        return None
+    return loop + struct.pack("<I", distance & 0xffffffff) + first[-4:]
 
 
 def alternatives(elf, table, names, changes, excluded, targets, links):
@@ -592,15 +713,27 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             offset_in_text = code + site - text
             window = elf[offset_in_text:min(offset_in_text + 13, code + text_size)]
             after = copy_branch(feature, window, alternative, site, names)
-        elif feature == BUG_IBPB_NO_RET and i + 28 <= size:
+        elif feature == SRSO:
+            after = untrain_branch(site, before, source, alternative, names)
+        elif i + 28 <= size and (feature in (BUG_IBPB_NO_RET, RETPOLINE_LFENCE) or
+                                 (((feature == RSB_CTXSW or (feature == ERMS and n == 20))
+                                  and isolated_return(names)))):
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             second = base + i + 18 + repl
-            if (base + i + 14 + other != site or condition != NOT_ALWAYS or width != n
+            expected = {RETPOLINE_LFENCE: NOT_RETPOLINE, ERMS: FSRM}.get(feature, NOT_ALWAYS)
+            if (base + i + 14 + other != site or condition != expected or width != n
                     or not start <= second <= second + count <= start + length):
                 excluded.add(index)
                 continue
             at_second = data + second - start
-            after = return_buffer_padding(before, alternative, elf[at_second:at_second + count], source, names)
+            fallback = elf[at_second:at_second + count]
+            if feature == ERMS:
+                after = move_padding(site, before, source, alternative, second, fallback, names)
+            elif feature == RETPOLINE_LFENCE:
+                after = indirect_return(site, before, alternative, fallback, names)
+            else:
+                switch = site if feature == RSB_CTXSW else None
+                after = return_buffer_padding(before, alternative, fallback, source, names, switch)
             next(entries)
         elif feature == ALWAYS and site == names["__x86_return_thunk"] and n == 5:
             page = code + site - text
@@ -702,7 +835,7 @@ def address_limits(elf, table, changes, excluded, links):
     return limits
 
 
-def edits(elf, table, names, dispatch_page, targets):
+def edits(elf, table, names, dispatch_page, targets, unchanged=None):
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
         raise ValueError("invalid text mapping")
@@ -768,6 +901,13 @@ def edits(elf, table, names, dispatch_page, targets):
     for group in groups:
         if not group <= encoded.keys():
             excluded.update(group)
+    # 未対応や一部だけの変更を「変更なし」に含めない。
+    if unchanged is not None:
+        for index in targets - excluded:
+            page = physical + index * PAGE - address
+            if page != dispatch_page and not changes.get(index) and (index + 1) * PAGE <= address + size:
+                unchanged.add(page)
+
     for index, (page, count, body) in encoded.items():
         if index not in excluded:
             yield page, count, body, index in review and index not in limits, index in limits
@@ -821,7 +961,8 @@ def build(elf, table, names, dispatch, reject):
 
     # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。
     targets = set()
-    choices = sorted(edits(elf, table, names, dispatch_page, targets),
+    unchanged = set()
+    choices = sorted(edits(elf, table, names, dispatch_page, targets, unchanged),
                      key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
     limits = sum(entry[4] for entry in choices)
     if not limits:
@@ -863,14 +1004,14 @@ def build(elf, table, names, dispatch, reject):
     target_pages = {physical + index * PAGE - address for index in targets}
     eligible = {entry[0] for entry in choices} | {dispatch_page}
     covered = len({entry[0] for entry in selected} & target_pages)
-    unavailable = len(target_pages - eligible)
+    unavailable = len(target_pages - eligible - unchanged)
     omitted = len(target_pages & eligible) - covered
     if omitted:
         raise ValueError("missing eligible Linux CPU alternatives")
     print(f"Linux code list: {page_count} pages, {total} changes, {len(result)} bytes, "
           f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
           f"{limits} pages with user bounds")
-    print(f"Linux CPU alternatives: {unavailable} without eligible rules, "
+    print(f"Linux CPU alternatives: {len(unchanged)} unchanged in generator, {unavailable} excluded, "
           f"{omitted} omitted by list limits, {limit - len(result)} rule bytes free")
     return result
 

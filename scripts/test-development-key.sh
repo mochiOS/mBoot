@@ -273,7 +273,7 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
     ' _ "$mode" > "$work/$mode.log"
     if [[ $mode == nvme-code-alt-linux* ]]; then
         grep -Fq '417/418 .text pages with CPU alternatives' "$work/$mode.log"
-        grep -Fq '1 without eligible rules, 0 omitted by list limits' "$work/$mode.log"
+        grep -Fq '0 unchanged in generator, 1 excluded, 0 omitted by list limits' "$work/$mode.log"
     fi
     head -c -64 "$work/$mode.rule" > "$work/body"
     tail -c 64 "$work/$mode.rule" > "$work/signature"
@@ -475,6 +475,68 @@ for feature, target in ((112, 0x2000), (297, 0x3000)):
         if result != expected:
             raise SystemExit("incorrect clear_page target")
 
+def check_memory_branches():
+    names = {"__x86_return_thunk": 0x6000, "mboot_saved_rules": 0x7000,
+             "__memmove": 0x1c20, "__memset": 0x1de0, "memset_orig": 0x1e10,
+             "__memcpy": 0x1aa0, "memcpy_orig": 0x1ad0}
+    for feature, site in ((580, 0x1aa4), (395, 0x1de4)):
+        for at in (site, site + 1):
+            branch = b"\xeb\x2a"
+            result = rules["replacement"](feature, branch, b"", at, 0, names)
+            if result != (branch if at == site else None):
+                raise SystemExit("incorrect memory function branch")
+
+    site = 0x1c3b
+    old = bytes.fromhex("4883fa200f8201010000") + b"\x90" * 10
+    first = old[:6] + struct.pack("<i", 0x1d46 - 0x300a)
+    copy = bytes.fromhex("4889d1f3a4e9")
+    first += copy + struct.pack("<i", 0x6000 - 0x3014)
+    second = copy + struct.pack("<i", 0x6000 - 0x301e)
+    move = rules["move_padding"]
+    if move(site, old, 0x3000, first, 0x3014, second, names) != old[:10] + bytes.fromhex("662e0f1f840000000000"):
+        raise SystemExit("incorrect memmove padding")
+    for index, data in enumerate((old, first, second)):
+        for i in range(len(data)):
+            inputs = [old, first, second]
+            inputs[index] = data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+            if move(site, inputs[0], 0x3000, inputs[1], 0x3014, inputs[2], names) is not None:
+                raise SystemExit("changed memmove operand accepted")
+
+
+check_memory_branches()
+
+
+def check_indirect_returns():
+    names = {"__x86_return_thunk": 0x6000, "mboot_saved_rules": 0x5000,
+             "__x86_indirect_thunk_array": 0x3ae0, "entry_untrain_ret": 0x50e0,
+             "retbleed_untrain_ret": 0x50bf, "srso_untrain_ret": 0x503e}
+    untrain = rules["untrain_branch"]
+    branch = struct.pack("<Bi", 0xe9, 0x503e - 0x9005)
+    original = bytes.fromhex("ebd9909090")
+    if untrain(0x50e4, original, 0x9000, branch, names) != bytes.fromhex("ebd90f1f00"):
+        raise SystemExit("wrong Linux untrain padding")
+    for site, source in ((0x50e5, 0x9000), (0x50e4, 0x9001)):
+        if untrain(site, original, source, branch, names) is not None:
+            raise SystemExit("unverified Linux untrain target")
+
+    indirect = rules["indirect_return"]
+    for site, opcode, jump in ((0x3ae0, "48890424", "ffe0"), (0x3be0, "4c890424", "41ffe0"),
+                               (0x3cc0, "4c893c24", "41ffe7")):
+        before = bytes.fromhex("e801000000cc" + opcode) + struct.pack("<Bi", 0xe9, 0x6000 - site - 15)
+        first = bytes.fromhex("0faee8" + jump + "cc")
+        second = bytes.fromhex(jump)
+        if indirect(site, before, first, second, names) != before:
+            raise SystemExit("wrong indirect return")
+        for index, data in enumerate((before, first, second)):
+            for i in range(len(data)):
+                inputs = [before, first, second]
+                inputs[index] = data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+                if indirect(site, *inputs, names) is not None:
+                    raise SystemExit("changed indirect return accepted")
+
+
+check_indirect_returns()
+
 padding = rules["return_buffer_padding"]
 before = b"\xeb\x29" + b"\x90" * 41
 first = bytes.fromhex("48c7c010000000e801000000cce801000000cc4883c41048ffc875eb0faee86548c7053d82827cffffffff")
@@ -489,6 +551,27 @@ for index, data in enumerate((before, first, second)):
         inputs[index] = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
         if padding(*inputs, source, names) is not None:
             raise SystemExit("altered return buffer sequence accepted")
+
+switch = bytes.fromhex("49c7c410000000e801000000cce801000000cc4883c41049ffcc75eb0faee86548c7053d82827cffffffff")
+site = 0xffffffff8100190b
+expected = switch[:35] + struct.pack("<I", 0x217d0 - (site - (1 << 64)) - 43) + switch[-4:]
+if padding(before, switch, second, source, names, site) != expected:
+    raise SystemExit("incorrect return buffer relocation")
+for index, data in enumerate((before, switch, second)):
+    for at in range(len(data)):
+        inputs = [before, switch, second]
+        inputs[index] = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+        if padding(*inputs, source, names, site) is not None:
+            raise SystemExit("changed return buffer accepted")
+if padding(before, switch, second, source, names, 0x90000000) is not None:
+    raise SystemExit("out of range return buffer relocation")
+
+depth = bytes.fromhex("6548c13db781827c05")
+for at in range(10):
+    code = depth if at == 9 else depth[:at] + bytes([depth[at] ^ 1]) + depth[at + 1:]
+    result = rules["replacement"](371, b"\x90" * 9, code, 0, 0xffffffff837f9610, names)
+    if result != (bytes.fromhex("2e0f1f840000000000") if at == 9 else None):
+        raise SystemExit("incorrect call depth alternative")
 
 for feature, old, new, expected in ((271, "0f01c1", "0f01d9", "0f01d9"),
                                     (65915, "0faef00faee8", "", "660f1f440000"),
@@ -526,11 +609,32 @@ for alt in ("480fc71f", "480fc71e"):
     if result != (xrstor if alt == "480fc71f" else None):
         raise SystemExit("incorrect XRSTOR operand")
 
+original = struct.pack("<Bi", 0xe8, 0x1000 - 0x2005)
 cx16 = bytes.fromhex("65480fc70e")
 for address in (0x1000, 0x1001):
     result = rules["replacement"](141, original, cx16, 0x2000, 0, {"this_cpu_cmpxchg16b_emu": address})
     if result != (original if address == 0x1000 else None):
         raise SystemExit("incorrect CX16 emulation target")
+
+names = {"__sw_hweight32": 0x9000, "__sw_hweight64": 0x1000}
+for width, instruction in ((32, "f30fb8c7"), (64, "f3480fb8c7")):
+    site = 0x4000
+    target = names[f"__sw_hweight{width}"]
+    call = struct.pack("<Bi", 0xe8, target - site - 5)
+    patch = bytes.fromhex(instruction)
+    replace = rules["replacement"]
+    if replace(151, call, patch, site, 0, names) != call:
+        raise SystemExit("wrong Linux population count call")
+    for bad in ({}, {"__sw_hweight32": 0x1000, "__sw_hweight64": 0x9000}):
+        if replace(151, call, patch, site, 0, bad) is not None:
+            raise SystemExit("incorrect population count target accepted")
+    for data in (call, patch):
+        for i in range(len(data)):
+            altered = data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+            before, after = (altered, patch) if data == call else (call, altered)
+            if replace(151, before, after, site, 0, names) is not None:
+                raise SystemExit("altered population count instruction accepted")
+
 
 def check_timestamp(entries, valid):
     source = bytes.fromhex("0f31909090")

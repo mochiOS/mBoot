@@ -32,6 +32,41 @@ def restore_page(rule, original):
     return result
 
 
+def check_population_counts(elf, table, names, pages, unchanged):
+    # 代替命令表を直接読み、元の相対呼び出しと署名一覧に含まれる変更後の命令を調べる。
+    length, text, physical, code = table[".text"]
+    size, base, _, offset = table[".altinstructions"]
+    span, data, _, body = table[".altinstr_replacement"]
+    widths = {b"\xf3\x0f\xb8\xc7": 32, b"\xf3\x48\x0f\xb8\xc7": 64}
+    total = 0
+    unmodified = 0
+    for i in range(0, size, 14):
+        old, new, feature, n, m = struct.unpack_from("<iiIBB", elf, offset + i)
+        site = base + i + old
+        if feature != 151 or not text <= site < text + length:
+            continue
+        source = base + i + 4 + new - data
+        if n != 5 or site + n > text + length or not 0 <= source <= span - m:
+            raise SystemExit("invalid Linux population count entry")
+        width = widths.get(elf[body + source:body + source + m])
+        pos = code + site - text
+        target = site + n + struct.unpack_from("<i", elf, pos + 1)[0]
+        if not width or elf[pos] != 0xe8 or target != names.get(f"__sw_hweight{width}"):
+            raise SystemExit("invalid Linux population count call")
+
+        start = physical + site - text
+        for j in range(n):
+            address = start + j
+            candidate = pages.get(address & ~4095)
+            if candidate is not None and candidate[address % 4096] != elf[pos + j]:
+                raise SystemExit("changed Linux population count call")
+        total += 1
+        if start & ~4095 in unchanged:
+            unmodified += 1
+    print(f"verified {total} Linux population count calls in ELF, "
+          f"{unmodified} on pages without edits", file=sys.stderr)
+
+
 def check_user_bounds(elf, table, pages):
     # 生成器のページ選択とは独立に、元の相対アドレス表から8バイトずつ復元する。
     length, virtual, physical, code = table[".text"]
@@ -69,7 +104,8 @@ dispatch = int(sys.argv[3], 16)
 rules = runpy.run_path(str(Path(__file__).with_name("linux-code-list.py")))
 table = rules["sections"](work / "sections")
 names = rules["symbols"](work / "symbols")
-entries = rules["edits"](elf, table, names, dispatch, set())
+unchanged = set()
+entries = rules["edits"](elf, table, names, dispatch, set(), unchanged)
 required = set()
 optional = []
 for page, _, body, cpu, limit in entries:
@@ -130,4 +166,5 @@ if saved and thunk % 4096 == 0:
 # 隣接ページをまとめて変更できるカーネルでは、境界を含む全件を要求する。
 if "mboot_read_code" in names:
     check_user_bounds(elf, table, restored)
+    check_population_counts(elf, table, names, restored, unchanged)
 print(hex(pages[0]), count)
