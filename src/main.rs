@@ -846,6 +846,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             None
         };
         #[cfg(feature = "ea-protected")]
+        if private_driver && !BOOT_CODE_RULE.is_empty() && code_reservation.is_none() {
+            // 他 VM 向けの署名規則を、Linux ドライバの許可として扱わない。
+            return Status::SECURITY_VIOLATION;
+        }
+        #[cfg(feature = "ea-protected")]
         if let Some(reservation) = code_reservation.as_mut().filter(|_| stage_table != 0) {
             // 各ページが別の 2 MiB 領域に属する場合にも途中で拡張しない。
             if reservation.tables.try_reserve_exact(reservation.pages.len()).is_err() {
