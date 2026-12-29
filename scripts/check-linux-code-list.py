@@ -67,6 +67,42 @@ def check_population_counts(elf, table, names, pages, unchanged):
           f"{unmodified} on pages without edits", file=sys.stderr)
 
 
+def check_copy_branches(elf, table, names, pages):
+    # 署名一覧から復元した命令で、短いコピーの分岐と従来の実装への分岐を確認する。
+    length, text, physical, code = table[".text"]
+    size, base, _, offset = table[".altinstructions"]
+    pending = {"__memcpy": (580, "memcpy_orig"), "__memset": (395, "memset_orig")}
+    moves = 0
+    for i in range(0, size, 14):
+        old, _, feature, n, m = struct.unpack_from("<iiIBB", elf, offset + i)
+        site = base + i + old
+        if not text <= site < text + length:
+            continue
+        entry = next((key for key in pending if names[key] + 4 == site), None)
+        move = feature == 297 and n == 20 and names["__memmove"] <= site < names["__memset"]
+        if not entry and not move:
+            continue
+        address = physical + site - text
+        start = address % 4096
+        actual = pages.get(address - start, b"")[start:start + n]
+        pos = code + site - text
+        if not actual or len(actual) != n:
+            raise SystemExit("missing signed Linux copy branch")
+        if move:
+            moves += 1
+            if actual[:10] != elf[pos:pos + 10] or actual[10:] != bytes.fromhex("662e0f1f840000000000"):
+                raise SystemExit("incorrect Linux memmove branch")
+            continue
+        expected, target = pending.pop(entry)
+        if (feature, n, m) != (expected, 2, 0) or actual[0] != 0xeb:
+            raise SystemExit("incorrect Linux copy instruction")
+        if site + 2 + struct.unpack_from("<b", actual, 1)[0] != names[target]:
+            raise SystemExit("incorrect Linux copy destination")
+    if pending or moves != 1:
+        raise SystemExit("incomplete Linux copy branch checks")
+    print("verified Linux memcpy, memset and memmove branches", file=sys.stderr)
+
+
 def check_user_bounds(elf, table, pages):
     # 生成器のページ選択とは独立に、元の相対アドレス表から8バイトずつ復元する。
     length, virtual, physical, code = table[".text"]
@@ -156,6 +192,7 @@ if not saved and count < 417 and (extra >= len(optional) or remaining >= 4096 + 
 # 復帰先が専用ページなら、警告処理への実際の分岐先も ELF のシンボルから確かめる。
 thunk = names["__x86_return_thunk"]
 if saved and thunk % 4096 == 0:
+    check_copy_branches(elf, table, names, restored)
     target = physical + thunk - table[".text"][1]
     branch = restored.get(target)
     if not branch or branch[0] != 0xe9 or branch[5:] != b"\xcc" * 4091:
