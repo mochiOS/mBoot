@@ -1,0 +1,28 @@
+Subject: [PATCH] x86/mboot: isolate executable init sections from writable APIC data
+
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -333,14 +333,23 @@
+ 		*(.altinstr_replacement)
+ 	}
+ 
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	/* 実行ページに書き込み可能な APIC データを混在させない。 */
++	. = ALIGN(PAGE_SIZE);
++#else
+ 	. = ALIGN(8);
++#endif
+ 	.apicdrivers : AT(ADDR(.apicdrivers) - LOAD_OFFSET) {
+ 		__apicdrivers = .;
+ 		*(.apicdrivers);
+ 		__apicdrivers_end = .;
+ 	}
+ 
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	. = ALIGN(PAGE_SIZE);
++#else
+ 	. = ALIGN(8);
++#endif
+ 	/*
+ 	 * .exit.text is discarded at runtime, not link time, to deal with
+ 	 *  references from .altinstructions
