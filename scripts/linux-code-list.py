@@ -40,6 +40,8 @@ def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"__sw_hweight32", "__sw_hweight64", "__memcpy", "__memmove", "__memset",
                 "memcpy_orig", "memset_orig", "copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
+                "__entry_text_start", "__entry_text_end", "x86_verw_sel", "entry_ibpb",
+                "srso_alias_untrain_ret", "clear_bhb_loop", "swapgs_restore_regs_and_return_to_usermode",
                 "entry_untrain_ret", "retbleed_untrain_ret", "srso_untrain_ret",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
                 "this_cpu_cmpxchg16b_emu", "mboot_read_code", "mboot_saved_rules", "pcpu_hot", "warn_thunk_thunk",
@@ -188,6 +190,7 @@ RDTSCP = 59
 REP_GOOD = 112
 APERFMPERF = 124
 CX16 = 141
+CLEAR_CPU_BUF = 114
 PCID = 145
 XMM4_1 = 147
 POPCNT = 151
@@ -210,6 +213,7 @@ VMMCALL = 271
 VMCALL = 274
 VMW_VMMCALL = 275
 FSGSBASE = 288
+XENPV = 272
 ERMS = 297
 INVPCID = 298
 AVX512F = 304
@@ -221,11 +225,14 @@ XSAVEOPT = 320
 XSAVEC = 321
 XSAVES = 323
 XFD = 324
+ENTRY_IBPB = 362
 RETPOLINE_LFENCE = 365
+UNRET = 367
 RETHUNK = 366
 CALL_DEPTH = 371
 MSR_TSX_CTRL = 372
 SRSO = 376
+SRSO_ALIAS = 377
 ZEN2 = 380
 ZEN4 = 382
 ZEN1 = 383
@@ -255,6 +262,7 @@ SPEC_CTRL_SSBD = 607
 LFENCE_RDTSC = 642
 AMD_LBR_PMC_FREEZE = 672
 FAST_CPPC = 677
+CLEAR_BHB_LOOP = 673
 IBPB_EXIT_TO_USER = 686
 BUG_11AP = 22 * 32 + 5
 BUG_FXSAVE_LEAK = 22 * 32 + 6
@@ -571,6 +579,57 @@ def replacement(feature, before, alternative, site, source, names):
     return struct.pack("<Bi", 0xe8, target - site - 5)
 
 
+def entry_site(site, size, names):
+    return (isolated_return(names) and names.get("__entry_text_start", site + 1) <= site
+            and site + size <= names.get("__entry_text_end", 0))
+
+
+def entry_call(code, source, target):
+    return (len(code) == 5 and code[0] == 0xe8
+            and source + 5 + struct.unpack_from("<i", code, 1)[0] == target)
+
+
+def entry_pair(feature, site, before, source, first, second, fallback, names):
+    # 同じ位置の候補を Linux は長い方の幅で処理する。仮想 family 6 では
+    # いずれも非選択。長い NOP 列は短いジャンプと INT3 に正規化される。
+    size = len(before)
+    if not entry_site(site, size, names) or before != b"\x90" * size:
+        return None
+    if feature == UNRET:
+        if (size == 5 and entry_call(first, source, names.get("entry_untrain_ret"))
+                and entry_call(fallback, second, names.get("srso_alias_untrain_ret"))):
+            return bytes.fromhex("0f1f440000")
+        return None
+
+    prefixes = {14: "b0fc48c1e03865488905", 15: "31c0480fbae83f65488905"}
+    if feature != ENTRY_IBPB or not entry_call(first, source, names.get("entry_ibpb")):
+        return None
+    if size not in prefixes or len(fallback) != size or fallback[:-4] != bytes.fromhex(prefixes[size]):
+        return None
+    if not call_depth_operand(fallback, second, size - 4, names):
+        return None
+    return bytes([0xeb, size - 2]) + b"\xcc" * (size - 2)
+
+
+def entry_branch(feature, site, before, source, alt, names):
+    if not entry_site(site, len(before), names):
+        return None
+    if feature in (PTI, KERNEL_IBRS, PCID):
+        if len(before) == 2 and before[0] == 0xeb and not alt and 0 < before[1] < 128:
+            return before if entry_site(site + 2 + before[1], 1, names) else None
+    if feature == CLEAR_CPU_BUF and before == b"\x90" * 7 and len(alt) == 7:
+        if alt[:3] == b"\x0f\x00\x2d" and source + 7 + struct.unpack_from("<i", alt, 3)[0] == names.get("x86_verw_sel"):
+            return bytes.fromhex("0f1f8000000000")
+    if feature == CLEAR_BHB_LOOP and before == b"\x90" * 5 and entry_call(alt, source, names.get("clear_bhb_loop")):
+        return bytes.fromhex("0f1f440000")
+    if feature == XENPV and len(before) == 8 and len(alt) == 5:
+        if before[:4] == bytes.fromhex("84c00f84") and alt[0] == 0xe9:
+            old = site + 8 + struct.unpack_from("<i", before, 4)[0]
+            new = source + 5 + struct.unpack_from("<i", alt, 1)[0]
+            return before if old == new == names.get("swapgs_restore_regs_and_return_to_usermode") else None
+    return None
+
+
 def move_padding(site, before, source, first, second, fallback, names):
     # ERMS と FSRM のどちらも未提供。元の短いコピーへの分岐は両方で一致させる。
     if not isolated_return(names) or "__memmove" not in names or "__memset" not in names:
@@ -715,9 +774,24 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             after = copy_branch(feature, window, alternative, site, names)
         elif feature == SRSO:
             after = untrain_branch(site, before, source, alternative, names)
+        elif feature in (UNRET, ENTRY_IBPB) and entry_site(site, n, names):
+            if i + 28 > size:
+                excluded.add(index)
+                continue
+            other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
+            second = base + i + 18 + repl
+            expected = SRSO_ALIAS if feature == UNRET else CALL_DEPTH
+            if (base + i + 14 + other != site or condition != expected or n != 5
+                    or not start <= second <= second + count <= start + length
+                    or width != count or site + width > text + text_size or at + width > PAGE):
+                excluded.add(index)
+                continue
+            fallback = elf[data + second - start:data + second - start + count]
+            before = elf[code + site - text:code + site - text + width]
+            after = entry_pair(feature, site, before, source, alternative, second, fallback, names)
+            next(entries)
         elif i + 28 <= size and (feature in (BUG_IBPB_NO_RET, RETPOLINE_LFENCE) or
-                                 (((feature == RSB_CTXSW or (feature == ERMS and n == 20))
-                                  and isolated_return(names)))):
+                                (isolated_return(names) and (feature == RSB_CTXSW or (feature == ERMS and n == 20)))):
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             second = base + i + 18 + repl
             expected = {RETPOLINE_LFENCE: NOT_RETPOLINE, ERMS: FSRM}.get(feature, NOT_ALWAYS)
@@ -750,6 +824,8 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             next(entries)
         else:
             after = replacement(feature, before, alternative, site, source, names)
+            if after is None:
+                after = entry_branch(feature, site, before, source, alternative, names)
         if after is None:
             excluded.add(index)
             continue

@@ -475,6 +475,36 @@ for feature, target in ((112, 0x2000), (297, 0x3000)):
         if result != expected:
             raise SystemExit("incorrect clear_page target")
 
+def check_entry_pairs():
+    names = {"__x86_return_thunk": 0x6000, "mboot_saved_rules": 0x7000,
+             "__entry_text_start": 0x1000, "__entry_text_end": 0x2000,
+             "entry_ibpb": 0x4100, "pcpu_hot": 0x5000,
+             "entry_untrain_ret": 0x4000, "srso_alias_untrain_ret": 0x4200}
+    pair = rules["entry_pair"]
+    for prefix in ("b0fc48c1e03865488905", "31c0480fbae83f65488905", "e8"):
+        width = len(bytes.fromhex(prefix)) + 4
+        unret = width == 5
+        first = b"\xe8" + struct.pack("<i", (0x4000 if unret else 0x4100) - 0x3005)
+        second = bytes.fromhex(prefix) + struct.pack("<i", (0x4200 if unret else 0x5010) - 0x3100 - width)
+        args = [367 if unret else 362, 0x1100, b"\x90" * width, 0x3000, first, 0x3100, second, names]
+        want = bytes.fromhex("0f1f440000") if unret else bytes([0xeb, width - 2]) + b"\xcc" * (width - 2)
+        if pair(*args) != want:
+            raise SystemExit("wrong Linux entry padding")
+        for index in (2, 4, 6):
+            data = args[index]
+            for i in range(len(data)):
+                bad = args.copy()
+                bad[index] = data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+                if pair(*bad) is not None:
+                    raise SystemExit("accepted altered Linux entry operand")
+        args[1] = 0x1ffc
+        if pair(*args) is not None:
+            raise SystemExit("accepted branch outside Linux entry text")
+
+
+check_entry_pairs()
+
+
 def check_memory_branches():
     names = {"__x86_return_thunk": 0x6000, "mboot_saved_rules": 0x7000,
              "__memmove": 0x1c20, "__memset": 0x1de0, "memset_orig": 0x1e10,
