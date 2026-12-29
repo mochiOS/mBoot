@@ -196,6 +196,7 @@ BPEXT = 218
 XCOMPACTED = 234
 USE_IBPB = 245
 ZEN = 252
+VMMCALL = 271
 FSGSBASE = 288
 ERMS = 297
 AVX512F = 304
@@ -216,6 +217,7 @@ PKU = 515
 OSPKE = 516
 SHSTK = 519
 LA57 = 528
+SMCA = 547
 SRBDS_CTRL = 585
 SERIALIZE = 590
 HYBRID_CPU = 591
@@ -226,8 +228,10 @@ SPEC_CTRL_SSBD = 607
 LFENCE_RDTSC = 642
 AMD_LBR_PMC_FREEZE = 672
 IBPB_EXIT_TO_USER = 686
+BUG_11AP = 22 * 32 + 5
 BUG_NULL_SEG = 22 * 32 + 10
 BUG_IBPB_NO_RET = 23 * 32 + 4
+NOT_APIC_MSRS_FENCE = (1 << 16) | 379
 NOT_ALWAYS = (1 << 16) | ALWAYS
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
@@ -273,7 +277,7 @@ ABSENT = (
     MTRR, PGE, CLFLUSH, SELFSNOOP, PCID, XMM4_1, XSAVE, TOPOEXT, BPEXT,
     XCOMPACTED, ZEN, AVX512F, SMAP, XSAVES, XFD, ZEN2, ZEN4, ZEN1, LKGS,
     IBPB_EXIT_TO_USER,
-    AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, SHSTK, LA57, SRBDS_CTRL,
+    AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, SHSTK, LA57, SMCA, SRBDS_CTRL,
     SERIALIZE, HYBRID_CPU, ARCH_LBR, IBT, AMX_TILE, SPEC_CTRL_SSBD, AMD_LBR_PMC_FREEZE,
 )
 
@@ -372,6 +376,26 @@ def replacement(feature, before, alternative, site, source, names):
         if not calls_symbol(before, site, names.get("clear_page_orig")):
             return None
         return before if calls_symbol(alternative, source, names.get(name)) else None
+
+    # init_amd は VMMCALL を選び、APIC_MSRS_FENCE を解除する。
+    if feature == VMMCALL and before == b"\x0f\x01\xc1" and alternative == b"\x0f\x01\xd9":
+        return alternative
+    if feature == NOT_APIC_MSRS_FENCE and before == b"\x0f\xae\xf0\x0f\xae\xe8" and not alternative:
+        return b"\x66\x0f\x1f\x44\x00\x00"
+
+    # 11AP の回避を必要としない仮想 CPU。書き込み先とレジスタが同じ場合に限る。
+    if feature == BUG_11AP and len(before) == 7 and before[0] == 0x89:
+        if (before[1] in (0x04, 0x2c, 0x3c) and before[2:] in (b"\x25\x00\xd3\x5f\xff", b"\x25\x10\xd3\x5f\xff")
+                and alternative == b"\x87" + before[1:]):
+            return before
+        return None
+
+    # PCID が無効なので CR3 の最上位ビットを設定しない。
+    if feature == PCID and before == b"\x90" * 5 and alternative in (
+        b"\x48\x0f\xba\xe8\x3f", b"\x48\x0f\xba\xea\x3f",
+        b"\x48\x0f\xba\xec\x3f", b"\x48\x0f\xba\xef\x3f",
+    ):
+        return b"\x0f\x1f\x44\x00\x00"
 
     # この固定構成は SPEC_CTRL と AMD_IBPB を公開しない。Linux の
     # 未選択命令のパディングは optimize_nops と同じ結果に限定する。

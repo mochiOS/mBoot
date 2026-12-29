@@ -185,7 +185,7 @@ __start_static_call_sites:
 .endm
 
 .set probes,0
-.irp id,288,714,686,514,519,591,12,13,27,145,214,218,234,252,323,324,380,382,383,402,440,441,443,515,585,596,600,607,672
+.irp id,288,714,686,514,519,547,591,12,13,27,145,214,218,234,252,323,324,380,382,383,402,440,441,443,515,585,596,600,607,672
     probe_page \id
     .set probes,probes+1
 .endr
@@ -437,12 +437,22 @@ for index, data in enumerate((before, first, second)):
         if padding(*inputs, source, names) is not None:
             raise SystemExit("altered return buffer sequence accepted")
 
-for feature, old, new, expected in ((245, "9090", "0f30", "6690"),
+for feature, old, new, expected in ((271, "0f01c1", "0f01d9", "0f01d9"),
+                                    (65915, "0faef00faee8", "", "660f1f440000"),
+                                    (709, "89042510d35fff", "87042510d35fff", "89042510d35fff"),
+                                    (145, "9090909090", "480fbae83f", "0f1f440000"),
+                                    (245, "9090", "0f30", "6690"),
                                     (311, "3e0fae38", "660fae38", "3e0fae38"),
                                     (312, "3e0fae38", "660fae30", "3e0fae38")):
     result = rules["replacement"](feature, bytes.fromhex(old), bytes.fromhex(new), 0, 0, {})
     if result != bytes.fromhex(expected):
-        raise SystemExit("incorrect inactive alternative")
+        raise SystemExit("incorrect fixed CPU alternative")
+    for index, data in enumerate((bytes.fromhex(old), bytes.fromhex(new))):
+        for at in range(len(data)):
+            inputs = [bytes.fromhex(old), bytes.fromhex(new)]
+            inputs[index] = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+            if rules["replacement"](feature, *inputs, 0, 0, {}) is not None:
+                raise SystemExit("altered CPU alternative accepted")
 
 copy = rules["copy_branch"]
 symbols = {"copy_page": 0x1000, "copy_page_regs": 0x1030, "__x86_return_thunk": 0x1100}
