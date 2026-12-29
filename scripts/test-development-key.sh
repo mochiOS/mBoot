@@ -315,14 +315,15 @@ small = (2, 1, bytes(6), True, False)
 large = (3, 1, bytes(12), True, False)
 other = (4, 1, bytes(8), False, False)
 choices = [required, small, large, other]
-if select(choices, 3, 28) != choices[:3] or select(choices, 3, 27) != [required, small, other]:
+budget = 4 * (4096 + 100) + 36
+if select(choices, 4, budget) != choices or select(choices, 4, budget - 1) != choices[:3]:
     raise SystemExit("incorrect rule budget")
 try:
-    select(choices, 3, 23)
+    select(choices, 4, 3 * (4096 + 100) + 27)
 except ValueError:
     pass
 else:
-    raise SystemExit("missing mandatory limit page")
+    raise SystemExit("missing mandatory CPU page")
 
 symbols = {"clear_page_orig": 0x1000, "clear_page_rep": 0x2000, "clear_page_erms": 0x3000}
 original = struct.pack("<Bi", 0xe8, -0x1005)

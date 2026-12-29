@@ -306,6 +306,7 @@ wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
 expected_page=
+expected_count=
 if [[ ${1:-} == nvme-code-alt* ]]; then
     kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
     read -r virtual physical < <(objdump -h "$kernel" | awk '$2 == ".text" {print $4,$5}')
@@ -319,20 +320,43 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
     sector=$(LC_ALL=C sgdisk -i 1 "$BOOT_IMAGE" | awk '/^First sector:/ {print $3}')
     [[ $sector =~ ^[1-9][0-9]*$ ]] || exit 1
     mcopy -i "$BOOT_IMAGE@@$((sector * 512))" ::/EFI/BOOT/BOOTX64.EFI "$WORK/mboot.efi"
-    expected_page=$(python3 - "$WORK/mboot.efi" "$kernel" "$expected_page" <<'CHECK'
+    nm --defined-only "$kernel" > "$WORK/symbols"
+    objdump -h "$kernel" > "$WORK/sections"
+    read -r expected_page expected_count < <(python3 - "$WORK" "$kernel" "$expected_page" "$ROOT" <<'CHECK'
 from hashlib import sha256
 from pathlib import Path
+import re
+import runpy
 import struct
 import sys
 
-image = Path(sys.argv[1]).read_bytes()
-digest = sha256(Path(sys.argv[2]).read_bytes()).digest()
-header = struct.pack("<16sI", b"mBoot-CodeList-2", 417)
-if image.count(header) != 1:
+work = Path(sys.argv[1])
+image = (work / "mboot.efi").read_bytes()
+elf = Path(sys.argv[2]).read_bytes()
+digest = sha256(elf).digest()
+dispatch = int(sys.argv[3], 16)
+rules = runpy.run_path(str(Path(sys.argv[4]) / "scripts/linux-code-list.py"))
+entries = rules["edits"](elf, rules["sections"](work / "sections"),
+                         rules["symbols"](work / "symbols"), dispatch, set())
+required = set()
+optional = []
+for page, _, body, cpu, limit in entries:
+    if cpu or limit:
+        required.add(page)
+    else:
+        optional.append((len(body), page))
+
+# EFI 内の件数を信用せず、元の ELF から必須ページと追加可能なページを確認する。
+headers = list(re.finditer(b"mBoot-CodeList-2.{8}mBoot-CodeRule-1", image, re.DOTALL))
+if len(headers) != 1:
     raise SystemExit("missing or ambiguous Linux code list")
-cursor = image.index(header) + len(header)
+start = headers[0].start()
+count, = struct.unpack_from("<I", image, start + 16)
+if not 2 <= count < 448:
+    raise SystemExit("invalid Linux page count")
+cursor = start + 20
 pages = []
-for _ in range(417):
+for _ in range(count):
     size, = struct.unpack_from("<I", image, cursor)
     rule = image[cursor + 4:cursor + 4 + size]
     if not 102 <= size <= 4096 or len(rule) != size or rule[:48] != b"mBoot-CodeRule-1" + digest:
@@ -342,9 +366,15 @@ for _ in range(417):
         raise SystemExit("invalid Linux code target")
     pages.append(page)
     cursor += 4 + size
-if int(sys.argv[3], 16) not in pages:
-    raise SystemExit("missing Linux dispatch page")
-print(hex(pages[0]))
+required.add(dispatch)
+remaining = 448 * 4096 - count * 4096 - 8 - (cursor - start)
+extra = count - len(required)
+optional.sort()
+if remaining < 0 or extra < 0 or set(pages) != required | {p for _, p in optional[:extra]}:
+    raise SystemExit("incorrect Linux page selection")
+if count < 417 and (extra >= len(optional) or remaining >= 4096 + 100 + optional[extra][0]):
+    raise SystemExit("Linux list omitted a page that fits")
+print(hex(pages[0]), count)
 CHECK
 )
 fi
@@ -352,10 +382,10 @@ fi
 if [[ ${1:-} == nvme-code-alt-linux-reject ]]; then
     # アドレス上限が未確定なら、機器を取得する前に停止する必要がある。
     if [[ $verified -ne 1 ]] || grep -Eq 'pci_nvme_read |amdvi_ir_remap_msi ' "$TRACE" ||
-        ! awk -v page="$expected_page" '
+        ! awk -v page="$expected_page" -v count="$expected_count" '
             function step(n) { if (++order != n) bad = 1 }
             /IPM denied code change/ {
-                if ($0 !~ ("417 original pages intact, first=" page "[[:space:]]*$")) bad = 1
+                if ($0 !~ ("; " count " original pages intact, first=" page "[[:space:]]*$")) bad = 1
                 step(1)
             }
             /Driver 5 reported panic/ { step(2) }
@@ -599,14 +629,14 @@ elif [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
 fi
 
 if [[ ${1:-} == nvme-code* ]]; then
-    awk -v mode="$1" -v page="$expected_page" '
-        BEGIN { count = mode ~ /alt-(list|linux)/ ? 417 : (mode ~ /batch/ ? 3 : 1) }
+    awk -v mode="$1" -v page="$expected_page" -v count="$expected_count" '
+        BEGIN { if (!count) count = mode ~ /alt-list/ ? 417 : (mode ~ /batch/ ? 3 : 1) }
         /IPM approved code page/ && page && !index($0, "page " page " for Driver 5 ") { bad = 1 }
         /IPM denied code change/ && page && $0 !~ ("first=" page "[[:space:]]*$") { bad = 1 }
-        /IPM approved code page/ { approved++; if (!index($0, "count=" count)) bad = 1 }
+        /IPM approved code page/ { approved++; if ($0 !~ ("count=" count "[[:space:]]*$")) bad = 1 }
         /IPM denied code change/ { denied++; if (!index($0, "; " count " original pages intact")) bad = 1 }
         /code mappings verified before claim/ {
-            if (approved + denied != 1 || !index($0, "count=" count)) bad = 1
+            if (approved + denied != 1 || $0 !~ ("count=" count "[[:space:]]*$")) bad = 1
             checked++
         }
         /DMA code exclusions verified/ {

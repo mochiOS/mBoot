@@ -9,7 +9,8 @@ import sys
 
 
 PAGE = 4096
-COUNT = 417
+WINDOW_PAGES = 448
+TARGET_PAGES = 417
 ENDBR = bytes.fromhex("f3 0f 1e fa")
 SEALED = bytes.fromhex("66 0f 1f 00")
 RETURN = bytes.fromhex("c3 cc cc cc cc")
@@ -485,26 +486,22 @@ def edits(elf, table, names, dispatch_page, targets):
 
 
 def select_pages(choices, count, budget):
-    # 上限値の修正を優先し、次に CPU 別の対象をできるだけ多く収める。
-    # 同じ分類では短い規則から選び、署名対象を決めた後には削らない。
-    required = [entry for entry in choices if entry[4]]
-    cpu = [entry for entry in choices if entry[3] and not entry[4]]
-    other = [entry for entry in choices if not entry[3] and not entry[4]]
-    slots = count - len(required)
-    if slots < 0:
-        raise ValueError("too many user address limit pages")
+    # 1件につき候補ページと規則の両方が必要。CPU 別の変更とアドレス上限は
+    # 必ず含め、空きに収まる範囲でほかの変更を短い規則から追加する。
     if len(choices) < count:
         raise ValueError("too few eligible Linux code pages")
 
-    used = sum(len(entry[2]) for entry in required)
-    n = min(slots, len(cpu))
-    used += sum(len(entry[2]) for entry in cpu[:n] + other[:slots - n])
-    while used > budget and n and slots - n < len(other):
-        used += len(other[slots - n][2]) - len(cpu[n - 1][2])
-        n -= 1
-    if used > budget:
-        raise ValueError("Linux rules exceed staging area")
-    return required + cpu[:n] + other[:slots - n]
+    selected = []
+    for entry in choices:
+        cost = PAGE + 4 + 96 + len(entry[2])
+        if entry[3] or entry[4]:
+            if cost > budget:
+                raise ValueError("Linux rules exceed staging area")
+        elif len(selected) >= count or cost > budget:
+            break
+        budget -= cost
+        selected.append(entry)
+    return selected
 
 
 def build(elf, table, names, dispatch, reject):
@@ -523,21 +520,22 @@ def build(elf, table, names, dispatch, reject):
         raise ValueError("no signed user address limit")
 
     # 一覧ヘッダー、各規則の長さと固定部、切替命令の本文を先に確保する。
-    limit = (448 - COUNT) * PAGE - 8
-    budget = limit - 20 - COUNT * (4 + 96) - len(dispatch[96:])
-    selected = select_pages(choices, COUNT - 1, budget)
+    budget = (WINDOW_PAGES - 1) * PAGE - 8 - 20 - 4 - len(dispatch)
+    selected = select_pages(choices, TARGET_PAGES - 1, budget)
 
     # 呼び出し方式の切替も一つの規則として、全体を物理ページ順に並べる。
     selected.append((dispatch_page, count, dispatch[96:], False, False))
     selected.sort(key=lambda entry: entry[0])
-    result = bytearray(struct.pack("<16sI", b"mBoot-CodeList-2", COUNT))
+    page_count = len(selected)
+    limit = (WINDOW_PAGES - page_count) * PAGE - 8
+    result = bytearray(struct.pack("<16sI", b"mBoot-CodeList-2", page_count))
     total = 0
     for i, (page, number, body, _, _) in enumerate(selected):
         rule = bytearray(dispatch[:80]) + struct.pack("<QII", page, domain, number) + body
         if len(result) + 4 + len(rule) > limit:
             raise ValueError("Linux rules exceed staging area")
         total += number
-        if reject and i == COUNT - 1:
+        if reject and i == page_count - 1:
             rule[48] ^= 1
         result += struct.pack("<I", len(rule)) + rule
 
@@ -547,7 +545,9 @@ def build(elf, table, names, dispatch, reject):
     covered = len({entry[0] for entry in selected} & target_pages)
     unavailable = len(target_pages - eligible)
     omitted = len(target_pages & eligible) - covered
-    print(f"Linux code list: {COUNT} pages, {total} changes, {len(result)} bytes, "
+    if omitted:
+        raise ValueError("missing eligible Linux CPU alternatives")
+    print(f"Linux code list: {page_count} pages, {total} changes, {len(result)} bytes, "
           f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
           f"{limits} pages with user bounds")
     print(f"Linux CPU alternatives: {unavailable} without eligible rules, "
