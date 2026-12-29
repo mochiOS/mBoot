@@ -32,7 +32,7 @@ def symbols(path):
     result = {}
     for line in path.read_text().splitlines():
         fields = line.split()
-        if len(fields) != 3 or fields[2] not in names | {"rep_movs_alternative", "rep_stos_alternative"}:
+        if len(fields) != 3 or fields[2] not in names | {"rep_movs_alternative", "rep_stos_alternative", "__x86_indirect_thunk_array"}:
             continue
         if fields[2] in result:
             raise ValueError("duplicate Linux symbol")
@@ -60,25 +60,94 @@ def excluded_pages(elf, table, names):
         raise ValueError("invalid static call table")
     static = (end - start, start, 0, offset + start - address)
     excluded = set()
-    for section, stride in ((static, 8), (table[".retpoline_sites"], 4),
-                            (table[".smp_locks"], 4)):
-        for site in sites(elf, section, stride):
-            excluded.add(site // PAGE)
-            excluded.add((site + stride - 1) // PAGE)
+    for site in sites(elf, static, 8):
+        excluded.add(site // PAGE)
+        excluded.add((site + 7) // PAGE)
     for name, section in table.items():
         if name.startswith(("runtime_ptr_", "runtime_shift_")) and name != "runtime_ptr_USER_PTR_MAX":
             excluded.update(site // PAGE for site in sites(elf, section, 4))
     return excluded
 
 
+def preserve_retpolines(elf, table, names, changes, excluded, targets):
+    # この構成では間接分岐の保護命令を変更しない。既知の分岐先を指し、
+    # 他の変更と重ならない命令だけを原本のまま IPM に照合させる。
+    size, text, _, offset = table[".text"]
+    base = names.get("__x86_indirect_thunk_array")
+    for site in sites(elf, table[".retpoline_sites"], 4):
+        index, at = divmod(site, PAGE)
+        if not text <= site < text + size:
+            continue
+        pos = offset + site - text
+        width = 6 if elf[pos] == 0x2e else 5
+        if at + width > PAGE or site + width > text + size:
+            excluded.update((index, index + 1))
+            continue
+        if index not in targets or base is None or elf[pos + width - 5] not in (0xe8, 0xe9):
+            excluded.add(index)
+            continue
+        target = site + width + struct.unpack_from("<i", elf, pos + width - 4)[0]
+        reg, remainder = divmod(target - base, 32)
+        if remainder or not 0 <= reg < 16 or reg == 4 or not text <= target < text + size:
+            excluded.add(index)
+            continue
+        if any(p < at + width and at < p + len(b) for p, b, _ in changes.get(index, ())):
+            excluded.add(index)
+
+
 # Linux 6.12 の x86 機能番号。対象は development-image.sh の固定 CPU 構成だけ。
+ALWAYS = 117
 POPCNT = 151
+HYPERVISOR = 159
+OSPKE = 516
+LA57 = 528
+SERIALIZE = 590
+ARCH_LBR = 595
 SMAP = 308
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
 
 
+def cpu_branch(elf, table, site, before, source, alternative, feature):
+    # static_cpu_has は同じ位置に既定の分岐と、機能が有効な場合の空命令を重ねる。
+    if feature not in (HYPERVISOR, OSPKE, LA57, SERIALIZE, ARCH_LBR):
+        return None
+    if len(before) != 5 or before[0] != 0xe9 or len(alternative) != 5 or alternative[0] != 0xe9:
+        return None
+
+    size, start, _, offset = table[".altinstr_aux"]
+    aux = site + 5 + struct.unpack_from("<i", before, 1)[0]
+    if not start <= aux <= start + size - 18 or offset + size > len(elf):
+        return None
+    pos = offset + aux - start
+    test = elf[pos:pos + 18]
+    if test[:2] != b"\xf6\x05" or test[6] != 1 << (feature % 8):
+        return None
+    if test[7:9] != b"\x0f\x85" or test[13] != 0xe9:
+        return None
+
+    # 機能がない場合の行き先を、変更前の判定コードと置換命令の両方で照合する。
+    length, text, _, _ = table[".text"]
+    target = source + 5 + struct.unpack_from("<i", alternative, 1)[0]
+    if target != aux + 18 + struct.unpack_from("<i", test, 14)[0]:
+        return None
+    if not text <= target < text + length:
+        return None
+    if feature == HYPERVISOR:
+        return bytes.fromhex("0f 1f 44 00 00")
+
+    # Linux の __apply_relocation と同じく、届く場合だけ短い分岐に変換する。
+    distance = target - site - 2
+    if -128 <= distance <= 127:
+        return struct.pack("<Bb", 0xeb, distance) + b"\xcc" * 3
+    return struct.pack("<Bi", 0xe9, target - site - 5)
+
+
 def replacement(feature, before, alternative, site, source, names):
+    if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xbe"):
+        if before[2:] == struct.pack("<Q", (1 << 47) - PAGE) and alternative == before[:2] + struct.pack("<Q", (1 << 56) - PAGE):
+            return before
+
     # POPCNT と SMAP はこの構成では無効。Linux が行う NOP の正規化も照合する。
     if feature == POPCNT and len(before) == 5 and before[0] == 0xe8:
         return before
@@ -105,7 +174,8 @@ def alternatives(elf, table, names, changes, excluded, targets):
     if size % 14 or offset + size > len(elf) or data + length > len(elf):
         raise ValueError("invalid alternative sections")
 
-    for i in range(0, size, 14):
+    entries = iter(range(0, size, 14))
+    for i in entries:
         old, new, feature, n, m = struct.unpack_from("<iiIBB", elf, offset + i)
         site = base + i + old
         source = base + i + 4 + new
@@ -125,7 +195,19 @@ def alternatives(elf, table, names, changes, excluded, targets):
         pos = code + site - text
         before = elf[pos:pos + n]
         pos = data + source - start
-        after = replacement(feature, before, elf[pos:pos + m], site, source, names)
+        alternative = elf[pos:pos + m]
+        if feature == ALWAYS and i + 28 <= size:
+            other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
+            if base + i + 14 + other != site or width != n or count:
+                excluded.add(index)
+                continue
+            if not start <= base + i + 18 + repl <= start + length:
+                excluded.add(index)
+                continue
+            after = cpu_branch(elf, table, site, before, source, alternative, condition)
+            next(entries)
+        else:
+            after = replacement(feature, before, alternative, site, source, names)
         if after is None:
             excluded.add(index)
             continue
@@ -141,6 +223,16 @@ def edits(elf, table, names, first, targets):
     excluded = excluded_pages(elf, table, names)
     changes = defaultdict(list)
     alternatives(elf, table, names, changes, excluded, targets)
+    # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
+    for site in sites(elf, table[".smp_locks"], 4):
+        index, at = divmod(site, PAGE)
+        if site < address or (index + 1) * PAGE > address + size:
+            continue
+        if index not in targets or elf[offset + site - address] != 0xf0:
+            excluded.add(index)
+            continue
+        changes[index].append((at, b"\xf0", b"\x3e"))
+
     for name, after in ((".return_sites", RETURN), (".ibt_endbr_seal", SEALED)):
         for site in sites(elf, table[name], 4):
             index, at = divmod(site, PAGE)
@@ -179,6 +271,7 @@ def edits(elf, table, names, first, targets):
         limits.add(index)
         changes[index].append((at, before, struct.pack("<Q", (1 << 47) - PAGE)))
 
+    preserve_retpolines(elf, table, names, changes, excluded, targets)
     for index in sorted(changes.keys() - excluded):
         page = physical + index * PAGE - address
         if page <= first:

@@ -1,0 +1,79 @@
+Subject: [PATCH] x86/mboot: preserve staged changes across nested alternatives
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -258,13 +258,13 @@
+ 	boot_code.count = count;
+ }
+ 
+-bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
++static void *__init mboot_staged_range(void *addr, size_t len)
+ {
+ 	unsigned long start, target;
+ 	int lo = 0, hi = boot_code.count;
+ 
+ 	if (!hi || !len)
+-		return false;
++		return NULL;
+ 
+ 	/* 変更位置を含み得る最初のページを二分探索する。 */
+ 	start = __pa(addr);
+@@ -277,15 +277,31 @@
+ 			hi = mid;
+ 	}
+ 	if (lo == boot_code.count)
+-		return false;
++		return NULL;
+ 
+ 	target = boot_code.targets[lo];
+ 	if (start < target && target - start >= len)
+-		return false;
++		return NULL;
+ 	if (start < target || len > PAGE_SIZE - (start - target))
+ 		panic("mboot: instruction crosses code page");
+ 
+-	memcpy(mboot_candidate(boot_code.window, lo) + (start - target), opcode, len);
++	return mboot_candidate(boot_code.window, lo) + (start - target);
++}
++
++const void *__init mboot_code_source(void *addr, size_t len)
++{
++	/* 同じ位置の次の変更は、直前の候補を基準にする。 */
++	return mboot_staged_range(addr, len) ?: addr;
++}
++
++bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
++{
++	void *candidate = mboot_staged_range(addr, len);
++
++	if (!candidate)
++		return false;
++
++	memcpy(candidate, opcode, len);
+ 	return true;
+ }
+ 
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -635,7 +635,11 @@
+ 		 *   patch if feature is *NOT* present.
+ 		 */
+ 		if (!boot_cpu_has(a->cpuid) == !(a->flags & ALT_FLAG_NOT)) {
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++			memcpy(insn_buff, mboot_code_source(instr, a->instrlen), a->instrlen);
++#else
+ 			memcpy(insn_buff, instr, a->instrlen);
++#endif
+ 			optimize_nops(instr, insn_buff, a->instrlen);
+ 			text_poke_early(instr, insn_buff, a->instrlen);
+ 			continue;
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -14,6 +14,7 @@
+ bool mboot_arch_present(void);
+ int __init mboot_arch_code_status(void);
+ void __init mboot_code_begin(void);
++const void *__init mboot_code_source(void *addr, size_t len);
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len);
+ void __init mboot_code_user_limit(void *where, unsigned long value);
+ void __init mboot_code_finish(void);

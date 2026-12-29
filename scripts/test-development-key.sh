@@ -120,6 +120,34 @@ mboot_hypercall:
 .rept 416
 1:  jmp __x86_return_thunk
 3:  .quad 0x0123456789abcdef
+4:  jmp 5f
+    .fill 8,1,0x90
+6:  nop
+9:  lock incl (%rax)
+10: call __x86_indirect_thunk_array
+    .pushsection .retpoline_sites,"a"
+    .long 10b - .
+    .popsection
+    .pushsection .smp_locks,"a"
+    .long 9b - .
+    .popsection
+    .pushsection .altinstr_aux,"ax"
+5:  .byte 0xf6,0x05
+    .long 0
+    .byte 1,0x0f,0x85
+    .long 4b + 5 - . - 4
+    jmp 6b
+    .popsection
+    .pushsection .altinstr_replacement,"ax"
+7:  jmp 6b
+8:
+    .popsection
+    .pushsection .altinstructions,"a"
+    .long 4b - .,7b - .,117
+    .byte 5,5
+    .long 4b - .,8b - .,528
+    .byte 5,0
+    .popsection
     .pushsection runtime_ptr_USER_PTR_MAX,"a"
     .long 3b - .
     .popsection
@@ -130,6 +158,10 @@ mboot_hypercall:
 .endr
 .global __x86_return_thunk
 __x86_return_thunk:
+    ret
+.balign 32
+.global __x86_indirect_thunk_array
+__x86_indirect_thunk_array:
     ret
 .section .rodata,"a"
 .global __start_static_call_sites, __stop_static_call_sites
@@ -184,7 +216,7 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
         cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/$1.der"
     ' _ "$mode" > "$work/$mode.log"
     if [[ $mode == nvme-code-alt-linux* ]]; then
-        grep -Fq '1/2 .text pages with CPU alternatives' "$work/$mode.log"
+        grep -Fq '417/418 .text pages with CPU alternatives' "$work/$mode.log"
     fi
     head -c -64 "$work/$mode.rule" > "$work/body"
     tail -c 64 "$work/$mode.rule" > "$work/signature"
@@ -221,11 +253,26 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
         raise SystemExit('unexpected change outside final CPU profile')
     if mode.endswith('linux'):
         for i, rule in enumerate(good[1:]):
-            head = struct.pack('<IHHBi', 2, 0, 5, 0xe9, (416 - i) * 4096 - 5)
+            head = struct.pack('<IHHBi', 4, 0, 5, 0xe9, (416 - i) * 4096 - 5)
             limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
-            if rule[92:] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
+            if rule[92:130] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
                 raise SystemExit('invalid Linux return rule')
+            if rule[130:135] != struct.pack('<HHB', 13, 5, 0xe9) or rule[139:144] != bytes.fromhex('eb 0b cc cc cc'):
+                raise SystemExit('invalid nested Linux alternative')
+            if rule[144:] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
+                raise SystemExit('invalid single CPU lock prefix')
 CHECK
+# 分岐先、LOCK 接頭辞、間接呼び出しが異なるページで件数を埋めてはならない。
+for at in 14 $((418*4096+27)) $((418*4096+30)); do
+    section=.text
+    if [[ $at == 14 ]]; then section=.altinstr_aux; fi
+    objcopy --dump-section "$section=$work/data" "$MDRIVER_KERNEL" "$work/copy"
+    printf '\x00' | dd of="$work/data" bs=1 seek="$at" conv=notrunc status=none
+    objcopy --update-section "$section=$work/data" "$MDRIVER_KERNEL" "$work/bad-site"
+    if MDRIVER_KERNEL="$work/bad-site" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+    grep -Fq 'too few eligible Linux code pages' "$work/reason"
+done
+
 # 署名の前に上限の仮値と変更表の構造を検査する。
 objcopy --dump-section .text="$work/text" "$MDRIVER_KERNEL" "$work/unchanged"
 printf '\x00' | dd of="$work/text" bs=1 seek=$((418*4096+5)) conv=notrunc status=none
