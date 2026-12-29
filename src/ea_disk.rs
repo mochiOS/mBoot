@@ -10,13 +10,12 @@ use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
 use uefi::table::boot::{AllocateType, BootServices, MemoryType};
 use uefi::{guid, Handle, Status};
+use mnu_abi::boot_media as wire;
 
 pub const EXCHANGE: u64 = 0x4541_0150;
-const DESCRIBE: u32 = 1;
-const SYSTEM_READ: u32 = 2;
-pub const DATA_READ: u32 = 3;
-pub const DATA_WRITE: u32 = 4;
-pub const DATA_FLUSH: u32 = 5;
+pub const DATA_READ: u32 = wire::DATA_READ as u32;
+pub const DATA_WRITE: u32 = wire::DATA_WRITE as u32;
+pub const DATA_FLUSH: u32 = wire::DATA_FLUSH as u32;
 const SYSTEM: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727401"));
 const CHUNK: usize = 2 * 1024 * 1024;
 
@@ -146,17 +145,17 @@ impl Image {
 
     pub fn dispatch(&mut self, caller: &RuntimeDomain, exit: VmExit, data_sectors: u64) -> Option<u64> {
         let len = exit.arg2 >> 32;
-        match exit.arg2 as u32 {
+        match u64::from(exit.arg2 as u32) {
             0 if exit.arg0 | exit.arg1 | len == 0 => return Some(1),
-            DESCRIBE if exit.arg0 | exit.arg1 | len == 0 => {
-                return Some(self.layout.sectors | (u64::from(self.layout.adapter.is_some()) << 32));
+            wire::IDENTIFY if exit.arg0 | exit.arg1 | len == 0 => {
+                return wire::volumes(self.layout.sectors, self.layout.adapter.is_some());
             }
-            6 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(data_sectors),
-            7 if exit.arg0 | exit.arg1 | len == 0 => return Some(self.layout.first),
-            8 if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => {
+            wire::DATA_SECTORS if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(data_sectors),
+            wire::SYSTEM_ORIGIN if exit.arg0 | exit.arg1 | len == 0 => return Some(self.layout.first),
+            wire::DATA_ORIGIN if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => {
                 return self.layout.first.checked_add(self.layout.sectors);
             }
-            SYSTEM_READ if len != 0 && len % 512 == 0 => {}
+            wire::SYSTEM_READ if len != 0 && len % 512 == 0 => {}
             _ => return None,
         }
         let offset = exit.arg0.checked_mul(512)?.checked_add(SystemDisk::START)?;
