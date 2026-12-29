@@ -39,6 +39,8 @@ def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"rep_movs_alternative", "rep_stos_alternative",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
+                "this_cpu_cmpxchg16b_emu",
+                "clear_page_orig", "clear_page_rep", "clear_page_erms",
                 "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
     for line in path.read_text().splitlines():
@@ -145,9 +147,19 @@ def preserve_retpolines(elf, table, names, changes, excluded, targets):
 # Linux 6.12 の x86 機能番号。対象は development-image.sh の固定 CPU 構成だけ。
 ALWAYS = 117
 DIRECT_CALL = (2 << 16) | ALWAYS
+CLFLUSH = 19
+NX = 52
+RDTSCP = 59
+REP_GOOD = 112
+CX16 = 141
+XMM4_1 = 147
 POPCNT = 151
+XSAVE = 154
 HYPERVISOR = 159
+PREFETCHW = 200
 FSGSBASE = 288
+ERMS = 297
+AVX512F = 304
 UMIP = 514
 OSPKE = 516
 SHSTK = 519
@@ -155,6 +167,7 @@ LA57 = 528
 SERIALIZE = 590
 HYBRID_CPU = 591
 ARCH_LBR = 595
+LFENCE_RDTSC = 642
 SMAP = 308
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
@@ -192,8 +205,8 @@ def direct_call(elf, table, names, site, before, source, alternative):
 # mBoot の CPUID では leaf 7 の EBX bit 0 だけが立つ。
 # Linux 6.12 x86_64 の CONFIG_X86_VMX_FEATURE_NAMES 有効時の配置に限る。
 CAPABILITY_OFFSET = 48
-PRESENT = (HYPERVISOR, FSGSBASE)
-ABSENT = (UMIP, OSPKE, SHSTK, LA57, SERIALIZE, HYBRID_CPU, ARCH_LBR)
+PRESENT = (NX, HYPERVISOR, FSGSBASE)
+ABSENT = (CLFLUSH, XMM4_1, XSAVE, AVX512F, UMIP, OSPKE, SHSTK, LA57, SERIALIZE, HYBRID_CPU, ARCH_LBR)
 
 
 def cpu_branch(elf, table, names, site, before, source, alternative, feature):
@@ -235,7 +248,60 @@ def cpu_branch(elf, table, names, site, before, source, alternative, feature):
     return struct.pack("<Bi", 0xe9, target - site - 5)
 
 
+def prefetch_write(before, alternative):
+    # PREFETCHT0 と PREFETCHW は同じメモリオペランド (/1) を取る。
+    # 開発用イメージにある REX.B 以外の接頭辞や RIP 相対参照は対象外。
+    start = int(before.startswith(b"\x41"))
+    if before[start:start + 2] != b"\x0f\x18" or len(before) < start + 3:
+        return None
+    if alternative != before[:start + 1] + b"\x0d" + before[start + 2:]:
+        return None
+
+    modrm = before[start + 2]
+    mode, base = modrm >> 6, modrm & 7
+    if mode == 3 or (modrm & 0x38) != 8:
+        return None
+    size = start + 3
+    if base == 4:
+        if len(before) <= size:
+            return None
+        base = before[size] & 7
+        size += 1
+    if not mode and base == 5:
+        return None
+    return alternative if len(before) == size + (0, 1, 4)[mode] else None
+
+
+def calls_symbol(code, address, target):
+    if len(code) != 5 or code[0] != 0xe8:
+        return False
+    return address + 5 + struct.unpack_from("<i", code, 1)[0] == target
+
+
 def replacement(feature, before, alternative, site, source, names):
+    # 仮想 CPU は family 6 で ERMS も未提供。clear_page の元の呼び出しと
+    # 各代替命令の行き先がそろっているときだけ変更なしと判定する。
+    if feature in (REP_GOOD, ERMS):
+        name = "clear_page_rep" if feature == REP_GOOD else "clear_page_erms"
+        if not calls_symbol(before, site, names.get("clear_page_orig")):
+            return None
+        return before if calls_symbol(alternative, source, names.get(name)) else None
+
+    if feature == CX16 and alternative == b"\x65\x48\x0f\xc7\x0e":
+        return before if calls_symbol(before, site, names.get("this_cpu_cmpxchg16b_emu")) else None
+
+    # AMD の仮想 CPU は SSE2 とロングモードを公開する。Linux 6.12 の
+    # init_amd が有効にする LFENCE_RDTSC と 3DNOWPREFETCH に対応する。
+    if feature == LFENCE_RDTSC:
+        if (before, alternative) in (
+            (b"\x90\x90\x90", b"\x0f\xae\xe8"),
+            (b"\x0f\x31\x90\x90\x90", b"\x0f\xae\xe8\x0f\x31"),
+        ):
+            return alternative
+        return None
+    if feature == PREFETCHW:
+        return prefetch_write(before, alternative)
+
     if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xb9", b"\x48\xba",
                                              b"\x48\xbe", b"\x48\xbf"):
         if before[2:] == struct.pack("<Q", (1 << 47) - PAGE) and alternative == before[:2] + struct.pack("<Q", (1 << 56) - PAGE):
@@ -289,6 +355,16 @@ def alternatives(elf, table, names, changes, excluded, targets):
         before = elf[pos:pos + n]
         pos = data + source - start
         alternative = elf[pos:pos + m]
+        # RDTSCP は無効。直前に同じ位置の LFENCE + RDTSC が確定した場合だけ
+        # その内容を保持する。単独の RDTSC の NOP 列とは区別する。
+        if feature == RDTSCP:
+            prior = struct.unpack_from("<iiIBB", elf, offset + i - 14) if i else None
+            previous = (at, b"\x0f\x31\x90\x90\x90", b"\x0f\xae\xe8\x0f\x31")
+            if not (prior and prior[0] == old + 14 and prior[2:] == (LFENCE_RDTSC, 5, 5)
+                    and before == previous[1] and alternative == b"\x0f\x01\xf9"
+                    and changes[index][-1:] == [previous]):
+                excluded.add(index)
+            continue
         if feature == DIRECT_CALL:
             after = direct_call(elf, table, names, site, before, source, alternative)
         elif feature == ALWAYS and i + 28 <= size:
@@ -445,10 +521,15 @@ def build(elf, table, names, dispatch, reject):
 
     _, address, physical, _ = table[".text"]
     target_pages = {physical + index * PAGE - address for index in targets}
+    eligible = {entry[0] for entry in choices} | {dispatch_page}
     covered = len({entry[0] for entry in selected} & target_pages)
+    unavailable = len(target_pages - eligible)
+    omitted = len(target_pages & eligible) - covered
     print(f"Linux code list: {COUNT} pages, {total} changes, {len(result)} bytes, "
           f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
           f"{limits} pages with user bounds")
+    print(f"Linux CPU alternatives: {unavailable} without eligible rules, "
+          f"{omitted} omitted by list limits, {limit - len(result)} rule bytes free")
     return result
 
 

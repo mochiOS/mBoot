@@ -276,6 +276,7 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
     ' _ "$mode" > "$work/$mode.log"
     if [[ $mode == nvme-code-alt-linux* ]]; then
         grep -Fq '417/418 .text pages with CPU alternatives' "$work/$mode.log"
+        grep -Fq '1 without eligible rules, 0 omitted by list limits' "$work/$mode.log"
     fi
     head -c -64 "$work/$mode.rule" > "$work/body"
     tail -c 64 "$work/$mode.rule" > "$work/signature"
@@ -303,6 +304,60 @@ except ValueError:
     pass
 else:
     raise SystemExit("missing mandatory limit page")
+
+symbols = {"clear_page_orig": 0x1000, "clear_page_rep": 0x2000, "clear_page_erms": 0x3000}
+original = struct.pack("<Bi", 0xe8, -0x1005)
+for feature, target in ((112, 0x2000), (297, 0x3000)):
+    alternative = struct.pack("<Bi", 0xe8, target - 0x1005)
+    for site, source in ((0x2000, 0x1000), (0x2001, 0x1000), (0x2000, 0x1001)):
+        result = rules["replacement"](feature, original, alternative, site, source, symbols)
+        expected = original if (site, source) == (0x2000, 0x1000) else None
+        if result != expected:
+            raise SystemExit("incorrect clear_page target")
+
+cx16 = bytes.fromhex("65480fc70e")
+for address in (0x1000, 0x1001):
+    result = rules["replacement"](141, original, cx16, 0x2000, 0, {"this_cpu_cmpxchg16b_emu": address})
+    if result != (original if address == 0x1000 else None):
+        raise SystemExit("incorrect CX16 emulation target")
+
+def check_timestamp(entries, valid):
+    source = bytes.fromhex("0f31909090")
+    patch = bytes.fromhex("0faee80f310f01f9")
+    table = {".text": (5, 0x1000, 0, 0), ".altinstr_replacement": (8, 0x2000, 0, 5),
+             ".altinstructions": (len(entries) * 14, 0x3000, 0, 13)}
+    image = source + patch
+    for i, (feature, offset, width) in enumerate(entries):
+        image += struct.pack("<iiIBB", -0x2000 - i*14, offset - 0x1004 - i*14, feature, 5, width)
+    changes, excluded = {1: []}, set()
+    rules["alternatives"](image, table, {}, changes, excluded, set())
+    if valid and (excluded or changes[1] != [(0, source, patch[:5])]):
+        raise SystemExit("LFENCE before RDTSC not preserved")
+    if not valid and 1 not in excluded:
+        raise SystemExit("invalid timestamp sequence accepted")
+
+check_timestamp([(642, 0, 5), (59, 5, 3)], True)
+check_timestamp([(59, 5, 3)], False)
+check_timestamp([(642, 0, 5), (59, 4, 3)], False)
+
+for feature, source, replacement in (
+    (642, "909090", "0faee8"),
+    (642, "0f31909090", "0faee80f31"),
+    (200, "0f1808", "0f0d08"),
+    (200, "410f184d00", "410f0d4d00"),
+    (200, "0f188c06c0feffff", "0f0d8c06c0feffff"),
+):
+    before, after = bytes.fromhex(source), bytes.fromhex(replacement)
+    if rules["replacement"](feature, before, after, 0, 0, {}) != after:
+        raise SystemExit("missing AMD alternative")
+    if rules["replacement"](feature, before, after[:-1] + b"x", 0, 0, {}) is not None:
+        raise SystemExit("changed AMD operand accepted")
+
+for source in ("0f18c8", "0f1800", "0f180d00000000", "0f180c", "0f180c05", "0f1848", "0f180890"):
+    before = bytes.fromhex(source)
+    after = before.replace(b"\x18", b"\x0d")
+    if rules["replacement"](200, before, after, 0, 0, {}) is not None:
+        raise SystemExit("invalid prefetch addressing accepted")
 
 for opcode in (0xb8, 0xb9, 0xba, 0xbe, 0xbf):
     before = struct.pack('<BBQ', 0x48, opcode, (1 << 47) - 4096)
