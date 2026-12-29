@@ -92,6 +92,8 @@ pub struct Mailbox<const N: usize, const SLOTS: usize> {
     slots: [Option<Delivery<N>>; SLOTS],
     serial: u64,
     transfer: Option<Transfer>,
+    #[cfg(feature = "ea-process-receipt-test")]
+    pub defer_receipt: bool,
     clock: BoundaryClock,
     system_session: Option<(SystemPorts, Session)>,
     application_session: Option<Session>,
@@ -102,6 +104,8 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
         Self {
             slots: [None; SLOTS], serial: 0, transfer: None, clock: BoundaryClock::Initial,
             system_session: None, application_session: None,
+            #[cfg(feature = "ea-process-receipt-test")]
+            defer_receipt: false,
         }
     }
 

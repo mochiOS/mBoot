@@ -863,7 +863,10 @@ if [[ $PROTECTED == 1 ]]; then
                     if ((process_test == 4 ? isolated : process_test == 3 ? completed : ended) != 1) exit 1
                     retired++
                 }
-                index($0, "[Domain 1] IPM process control committed") { if (retired != 1) exit 1; committed++ }
+                index($0, "[Domain 1] IPM process control committed") {
+                    if (process_test == 7 ? (ended != 1 || retired) : retired != 1) exit 1
+                    committed++
+                }
                 END {
                     if (signed != 1 || created != 1 || admitted != 1 || confirmed != 1) exit 1
                     if (process_test == 4) {

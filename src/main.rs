@@ -5882,6 +5882,12 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
     if matches!(exit.hypercall_number, ea_mailbox::TAKE_RECEIPT | ea_mailbox::CANCEL_DELIVERY) {
         let endpoint = ea_mailbox::Endpoint { domain: peer, port: peer_port };
         let result = if exit.hypercall_number == ea_mailbox::CANCEL_DELIVERY {
+            // 試験では受領票を消費せず、System が同じ端点に要求を出すまで応答を保留する。
+            #[cfg(feature = "ea-process-receipt-test")]
+            if mailbox.defer_receipt && peer.get() == 1 && peer_port == 11 {
+                serial::print(format_args!("[mBoot] Application receipt deferred\n"));
+                return HYPERCALL_INVALID_ARGUMENT;
+            }
             mailbox.cancel_delivery(endpoint, exit.arg1).map(u64::from)
         } else {
             mailbox.take_receipt(endpoint, exit.arg1).map(|receipt| receipt as u64)
@@ -6042,6 +6048,15 @@ fn handle_ea_mailbox<const N: usize, const SLOTS: usize>(
             length = frame.len() as u64;
         } else if !mailbox.send_to(domain, generation, endpoint, recipient_generation, frame) {
             return HYPERCALL_INVALID_ARGUMENT;
+        }
+
+        #[cfg(feature = "ea-process-receipt-test")]
+        if port == 11 && peer_port == 11 {
+            if tracked && peer.get() == 1 {
+                mailbox.defer_receipt = true;
+            } else if domain.get() == 1 {
+                mailbox.defer_receipt = false;
+            }
         }
 
         *block_access = next;
