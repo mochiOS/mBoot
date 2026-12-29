@@ -3384,6 +3384,34 @@ mod tests {
     }
 
     #[test]
+    fn extended_code_window_is_outside_device_dma() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let host = 0x4000_0000;
+        let size = 512 * 1024 * 1024;
+        let windows = 32 * 1024 * 1024 + crate::manifest::DEVICE_WINDOW_BYTES;
+        let limit = size - windows - crate::memory::CodeStaging::LIST_SIZE;
+        let mut excluded = CodeRanges::default();
+        excluded.insert(limit, size - limit).unwrap();
+        assert_eq!(limit % DMA_LARGE_PAGE, 0);
+
+        let mut arena = TableArena { base, next_page: 0, page_count: 4 };
+        let root = unsafe { arena.allocate().unwrap() };
+        let layout = AmdLayout { host_base: host, size, code: &excluded };
+        unsafe {
+            map_domain_memory(IommuKind::AmdVi, root, host, size, &mut arena, &excluded).unwrap();
+            layout.verify(root, &arena).unwrap();
+            let directory = (base + 2 * 4096) as *mut u64;
+            let first = (limit / DMA_LARGE_PAGE) as usize;
+            let flags = AMD_PTE_PRESENT | AMD_PTE_READ_WRITE;
+            assert_eq!(directory.add(first - 1).read(), (host + limit - DMA_LARGE_PAGE) | flags);
+            assert_eq!(directory.add(first).read(), 0);
+            directory.add(first).write((host + limit) | flags);
+            assert_eq!(layout.verify(root, &arena), Err(Error::InvalidResources));
+        }
+    }
+
+    #[test]
     fn isolated_dma_reads_back_holes_aliases_and_unused_slots() {
         let mut tables = domain_test_tables();
         let base = tables.0.as_mut_ptr() as u64;

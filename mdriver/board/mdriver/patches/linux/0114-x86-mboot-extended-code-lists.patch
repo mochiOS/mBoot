@@ -1,0 +1,127 @@
+Subject: [PATCH] x86/mboot: stage large code lists in one boot transaction
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -128,12 +128,14 @@
+ 	return cursor == size ? 0 : -EINVAL;
+ }
+ 
+-/* 2枚目は署名対象の規則に予約する。残り31枚を申請順に使う。 */
+-#define MBOOT_CODE_PAGES 31
++/* 先頭候補の直後に規則全体を置き、その次のページから残りの候補を並べる。 */
++#define MBOOT_BASE_WINDOW 32
++#define MBOOT_LIST_WINDOW 448
++static unsigned int rule_pages __initdata = 1;
+ 
+ static u8 *__init mboot_candidate(u8 *window, u32 index)
+ {
+-	return window + (index ? index + 1 : 0) * PAGE_SIZE;
++	return window + (index ? index + rule_pages : 0) * PAGE_SIZE;
+ }
+ 
+ static int __init mboot_prepare_batch(u8 *window, unsigned long *targets,
+@@ -144,11 +146,14 @@
+ 	u32 count = 1, i;
+ 	size_t cursor = 0;
+ 
+-	if (size < 102 || size > PAGE_SIZE - 8)
++	bool extended = !memcmp(body, "mBoot-CodeList-2", 16);
++	unsigned int pages = extended ? MBOOT_LIST_WINDOW : MBOOT_BASE_WINDOW;
++
++	if (size < 102 || size > rule_pages * PAGE_SIZE - 8)
+ 		return -EINVAL;
+-	if (!memcmp(body, "mBoot-CodeList-1", 16)) {
++	if (extended || !memcmp(body, "mBoot-CodeList-1", 16)) {
+ 		count = get_unaligned_le32(body + 16);
+-		if (count < 2 || count > MBOOT_CODE_PAGES)
++		if (count < 2 || count > pages - rule_pages)
+ 			return -EINVAL;
+ 		cursor = 20;
+ 	}
+@@ -164,7 +169,7 @@
+ 			length = get_unaligned_le32(body + cursor);
+ 			cursor += 4;
+ 		}
+-		if (length < 102 || length > size - cursor)
++		if (length < 102 || length > PAGE_SIZE || length > size - cursor)
+ 			return -EINVAL;
+ 
+ 		target = get_unaligned_le64(body + cursor + 80);
+@@ -203,7 +208,7 @@
+ /* 起動 CPU だけが候補を編集する。元の命令は公開まで実行可能なまま残す。 */
+ static struct {
+ 	unsigned long address;
+-	unsigned long targets[MBOOT_CODE_PAGES];
++	unsigned long targets[MBOOT_LIST_WINDOW - 1];
+ 	u8 *window;
+ 	int count;
+ } boot_code __initdata;
+@@ -228,9 +233,20 @@
+ 	if (!PAGE_ALIGNED(address))
+ 		panic("mboot: invalid code window");
+ 
+-	window = memremap(address, (MBOOT_CODE_PAGES + 1) * PAGE_SIZE, MEMREMAP_WB);
++	window = memremap(address, MBOOT_BASE_WINDOW * PAGE_SIZE, MEMREMAP_WB);
+ 	if (!window)
+ 		panic("mboot: code window unavailable");
++	if (!memcmp(window + PAGE_SIZE + 8, "mBoot-CodeList-2", 16)) {
++		size_t size = get_unaligned_le64(window + PAGE_SIZE);
++
++		if (size > (MBOOT_LIST_WINDOW - 1) * PAGE_SIZE - 8)
++			panic("mboot: oversized code rules");
++		rule_pages = DIV_ROUND_UP(size + 8, PAGE_SIZE);
++		memunmap(window);
++		window = memremap(address, MBOOT_LIST_WINDOW * PAGE_SIZE, MEMREMAP_WB);
++		if (!window)
++			panic("mboot: extended code window unavailable");
++	}
+ 	count = mboot_prepare_batch(window, boot_code.targets, NULL);
+ 	if (count < 0)
+ 		panic("mboot: malformed code rules");
+@@ -243,23 +259,32 @@
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
+ {
+ 	unsigned long start, target;
+-	int i;
+-
+-	if (!boot_code.count || !len)
++	int lo = 0, hi = boot_code.count;
++
++	if (!hi || !len)
+ 		return false;
+ 
++	/* 変更位置を含み得る最初のページを二分探索する。 */
+ 	start = __pa(addr);
+-	for (i = 0; i < boot_code.count; i++) {
+-		target = boot_code.targets[i];
+-		if (start >= target + PAGE_SIZE || (start < target && target - start >= len))
+-			continue;
+-		if (start < target || len > PAGE_SIZE - (start - target))
+-			panic("mboot: instruction crosses code page");
+-
+-		memcpy(mboot_candidate(boot_code.window, i) + (start - target), opcode, len);
+-		return true;
+-	}
+-	return false;
++	while (lo < hi) {
++		int mid = lo + (hi - lo) / 2;
++
++		if (boot_code.targets[mid] + PAGE_SIZE <= start)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	if (lo == boot_code.count)
++		return false;
++
++	target = boot_code.targets[lo];
++	if (start < target && target - start >= len)
++		return false;
++	if (start < target || len > PAGE_SIZE - (start - target))
++		panic("mboot: instruction crosses code page");
++
++	memcpy(mboot_candidate(boot_code.window, lo) + (start - target), opcode, len);
++	return true;
+ }
+ 
+ static int __init mboot_publish_code(void)

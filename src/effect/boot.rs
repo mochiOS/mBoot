@@ -321,9 +321,13 @@ pub fn verify_code_rule(file: &[u8], pinned_key: [u8; 32]) -> Result<&[u8]> {
     const HEADER: usize = 96;
     const MAX_EDITS: usize = 256;
     const MAX_BODY: usize = HEADER + 4 * MAX_EDITS + 2 * 4096;
-    if !(HEADER + 6 + SIGNATURE_LEN..=MAX_BODY + SIGNATURE_LEN).contains(&file.len())
-        || !(file.starts_with(b"mBoot-CodeRule-1") || file.starts_with(b"mBoot-CodeList-1"))
-    {
+    let valid = if file.starts_with(b"mBoot-CodeList-2") {
+        (4097..=crate::memory::CodeStaging::LIST_SIZE as usize).contains(&file.len())
+    } else {
+        (HEADER + 6 + SIGNATURE_LEN..=MAX_BODY + SIGNATURE_LEN).contains(&file.len())
+            && (file.starts_with(b"mBoot-CodeRule-1") || file.starts_with(b"mBoot-CodeList-1"))
+    };
+    if !valid {
         return Err(BootAuthorizationError::Format);
     }
 
@@ -696,6 +700,23 @@ mod tests {
             catalog_file(&[[1; 32]; 33], false),
         ] {
             assert!(verify_exec_catalog(&file, key, [7; 32], b"init").is_err());
+        }
+    }
+
+    #[test]
+    fn extended_signature_covers_the_last_rule_and_version() {
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let pinned = key.verifying_key().to_bytes();
+        let mut file = b"mBoot-CodeList-2".to_vec();
+        file.extend(417_u32.to_le_bytes());
+        file.resize(20 + 417 * 108, 0);
+        let size = file.len();
+        file.extend(key.sign(&file).to_bytes());
+        assert_eq!(verify_code_rule(&file, pinned).unwrap(), &file[..size]);
+        for index in [15, 16, 4095, 4096, size - 1, size] {
+            file[index] ^= 1;
+            assert!(verify_code_rule(&file, pinned).is_err());
+            file[index] ^= 1;
         }
     }
 

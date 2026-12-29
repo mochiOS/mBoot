@@ -47,6 +47,7 @@ pub struct Reservation {
     pub pages: Vec<u64>,
     pub tables: Vec<u64>,
     targets: Vec<CodeTarget>,
+    rules: Vec<&'static [u8]>,
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
@@ -56,12 +57,18 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
     }
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
     let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Status::SECURITY_VIOLATION)?;
-    let batch = body.starts_with(b"mBoot-CodeList-1");
+    let extended = body.starts_with(b"mBoot-CodeList-2");
+    let capacity = if extended {
+        CodeStaging::list_capacity(body.len()).map_err(|_| Status::SECURITY_VIOLATION)?
+    } else {
+        CodeStaging::CAPACITY
+    };
+    let batch = extended || body.starts_with(b"mBoot-CodeList-1");
     let mut rest = body;
     let count = if batch {
         rest = &body[20..];
         let count = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
-        if !(2..=CodeStaging::CAPACITY).contains(&count) {
+        if !(2..=capacity).contains(&count) {
             return Err(Status::SECURITY_VIOLATION);
         }
         count
@@ -70,6 +77,7 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
     };
 
     let mut pages = super::reserve_vec(count)?;
+    let mut rules = super::reserve_vec(if extended { count } else { 0 })?;
     for _ in 0..count {
         let rule = take_rule(&mut rest, batch).map_err(|_| Status::SECURITY_VIOLATION)?;
         if u32::from_le_bytes(rule[88..92].try_into().unwrap()) != id {
@@ -82,6 +90,9 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
             return Err(Status::SECURITY_VIOLATION);
         }
         image::original_code_page(image, page).map_err(|_| Status::SECURITY_VIOLATION)?;
+        if extended {
+            rules.push(rule);
+        }
         pages.push(page);
     }
     if !rest.is_empty() {
@@ -91,6 +102,7 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
         pages,
         tables: Vec::new(),
         targets: super::reserve_vec(count)?,
+        rules,
     }))
 }
 
@@ -103,7 +115,7 @@ fn take_rule<'a>(rest: &mut &'a [u8], batch: bool) -> Result<&'a [u8], Error> {
         rest.len()
     };
     let (rule, tail) = rest.split_at_checked(size).ok_or(Error::InvalidImage)?;
-    if rule.len() < 102 || !rule.starts_with(b"mBoot-CodeRule-1") {
+    if !(102..=4096).contains(&rule.len()) || !rule.starts_with(b"mBoot-CodeRule-1") {
         return Err(Error::InvalidImage);
     }
     *rest = tail;
@@ -141,8 +153,9 @@ pub unsafe fn bind(
     }
     let page = reservation.pages[0];
     let rule = &BOOT_CODE_RULE[..BOOT_CODE_RULE.len() - 64];
-    let address = memory.guest_host_address(stage + 4096, 4096).ok_or(Error::InvalidPage)?;
-    let output = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
+    let length = 8 + rule.len();
+    let address = memory.guest_host_address(stage + 4096, length as u64).ok_or(Error::InvalidPage)?;
+    let output = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) };
     output[..8].copy_from_slice(&(rule.len() as u64).to_le_bytes());
     output[8..8 + rule.len()].copy_from_slice(rule);
     let change = Change { stage, page, reservation, state: State::Initial };
@@ -176,12 +189,22 @@ fn fetch(driver: &RuntimeDomain, monitor: &RuntimeDomain, selector: u64, index: 
             Some(16)
         }
         1 => {
-            let address = unsafe { driver.staging.as_ref()?.verify_frozen().ok()? } + CodeStaging::offset(index);
+            let address = unsafe { driver.staging.as_ref()?.candidate(index).ok()? };
             let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, 4096) };
             out.copy_from_slice(bytes);
             Some(4096)
         }
-        2 => {
+        2 if index == 0 && !change.reservation.rules.is_empty() => {
+            out[..20].copy_from_slice(&BOOT_CODE_RULE[..20]);
+            out[20..84].copy_from_slice(&BOOT_CODE_RULE[BOOT_CODE_RULE.len() - 64..]);
+            Some(84)
+        }
+        3 => {
+            let rule = change.reservation.rules.get(index)?;
+            out[..rule.len()].copy_from_slice(rule);
+            Some(rule.len() as u64)
+        }
+        2 if BOOT_CODE_RULE.len() <= out.len() => {
             out[..BOOT_CODE_RULE.len()].copy_from_slice(BOOT_CODE_RULE);
             Some(BOOT_CODE_RULE.len() as u64)
         }

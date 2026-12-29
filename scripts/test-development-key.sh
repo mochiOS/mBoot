@@ -116,6 +116,7 @@ mboot_hypercall:
     endbr64
     jmp mboot_call_slow
 .balign 4096, 0xcc
+    .fill 416*4096,1,0xcc
 .section .ibt_endbr_seal,"a"
     .long mboot_hypercall - .
 ASM
@@ -139,6 +140,43 @@ expected = struct.pack('<QIIHHIBiIBi', 0x1001000, 5, 1, 16, 9,
                        0xfa1e0ff3, 0xe9, -4121, 0x001f0f66, 0xe9, -4120)
 if actual != expected:
     raise SystemExit('invalid alternative rule')
+CHECK
+for mode in nvme-code-alt-list nvme-code-alt-list-reject; do
+    bash "$script" "$mode" bash -eu -c '
+        cp "$MBOOT_CODE_RULE" "$TMPDIR/$1.rule"
+        cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/$1.der"
+    ' _ "$mode"
+    head -c -64 "$work/$mode.rule" > "$work/body"
+    tail -c 64 "$work/$mode.rule" > "$work/signature"
+    verify "$mode"
+done
+python3 - "$work" <<'CHECK'
+import struct
+import sys
+from pathlib import Path
+
+def members(name):
+    body = (Path(sys.argv[1]) / (name + '.rule')).read_bytes()[:-64]
+    if struct.unpack_from('<16sI', body) != (b'mBoot-CodeList-2', 417):
+        raise SystemExit('invalid code list')
+    cursor = 20
+    for index in range(417):
+        size, = struct.unpack_from('<I', body, cursor)
+        cursor += 4
+        rule = body[cursor:cursor + size]
+        if struct.unpack_from('<Q', rule, 80)[0] != 0x1001000 + index * 4096:
+            raise SystemExit('invalid target order')
+        yield rule
+        cursor += size
+    if cursor != len(body):
+        raise SystemExit('invalid list length')
+
+good = list(members('nvme-code-alt-list'))
+bad = list(members('nvme-code-alt-list-reject'))
+expected = bytearray(good[-1])
+expected[48] ^= 1
+if good[:-1] != bad[:-1] or bad[-1] != expected:
+    raise SystemExit('unexpected change outside final CPU profile')
 CHECK
 objcopy --redefine-sym mboot_call_slow=tmp_call --redefine-sym mboot_call_svm=mboot_call_slow "$MDRIVER_KERNEL"
 objcopy --redefine-sym tmp_call=mboot_call_svm "$MDRIVER_KERNEL"

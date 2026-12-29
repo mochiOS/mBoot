@@ -833,7 +833,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             0
         };
         #[cfg(feature = "ea-protected")]
-        let system_code = role == DomainRole::System && config.initramfs_path.is_some()
+        let system_code = role == DomainRole::System && DRIVER_STAGE_SIZE == CodeStaging::SIZE
+            && config.initramfs_path.is_some()
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
         let mut code_reservation = if private_driver || system_code {
@@ -1461,10 +1462,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         // SAFETY: This stopped Domain exclusively owns its guest pages.
         let staging = if direct_indices.contains(&index) {
-            if device_window_start(&nested) != STAGING_START + CodeStaging::SIZE {
+            if device_window_start(&nested) != STAGING_START + DRIVER_STAGE_SIZE {
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
-            match unsafe { CodeStaging::install(&mut nested, STAGING_START, prepared.stage_table) } {
+            let window = if DRIVER_STAGE_SIZE == CodeStaging::LIST_SIZE {
+                unsafe { CodeStaging::install_list(&mut nested, STAGING_START, prepared.stage_table, BOOT_CODE_RULE.len() - 64) }
+            } else {
+                unsafe { CodeStaging::install(&mut nested, STAGING_START, prepared.stage_table) }
+            };
+            match window {
                 Ok(stage) => Some(stage),
                 Err(error) => halt_with_error("driver staging NPT", error),
             }
@@ -5341,6 +5347,14 @@ fn verify_code_rule(caller: &RuntimeDomain, size: u64) -> Option<u64> {
 
     // IPM の専用制御ページ。署名確認中は単一の vCPU が停止している。
     let file = unsafe { core::slice::from_raw_parts(address as *const u8, size as usize) };
+    // 第2版の短い応答は、起動時に固定した一覧全体の署名でのみ認証する。
+    if size == 84 && BOOT_CODE_RULE.starts_with(b"mBoot-CodeList-2") {
+        let body = mboot::effect::verify_code_rule(BOOT_CODE_RULE, key).ok()?;
+        if file[..20] != body[..20] || file[20..] != BOOT_CODE_RULE[body.len()..] {
+            return None;
+        }
+        return Some(20);
+    }
     let body = mboot::effect::verify_code_rule(file, key).ok()?;
     Some(body.len() as u64)
 }
@@ -6101,8 +6115,13 @@ const DATA_DMA_OFFSET: u64 = 0x14_0000;
 const DATA_DMA_BYTES: u64 = 6 * 4096;
 
 // PVH の予約領域を下へ拡張する。共有窓と機器用のアドレスは変更しない。
+const DRIVER_STAGE_SIZE: u64 = if BOOT_CODE_RULE.len() > 4096 {
+    CodeStaging::LIST_SIZE
+} else {
+    CodeStaging::SIZE
+};
 const STAGING_START: u64 = mboot::manifest::ISOLATED_DMA_BYTES
-    - (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 - CodeStaging::SIZE;
+    - (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 - DRIVER_STAGE_SIZE;
 
 fn isolated_dma_exclusions(kernel: &[u8]) -> Result<mboot::memory::CodeRanges, mboot::Error> {
     let mut ranges = image::linux_code_ranges(kernel)?;

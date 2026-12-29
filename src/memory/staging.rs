@@ -63,6 +63,8 @@ impl CodePath {
 pub struct CodeStaging {
     path: CodePath,
     first: usize,
+    pages: usize,
+    rule_pages: usize,
     host: u64,
     frozen: bool,
 }
@@ -147,9 +149,47 @@ impl CodeStaging {
     pub const SIZE: u64 = 32 * PAGE_SIZE;
     pub const CAPACITY: usize = 31;
 
-    // 2枚目は Linux に渡す変更規則のために空ける。
+    // 2 MiB の変換表の末尾 256 KiB は機器窓の先頭に重なる。
+    pub const LIST_SIZE: u64 = LARGE_PAGE_SIZE - crate::manifest::DEVICE_WINDOW_BYTES;
+    pub const LIST_PAGES: usize = (Self::LIST_SIZE / PAGE_SIZE) as usize;
+
+    // 規則は先頭の候補の直後に連続して置く。長さの 8 バイトも含める。
+    pub fn list_capacity(body_size: usize) -> Result<usize, Error> {
+        let bytes = body_size.checked_add(8).ok_or(Error::InvalidPage)?;
+        let rules = bytes.div_ceil(PAGE_SIZE as usize);
+        if body_size < 20 || rules >= Self::LIST_PAGES {
+            return Err(Error::InvalidPage);
+        }
+        Ok(Self::LIST_PAGES - rules)
+    }
+
+    // 第1版の利用者には、規則が1ページの配置を維持する。
     pub fn offset(index: usize) -> u64 {
         (index + usize::from(index != 0)) as u64 * PAGE_SIZE
+    }
+
+    fn candidate_offset(&self, index: usize) -> u64 {
+        if self.rule_pages == 1 {
+            return Self::offset(index);
+        }
+        if index == 0 { 0 } else { (index + self.rule_pages) as u64 * PAGE_SIZE }
+    }
+
+    /// # Safety
+    /// 申請元の停止と DMA 除外を全文の取得まで維持する。
+    pub unsafe fn candidate(&self, index: usize) -> Result<u64, Error> {
+        if !self.frozen || index >= self.pages - self.rule_pages {
+            return Err(Error::InvalidState);
+        }
+        unsafe { self.path.check()? };
+        let offset = self.candidate_offset(index);
+        let entry = self.path.table + (self.first as u64 + offset / PAGE_SIZE) * 8;
+        let value = unsafe { read_volatile(entry as *const u64) };
+        let host = self.host + offset;
+        if value & !ACCESSED != host | NPT_PRESENT_USER_NO_EXECUTE {
+            return Err(Error::InvalidState);
+        }
+        Ok(host)
     }
 
     /// # Safety
@@ -160,7 +200,22 @@ impl CodeStaging {
         start: u64,
         spare: u64,
     ) -> Result<Self, Error> {
-        let range = EffectGuestRange::new(start, Self::SIZE)?;
+        unsafe { Self::install_window(memory, start, spare, Self::SIZE, 1) }
+    }
+
+    /// # Safety
+    /// install と同じ排他条件で、署名済み一覧用に予約した領域だけを渡す。
+    pub unsafe fn install_list(
+        memory: &mut NestedPageTable, start: u64, spare: u64, body_size: usize,
+    ) -> Result<Self, Error> {
+        let rules = Self::LIST_PAGES - Self::list_capacity(body_size)?;
+        unsafe { Self::install_window(memory, start, spare, Self::LIST_SIZE, rules) }
+    }
+
+    unsafe fn install_window(
+        memory: &mut NestedPageTable, start: u64, spare: u64, size: u64, rule_pages: usize,
+    ) -> Result<Self, Error> {
+        let range = EffectGuestRange::new(start, size)?;
         let slot = start / LARGE_PAGE_SIZE;
         if memory.staging.is_some() || memory.backend != BackendKind::AmdSvm || range.end > memory.guest_memory_size()
             || slot != (range.end - 1) / LARGE_PAGE_SIZE
@@ -169,10 +224,11 @@ impl CodeStaging {
         }
 
         let host = memory.guest_base.checked_add(start).ok_or(Error::InvalidPage)?;
-        memory.check_shared_range(start, host, Self::SIZE)?;
+        memory.check_shared_range(start, host, size)?;
         let path = unsafe { CodePath::install(memory, start, spare)? };
         let first = ((start % LARGE_PAGE_SIZE) / PAGE_SIZE) as usize;
-        let mut window = Self { path, first, host, frozen: false };
+        let pages = (size / PAGE_SIZE) as usize;
+        let mut window = Self { path, first, pages, rule_pages, host, frozen: false };
         // 固定コードを持つ VM では候補の全ページが既に書込み可・実行不可であること。
         let expected = if memory.code.is_some() { WRITABLE } else { NPT_PRESENT_WRITE_USER };
         unsafe { window.replace(expected, WRITABLE, 0)? };
@@ -206,7 +262,7 @@ impl CodeStaging {
     unsafe fn replace(&mut self, old: u64, new: u64, allowed: u64) -> Result<(), Error> {
         // 後半の不一致で前半だけが切り替わるのを防ぐ。
         unsafe { self.check(old, allowed)? };
-        for i in 0..Self::SIZE / PAGE_SIZE {
+        for i in 0..self.pages as u64 {
             let entry = self.path.table + (self.first as u64 + i) * 8;
             unsafe { write_volatile(entry as *mut u64, (self.host + i * PAGE_SIZE) | new) };
         }
@@ -215,7 +271,7 @@ impl CodeStaging {
 
     unsafe fn check(&self, flags: u64, allowed: u64) -> Result<(), Error> {
         unsafe { self.path.check()? };
-        for i in 0..Self::SIZE / PAGE_SIZE {
+        for i in 0..self.pages as u64 {
             let entry = self.path.table + (self.first as u64 + i) * 8;
             let value = unsafe { read_volatile(entry as *const u64) };
             if value & !allowed != (self.host + i * PAGE_SIZE) | flags {
@@ -243,8 +299,8 @@ impl PublishedCode {
         if targets.len() != self.1 || !self.0.owns(targets) {
             return Err(Error::InvalidState);
         }
-        let host = unsafe { self.0.verify_frozen()? };
-        unsafe { CodeTarget::verify_batch(targets, Some(host)) }
+        unsafe { self.0.verify_frozen()? };
+        unsafe { CodeTarget::verify_batch(targets, Some(&self.0)) }
     }
 }
 
@@ -319,7 +375,7 @@ impl CodeTarget {
 
         // 全 vCPU を止めたまま、全件照合後に一括で更新する。読戻し失敗時は再開しない。
         for (index, target) in targets.iter().enumerate() {
-            let replacement = stage.host + CodeStaging::offset(index);
+            let replacement = stage.host + stage.candidate_offset(index);
             unsafe { write_volatile(target.entry as *mut u64, replacement | EXECUTABLE) };
         }
         let published = PublishedCode(stage, targets.len());
@@ -334,7 +390,7 @@ impl CodeTarget {
     }
 
     // 全 vCPU の停止中に限り、同じ表を使う連続した対象の上位三段を一度だけ照合する。
-    unsafe fn verify_batch(targets: &[Self], replacement: Option<u64>) -> Result<(), Error> {
+    unsafe fn verify_batch(targets: &[Self], replacement: Option<&CodeStaging>) -> Result<(), Error> {
         let mut previous = 0;
         let mut checked = None;
         for (index, target) in targets.iter().enumerate() {
@@ -346,7 +402,7 @@ impl CodeTarget {
                 checked = Some(target.path);
             }
 
-            let host = replacement.map_or(target.original, |base| base + CodeStaging::offset(index));
+            let host = replacement.map_or(target.original, |stage| stage.host + stage.candidate_offset(index));
             unsafe { target.check_leaf(host | EXECUTABLE)? };
             previous = target.original;
         }
@@ -356,7 +412,7 @@ impl CodeTarget {
 
 impl CodeStaging {
     fn owns(&self, targets: &[CodeTarget]) -> bool {
-        !targets.is_empty() && targets.len() <= Self::CAPACITY &&
+        !targets.is_empty() && targets.len() <= self.pages - self.rule_pages &&
             targets.iter().all(|target| target.path.root() == self.path.root())
     }
 
@@ -659,6 +715,69 @@ mod tests {
             assert!(CodeTarget::publish_batch(&targets, stage).is_err());
             assert_eq!(leaves.0, before);
             assert_eq!(directories.0[2][0], memory.level1 | NPT_PRESENT_WRITE_USER);
+        }
+    }
+
+    #[test]
+    fn extended_list_counts_the_length_word_and_all_rule_pages() {
+        let capacity = CodeStaging::list_capacity;
+        assert!(capacity(usize::MAX).is_err());
+        assert!(capacity(19).is_err());
+        assert_eq!(capacity(4096 - 8).unwrap(), 447);
+        assert_eq!(capacity(4096 - 7).unwrap(), 446);
+        assert_eq!(capacity(31 * 4096 - 8).unwrap(), 417);
+        assert_eq!(capacity(31 * 4096 - 7).unwrap(), 416);
+        assert!(capacity(CodeStaging::LIST_SIZE as usize).is_err());
+    }
+
+    #[test]
+    fn extended_publication_checks_last_target_before_first_write() {
+        check_extended_publication(true);
+        check_extended_publication(false);
+    }
+
+    fn check_extended_publication(invalid: bool) {
+        extern crate std;
+        const COUNT: usize = 417;
+        let mut links = super::super::TestDirectories::new();
+        let mut leaves = [Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT])];
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves[0].0.as_mut_ptr() as u64, host, ENTRY_COUNT * 2,
+        );
+        links.link(&mut memory);
+        for (i, leaf) in leaves.iter_mut().flat_map(|p| p.0.iter_mut()).enumerate() {
+            *leaf = (host + i as u64 * PAGE_SIZE) | NPT_PRESENT_WRITE_USER;
+        }
+
+        // 境界まで規則を詰め、最後の候補が機器窓に入らないことも調べる。
+        let mut targets = std::vec::Vec::new();
+        unsafe {
+            targets.push(CodeTarget::install(&memory, 0, 0).unwrap());
+            for i in 1..COUNT {
+                targets.push(targets[i - 1].next_in_table(&memory, i as u64 * PAGE_SIZE).unwrap());
+            }
+            let mut stage = CodeStaging::install_list(&mut memory, LARGE_PAGE_SIZE, 0, 31 * 4096 - 8).unwrap();
+            assert!(stage.candidate(0).is_err());
+            stage.freeze().unwrap();
+            assert_eq!(stage.candidate(1).unwrap(), host + LARGE_PAGE_SIZE + 32 * PAGE_SIZE);
+            assert!(stage.candidate(COUNT).is_err());
+
+            let last = stage.candidate(COUNT - 1).unwrap();
+            assert_eq!(last + PAGE_SIZE, host + LARGE_PAGE_SIZE + CodeStaging::LIST_SIZE);
+            if invalid {
+                leaves[0].0[COUNT - 1] |= DIRTY;
+            }
+            let before = leaves[0].0;
+            let published = CodeTarget::publish_batch(&targets, stage);
+            if invalid {
+                assert!(published.is_err());
+                assert_eq!(leaves[0].0, before);
+                return;
+            }
+            published.unwrap().verify(&targets).unwrap();
+            assert_eq!(leaves[0].0[COUNT - 1], last | EXECUTABLE);
+            assert_eq!(leaves[1].0[447], last | NPT_PRESENT_USER_NO_EXECUTE);
         }
     }
 

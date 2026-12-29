@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -71,7 +71,9 @@ prepare_rule() {
         my $profile = sha256("mBoot-x86-code-v1" . pack("VVa12", 2, 11, "AuthcAMDenti") .
             pack("V*", 0x6a0, 1<<16, 0x80200000, $edx, 0,1,0,0,
                  0,0,0,0x20100800, 0x3024,0,0,0));
-        my $count = $ARGV[3] =~ /batch/ ? 3 : 1;
+        my $extended = $ARGV[3] =~ /^nvme-code-alt-list/;
+        my $count = $extended ? 417 : ($ARGV[3] =~ /batch/ ? 3 : 1);
+        my $first = 1;
         my $digest = sha256($elf);
         if ($ARGV[3] =~ /^nvme-code-alt/) {
             open my $symbols, "<", $ARGV[4] or die $!;
@@ -111,20 +113,28 @@ prepare_rule() {
             } qw(mboot_call_slow mboot_call_svm);
             die "unexpected dispatch instruction" if $before eq $after ||
                 substr($elf, $offset + $pos, 5) ne $before;
-            $profile ^= chr(1) if $ARGV[3] =~ /reject$/;
+            $profile ^= chr(1) if !$extended && $ARGV[3] =~ /reject$/;
             if ($seal) {
                 $at -= 4;
                 $before = $endbr . $before;
                 $after = pack("V", 0x001f0f66) . $after;
             }
             die "dispatch crosses page" if $at + length($before) > 4096;
-            print pack("a16 a32 a32 Q< V V v v", "mBoot-CodeRule-1",
-                $digest, $profile, $base + $page, 5, 1, $at, length($before)), $before, $after;
-            exit;
+            my $rule = pack("a16 a32 a32 Q< V V v v", "mBoot-CodeRule-1",
+                $digest, $profile, $base + $page, 5, 1, $at, length($before)) . $before . $after;
+            if (!$extended) {
+                print $rule;
+                exit;
+            }
+
+            # 先頭は実命令、残りは整列ページ。拒否用の不一致は最後の一件だけに置く。
+            print pack("a16 V V", "mBoot-CodeList-2", $count, length($rule)), $rule;
+            $i = $page + 4096;
+            $first = 2;
         }
-        print pack("a16 V", "mBoot-CodeList-1", $count) if $count > 1;
-        for my $n (1..$count) {
-            my $at = 12*$n;
+        print pack("a16 V", "mBoot-CodeList-1", $count) if !$extended && $count > 1;
+        for my $n ($first..$count) {
+            my $at = (12*$n) % 4096;
             if ($system) {
                 # System の関数間にある連続した整列用トラップの中央だけを使う。
                 my $pos = index(substr($elf,$offset,$size), chr(0xcc)x12);

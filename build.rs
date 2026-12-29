@@ -50,7 +50,12 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE");
-        assert!((166..=4096).contains(&bytes.len()), "invalid signed rule size");
+        let valid = if bytes.starts_with(b"mBoot-CodeList-2") {
+            (4097..=448 * 4096).contains(&bytes.len())
+        } else {
+            (166..=4096).contains(&bytes.len())
+        };
+        assert!(valid, "invalid signed rule size");
         bytes
     }).unwrap_or_default();
 
@@ -129,6 +134,9 @@ fn main() {
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
+    // 大きな一覧も整数リテラルへ展開せず、照合済みのバイト列をそのまま埋め込む。
+    fs::write(output.with_file_name("boot-code-rule.bin"), &rule)
+        .expect("failed to write the embedded code rule");
     fs::write(
         output,
         format!(
@@ -139,7 +147,7 @@ fn main() {
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
              pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
-             pub const BOOT_CODE_RULE: &[u8] = &{rule:?};\n"
+             pub const BOOT_CODE_RULE: &[u8] = include_bytes!(\"boot-code-rule.bin\");\n"
         ),
     )
     .expect("failed to write the embedded Launch Manifest digest");
