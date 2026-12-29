@@ -282,14 +282,33 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
     tail -c 64 "$work/$mode.rule" > "$work/signature"
     verify "$mode"
 done
+objcopy --dump-section .text="$work/original.text" "$MDRIVER_KERNEL" "$work/original.elf"
 python3 - "$work" <<'CHECK'
+import runpy
 import struct
 import sys
 from pathlib import Path
 
-import runpy
-
 rules = runpy.run_path("scripts/linux-code-list.py")
+encode = rules["encode_changes"]
+for gap in range(4):
+    original = b"ab" + bytes(gap) + b"cd"
+    count, body = encode(original, [(0, b"ab", b"aB"), (2 + gap, b"cd", b"Cd")])
+    if gap <= 2:
+        expected = struct.pack("<HH", 1, gap + 2) + original[1:-1] + b"B" + bytes(gap) + b"C"
+    else:
+        expected = struct.pack("<HH2sHH2s", 1, 1, b"bB", 5, 1, b"cC")
+    if count != 1 + (gap > 2) or body != expected:
+        raise SystemExit("incorrect Linux edit interval")
+
+for invalid in ([(0, b"ab", b"Ab"), (1, b"b", b"B")], [(0, b"ab", b"a")],
+                [(0, b"ac", b"Ab")], [(0, b"ab", b"ab")]):
+    try:
+        encode(b"ab", invalid)
+    except ValueError:
+        continue
+    raise SystemExit("invalid Linux patch accepted")
+
 select = rules["select_pages"]
 required = (1, 1, bytes(10), False, True)
 small = (2, 1, bytes(6), True, False)
@@ -398,19 +417,37 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
             raise SystemExit('invalid rule before dispatch')
         if good[1] != list(members('nvme-code-alt-list'))[0]:
             raise SystemExit('dispatch rule changed during ordering')
+        text = (Path(sys.argv[1]) / 'original.text').read_bytes()
         for i, rule in enumerate(good[2:]):
-            head = struct.pack('<IHHBi', 5, 0, 5, 0xe9, (415 - i) * 4096 - 5)
-            limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
-            if rule[92:130] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
-                raise SystemExit('invalid Linux return rule')
-            branch = '0f 1f 44 00 00' if i == 0 else 'eb 0b cc cc cc'
-            if rule[130:135] != struct.pack('<HHB', 13, 5, 0xe9) or rule[139:144] != bytes.fromhex(branch):
-                raise SystemExit('invalid nested Linux alternative')
-            if rule[144:150] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
-                raise SystemExit('invalid single CPU lock prefix')
-            dest = -(419 + i) * 4096 - 45
-            if rule[150:156] != struct.pack('<HHBB', 40, 6, 0xff, 0x15) or rule[160:] != struct.pack('<BiB', 0xe8, dest, 0x90):
-                raise SystemExit('invalid direct call target')
+            start = (419 + i) * 4096
+            original_page = text[start:start + 4096]
+            expected = bytearray(original_page)
+            if expected[:5] != struct.pack('<Bi', 0xe9, (415 - i) * 4096 - 5):
+                raise SystemExit('invalid Linux return site')
+            expected[:5] = bytes.fromhex('c3 cc cc cc cc')
+            expected[5:13] = struct.pack('<Q', (1 << 47) - 4096)
+            expected[13:18] = bytes.fromhex('0f 1f 44 00 00' if i == 0 else 'eb 0b cc cc cc')
+            expected[27] = 0x3e
+            expected[40:46] = struct.pack('<BiB', 0xe8, -(419 + i) * 4096 - 45, 0x90)
+
+            count, = struct.unpack_from('<I', rule, 92)
+            if count != 3:
+                raise SystemExit('adjacent Linux edits not combined')
+            actual = bytearray(original_page)
+            cursor, end = 96, 0
+            for _ in range(count):
+                at, length = struct.unpack_from('<HH', rule, cursor)
+                cursor += 4
+                if at < end or not length or at + length > 4096:
+                    raise SystemExit('invalid Linux edit range')
+                end = at + length
+                if rule[cursor:cursor + length] != original_page[at:end]:
+                    raise SystemExit('invalid original bytes')
+                cursor += length
+                actual[at:end] = rule[cursor:cursor + length]
+                cursor += length
+            if cursor != len(rule) or actual != expected:
+                raise SystemExit('incorrect reconstructed Linux page')
 CHECK
 # 分岐先、LOCK 接頭辞、間接呼び出し、静的呼び出しの中継先が異なるページで件数を埋めてはならない。
 for at in 14 $((419*4096+27)) $((419*4096+30)) $((419*4096+38)) $((834*4096+45)); do

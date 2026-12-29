@@ -386,6 +386,36 @@ def alternatives(elf, table, names, changes, excluded, targets):
             changes[index].append((at, before, after))
 
 
+def encode_changes(original, changes):
+    # 命令の重なりは圧縮前に拒否する。各区間は原本と候補を対で保持するため、
+    # 間の同一バイトが2個までなら4バイトの区間ヘッダーを増やさずに済む。
+    spans = []
+    candidate = bytearray(original)
+    end = 0
+    for at, before, after in sorted(changes):
+        if at < end:
+            raise ValueError("overlapping Linux patches")
+        end = at + len(before)
+        if len(before) != len(after) or before != original[at:end] or before == after:
+            raise ValueError("invalid Linux patch")
+
+        candidate[at:end] = after
+        for pos in range(at, end):
+            if original[pos] == candidate[pos]:
+                continue
+            if spans and pos - spans[-1][1] <= 2:
+                spans[-1][1] = pos + 1
+            else:
+                spans.append([pos, pos + 1])
+
+    body = bytearray()
+    for start, end in spans:
+        body += struct.pack("<HH", start, end - start)
+        body += original[start:end]
+        body += candidate[start:end]
+    return len(spans), body
+
+
 def edits(elf, table, names, dispatch_page, targets):
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
@@ -448,18 +478,10 @@ def edits(elf, table, names, dispatch_page, targets):
         page = physical + index * PAGE - address
         if page == dispatch_page:
             continue
-        ordered = sorted(changes[index])
-        if len(ordered) > 256:
-            continue
-        body = bytearray()
-        end = 0
-        for at, before, after in ordered:
-            if at < end:
-                raise ValueError("overlapping Linux patches")
-            body += struct.pack("<HH", at, len(before)) + before + after
-            end = at + len(before)
-        if 96 + len(body) <= PAGE:
-            yield page, len(ordered), body, index in targets, index in limits
+        start = offset + index * PAGE - address
+        count, body = encode_changes(elf[start:start + PAGE], changes[index])
+        if 0 < count <= 256 and 96 + len(body) <= PAGE:
+            yield page, count, body, index in targets, index in limits
 
 
 def select_pages(choices, count, budget):
