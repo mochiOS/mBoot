@@ -111,6 +111,16 @@ mboot_call_slow:
 mboot_call_svm:
     ret
 .balign 4096, 0xcc
+    # 呼び出し方式の切替より前にも、署名対象となる変更を置く。
+14: .byte 0x90,0x90,0x90
+    .pushsection .altinstructions,"a"
+    .long 14b - .,15f - .,308
+    .byte 3,3
+    .popsection
+    .pushsection .altinstr_replacement,"ax"
+15: .byte 0x0f,0x01,0xcb
+    .popsection
+.balign 4096,0xcc
     .fill 16,1,0x90
 mboot_hypercall:
     endbr64
@@ -121,7 +131,7 @@ mboot_hypercall:
     .balign 8
 __start_static_call_sites:
     .popsection
-.rept 416
+.rept 415
 1:  jmp __x86_return_thunk
 3:  .quad 0x0123456789abcdef
 4:  jmp 5f
@@ -238,8 +248,8 @@ import sys
 
 with open(sys.argv[1], 'rb') as body:
     actual = body.read()[80:]
-expected = struct.pack('<QIIHHIBiIBi', 0x1001000, 5, 1, 16, 9,
-                       0xfa1e0ff3, 0xe9, -4121, 0x001f0f66, 0xe9, -4120)
+expected = struct.pack('<QIIHHIBiIBi', 0x1002000, 5, 1, 16, 9,
+                       0xfa1e0ff3, 0xe9, -8217, 0x001f0f66, 0xe9, -8216)
 if actual != expected:
     raise SystemExit('invalid alternative rule')
 CHECK
@@ -269,8 +279,10 @@ def members(name):
         size, = struct.unpack_from('<I', body, cursor)
         cursor += 4
         rule = body[cursor:cursor + size]
-        extra = 416 if 'linux' in name and index else 0
-        if struct.unpack_from('<Q', rule, 80)[0] != 0x1001000 + (index + extra) * 4096:
+        page = 0x1002000 + index * 4096
+        if 'linux' in name:
+            page = 0x1001000 + (index + (416 if index >= 2 else 0)) * 4096
+        if struct.unpack_from('<Q', rule, 80)[0] != page:
             raise SystemExit('invalid target order')
         yield rule
         cursor += size
@@ -285,8 +297,12 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
     if good[:-1] != bad[:-1] or bad[-1] != expected:
         raise SystemExit('unexpected change outside final CPU profile')
     if mode.endswith('linux'):
-        for i, rule in enumerate(good[1:]):
-            head = struct.pack('<IHHBi', 5, 0, 5, 0xe9, (416 - i) * 4096 - 5)
+        if good[0][92:] != struct.pack('<IHH', 1, 0, 3) + bytes.fromhex('90 90 90 0f 1f 00'):
+            raise SystemExit('invalid rule before dispatch')
+        if good[1] != list(members('nvme-code-alt-list'))[0]:
+            raise SystemExit('dispatch rule changed during ordering')
+        for i, rule in enumerate(good[2:]):
+            head = struct.pack('<IHHBi', 5, 0, 5, 0xe9, (415 - i) * 4096 - 5)
             limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
             if rule[92:130] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
                 raise SystemExit('invalid Linux return rule')
@@ -294,12 +310,12 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
                 raise SystemExit('invalid nested Linux alternative')
             if rule[144:150] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
                 raise SystemExit('invalid single CPU lock prefix')
-            dest = -(418 + i) * 4096 - 45
+            dest = -(419 + i) * 4096 - 45
             if rule[150:156] != struct.pack('<HHBB', 40, 6, 0xff, 0x15) or rule[160:] != struct.pack('<BiB', 0xe8, dest, 0x90):
                 raise SystemExit('invalid direct call target')
 CHECK
 # 分岐先、LOCK 接頭辞、間接呼び出し、静的呼び出しの中継先が異なるページで件数を埋めてはならない。
-for at in 14 $((418*4096+27)) $((418*4096+30)) $((418*4096+38)) $((834*4096+45)); do
+for at in 14 $((419*4096+27)) $((419*4096+30)) $((419*4096+38)) $((834*4096+45)); do
     section=.text
     if [[ $at == 14 ]]; then section=.altinstr_aux; fi
     objcopy --dump-section "$section=$work/data" "$MDRIVER_KERNEL" "$work/copy"
@@ -326,7 +342,7 @@ grep -Fq 'no signed user address limit' "$work/reason"
 
 # 署名の前に上限の仮値と変更表の構造を検査する。
 objcopy --dump-section .text="$work/text" "$MDRIVER_KERNEL" "$work/unchanged"
-printf '\x00' | dd of="$work/text" bs=1 seek=$((418*4096+5)) conv=notrunc status=none
+printf '\x00' | dd of="$work/text" bs=1 seek=$((419*4096+5)) conv=notrunc status=none
 objcopy --update-section .text="$work/text" "$MDRIVER_KERNEL" "$work/bad-limit"
 if MDRIVER_KERNEL="$work/bad-limit" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
 grep -Fq 'unexpected user address limit placeholder' "$work/reason"

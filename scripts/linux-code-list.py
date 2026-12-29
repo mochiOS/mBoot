@@ -294,7 +294,7 @@ def alternatives(elf, table, names, changes, excluded, targets):
             changes[index].append((at, before, after))
 
 
-def edits(elf, table, names, first, targets):
+def edits(elf, table, names, dispatch_page, targets):
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
         raise ValueError("invalid text mapping")
@@ -354,7 +354,7 @@ def edits(elf, table, names, first, targets):
     preserve_retpolines(elf, table, names, changes, excluded, targets)
     for index in sorted(changes.keys() - excluded):
         page = physical + index * PAGE - address
-        if page <= first:
+        if page == dispatch_page:
             continue
         ordered = sorted(changes[index])
         if len(ordered) > 256:
@@ -373,43 +373,43 @@ def edits(elf, table, names, first, targets):
 def build(elf, table, names, dispatch, reject):
     if dispatch[:16] != b"mBoot-CodeRule-1" or dispatch[16:48] != sha256(elf).digest():
         raise ValueError("wrong dispatch image")
-    first, domain, count = struct.unpack_from("<QII", dispatch, 80)
-    if first % PAGE or domain != 5 or count != 1:
+    dispatch_page, domain, count = struct.unpack_from("<QII", dispatch, 80)
+    if dispatch_page % PAGE or domain != 5 or count != 1:
         raise ValueError("wrong dispatch target")
 
-    # 規則用の領域は候補と同じ変換表に収める。使用量は長さの語を含めて数える。
-    limit = (448 - COUNT) * PAGE - 8
-    result = bytearray(struct.pack("<16sII", b"mBoot-CodeList-2", COUNT, len(dispatch)) + dispatch)
-    pages = 1
-    total = 1
-    # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。送信順は物理ページ順。
+    # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。
     targets = set()
-    choices = sorted(edits(elf, table, names, first, targets),
+    choices = sorted(edits(elf, table, names, dispatch_page, targets),
                      key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
-    selected = sorted(choices[:COUNT - 1])
-    # 一覧の件数と、CPU 別の変更表に載るページの網羅率は別に集計する。
-    _, address, physical, _ = table[".text"]
-    selected_pages = {first, *(entry[0] for entry in selected)}
-    target_pages = {physical + index * PAGE - address for index in targets}
-    covered = len(selected_pages & target_pages)
+    selected = choices[:COUNT - 1]
     limits = sum(entry[4] for entry in selected)
     if not limits:
         raise ValueError("no signed user address limit")
-    for page, number, body, _, _ in selected:
+    if len(selected) != COUNT - 1:
+        raise ValueError("too few eligible Linux code pages")
+
+    # 呼び出し方式の切替も一つの規則として、全体を物理ページ順に並べる。
+    selected.append((dispatch_page, count, dispatch[96:], False, False))
+    selected.sort(key=lambda entry: entry[0])
+    limit = (448 - COUNT) * PAGE - 8
+    result = bytearray(struct.pack("<16sI", b"mBoot-CodeList-2", COUNT))
+    total = 0
+    for i, (page, number, body, _, _) in enumerate(selected):
         rule = bytearray(dispatch[:80]) + struct.pack("<QII", page, domain, number) + body
         if len(result) + 4 + len(rule) > limit:
-            continue
-        pages += 1
+            raise ValueError("Linux rules exceed staging area")
         total += number
-        if reject and pages == COUNT:
+        if reject and i == COUNT - 1:
             rule[48] ^= 1
         result += struct.pack("<I", len(rule)) + rule
-        if pages == COUNT:
-            print(f"Linux code list: {pages} pages, {total} changes, {len(result)} bytes, "
-                  f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
-                  f"{limits} pages with user bounds")
-            return result
-    raise ValueError("too few eligible Linux code pages")
+
+    _, address, physical, _ = table[".text"]
+    target_pages = {physical + index * PAGE - address for index in targets}
+    covered = len({entry[0] for entry in selected} & target_pages)
+    print(f"Linux code list: {COUNT} pages, {total} changes, {len(result)} bytes, "
+          f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
+          f"{limits} pages with user bounds")
+    return result
 
 
 if __name__ == "__main__":

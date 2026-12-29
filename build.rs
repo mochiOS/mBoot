@@ -147,7 +147,9 @@ fn main() {
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
              pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
-             pub const BOOT_CODE_RULE: &[u8] = include_bytes!(\"boot-code-rule.bin\");\n"
+             static BOOT_CODE_BYTES: [u8; {}] = *include_bytes!(\"boot-code-rule.bin\");\n\
+             pub const BOOT_CODE_RULE: &[u8] = &BOOT_CODE_BYTES;\n",
+            rule.len(),
         ),
     )
     .expect("failed to write the embedded Launch Manifest digest");

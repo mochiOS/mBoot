@@ -314,6 +314,41 @@ if [[ ${1:-} == nvme-code-alt* ]]; then
     printf -v expected_page '0x%x' "$(((16#$entry - 16#$virtual + 16#$physical) & ~4095))"
 fi
 
+if [[ ${1:-} == nvme-code-alt-linux* ]]; then
+    # 実際に起動した EFI の一覧で、呼び出し方式の切替と先頭ページを別々に確認する。
+    sector=$(LC_ALL=C sgdisk -i 1 "$BOOT_IMAGE" | awk '/^First sector:/ {print $3}')
+    [[ $sector =~ ^[1-9][0-9]*$ ]] || exit 1
+    mcopy -i "$BOOT_IMAGE@@$((sector * 512))" ::/EFI/BOOT/BOOTX64.EFI "$WORK/mboot.efi"
+    expected_page=$(python3 - "$WORK/mboot.efi" "$kernel" "$expected_page" <<'CHECK'
+from hashlib import sha256
+from pathlib import Path
+import struct
+import sys
+
+image = Path(sys.argv[1]).read_bytes()
+digest = sha256(Path(sys.argv[2]).read_bytes()).digest()
+header = struct.pack("<16sI", b"mBoot-CodeList-2", 417)
+if image.count(header) != 1:
+    raise SystemExit("missing or ambiguous Linux code list")
+cursor = image.index(header) + len(header)
+pages = []
+for _ in range(417):
+    size, = struct.unpack_from("<I", image, cursor)
+    rule = image[cursor + 4:cursor + 4 + size]
+    if not 102 <= size <= 4096 or len(rule) != size or rule[:48] != b"mBoot-CodeRule-1" + digest:
+        raise SystemExit("invalid Linux code rule")
+    page, domain = struct.unpack_from("<QI", rule, 80)
+    if domain != 5 or page % 4096 or (pages and page <= pages[-1]):
+        raise SystemExit("invalid Linux code target")
+    pages.append(page)
+    cursor += 4 + size
+if int(sys.argv[3], 16) not in pages:
+    raise SystemExit("missing Linux dispatch page")
+print(hex(pages[0]))
+CHECK
+)
+fi
+
 if [[ ${1:-} == nvme-code-alt-linux-reject ]]; then
     # アドレス上限が未確定なら、機器を取得する前に停止する必要がある。
     if [[ $verified -ne 1 ]] || grep -Eq 'pci_nvme_read |amdvi_ir_remap_msi ' "$TRACE" ||
