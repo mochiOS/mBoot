@@ -6136,6 +6136,8 @@ const STAGING_START: u64 = mboot::manifest::ISOLATED_DMA_BYTES
     - (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 - DRIVER_STAGE_SIZE;
 
 fn isolated_dma_exclusions(kernel: &[u8]) -> Result<mboot::memory::CodeRanges, mboot::Error> {
+    // 実行ページと可変データが重なる旧 Linux イメージは、ページ単位で保護できない。
+    image::linux_executable_ranges(kernel)?;
     let mut ranges = image::linux_code_ranges(kernel)?;
     // Linux に渡した通常 RAM の上端から、変更案・機器・共有窓をまとめて除外する。
     ranges.insert(STAGING_START, mboot::manifest::ISOLATED_DMA_BYTES - STAGING_START)?;

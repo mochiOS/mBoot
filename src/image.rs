@@ -11,6 +11,10 @@ const ELF_DATA_LITTLE_ENDIAN: u8 = 1;
 const ELF_TYPE_EXECUTABLE: u16 = 2;
 const ELF_MACHINE_X86_64: u16 = 0x3e;
 const PF_EXECUTE: u32 = 1;
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECUTE: u64 = 4;
+const SHT_NOBITS: u32 = 8;
 
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,6 +202,21 @@ struct ProgramHeader {
     alignment: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SectionHeader {
+    name: u32,
+    section_type: u32,
+    flags: u64,
+    virtual_address: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    alignment: u64,
+    entry_size: u64,
+}
+
 /// PVH の実配置に従い、初期化用の書き込み可能な実行区間も DMA から外す。
 #[cfg(target_arch = "x86_64")]
 pub fn linux_code_ranges(kernel: &[u8]) -> Result<crate::memory::CodeRanges, Error> {
@@ -213,6 +232,65 @@ pub fn linux_code_ranges(kernel: &[u8]) -> Result<crate::memory::CodeRanges, Err
         return Err(Error::InvalidImage);
     }
     Ok(ranges)
+}
+
+/// 実際の命令区間をページ単位で列挙し、可変データとの混在を拒否する。
+#[cfg(target_arch = "x86_64")]
+pub fn linux_executable_ranges(kernel: &[u8]) -> Result<crate::memory::CodeRanges, Error> {
+    let header = elf_header(kernel)?;
+    if header.section_header_size as usize != size_of::<SectionHeader>() || header.section_header_count == 0 {
+        return Err(Error::InvalidImage);
+    }
+
+    let mut executable = crate::memory::CodeRanges::default();
+    for index in 0..usize::from(header.section_header_count) {
+        let section = section_header(kernel, header, index)?;
+        if section.flags & (SHF_ALLOC | SHF_EXECUTE) != (SHF_ALLOC | SHF_EXECUTE) || section.size == 0 {
+            continue;
+        }
+        if section.flags & SHF_WRITE != 0 || section.section_type == SHT_NOBITS {
+            return Err(Error::InvalidImage);
+        }
+        executable.insert(section_physical(kernel, header, section, true)?, section.size)?;
+    }
+    if executable.is_empty() {
+        return Err(Error::InvalidImage);
+    }
+
+    for index in 0..usize::from(header.section_header_count) {
+        let section = section_header(kernel, header, index)?;
+        if section.flags & (SHF_ALLOC | SHF_WRITE) != (SHF_ALLOC | SHF_WRITE) || section.size == 0 {
+            continue;
+        }
+        let physical = section_physical(kernel, header, section, false)?;
+        let end = physical.checked_add(section.size).ok_or(Error::InvalidImage)?;
+        let last = end.checked_add(4095).ok_or(Error::InvalidImage)? & !4095;
+        if executable.overlaps(physical & !4095, last) {
+            return Err(Error::InvalidImage);
+        }
+    }
+    Ok(executable)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn section_physical(kernel: &[u8], header: ElfHeader, section: SectionHeader, code: bool) -> Result<u64, Error> {
+    let end = section.virtual_address.checked_add(section.size).ok_or(Error::InvalidImage)?;
+    for index in 0..usize::from(header.program_header_count) {
+        let segment = program_header(kernel, header, index)?;
+        let segment_end = segment.virtual_address.checked_add(segment.memory_size).ok_or(Error::InvalidImage)?;
+        if segment.segment_type != PT_LOAD || section.virtual_address < segment.virtual_address || end > segment_end {
+            continue;
+        }
+        let delta = section.virtual_address - segment.virtual_address;
+        if code && (segment.flags & PF_EXECUTE == 0
+            || delta.checked_add(section.size).filter(|size| *size <= segment.file_size).is_none()
+            || segment.offset.checked_add(delta) != Some(section.offset))
+        {
+            return Err(Error::InvalidImage);
+        }
+        return segment.physical_address.checked_add(delta).ok_or(Error::InvalidImage);
+    }
+    Err(Error::InvalidImage)
 }
 
 /// 通信ページの直後から System イメージを配置する。全ロード区間を確認する。
@@ -647,6 +725,19 @@ fn program_header(image: &[u8], header: ElfHeader, index: usize) -> Result<Progr
     read_struct(image, offset)
 }
 
+fn section_header(image: &[u8], header: ElfHeader, index: usize) -> Result<SectionHeader, Error> {
+    if index >= usize::from(header.section_header_count)
+        || header.section_header_size as usize != size_of::<SectionHeader>()
+    {
+        return Err(Error::InvalidImage);
+    }
+    let offset = usize::try_from(header.section_header_offset)
+        .map_err(|_| Error::InvalidImage)?
+        .checked_add(index.checked_mul(size_of::<SectionHeader>()).ok_or(Error::InvalidImage)?)
+        .ok_or(Error::InvalidImage)?;
+    read_struct(image, offset)
+}
+
 fn pvh_entry(image: &[u8], header: ElfHeader) -> Result<u64, Error> {
     for index in 0..usize::from(header.program_header_count) {
         let segment = program_header(image, header, index)?;
@@ -1047,6 +1138,61 @@ mod tests {
         assert!(code.covers(0x20_0000, 0x20_2000));
         assert!(!code.overlaps(0x11000, 0x20_0000));
         assert!(!code.fits(0x20_1000));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn linux_code_pages_reject_writable_data_on_the_same_page() {
+        let mut image = split_native_elf(ElfArchitecture::X86_64);
+        image.resize(0x2300, 0);
+        let mut header = elf_header(&image).unwrap();
+        header.section_header_offset = 0x2200;
+        header.section_header_size = size_of::<SectionHeader>() as u16;
+        header.section_header_count = 2;
+        write_test_struct(&mut image, 0, &header);
+
+        let mut code = program_header(&image, header, 0).unwrap();
+        code.file_size = 4096;
+        code.memory_size = 4096;
+        write_test_struct(&mut image, size_of::<ElfHeader>(), &code);
+
+        let mut data = program_header(&image, header, 1).unwrap();
+        data.flags = 6;
+        data.offset = 0x1200;
+        data.file_size = 4096;
+        data.memory_size = 4096;
+        write_test_struct(&mut image, size_of::<ElfHeader>() + size_of::<ProgramHeader>(), &data);
+
+        let text = SectionHeader {
+            name: 0,
+            section_type: 1,
+            flags: SHF_ALLOC | SHF_EXECUTE,
+            virtual_address: 0x10000,
+            offset: 0x200,
+            size: 4096,
+            link: 0,
+            info: 0,
+            alignment: 4096,
+            entry_size: 0,
+        };
+        let mut writable = SectionHeader {
+            flags: SHF_ALLOC | SHF_WRITE,
+            virtual_address: 0x11000,
+            offset: 0x1200,
+            ..text
+        };
+        write_test_struct(&mut image, 0x2200, &text);
+        write_test_struct(&mut image, 0x2240, &writable);
+
+        let ranges = linux_executable_ranges(&image).unwrap();
+        assert!(ranges.covers(0x10000, 0x11000));
+        assert!(!ranges.overlaps(0x11000, 0x12000));
+
+        writable.virtual_address = 0x10008;
+        writable.offset = 0x208;
+        writable.size = 8;
+        write_test_struct(&mut image, 0x2240, &writable);
+        assert!(linux_executable_ranges(&image).is_err());
     }
 
     #[test]
