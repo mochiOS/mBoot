@@ -325,6 +325,41 @@ body = struct.pack("<HHBBHHQQ", 0, 1, 0xf0, 0x3e, 8, 8, 0x0123456789abcdef, (1 <
 if bound_page(0xf0) != [(0x1000, 2, body, False, True)] or bound_page(0x90):
     raise SystemExit("incorrect user limit page outside CPU alternatives")
 
+def crossing_limits(offsets, support=True, excluded=None):
+    image = bytearray(3 * 4096)
+    table = {name: (0, 0, 0, 0) for name in (
+        ".altinstructions", ".altinstr_replacement", ".return_sites", ".smp_locks",
+        ".ibt_endbr_seal", ".retpoline_sites", ".rodata")}
+    table[".text"] = (len(image), 0x1000, 0x1000, 0)
+    table["runtime_ptr_USER_PTR_MAX"] = (len(offsets)*4, 0x4000, 0, len(image))
+    for offset in offsets:
+        struct.pack_into("<Q", image, offset, 0x0123456789abcdef)
+        image += struct.pack("<i", offset - len(image))
+    if excluded is not None:
+        table[".smp_locks"] = (4, 0x1000 + len(image), 0, len(image))
+        image += struct.pack("<i", excluded*4096 - len(image))
+    names = {"__start_static_call_sites": 0, "__stop_static_call_sites": 0}
+    if support:
+        names["mboot_read_code"] = 0x1400
+    return list(rules["edits"](image, table, names, 0x5000, set()))
+
+for cut in range(1, 8):
+    items = crossing_limits([4096 - cut])
+    if [entry[0] for entry in items] != [0x1000, 0x2000]:
+        raise SystemExit("incomplete split user limit")
+    old = struct.pack("<Q", 0x0123456789abcdef)
+    new = struct.pack("<Q", (1 << 47) - 4096)
+    for item, offset, a, b in ((items[0], 4096-cut, 0, cut), (items[1], 0, cut, 8)):
+        if not (item[3] or item[4]) or item[2] != struct.pack("<HH", offset, b-a) + old[a:b] + new[a:b]:
+            raise SystemExit("incorrect split user limit")
+
+chain = [4091, 8189]
+if len(crossing_limits(chain)) != 3 or crossing_limits(chain, support=False):
+    raise SystemExit("invalid adjacent page support")
+for index in range(3):
+    if crossing_limits(chain, excluded=index):
+        raise SystemExit("partial Linux code group")
+
 select = rules["select_pages"]
 required = (1, 1, bytes(10), False, True)
 small = (2, 1, bytes(6), True, False)
@@ -366,7 +401,7 @@ def check_timestamp(entries, valid):
     for i, (feature, offset, width) in enumerate(entries):
         image += struct.pack("<iiIBB", -0x2000 - i*14, offset - 0x1004 - i*14, feature, 5, width)
     changes, excluded = {1: []}, set()
-    rules["alternatives"](image, table, {}, changes, excluded, set())
+    rules["alternatives"](image, table, {}, changes, excluded, set(), set())
     if valid and (excluded or changes[1] != [(0, source, patch[:5])]):
         raise SystemExit("LFENCE before RDTSC not preserved")
     if not valid and 1 not in excluded:

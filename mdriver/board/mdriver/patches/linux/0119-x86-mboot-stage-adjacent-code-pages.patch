@@ -1,0 +1,110 @@
+Subject: [PATCH] x86/mboot: stage changes spanning adjacent signed pages
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -299,42 +299,70 @@
+ 	return index < code_target_count && code_targets[index] <= start;
+ }
+ 
+-static void *__init mboot_staged_range(void *addr, size_t len)
++struct mboot_code_span {
++	u8 *first;
++	u8 *second;
++	size_t first_len;
++};
++
++static bool __init mboot_staged_range(void *addr, size_t len,
++				      struct mboot_code_span *span)
+ {
+-	unsigned long start, target;
++	unsigned long start, target, offset;
+ 	int lo;
+ 
+ 	if (!boot_code.count || !len)
+-		return NULL;
++		return false;
+ 
+ 	start = __pa(addr);
+ 	lo = mboot_code_index(start);
+ 	if (lo == boot_code.count)
+-		return NULL;
++		return false;
+ 
+ 	target = code_targets[lo];
+ 	if (start < target && target - start >= len)
+-		return NULL;
+-	if (start < target || len > PAGE_SIZE - (start - target))
+-		panic("mboot: instruction crosses code page");
++		return false;
++	if (start < target)
++		panic("mboot: missing first code page");
+ 
+-	return mboot_candidate(boot_code.window, lo) + (start - target);
++	offset = start - target;
++	span->first = mboot_candidate(boot_code.window, lo) + offset;
++	span->first_len = min_t(size_t, len, PAGE_SIZE - offset);
++	if (span->first_len == len)
++		return true;
++
++	/* 両端を確認するまで書き込まない。先頭候補と次の候補の間には規則がある。 */
++	if (len - span->first_len > PAGE_SIZE || lo + 1 >= boot_code.count ||
++	    code_targets[lo + 1] != target + PAGE_SIZE)
++		panic("mboot: missing adjacent code page");
++	span->second = mboot_candidate(boot_code.window, lo + 1);
++	return true;
+ }
+ 
+-const void *__init mboot_code_source(void *addr, size_t len)
++void __init mboot_read_code(u8 *dst, void *addr, size_t len)
+ {
++	struct mboot_code_span span;
++
+ 	/* 同じ位置の次の変更は、直前の候補を基準にする。 */
+-	return mboot_staged_range(addr, len) ?: addr;
++	if (!mboot_staged_range(addr, len, &span)) {
++		memcpy(dst, addr, len);
++		return;
++	}
++	memcpy(dst, span.first, span.first_len);
++	if (len > span.first_len)
++		memcpy(dst + span.first_len, span.second, len - span.first_len);
+ }
+ 
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
+ {
+-	void *candidate = mboot_staged_range(addr, len);
++	struct mboot_code_span span;
+ 
+-	if (!candidate)
++	if (!mboot_staged_range(addr, len, &span))
+ 		return false;
+ 
+-	memcpy(candidate, opcode, len);
++	memcpy(span.first, opcode, span.first_len);
++	if (len > span.first_len)
++		memcpy(span.second, opcode + span.first_len, len - span.first_len);
+ 	return true;
+ }
+ 
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -636,7 +636,7 @@
+ 		 */
+ 		if (!boot_cpu_has(a->cpuid) == !(a->flags & ALT_FLAG_NOT)) {
+ #if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
+-			memcpy(insn_buff, mboot_code_source(instr, a->instrlen), a->instrlen);
++			mboot_read_code(insn_buff, instr, a->instrlen);
+ #else
+ 			memcpy(insn_buff, instr, a->instrlen);
+ #endif
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -16,7 +16,7 @@
+ void __init mboot_defer_static_calls(void);
+ bool mboot_keep_static_call(void *site);
+ void __init mboot_code_begin(void);
+-const void *__init mboot_code_source(void *addr, size_t len);
++void __init mboot_read_code(u8 *dst, void *addr, size_t len);
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len);
+ void __init mboot_code_user_limit(void *where, unsigned long value);
+ void __init mboot_code_finish(void);

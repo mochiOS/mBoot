@@ -40,7 +40,7 @@ def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"rep_movs_alternative", "rep_stos_alternative",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
-                "this_cpu_cmpxchg16b_emu",
+                "this_cpu_cmpxchg16b_emu", "mboot_read_code",
                 "clear_page_orig", "clear_page_rep", "clear_page_erms",
                 "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
@@ -357,7 +357,7 @@ def replacement(feature, before, alternative, site, source, names):
     return struct.pack("<Bi", 0xe8, target - site - 5)
 
 
-def alternatives(elf, table, names, changes, excluded, targets):
+def alternatives(elf, table, names, changes, excluded, targets, links):
     size, base, _, offset = table[".altinstructions"]
     text_size, text, _, code = table[".text"]
     length, start, _, data = table[".altinstr_replacement"]
@@ -375,9 +375,9 @@ def alternatives(elf, table, names, changes, excluded, targets):
             if at + n > PAGE and (index + 1) * PAGE < text + text_size:
                 targets.add(index + 1)
         if at + n > PAGE:
-            excluded.update((index, index + 1))
-            continue
+            links.add(index)
         if site < text or site + n > text + text_size:
+            excluded.add(index)
             continue
         if not start <= source <= source + m <= start + length or not n or m > n:
             excluded.add(index)
@@ -414,7 +414,7 @@ def alternatives(elf, table, names, changes, excluded, targets):
             excluded.add(index)
             continue
         if before != after:
-            changes[index].append((at, before, after))
+            add_change(changes, links, site, before, after)
 
 
 def encode_changes(original, changes):
@@ -447,24 +447,50 @@ def encode_changes(original, changes):
     return len(spans), body
 
 
-def address_limits(elf, table, changes, excluded):
+def add_change(changes, links, site, before, after):
+    index, at = divmod(site, PAGE)
+    if at + len(before) <= PAGE:
+        changes[index].append((at, before, after))
+        return
+
+    # 命令全体を検査した後に分割する。一方だけを署名対象にしてはならない。
+    links.add(index)
+    cut = PAGE - at
+    if before[:cut] != after[:cut]:
+        changes[index].append((at, before[:cut], after[:cut]))
+    if before[cut:] != after[cut:]:
+        changes[index + 1].append((0, before[cut:], after[cut:]))
+
+
+def linked_pages(links):
+    # 境界が連続するときは3ページ以上でも一組として扱う。
+    group = set()
+    for index in sorted(links):
+        if group and index not in group:
+            yield group
+            group = set()
+        group.update((index, index + 1))
+    if group:
+        yield group
+
+
+def address_limits(elf, table, changes, excluded, links):
     size, address, _, offset = table[".text"]
+
     # Linux 6.12 は CPU 別の命令を選んだ後でユーザーアドレスの上限を埋める。
     # 開発用プロファイルのページテーブルは4段。ゲストの申告値は使用しない。
     limits = set()
     for site in sites(elf, table["runtime_ptr_USER_PTR_MAX"], 4):
-        index, at = divmod(site, PAGE)
-        if at + 8 > PAGE:
-            excluded.update((index, index + 1))
-            continue
+        index = site // PAGE
         if site < address or site + 8 > address + size:
+            excluded.update((index, (site + 7) // PAGE))
             continue
         pos = offset + site - address
         before = elf[pos:pos + 8]
         if before != struct.pack("<Q", 0x0123456789abcdef):
             raise ValueError("unexpected user address limit placeholder")
         limits.add(index)
-        changes[index].append((at, before, struct.pack("<Q", (1 << 47) - PAGE)))
+        add_change(changes, links, site, before, struct.pack("<Q", (1 << 47) - PAGE))
 
     return limits
 
@@ -476,28 +502,15 @@ def edits(elf, table, names, dispatch_page, targets):
 
     excluded = excluded_pages(elf, table)
     changes = defaultdict(list)
-    alternatives(elf, table, names, changes, excluded, targets)
-    limits = address_limits(elf, table, changes, excluded)
-
-    # 上限値だけを更新するページにも同じ命令検査を適用する。
-    review = targets | limits
-    # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
-    for site in sites(elf, table[".smp_locks"], 4):
-        index, at = divmod(site, PAGE)
-        if site < address or (index + 1) * PAGE > address + size:
-            continue
-        if index not in review or elf[offset + site - address] != 0xf0:
-            excluded.add(index)
-            continue
-        changes[index].append((at, b"\xf0", b"\x3e"))
+    links = set()
+    alternatives(elf, table, names, changes, excluded, targets, links)
+    limits = address_limits(elf, table, changes, excluded, links)
 
     for name, after in ((".return_sites", RETURN), (".ibt_endbr_seal", SEALED)):
         for site in sites(elf, table[name], 4):
-            index, at = divmod(site, PAGE)
-            if at + len(after) > PAGE:
-                excluded.update((index, index + 1))
-                continue
-            if site < address or (index + 1) * PAGE > address + size:
+            index = site // PAGE
+            if site < address or site + len(after) > address + size:
+                excluded.update((index, (site + len(after) - 1) // PAGE))
                 continue
             pos = offset + site - address
             before = elf[pos:pos + len(after)]
@@ -508,20 +521,47 @@ def edits(elf, table, names, dispatch_page, targets):
             else:
                 valid = before == ENDBR
             if not valid:
-                excluded.add(index)
+                excluded.update((index, (site + len(after) - 1) // PAGE))
                 continue
-            changes[index].append((at, before, after))
+            add_change(changes, links, site, before, after)
+
+    review = targets | limits
+    groups = list(linked_pages(links))
+    for group in groups:
+        if "mboot_read_code" in names and review & group:
+            review.update(group)
+        else:
+            excluded.update(group)
+
+    # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
+    for site in sites(elf, table[".smp_locks"], 4):
+        index, at = divmod(site, PAGE)
+        if site < address or (index + 1) * PAGE > address + size:
+            continue
+        if index not in review or elf[offset + site - address] != 0xf0:
+            excluded.add(index)
+            continue
+        changes[index].append((at, b"\xf0", b"\x3e"))
 
     static_calls(elf, table, names, changes, excluded, review)
     preserve_retpolines(elf, table, names, changes, excluded, review)
+    encoded = {}
     for index in sorted(changes.keys() - excluded):
         page = physical + index * PAGE - address
-        if page == dispatch_page:
-            continue
         start = offset + index * PAGE - address
+        if page == dispatch_page or start + PAGE > offset + size:
+            continue
         count, body = encode_changes(elf[start:start + PAGE], changes[index])
         if 0 < count <= 256 and 96 + len(body) <= PAGE:
-            yield page, count, body, index in targets, index in limits
+            encoded[index] = page, count, body
+
+    # どちらかが除外・長さ超過・変更なしなら、組全体を公開対象から外す。
+    for group in groups:
+        if not group <= encoded.keys():
+            excluded.update(group)
+    for index, (page, count, body) in encoded.items():
+        if index not in excluded:
+            yield page, count, body, index in review and index not in limits, index in limits
 
 
 def select_pages(choices, count, budget):
