@@ -117,7 +117,7 @@ boot() {
     if [[ $role == process ]]; then
         local verified
         verified=$(grep -Fc '[Domain 1] IPM process limits verified' "$log" || :)
-        (( verified == (process_test == 1) )) || return 1
+        (( verified == (process_test == 1 || process_test == 6) )) || return 1
         mtype -i "$work/output/mochiOS.img@@1048576" "::/EFI/MBOOT/APP.ELF" | cmp - "$files/APP.ELF"
         echo 'System process: PASS'
         return
@@ -236,19 +236,23 @@ if [[ ${2:-} == system-process-ipc-@(cancel|exit|fault)-test ]]; then
     echo 'System application IPC cancellation: PASS'
     exit 0
 fi
-if [[ ${2:-} == system-process-ipc-test || ${2:-} == system-process-ipc-limits-test ]]; then
+if [[ ${2:-} == system-process-ipc-test || ${2:-} == system-process-ipc-@(limits|delayed)-test ]]; then
     process_test=0
     if [[ $2 == system-process-ipc-limits-test ]]; then process_test=1; fi
+    if [[ $2 == system-process-ipc-delayed-test ]]; then process_test=6; fi
     sign_module process
     MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-ipc.toml
-    awk '
+    awk -v mode="$process_test" '
         index($0, "[Domain 1] IPM application message received") { received++ }
+        index($0, "[Domain 4] IPM application delivery confirmed on stop") {
+            if (mode != 6 || ended != 1 || retired || settled++) exit 1
+        }
         index($0, "[Domain 4] IPM queued application message cancelled") { exit 1 }
         index($0, "[mBoot] Application 3 terminated") { if (received != 1) exit 1; ended++ }
         index($0, "[Domain 4] IPM application record retired") { if (ended != 1) exit 1; retired++ }
         index($0, "[Domain 1] IPM process control committed") { if (retired != 1) exit 1; confirmed++ }
         index($0, "[Domain 1] [BOOT] init registered") { if (confirmed != 1) exit 1; started++ }
-        END { if (received != 1 || ended != 1 || retired != 1 || confirmed != 1 || started != 1) exit 1 }
+        END { if (settled != (mode == 6) || received != 1 || ended != 1 || retired != 1 || confirmed != 1 || started != 1) exit 1 }
     ' "$evidence/qemu-system-process-ipc.toml-0-0.log"
     echo 'System application IPC: PASS'
     exit 0

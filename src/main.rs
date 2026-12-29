@@ -4753,6 +4753,9 @@ fn handle_console_write(
         {
             serial::print(format_args!("[Domain {}] IPM application message received\n", domain_id.get()));
         }
+        if domain_id.get() == 4 && detail == 0 && bytes == b"IPM application delivery confirmed on stop\n" {
+            serial::print(format_args!("[Domain 4] IPM application delivery confirmed on stop\n"));
+        }
         if domain_id.get() == 4 && detail == 0 && bytes == b"IPM queued application message cancelled\n" {
             serial::print(format_args!("[Domain 4] IPM queued application message cancelled\n"));
         }

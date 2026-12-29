@@ -171,6 +171,11 @@ if ($process_test =~ /\A[2345]\z/) {
         $features .= ',ea-process-fault-test';
     }
 }
+if ($process_test eq '6') {
+    $config->{application_messages} && !length($prebuilt_system // '')
+        or die "delayed receipt requires a source-built IPC application profile\n";
+    $system_feature = 'system-process-ipc-delayed';
+}
 if ($process_test eq '1') {
     $config->{process_create} && !length($prebuilt_system // '')
         or die "process test requires a source-built System and an application template\n";
