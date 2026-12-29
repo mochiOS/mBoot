@@ -117,6 +117,10 @@ mboot_hypercall:
     jmp mboot_call_slow
 .balign 4096, 0xcc
     .fill 416*4096,1,0xcc
+    .pushsection .rodata,"a"
+    .balign 8
+__start_static_call_sites:
+    .popsection
 .rept 416
 1:  jmp __x86_return_thunk
 3:  .quad 0x0123456789abcdef
@@ -125,6 +129,18 @@ mboot_hypercall:
 6:  nop
 9:  lock incl (%rax)
 10: call __x86_indirect_thunk_array
+11: call __SCT__probe
+12: call *pv_ops(%rip)
+    .pushsection .altinstr_replacement,"ax"
+13: call BUG_func
+    .popsection
+    .pushsection .altinstructions,"a"
+    .long 12b - .,13b - .,131189
+    .byte 6,5
+    .popsection
+    .pushsection .rodata,"a"
+    .long 11b - ., __SCK__probe - .
+    .popsection
     .pushsection .retpoline_sites,"a"
     .long 10b - .
     .popsection
@@ -163,11 +179,25 @@ __x86_return_thunk:
 .global __x86_indirect_thunk_array
 __x86_indirect_thunk_array:
     ret
+.global mboot_keep_static_call, __SCT__probe, __SCK__probe
+mboot_keep_static_call:
+    ret
+.balign 8
+__SCT__probe:
+    jmp mboot_call_slow
+    .byte 0x0f,0xb9,0xcc
+.global BUG_func, native_io_delay, pv_ops
+BUG_func:
+    ud2
+.set native_io_delay,mboot_call_slow
+.section .data,"aw"
+pv_ops:
+    .quad native_io_delay
 .section .rodata,"a"
 .global __start_static_call_sites, __stop_static_call_sites
-__start_static_call_sites:
 __stop_static_call_sites:
-    .long 0
+__SCK__probe:
+    .quad mboot_call_slow
 .section .retpoline_sites,"a"
     .long mboot_call_slow - .
 .section .smp_locks,"a"
@@ -190,7 +220,10 @@ __stop_static_call_sites:
     .long mboot_hypercall - .
 ASM
 ld -e mboot_hypercall -o "$MDRIVER_KERNEL" "$work/call.o" -T /dev/stdin <<'LD'
-SECTIONS { .text 0xffffffff81000000 : AT(0x1000000) { *(.text) } }
+SECTIONS {
+    .text 0xffffffff81000000 : AT(0x1000000) { *(.text) }
+    .data ALIGN(4096) : { *(.data) }
+}
 LD
 bash "$script" nvme-code-alt bash -eu -c '
     cp "$MBOOT_CODE_RULE" "$TMPDIR/call.rule"
@@ -253,25 +286,43 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
         raise SystemExit('unexpected change outside final CPU profile')
     if mode.endswith('linux'):
         for i, rule in enumerate(good[1:]):
-            head = struct.pack('<IHHBi', 4, 0, 5, 0xe9, (416 - i) * 4096 - 5)
+            head = struct.pack('<IHHBi', 5, 0, 5, 0xe9, (416 - i) * 4096 - 5)
             limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
             if rule[92:130] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
                 raise SystemExit('invalid Linux return rule')
             if rule[130:135] != struct.pack('<HHB', 13, 5, 0xe9) or rule[139:144] != bytes.fromhex('eb 0b cc cc cc'):
                 raise SystemExit('invalid nested Linux alternative')
-            if rule[144:] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
+            if rule[144:150] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
                 raise SystemExit('invalid single CPU lock prefix')
+            dest = -(418 + i) * 4096 - 45
+            if rule[150:156] != struct.pack('<HHBB', 40, 6, 0xff, 0x15) or rule[160:] != struct.pack('<BiB', 0xe8, dest, 0x90):
+                raise SystemExit('invalid direct call target')
 CHECK
-# 分岐先、LOCK 接頭辞、間接呼び出しが異なるページで件数を埋めてはならない。
-for at in 14 $((418*4096+27)) $((418*4096+30)); do
+# 分岐先、LOCK 接頭辞、間接呼び出し、静的呼び出しの中継先が異なるページで件数を埋めてはならない。
+for at in 14 $((418*4096+27)) $((418*4096+30)) $((418*4096+38)) $((834*4096+45)); do
     section=.text
     if [[ $at == 14 ]]; then section=.altinstr_aux; fi
     objcopy --dump-section "$section=$work/data" "$MDRIVER_KERNEL" "$work/copy"
     printf '\x00' | dd of="$work/data" bs=1 seek="$at" conv=notrunc status=none
     objcopy --update-section "$section=$work/data" "$MDRIVER_KERNEL" "$work/bad-site"
     if MDRIVER_KERNEL="$work/bad-site" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
-    grep -Fq 'too few eligible Linux code pages' "$work/reason"
+    if [[ $at == $((834*4096+45)) ]]; then
+        grep -Fq 'no signed user address limit' "$work/reason"
+    else
+        grep -Fq 'too few eligible Linux code pages' "$work/reason"
+    fi
 done
+
+# 間接呼び出しの表が期待する関数と異なる場合、直接呼び出しを署名しない。
+printf '\x01\x00\x00\x81\xff\xff\xff\xff' > "$work/wrong-pointer"
+objcopy --update-section .data="$work/wrong-pointer" "$MDRIVER_KERNEL" "$work/bad-slot"
+if MDRIVER_KERNEL="$work/bad-slot" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'no signed user address limit' "$work/reason"
+
+# 対応していない Linux では従来どおり静的呼び出しを含むページを除外する。
+objcopy --strip-symbol mboot_keep_static_call "$MDRIVER_KERNEL" "$work/legacy"
+if MDRIVER_KERNEL="$work/legacy" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'no signed user address limit' "$work/reason"
 
 # 署名の前に上限の仮値と変更表の構造を検査する。
 objcopy --dump-section .text="$work/text" "$MDRIVER_KERNEL" "$work/unchanged"

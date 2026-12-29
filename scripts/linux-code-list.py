@@ -27,12 +27,25 @@ def sections(path):
     return result
 
 
+# この開発用 Linux で使う pv_ops の先頭からの順序。別の配置を推測しない。
+PV_CALLS = (
+    "native_io_delay", "pv_native_safe_halt", "native_halt", "native_flush_tlb_local",
+    "native_flush_tlb_global", "native_flush_tlb_one_user", "native_flush_tlb_multi",
+    "native_tlb_remove_table", "nop_func",
+)
+
+
 def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
+    optional = {"rep_movs_alternative", "rep_stos_alternative",
+                "__x86_indirect_thunk_array", "mboot_keep_static_call",
+                "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
     for line in path.read_text().splitlines():
         fields = line.split()
-        if len(fields) != 3 or fields[2] not in names | {"rep_movs_alternative", "rep_stos_alternative", "__x86_indirect_thunk_array"}:
+        if len(fields) != 3:
+            continue
+        if fields[2] not in names | optional and not fields[2].startswith(("__SCT__", "__SCK__")):
             continue
         if fields[2] in result:
             raise ValueError("duplicate Linux symbol")
@@ -51,18 +64,52 @@ def sites(elf, section, stride):
         yield address + i + delta
 
 
-def excluded_pages(elf, table, names):
-    # 同じ命令が複数回変わり得る部分は、変更順を確定できるまで署名しない。
+def static_calls(elf, table, names, changes, excluded, targets):
+    # 静的呼び出しは同じキーの中継先を指す元の命令だけを残す。
+    # 中継先は Linux が更新するため、この一括公開には含めない。
     size, address, _, offset = table[".rodata"]
     start = names["__start_static_call_sites"]
     end = names["__stop_static_call_sites"]
     if not address <= start <= end <= address + size:
         raise ValueError("invalid static call table")
     static = (end - start, start, 0, offset + start - address)
+    length, text, _, code = table[".text"]
+    trampolines = {}
+    for symbol, target in names.items():
+        if not symbol.startswith("__SCT__"):
+            continue
+        excluded.update((target // PAGE, (target + 7) // PAGE))
+        key = names.get("__SCK__" + symbol[7:])
+        if key is None or not text <= target <= text + length - 8:
+            continue
+        pos = code + target - text
+        if elf[pos] == 0xe9 and elf[pos + 5:pos + 8] == bytes.fromhex("0f b9 cc"):
+            trampolines[key] = target
+
+    for i, site in enumerate(sites(elf, static, 8)):
+        index, at = divmod(site, PAGE)
+        if at + 6 > PAGE:
+            excluded.update((index, index + 1))
+            continue
+        if index not in targets or "mboot_keep_static_call" not in names:
+            excluded.add(index)
+            continue
+        if not text <= site <= text + length - 5:
+            excluded.add(index)
+            continue
+        delta, = struct.unpack_from("<i", elf, static[3] + 8 * i + 4)
+        key = start + 8 * i + 4 + delta
+        opcode, distance = struct.unpack_from("<Bi", elf, code + site - text)
+        expected = 0xe9 if key & 1 else 0xe8
+        if opcode != expected or key & 2 or site + 5 + distance != trampolines.get(key & ~3):
+            excluded.add(index)
+            continue
+        if any(p < at + 5 and at < p + len(b) for p, b, _ in changes.get(index, ())):
+            excluded.add(index)
+
+
+def excluded_pages(elf, table):
     excluded = set()
-    for site in sites(elf, static, 8):
-        excluded.add(site // PAGE)
-        excluded.add((site + 7) // PAGE)
     for name, section in table.items():
         if name.startswith(("runtime_ptr_", "runtime_shift_")) and name != "runtime_ptr_USER_PTR_MAX":
             excluded.update(site // PAGE for site in sites(elf, section, 4))
@@ -97,6 +144,7 @@ def preserve_retpolines(elf, table, names, changes, excluded, targets):
 
 # Linux 6.12 の x86 機能番号。対象は development-image.sh の固定 CPU 構成だけ。
 ALWAYS = 117
+DIRECT_CALL = (2 << 16) | ALWAYS
 POPCNT = 151
 HYPERVISOR = 159
 OSPKE = 516
@@ -106,6 +154,35 @@ ARCH_LBR = 595
 SMAP = 308
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
+
+
+def direct_call(elf, table, names, site, before, source, alternative):
+    # alt_replace_call は BUG_func を示す仮命令を pv_ops の実際の呼び出し先に置換する。
+    if len(before) != 6 or before[:2] != b"\xff\x15":
+        return None
+    if len(alternative) != 5 or alternative[0] != 0xe8:
+        return None
+    if source + 5 + struct.unpack_from("<i", alternative, 1)[0] != names.get("BUG_func"):
+        return None
+
+    base = names.get("pv_ops")
+    if base is None or ".data" not in table:
+        return None
+    size, start, _, offset = table[".data"]
+    slot = site + 6 + struct.unpack_from("<i", before, 2)[0]
+    index, remainder = divmod(slot - base, 8)
+    if remainder or not 0 <= index < len(PV_CALLS):
+        return None
+    if not start <= base <= slot <= start + size - 8 or offset + size > len(elf):
+        return None
+
+    target, = struct.unpack_from("<Q", elf, offset + slot - start)
+    length, text, _, _ = table[".text"]
+    if target != names.get(PV_CALLS[index]) or not text <= target < text + length:
+        return None
+    if target == names.get("nop_func"):
+        return bytes.fromhex("66 0f 1f 44 00 00")
+    return struct.pack("<BiB", 0xe8, target - site - 5, 0x90)
 
 
 def cpu_branch(elf, table, site, before, source, alternative, feature):
@@ -196,7 +273,9 @@ def alternatives(elf, table, names, changes, excluded, targets):
         before = elf[pos:pos + n]
         pos = data + source - start
         alternative = elf[pos:pos + m]
-        if feature == ALWAYS and i + 28 <= size:
+        if feature == DIRECT_CALL:
+            after = direct_call(elf, table, names, site, before, source, alternative)
+        elif feature == ALWAYS and i + 28 <= size:
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             if base + i + 14 + other != site or width != n or count:
                 excluded.add(index)
@@ -220,7 +299,7 @@ def edits(elf, table, names, first, targets):
     if (physical | address) % PAGE or offset + size > len(elf):
         raise ValueError("invalid text mapping")
 
-    excluded = excluded_pages(elf, table, names)
+    excluded = excluded_pages(elf, table)
     changes = defaultdict(list)
     alternatives(elf, table, names, changes, excluded, targets)
     # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
@@ -271,6 +350,7 @@ def edits(elf, table, names, first, targets):
         limits.add(index)
         changes[index].append((at, before, struct.pack("<Q", (1 << 47) - PAGE)))
 
+    static_calls(elf, table, names, changes, excluded, targets)
     preserve_retpolines(elf, table, names, changes, excluded, targets)
     for index in sorted(changes.keys() - excluded):
         page = physical + index * PAGE - address

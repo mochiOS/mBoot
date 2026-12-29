@@ -1,0 +1,183 @@
+Subject: [PATCH] x86/mboot: retain Linux static call trampolines on reserved pages
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* x86 mBoot detection, transport and PCI interrupt/resource mechanisms. */
+ #include <linux/init.h>
++#include <linux/static_call.h>
+ #include <linux/io.h>
+ #include <linux/mm.h>
+ #include <linux/unaligned.h>
+@@ -209,7 +210,6 @@
+ /* 起動 CPU だけが候補を編集する。元の命令は公開まで実行可能なまま残す。 */
+ static struct {
+ 	unsigned long address;
+-	unsigned long targets[MBOOT_LIST_WINDOW - 1];
+ 	u8 *window;
+ 	int count;
+ 	bool requires_limit;
+@@ -217,6 +217,16 @@
+ 
+ static int mboot_code_status __initdata = -EAGAIN;
+ 
++/* 起動後も静的呼び出しの更新時に参照する。候補の内容や窓は保持しない。 */
++static unsigned long code_targets[MBOOT_LIST_WINDOW - 1] __ro_after_init;
++static int code_target_count __ro_after_init;
++static bool defer_static_calls __ro_after_init;
++
++void __init mboot_defer_static_calls(void)
++{
++	defer_static_calls = mboot_detect() != 0;
++}
++
+ void __init mboot_code_begin(void)
+ {
+ 	unsigned long address;
+@@ -249,37 +259,60 @@
+ 		if (!window)
+ 			panic("mboot: extended code window unavailable");
+ 	}
+-	count = mboot_prepare_batch(window, boot_code.targets, NULL);
++	count = mboot_prepare_batch(window, code_targets, NULL);
+ 	if (count < 0)
+ 		panic("mboot: malformed code rules");
+ 
+ 	boot_code.address = address;
+ 	boot_code.window = window;
+ 	boot_code.count = count;
++	code_target_count = count;
+ }
+ 
+-static void *__init mboot_staged_range(void *addr, size_t len)
++static int mboot_code_index(unsigned long start)
+ {
+-	unsigned long start, target;
+-	int lo = 0, hi = boot_code.count;
+-
+-	if (!hi || !len)
+-		return NULL;
++	int lo = 0, hi = code_target_count;
+ 
+ 	/* 変更位置を含み得る最初のページを二分探索する。 */
+-	start = __pa(addr);
+ 	while (lo < hi) {
+ 		int mid = lo + (hi - lo) / 2;
+ 
+-		if (boot_code.targets[mid] + PAGE_SIZE <= start)
++		if (code_targets[mid] + PAGE_SIZE <= start)
+ 			lo = mid + 1;
+ 		else
+ 			hi = mid;
+ 	}
++	return lo;
++}
++
++bool mboot_keep_static_call(void *site)
++{
++	unsigned long start;
++	int index;
++
++	/* 対象が確定するまでは Linux 標準の中継先だけを更新する。 */
++	if (defer_static_calls || !code_target_count)
++		return defer_static_calls;
++
++	start = __pa(site);
++	index = mboot_code_index(start);
++	return index < code_target_count && code_targets[index] <= start;
++}
++
++static void *__init mboot_staged_range(void *addr, size_t len)
++{
++	unsigned long start, target;
++	int lo;
++
++	if (!boot_code.count || !len)
++		return NULL;
++
++	start = __pa(addr);
++	lo = mboot_code_index(start);
+ 	if (lo == boot_code.count)
+ 		return NULL;
+ 
+-	target = boot_code.targets[lo];
++	target = code_targets[lo];
+ 	if (start < target && target - start >= len)
+ 		return NULL;
+ 	if (start < target || len > PAGE_SIZE - (start - target))
+@@ -317,7 +350,7 @@
+ static int __init mboot_publish_code(void)
+ {
+ 	unsigned long address = boot_code.address;
+-	unsigned long *targets = boot_code.targets;
++	unsigned long *targets = code_targets;
+ 	u8 *window = boot_code.window;
+ 	int i, count = boot_code.count;
+ 
+@@ -346,6 +379,14 @@
+ 
+ void __init mboot_code_finish(void)
+ {
++#ifdef CONFIG_HAVE_STATIC_CALL_INLINE
++	/* 予約外のページだけを通常どおり直接呼び出しに最適化する。 */
++	if (defer_static_calls) {
++		defer_static_calls = false;
++		static_call_force_reinit();
++		static_call_init();
++	}
++#endif
+ 	if (!boot_code.count)
+ 		return;
+ 
+--- a/arch/x86/kernel/static_call.c
++++ b/arch/x86/kernel/static_call.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/static_call.h>
++#include <linux/mboot_guest.h>
+ #include <linux/memory.h>
+ #include <linux/bug.h>
+ #include <asm/text-patching.h>
+@@ -165,7 +166,9 @@
+ 
+ 	if (IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE) && site) {
+ 		__static_call_validate(site, tail, false);
+-		__static_call_transform(site, __sc_insn(!func, tail), func, false);
++		if (!IS_ENABLED(CONFIG_X86_MBOOT_GUEST) || IS_ENABLED(CONFIG_MODULES) ||
++		    !mboot_keep_static_call(site))
++			__static_call_transform(site, __sc_insn(!func, tail), func, false);
+ 	}
+ 
+ 	mutex_unlock(&text_mutex);
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -23,6 +23,7 @@
+ #include <linux/tboot.h>
+ #include <linux/usb/xhci-dbgp.h>
+ #include <linux/static_call.h>
++#include <linux/mboot_guest.h>
+ #include <linux/swiotlb.h>
+ #include <linux/random.h>
+ 
+@@ -781,6 +782,9 @@
+ 	idt_setup_early_traps();
+ 	early_cpu_init();
+ 	jump_label_init();
++	if (IS_ENABLED(CONFIG_X86_MBOOT_GUEST) && !IS_ENABLED(CONFIG_MODULES) &&
++	    IS_ENABLED(CONFIG_HAVE_STATIC_CALL_INLINE))
++		mboot_defer_static_calls();
+ 	static_call_init();
+ 	early_ioremap_init();
+ 
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -13,6 +13,8 @@
+ int mboot_arch_irq_vector(unsigned int irq);
+ bool mboot_arch_present(void);
+ int __init mboot_arch_code_status(void);
++void __init mboot_defer_static_calls(void);
++bool mboot_keep_static_call(void *site);
+ void __init mboot_code_begin(void);
+ const void *__init mboot_code_source(void *addr, size_t len);
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len);
