@@ -117,6 +117,36 @@ mboot_hypercall:
     jmp mboot_call_slow
 .balign 4096, 0xcc
     .fill 416*4096,1,0xcc
+.rept 416
+1:  jmp __x86_return_thunk
+3:  .quad 0x0123456789abcdef
+    .pushsection runtime_ptr_USER_PTR_MAX,"a"
+    .long 3b - .
+    .popsection
+    .pushsection .return_sites,"a"
+    .long 1b - .
+    .popsection
+    .balign 4096,0xcc
+.endr
+.global __x86_return_thunk
+__x86_return_thunk:
+    ret
+.section .rodata,"a"
+.global __start_static_call_sites, __stop_static_call_sites
+__start_static_call_sites:
+__stop_static_call_sites:
+    .long 0
+.section .retpoline_sites,"a"
+    .long mboot_call_slow - .
+.section .smp_locks,"a"
+    .long mboot_call_slow - .
+.section .altinstructions,"a"
+    .long mboot_hypercall + 4 - .
+    .long 2f - .
+    .long 271
+    .byte 5,5
+.section .altinstr_replacement,"ax"
+2:  jmp mboot_call_svm
 .section .ibt_endbr_seal,"a"
     .long mboot_hypercall - .
 ASM
@@ -141,7 +171,7 @@ expected = struct.pack('<QIIHHIBiIBi', 0x1001000, 5, 1, 16, 9,
 if actual != expected:
     raise SystemExit('invalid alternative rule')
 CHECK
-for mode in nvme-code-alt-list nvme-code-alt-list-reject; do
+for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvme-code-alt-linux-reject; do
     bash "$script" "$mode" bash -eu -c '
         cp "$MBOOT_CODE_RULE" "$TMPDIR/$1.rule"
         cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/$1.der"
@@ -164,20 +194,39 @@ def members(name):
         size, = struct.unpack_from('<I', body, cursor)
         cursor += 4
         rule = body[cursor:cursor + size]
-        if struct.unpack_from('<Q', rule, 80)[0] != 0x1001000 + index * 4096:
+        extra = 416 if 'linux' in name and index else 0
+        if struct.unpack_from('<Q', rule, 80)[0] != 0x1001000 + (index + extra) * 4096:
             raise SystemExit('invalid target order')
         yield rule
         cursor += size
     if cursor != len(body):
         raise SystemExit('invalid list length')
 
-good = list(members('nvme-code-alt-list'))
-bad = list(members('nvme-code-alt-list-reject'))
-expected = bytearray(good[-1])
-expected[48] ^= 1
-if good[:-1] != bad[:-1] or bad[-1] != expected:
-    raise SystemExit('unexpected change outside final CPU profile')
+for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
+    good = list(members(mode))
+    bad = list(members(mode + '-reject'))
+    expected = bytearray(good[-1])
+    expected[48] ^= 1
+    if good[:-1] != bad[:-1] or bad[-1] != expected:
+        raise SystemExit('unexpected change outside final CPU profile')
+    if mode.endswith('linux'):
+        for i, rule in enumerate(good[1:]):
+            head = struct.pack('<IHHBi', 2, 0, 5, 0xe9, (416 - i) * 4096 - 5)
+            limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
+            if rule[92:] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
+                raise SystemExit('invalid Linux return rule')
 CHECK
+# 署名の前に上限の仮値と変更表の構造を検査する。
+objcopy --dump-section .text="$work/text" "$MDRIVER_KERNEL" "$work/unchanged"
+printf '\x00' | dd of="$work/text" bs=1 seek=$((418*4096+5)) conv=notrunc status=none
+objcopy --update-section .text="$work/text" "$MDRIVER_KERNEL" "$work/bad-limit"
+if MDRIVER_KERNEL="$work/bad-limit" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'unexpected user address limit placeholder' "$work/reason"
+printf '\x00' > "$work/bad-section"
+objcopy --update-section runtime_ptr_USER_PTR_MAX="$work/bad-section" "$MDRIVER_KERNEL" "$work/bad-table"
+if MDRIVER_KERNEL="$work/bad-table" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'invalid Linux patch table' "$work/reason"
+
 objcopy --redefine-sym mboot_call_slow=tmp_call --redefine-sym mboot_call_svm=mboot_call_slow "$MDRIVER_KERNEL"
 objcopy --redefine-sym tmp_call=mboot_call_svm "$MDRIVER_KERNEL"
 if bash "$script" nvme-code-alt true 2>/dev/null; then exit 1; fi

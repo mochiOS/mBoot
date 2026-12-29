@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -113,7 +113,7 @@ prepare_rule() {
             } qw(mboot_call_slow mboot_call_svm);
             die "unexpected dispatch instruction" if $before eq $after ||
                 substr($elf, $offset + $pos, 5) ne $before;
-            $profile ^= chr(1) if !$extended && $ARGV[3] =~ /reject$/;
+            $profile ^= chr(1) if $ARGV[3] eq "nvme-code-alt-reject";
             if ($seal) {
                 $at -= 4;
                 $before = $endbr . $before;
@@ -154,6 +154,9 @@ prepare_rule() {
             $i += 4096;
         }
     ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
+    if [[ $mode == nvme-code-alt-linux* ]]; then
+        python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode"
+    fi
     python3 "$ROOT/scripts/sign-development-rule.py" "$WORK"
 }
 

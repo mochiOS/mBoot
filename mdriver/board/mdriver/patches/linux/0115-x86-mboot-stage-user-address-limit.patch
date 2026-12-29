@@ -1,0 +1,146 @@
+Subject: [PATCH] x86/mboot: include user address bounds in boot code approval
+
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -1963,9 +1963,6 @@
+ #endif
+ 
+ 	restart_nmi();
+-#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
+-	mboot_code_finish();
+-#endif
+ 	alternatives_patched = 1;
+ 
+ 	alt_reloc_selftest();
+--- a/arch/x86/include/asm/runtime-const.h
++++ b/arch/x86/include/asm/runtime-const.h
+@@ -41,10 +41,13 @@
+ 		:"+r" (__ret));					\
+ 	__ret; })
+ 
+-#define runtime_const_init(type, sym) do {		\
++#define runtime_const_init(type, sym) \
++	runtime_const_init_with(type, sym, __runtime_fixup_##type)
++
++#define runtime_const_init_with(type, sym, fixup) do {		\
+ 	extern s32 __start_runtime_##type##_##sym[];	\
+ 	extern s32 __stop_runtime_##type##_##sym[];	\
+-	runtime_const_fixup(__runtime_fixup_##type,	\
++	runtime_const_fixup(fixup,	\
+ 		(unsigned long)(sym), 			\
+ 		__start_runtime_##type##_##sym,		\
+ 		__stop_runtime_##type##_##sym);		\
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -70,6 +70,7 @@
+ #include <asm/tdx.h>
+ #include <asm/posted_intr.h>
+ #include <asm/runtime-const.h>
++#include <linux/mboot_guest.h>
+ 
+ #include "cpu.h"
+ 
+@@ -2490,7 +2491,13 @@
+ 		if (cpu_feature_enabled(X86_FEATURE_LAM))
+ 			USER_PTR_MAX = (1ul << 63) - PAGE_SIZE;
+ 		 */
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++		/* ユーザー空間の上限も同じ候補に反映してから一括で公開する。 */
++		runtime_const_init_with(ptr, USER_PTR_MAX, mboot_code_user_limit);
++		mboot_code_finish();
++#else
+ 		runtime_const_init(ptr, USER_PTR_MAX);
++#endif
+ 
+ 		/*
+ 		 * Make sure the first 2MB area is not mapped by huge pages
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -15,7 +15,9 @@
+ int __init mboot_arch_code_status(void);
+ void __init mboot_code_begin(void);
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len);
++void __init mboot_code_user_limit(void *where, unsigned long value);
+ void __init mboot_code_finish(void);
++void __init mboot_code_failure(void);
+ bool mboot_arch_grant_window(u64 *start, u64 *size);
+ int __init mboot_arch_irq_alloc(u32 requester, unsigned int count, void *context);
+ void *__init mboot_arch_pci_data(unsigned int bus);
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -21,6 +21,7 @@
+ #include <asm/mpspec.h>
+ #include <asm/pci_x86.h>
+ #include <asm/sync_core.h>
++#include <asm/runtime-const.h>
+ #define MBOOT_SIGNATURE "MochiOSmBoot"
+ #define MBOOT_BACKEND_INTEL_VMX 1
+ #define MBOOT_BACKEND_AMD_SVM 2
+@@ -211,6 +212,7 @@
+ 	unsigned long targets[MBOOT_LIST_WINDOW - 1];
+ 	u8 *window;
+ 	int count;
++	bool requires_limit;
+ } boot_code __initdata;
+ 
+ static int mboot_code_status __initdata = -EAGAIN;
+@@ -287,6 +289,15 @@
+ 	return true;
+ }
+ 
++void __init mboot_code_user_limit(void *where, unsigned long value)
++{
++	if (mboot_code_stage(where, &value, sizeof(value))) {
++		boot_code.requires_limit = true;
++		return;
++	}
++	__runtime_fixup_ptr(where, value);
++}
++
+ static int __init mboot_publish_code(void)
+ {
+ 	unsigned long address = boot_code.address;
+@@ -300,8 +311,14 @@
+ 	/* 二度目の VM 退出を経て、候補全体の変換失効を確認する。 */
+ 	if (mboot_hypercall(MBOOT_CODE_FREEZE, address, targets[0], 0))
+ 		return -EACCES;
+-	if (mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0))
+-		return mboot_check_originals(window, targets, count);
++	if (mboot_hypercall(MBOOT_CODE_SUBMIT, address, targets[0], 0)) {
++		int status = mboot_check_originals(window, targets, count);
++
++		/* 未初期化の上限を含むコードでは起動を続けない。 */
++		if (!status && boot_code.requires_limit)
++			return -EACCES;
++		return status;
++	}
+ 
+ 	sync_core();
+ 	for (i = 0; i < count; i++) {
+@@ -319,8 +336,10 @@
+ 	mboot_code_status = mboot_publish_code();
+ 	boot_code.count = 0;
+ 	memunmap(boot_code.window);
+-	if (mboot_code_status)
++	if (mboot_code_status) {
++		mboot_code_failure();
+ 		panic("mboot: code update failed");
++	}
+ }
+ 
+ int __init mboot_arch_code_status(void)
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -4233,6 +4233,12 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++/* 通常のパニック通知を登録する前の起動失敗も同じ経路で伝える。 */
++void __init mboot_code_failure(void)
++{
++	mboot_driver_panic(NULL, 0, NULL);
++}
++
+ static struct notifier_block mboot_panic_notifier = {
+ 	.notifier_call = mboot_driver_panic,
+ };
