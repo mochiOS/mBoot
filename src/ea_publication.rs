@@ -32,6 +32,7 @@ pub const DEVICE_QUARANTINED: u64 = 0x4541_010c;
 pub const CHECK_REVOCATION: u64 = 0x4541_0131;
 pub const VERIFY_CODE_RULE: u64 = 0x4541_010f;
 pub const READ_CODE_IMAGE: u64 = 0x4541_0110;
+pub const BOOT_CODE_DECIDE: u64 = 0x4541_011c;
 pub const RECOVERY_SEAL: u64 = 0x4541_0117;
 pub const RECOVERY_CHECK: u64 = 0x4541_0116;
 pub const PAGE: u64 = 0x31000;

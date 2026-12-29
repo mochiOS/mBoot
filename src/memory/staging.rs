@@ -231,7 +231,11 @@ impl CodeStaging {
         let pages = (size / PAGE_SIZE) as usize;
         let mut window = Self { path, first, pages, rule_pages, host, frozen: false };
         // 固定コードを持つ VM では候補の全ページが既に書込み可・実行不可であること。
-        let expected = if memory.code.is_some() { WRITABLE } else { NPT_PRESENT_WRITE_USER };
+        let expected = if memory.code.is_some() || !memory.linux_code.is_empty() {
+            WRITABLE
+        } else {
+            NPT_PRESENT_WRITE_USER
+        };
         unsafe { window.replace(expected, WRITABLE, 0)? };
         memory.staging = Some(range);
         Ok(window)
@@ -335,15 +339,22 @@ impl CodeTarget {
 
     unsafe fn prepare(self, memory: &NestedPageTable, page: u64) -> Result<Self, Error> {
         // 固定コードの VM では、既存の実行ページだけを対象にする。
-        match memory.code {
-            Some(code) if !(code.start..code.end).contains(&page) => return Err(Error::InvalidPage),
-            Some(_) => {}
-            None => unsafe {
-                self.check(self.original | NPT_PRESENT_WRITE_USER)?;
-                write_volatile(self.entry as *mut u64, self.original | EXECUTABLE);
-            },
+        if !memory.linux_code.is_empty() {
+            if !memory.linux_code.covers(page, page + PAGE_SIZE) {
+                return Err(Error::InvalidPage);
+            }
+            unsafe { self.check(self.original | NPT_PRESENT_USER_NO_EXECUTE)? };
+        } else {
+            match memory.code {
+                Some(code) if !(code.start..code.end).contains(&page) => return Err(Error::InvalidPage),
+                Some(_) => {}
+                None => unsafe {
+                    self.check(self.original | NPT_PRESENT_WRITE_USER)?;
+                    write_volatile(self.entry as *mut u64, self.original | EXECUTABLE);
+                },
+            }
+            unsafe { self.check(self.original | EXECUTABLE)? };
         }
-        unsafe { self.check(self.original | EXECUTABLE)? };
         Ok(self)
     }
 
@@ -568,6 +579,31 @@ mod tests {
             assert!(memory.cancel_exec_pages(&pages).is_err());
             assert_eq!(leaves.0[2], (host + PAGE_SIZE * 2) | EXECUTABLE);
             assert_eq!(memory.freeze_exec_pages(&pages), Ok(false));
+        }
+    }
+
+    #[test]
+    fn linux_targets_remain_frozen_until_boot_review() {
+        let mut directories = super::super::TestDirectories::new();
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::AmdSvm, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        memory.linux_code.insert(0, 2 * PAGE_SIZE).unwrap();
+        directories.link(&mut memory);
+
+        // 起動前の VM と表を試験が占有する。候補の予約でも元ページは実行できない。
+        unsafe {
+            memory.restore_owned_range(0, ENTRY_COUNT as u32).unwrap();
+            let _stage = CodeStaging::install(&mut memory, 16 * PAGE_SIZE, 0).unwrap();
+            let first = CodeTarget::install(&memory, 0, 0).unwrap();
+            let _second = first.next_in_table(&memory, PAGE_SIZE).unwrap();
+            assert_eq!(leaves.0[0], host | NPT_PRESENT_USER_NO_EXECUTE);
+            assert_eq!(leaves.0[1], host + PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+            memory.publish_linux_code().unwrap();
+            assert_eq!(leaves.0[0], host | EXECUTABLE);
+            assert_eq!(leaves.0[1], host + PAGE_SIZE | EXECUTABLE);
         }
     }
 

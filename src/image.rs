@@ -256,6 +256,7 @@ pub fn linux_executable_ranges(kernel: &[u8]) -> Result<crate::memory::CodeRange
     if executable.is_empty() {
         return Err(Error::InvalidImage);
     }
+    executable.coalesce()?;
 
     for index in 0..usize::from(header.section_header_count) {
         let section = section_header(kernel, header, index)?;

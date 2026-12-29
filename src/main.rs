@@ -817,7 +817,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let aperture = DEVICE_WINDOW_BYTES;
         #[cfg(feature = "ea-protected")]
         let aperture = if window.is_some() && private_driver { ea_display::APERTURE } else { aperture };
-        let nested_pages = match allocate_nested_pages(boot_services, guest_pages, private_driver, aperture) {
+        let protected_linux = role == DomainRole::Driver && ipm_index.is_some()
+            && config.image_format == ManifestImageFormat::LinuxPvh;
+        let nested_pages = match allocate_nested_pages(
+            boot_services, guest_pages, private_driver, protected_linux, aperture,
+        ) {
             Ok(pages) => pages,
             Err(status) => {
                 display::failure(13);
@@ -1461,7 +1465,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         // SAFETY: Every page was allocated from UEFI for exclusive mBoot use and
         // remains identity-mapped.
-        let mut nested = match unsafe { NestedPageTable::initialize_with_code(backend, prepared.nested_pages, code) } {
+        let linux_code = if ipm_index.is_some() && prepared.role == DomainRole::Driver
+            && prepared.image_format == ManifestImageFormat::LinuxPvh
+        {
+            image::linux_executable_ranges(&prepared.images.image)
+                .unwrap_or_else(|error| halt_with_error("Linux executable pages", error))
+        } else {
+            mboot::memory::CodeRanges::default()
+        };
+        let initialized = if linux_code.is_empty() {
+            unsafe { NestedPageTable::initialize_with_code(backend, prepared.nested_pages, code) }
+        } else {
+            unsafe { NestedPageTable::initialize_with_linux_code(backend, prepared.nested_pages, linux_code) }
+        };
+        let mut nested = match initialized {
             Ok(table) => table,
             Err(error) => halt_with_error("nested page table", error),
         };
@@ -2341,6 +2358,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if pending_quarantine.is_some() {
             check_quarantine_deadline(&mut pending_quarantine, timer::now());
         }
+        #[cfg(feature = "ea-protected")]
+        let linux_code_ready = if ipm_index == Some(index)
+            && matches!(&vm_exit, Ok(exit) if exit.exit.hypercall_number == HypercallNumber::Ready as u64)
+        {
+            runtime_domains.iter().all(|item| {
+                let memory = item.domain.nested_pages();
+                memory.linux_code_pages() == 0
+                    || unsafe { memory.verify_published_linux_code() }.is_ok()
+            })
+        } else {
+            true
+        };
         let runtime = &mut runtime_domains[index];
         let smp::GuestExit { exit: vm_exit, kernel_hypercall, .. } = match vm_exit {
             Ok(exit) => exit,
@@ -2913,6 +2942,21 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &runtime_domains, index, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == ea_publication::BOOT_CODE_DECIDE {
+            let result = decide_linux_boot_code(
+                &runtime_domains, index, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2, control_epoch,
+            );
+            runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == HypercallNumber::Ready as u64
+            && ipm_index == Some(index) && !linux_code_ready
+        {
+            runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
             continue;
         }
         #[cfg(feature = "ea-protected")]
@@ -5321,16 +5365,46 @@ fn read_code_image(
     if caller.restart_count != 0 {
         return None;
     }
+    let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
+
+    // 起動前の一覧だけを渡す。これにないページは NPT 側でも実行できない。
+    if selector == 3 && domain == 0 && !caller.ready {
+        let position = usize::try_from(page).ok()?;
+        let target = domains.iter().filter(|item| {
+            item.domain.role() == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
+                && item.restart_count == 0 && !item.started
+                && item.domain.nested_pages().linux_code_pages() != 0
+        }).nth(position);
+        let Some(target) = target else { return Some(0) };
+        out[..8].copy_from_slice(&u64::from(target.domain.id().get()).to_le_bytes());
+        out[8..16].copy_from_slice(&(target.domain.nested_pages().linux_code_pages() as u64).to_le_bytes());
+        return Some(16);
+    }
+
     let target = domains.iter().find(|item| {
         u64::from(item.domain.id().get()) == domain && item.restart_count == 0
             && matches!(item.domain.role(), DomainRole::System | DomainRole::Driver)
     })?;
+    if selector == 4 && !caller.ready && !target.started {
+        let position = usize::try_from(page).ok()?;
+        let guest_page = target.domain.nested_pages().linux_code_page(position)?;
+        out[..8].copy_from_slice(&guest_page.to_le_bytes());
+        return Some(8);
+    }
+    if selector == 2 && !caller.ready && !target.started
+        && target.domain.nested_pages().contains_linux_code(page)
+    {
+        let host = target.domain.nested_pages().guest_host_address(page, 4096)?;
+        let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
+        out.copy_from_slice(bytes);
+        return Some(4096);
+    }
+
     let original = target.change.as_ref()
         .and_then(|change| change.original(&target.images, page))
         .or_else(|| image::original_code_page(&target.images.image, page).ok())?;
 
     // 検証済みの ELF のみを読む。実行中のゲスト RAM からは取得しない。
-    let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
     match selector {
         0 => {
             let backend = match target.domain.backend() {
@@ -5347,6 +5421,31 @@ fn read_code_image(
         }
         _ => None,
     }
+}
+
+#[cfg(feature = "ea-protected")]
+fn decide_linux_boot_code(
+    domains: &[RuntimeDomain], index: usize, domain: u64, pages: u64, epoch: u64,
+    boot_epoch: core::num::NonZeroU64,
+) -> Option<u64> {
+    let caller = &domains[index];
+    if caller.domain.role() != DomainRole::Ipm || caller.ready || caller.restart_count != 0
+        || epoch != boot_epoch.get()
+    {
+        return None;
+    }
+    let target = domains.iter().find(|item| {
+        u64::from(item.domain.id().get()) == domain
+            && item.domain.role() == DomainRole::Driver
+            && item.image_format == ManifestImageFormat::LinuxPvh
+            && item.restart_count == 0 && !item.started
+    })?;
+    let memory = target.domain.nested_pages();
+    if pages == 0 || pages != memory.linux_code_pages() as u64 {
+        return None;
+    }
+    unsafe { memory.publish_linux_code().ok()? };
+    Some(HYPERCALL_SUCCESS)
 }
 
 #[cfg(feature = "ea-protected")]
@@ -6454,6 +6553,7 @@ fn allocate_nested_pages(
     boot_services: &BootServices,
     guest_pages: usize,
     private_driver: bool,
+    protected_linux: bool,
     aperture: u64,
 ) -> Result<NestedPageResources, Status> {
     // The isolated driver receives only the compact window used by insert_native.
@@ -6471,7 +6571,8 @@ fn allocate_nested_pages(
 
     let guest_base = allocate_guest_ram(boot_services, guest_pages, private_driver)?;
     let level1_pages =
-        if private_driver && NestedPageResources::supports_large_ram(guest_base, guest_pages) {
+        if private_driver && !protected_linux
+            && NestedPageResources::supports_large_ram(guest_base, guest_pages) {
             0
         } else {
             guest_pages.div_ceil(512)

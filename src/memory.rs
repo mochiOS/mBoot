@@ -251,7 +251,7 @@ impl MappingBacking {
 }
 
 /// 起動時に固定する実行可能な物理区間。登録上限を超えた範囲は切り捨てない。
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CodeRanges {
     ranges: [Option<EffectGuestRange>; 8],
     count: usize,
@@ -269,6 +269,44 @@ impl CodeRanges {
         self.ranges[self.count] = Some(EffectGuestRange::new(first, end - first)?);
         self.count += 1;
         Ok(())
+    }
+
+    pub fn coalesce(&mut self) -> Result<(), Error> {
+        self.ranges[..self.count].sort_unstable_by_key(|range| range.map(|range| range.start));
+        let mut next = 0;
+        for index in 0..self.count {
+            let range = self.ranges[index].ok_or(Error::InvalidPage)?;
+            if next != 0 {
+                let last = self.ranges[next - 1].ok_or(Error::InvalidPage)?;
+                if range.start <= last.end {
+                    let end = range.end.max(last.end);
+                    self.ranges[next - 1] = Some(EffectGuestRange::new(last.start, end - last.start)?);
+                    continue;
+                }
+            }
+            self.ranges[next] = Some(range);
+            next += 1;
+        }
+        self.ranges[next..].fill(None);
+        self.count = next;
+        Ok(())
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.ranges[..self.count].iter().flatten()
+            .map(|range| (range.length() / PAGE_SIZE) as usize)
+            .sum()
+    }
+
+    pub fn page_at(&self, mut index: usize) -> Option<u64> {
+        for range in self.ranges[..self.count].iter().flatten() {
+            let pages = (range.length() / PAGE_SIZE) as usize;
+            if index < pages {
+                return Some(range.start + index as u64 * PAGE_SIZE);
+            }
+            index -= pages;
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {
@@ -427,6 +465,7 @@ impl NestedPageResources {
 pub struct NestedPageTable {
     staging: Option<EffectGuestRange>,
     code: Option<EffectGuestRange>,
+    linux_code: CodeRanges,
     backend: BackendKind,
     root: u64,
     level3: u64,
@@ -442,7 +481,13 @@ pub struct NestedPageTable {
     guest_pages: usize,
 }
 
-fn private_flags(backend: BackendKind, code: Option<EffectGuestRange>, page: u64) -> u64 {
+fn private_flags(backend: BackendKind, code: Option<EffectGuestRange>, linux_code: &CodeRanges, page: u64) -> u64 {
+    if !linux_code.is_empty() {
+        if linux_code.covers(page, page + PAGE_SIZE) {
+            return NPT_PRESENT_USER_NO_EXECUTE;
+        }
+        return NPT_PRESENT_WRITE_USER | (1 << 63);
+    }
     let executable = code.map(|range| (range.start..range.end).contains(&page));
     match (backend, executable) {
         (BackendKind::IntelVmx, None) => EPT_LEAF_WRITE_BACK,
@@ -474,6 +519,30 @@ impl NestedPageTable {
         backend: BackendKind,
         resources: NestedPageResources,
         code: Option<EffectGuestRange>,
+    ) -> Result<Self, Error> {
+        unsafe { Self::initialize_protected(backend, resources, code, CodeRanges::default()) }
+    }
+
+    /// # Safety
+    /// initialize と同じ所有条件で、署名した Linux の命令ページを実行不可で固定する。
+    pub unsafe fn initialize_with_linux_code(
+        backend: BackendKind,
+        resources: NestedPageResources,
+        code: CodeRanges,
+    ) -> Result<Self, Error> {
+        if backend != BackendKind::AmdSvm || code.is_empty() || !code.fits(resources.guest_pages as u64 * PAGE_SIZE)
+            || resources.level1_pages == 0
+        {
+            return Err(Error::InvalidPage);
+        }
+        unsafe { Self::initialize_protected(backend, resources, None, code) }
+    }
+
+    unsafe fn initialize_protected(
+        backend: BackendKind,
+        resources: NestedPageResources,
+        code: Option<EffectGuestRange>,
+        linux_code: CodeRanges,
     ) -> Result<Self, Error> {
         if let Some(range) = code {
             if resources.level1_pages == 0 || range.end / PAGE_SIZE > resources.guest_pages as u64 {
@@ -547,7 +616,7 @@ impl NestedPageTable {
                 }
 
                 for index in 0..resources.guest_pages {
-                    let leaf_flags = private_flags(backend, code, index as u64 * PAGE_SIZE);
+                    let leaf_flags = private_flags(backend, code, &linux_code, index as u64 * PAGE_SIZE);
                     let table = resources.level1 + (index / ENTRY_COUNT) as u64 * PAGE_SIZE;
                     write_entry(
                         table,
@@ -567,6 +636,7 @@ impl NestedPageTable {
         Ok(Self {
             staging: None,
             code,
+            linux_code,
             backend,
             root: resources.root,
             level3: resources.level3,
@@ -581,6 +651,64 @@ impl NestedPageTable {
             guest_base: resources.guest_base,
             guest_pages: resources.guest_pages,
         })
+    }
+
+    pub fn linux_code_pages(&self) -> usize {
+        self.linux_code.page_count()
+    }
+
+    pub fn linux_code_page(&self, index: usize) -> Option<u64> {
+        self.linux_code.page_at(index)
+    }
+
+    /// # Safety
+    /// 対象 VM と変換表の更新を停止したまま、全実行ページを確認すること。
+    pub unsafe fn verify_published_linux_code(&self) -> Result<(), Error> {
+        if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        for index in 0..self.linux_code.page_count() {
+            let page = self.linux_code.page_at(index).ok_or(Error::InvalidPage)?;
+            let (table, slot) = self.page_entry(page)?;
+            let current = unsafe { read_volatile((table as *const u64).add(slot)) };
+            let expected = self.guest_base + page | (NPT_PRESENT_WRITE_USER & !2);
+            if current & !((1 << 5) | (1 << 6)) != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn contains_linux_code(&self, page: u64) -> bool {
+        page.checked_add(PAGE_SIZE)
+            .is_some_and(|end| self.linux_code.covers(page, end))
+    }
+
+    /// # Safety
+    /// IPM が全ページを承認し、対象 VM と DMA を停止したまま呼ぶこと。
+    pub unsafe fn publish_linux_code(&self) -> Result<(), Error> {
+        if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        for index in 0..self.linux_code.page_count() {
+            let page = self.linux_code.page_at(index).ok_or(Error::InvalidPage)?;
+            let (table, slot) = self.page_entry(page)?;
+            let current = unsafe { read_volatile((table as *const u64).add(slot)) };
+            let expected = self.guest_base + page | NPT_PRESENT_USER_NO_EXECUTE;
+            if current & !((1 << 5) | (1 << 6)) != expected {
+                return Err(Error::InvalidState);
+            }
+        }
+        for index in 0..self.linux_code.page_count() {
+            let page = self.linux_code.page_at(index).ok_or(Error::InvalidPage)?;
+            let (table, slot) = self.page_entry(page)?;
+            let value = self.guest_base + page | (NPT_PRESENT_WRITE_USER & !2);
+            unsafe { write_volatile((table as *mut u64).add(slot), value) };
+            if unsafe { read_volatile((table as *const u64).add(slot)) } != value {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
     }
 
     pub const fn root(&self) -> u64 {
@@ -645,7 +773,9 @@ impl NestedPageTable {
     fn check_shared_range(&self, guest: u64, host: u64, length: u64) -> Result<(), Error> {
         let end = guest.checked_add(length).ok_or(Error::InvalidPage)?;
         let host_end = host.checked_add(length).ok_or(Error::InvalidPage)?;
-        for range in [self.code, self.staging].into_iter().flatten() {
+        for range in [self.code, self.staging].into_iter().flatten()
+            .chain(self.linux_code.ranges[..self.linux_code.count].iter().flatten().copied())
+        {
             let first = self.guest_base.checked_add(range.start).ok_or(Error::InvalidPage)?;
             let last = self.guest_base.checked_add(range.end).ok_or(Error::InvalidPage)?;
             if (guest < range.end && end > range.start) || (host < last && host_end > first) {
@@ -740,7 +870,7 @@ impl NestedPageTable {
         for page in (range.start..range.end).step_by(PAGE_SIZE as usize) {
             let (table, index) = self.page_entry(page)?;
             let actual = unsafe { read_volatile((table as *const u64).add(index)) };
-            let expected = (host + (page - range.start)) | private_flags(self.backend, self.code, page);
+            let expected = (host + (page - range.start)) | private_flags(self.backend, self.code, &self.linux_code, page);
             if actual & !history != expected {
                 return Err(Error::InvalidState);
             }
@@ -827,7 +957,7 @@ impl NestedPageTable {
         if self.staging.is_some() {
             self.check_shared_range(guest_page, host_page, PAGE_SIZE)?;
         }
-        let flags = private_flags(self.backend, self.code, guest_page);
+        let flags = private_flags(self.backend, self.code, &self.linux_code, guest_page);
         unsafe { write_entry(table, index, host_page | flags) };
         Ok(())
     }
@@ -1429,6 +1559,7 @@ impl NestedPageTable {
         Self {
             staging: None,
             code: None,
+            linux_code: CodeRanges { ranges: [None; 8], count: 0 },
             backend,
             root,
             level3: root,
@@ -1501,6 +1632,63 @@ mod tests {
                 Err(Error::InvalidPage)
             );
         }
+    }
+
+    #[test]
+    fn linux_code_ranges_deduplicate_adjacent_sections() {
+        let mut ranges = CodeRanges::default();
+        ranges.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        ranges.insert(0, PAGE_SIZE).unwrap();
+        ranges.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        ranges.coalesce().unwrap();
+        assert_eq!(ranges.page_count(), 2);
+        assert_eq!(ranges.page_at(0), Some(0));
+        assert_eq!(ranges.page_at(1), Some(PAGE_SIZE));
+        assert_eq!(ranges.page_at(2), None);
+    }
+
+    #[test]
+    fn linux_pages_stay_non_writable_and_non_executable_until_approval() {
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut ram = [const { Page([0; ENTRY_COUNT]) }; 4];
+        let mut guest = Page([0; ENTRY_COUNT]);
+        let layout = NestedPageResources {
+            guest_pages: ram.len(),
+            guest_base: ram.as_mut_ptr() as u64,
+            ..resources(&mut root, &mut level3, &mut level2, &mut leaves,
+                        &mut devices, &mut state, &mut guest)
+        };
+        let mut code = CodeRanges::default();
+        code.insert(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        code.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        code.coalesce().unwrap();
+        assert_eq!(code.page_count(), 2);
+        assert_eq!(code.page_at(0), Some(PAGE_SIZE));
+        assert_eq!(code.page_at(1), Some(3 * PAGE_SIZE));
+        assert_eq!(code.page_at(2), None);
+
+        // 試験が全表と RAM を占有し、vCPU と DMA は存在しない。
+        let table = unsafe { NestedPageTable::initialize_with_linux_code(BackendKind::AmdSvm, layout, code) }.unwrap();
+        assert_eq!(table.linux_code_pages(), 2);
+        assert_eq!(leaves.0[0], layout.guest_base | NPT_PRESENT_WRITE_USER | (1 << 63));
+        assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+        assert_eq!(leaves.0[2], layout.guest_base + 2 * PAGE_SIZE | NPT_PRESENT_WRITE_USER | (1 << 63));
+        assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+
+        leaves.0[3] |= 2;
+        assert_eq!(unsafe { table.publish_linux_code() }, Err(Error::InvalidState));
+        assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+        leaves.0[3] &= !2;
+
+        assert_eq!(unsafe { table.publish_linux_code() }, Ok(()));
+        assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(unsafe { table.publish_linux_code() }, Err(Error::InvalidState));
     }
 
     #[test]
