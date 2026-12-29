@@ -40,7 +40,7 @@ def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
                 "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
-                "this_cpu_cmpxchg16b_emu", "mboot_read_code", "pcpu_hot",
+                "this_cpu_cmpxchg16b_emu", "mboot_read_code", "mboot_saved_rules", "pcpu_hot", "warn_thunk_thunk",
                 "clear_page_orig", "clear_page_rep", "clear_page_erms",
                 "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
@@ -184,27 +184,42 @@ SELFSNOOP = 27
 NX = 52
 RDTSCP = 59
 REP_GOOD = 112
+APERFMPERF = 124
 CX16 = 141
 PCID = 145
 XMM4_1 = 147
 POPCNT = 151
 XSAVE = 154
+RDRAND = 158
 HYPERVISOR = 159
 PREFETCHW = 200
 TOPOEXT = 214
 BPEXT = 218
+CPB = 226
 XCOMPACTED = 234
+PTI = 235
+KERNEL_IBRS = 236
 USE_IBPB = 245
+SSBD = 247
+LS_CFG_SSBD = 248
 ZEN = 252
 VMMCALL = 271
+VMCALL = 274
+VMW_VMMCALL = 275
 FSGSBASE = 288
 ERMS = 297
+INVPCID = 298
 AVX512F = 304
+RDSEED = 306
 SMAP = 308
 CLFLUSHOPT = 311
 CLWB = 312
+XSAVEOPT = 320
+XSAVEC = 321
 XSAVES = 323
 XFD = 324
+RETHUNK = 366
+MSR_TSX_CTRL = 372
 ZEN2 = 380
 ZEN4 = 382
 ZEN1 = 383
@@ -212,6 +227,10 @@ LKGS = 402
 AMD_SSBD = 440
 VIRT_SSBD = 441
 CPPC = 443
+IDA = 449
+HWP = 455
+HWP_NOTIFY = 456
+HWP_HIGHEST_PERF_CHANGE = 463
 UMIP = 514
 PKU = 515
 OSPKE = 516
@@ -227,8 +246,11 @@ AMX_TILE = 600
 SPEC_CTRL_SSBD = 607
 LFENCE_RDTSC = 642
 AMD_LBR_PMC_FREEZE = 672
+FAST_CPPC = 677
 IBPB_EXIT_TO_USER = 686
 BUG_11AP = 22 * 32 + 5
+BUG_FXSAVE_LEAK = 22 * 32 + 6
+BUG_SYSRET_SS_ATTRS = 22 * 32 + 8
 BUG_NULL_SEG = 22 * 32 + 10
 BUG_IBPB_NO_RET = 23 * 32 + 4
 NOT_APIC_MSRS_FENCE = (1 << 16) | 379
@@ -282,9 +304,39 @@ ABSENT = (
 )
 
 
+# 第3版では退避した規則の領域にも候補を置ける。旧版の署名対象は変えない。
+# AMD ゲストの leaf 6 は空、leaf 7 は FSGSBASE のみ。PTI は Linux の
+# AMD 既定値、SYSRET の属性処理は Xen PV 以外での init_amd に従う。
+SAVED_ABSENT = (
+    APERFMPERF, RDRAND, CPB, PTI, KERNEL_IBRS, SSBD, LS_CFG_SSBD, ERMS,
+    INVPCID, RDSEED, RETHUNK, MSR_TSX_CTRL, IDA, HWP, HWP_NOTIFY, HWP_HIGHEST_PERF_CHANGE, FAST_CPPC,
+)
+
+
+def isolated_return(names):
+    return "mboot_saved_rules" in names and names.get("__x86_return_thunk", 1) % PAGE == 0
+
+
+def return_warning(page, site, source, alternative, names):
+    # 未変更の復帰命令が残っている間に警告先へ飛ばないよう、専用ページごと切り替える。
+    if not isolated_return(names) or site != names["__x86_return_thunk"]:
+        return None
+    if page != b"\xc3" + b"\x90" * 4 + b"\xcc" * (PAGE - 5):
+        return None
+    if len(alternative) != 5 or alternative[0] != 0xe9:
+        return None
+    target = source + 5 + struct.unpack_from("<i", alternative, 1)[0]
+    if target != names.get("warn_thunk_thunk"):
+        return None
+    return struct.pack("<Bi", 0xe9, target - site - 5)
+
+
 def cpu_branch(elf, table, names, site, before, source, alternative, feature):
     # static_cpu_has は同じ位置に既定の分岐と、機能が有効な場合の空命令を重ねる。
-    if feature not in PRESENT + ABSENT or "boot_cpu_data" not in names:
+    saved = isolated_return(names)
+    enabled = feature in PRESENT or (saved and feature in (BUG_SYSRET_SS_ATTRS, BUG_FXSAVE_LEAK))
+    disabled = feature in ABSENT or (saved and feature in SAVED_ABSENT)
+    if not (enabled or disabled) or "boot_cpu_data" not in names:
         return None
     if len(before) != 5 or before[0] != 0xe9 or len(alternative) != 5 or alternative[0] != 0xe9:
         return None
@@ -311,7 +363,7 @@ def cpu_branch(elf, table, names, site, before, source, alternative, feature):
         return None
     if not text <= target < text + length:
         return None
-    if feature in PRESENT:
+    if enabled:
         return bytes.fromhex("0f 1f 44 00 00")
 
     # Linux の __apply_relocation と同じく、届く場合だけ短い分岐に変換する。
@@ -368,7 +420,33 @@ def copy_branch(feature, code, alternative, site, names):
     return None
 
 
+# 第3版の固定プロファイルで、選択されない命令も元の命令と対にして検査する。
+SAVED_ALTERNATIVES = {
+    # mBoot は VMware の呼び出し方式を公開しない。
+    (VMCALL, "66ba5856ed"): "0f01c1",
+    (VMW_VMMCALL, "66ba5856ed"): "0f01d9",
+    # CPUID の拡張状態保存・キャッシュ消去・SMAP の各機能は未提供。
+    (XSAVEOPT, "480fae27"): "480fae37",
+    (XSAVEC, "480fae27"): "480fc727",
+    (XSAVES, "480fae27"): "480fc72f",
+    (CLFLUSHOPT, "3e0fae3f"): "660fae3f",
+    (CLFLUSHOPT, "3e0fae7eff"): "660fae7eff",
+    (SMAP, "9090909090"): "9c580f01ca",
+    # APIC の書き込み先とレジスタが一致する組だけを保持する。
+    (BUG_11AP, "89342500d35fff"): "87342500d35fff",
+    (BUG_11AP, "89b700d05fff"): "87b700d05fff",
+    (BUG_11AP, "890425b0d05fff"): "870425b0d05fff",
+}
+
+
 def replacement(feature, before, alternative, site, source, names):
+    if isolated_return(names):
+        expected = SAVED_ALTERNATIVES.get((feature, before.hex()))
+        if expected is not None:
+            if alternative.hex() != expected:
+                return None
+            return bytes.fromhex("0f1f440000") if feature == SMAP else before
+
     # 仮想 CPU は family 6 で ERMS も未提供。clear_page の元の呼び出しと
     # 各代替命令の行き先がそろっているときだけ変更なしと判定する。
     if feature in (REP_GOOD, ERMS):
@@ -524,6 +602,9 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             at_second = data + second - start
             after = return_buffer_padding(before, alternative, elf[at_second:at_second + count], source, names)
             next(entries)
+        elif feature == ALWAYS and site == names["__x86_return_thunk"] and n == 5:
+            page = code + site - text
+            after = return_warning(elf[page:page + PAGE], site, source, alternative, names)
         elif feature == ALWAYS and i + 28 <= size:
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             if base + i + 14 + other != site or width != n or count:
@@ -711,6 +792,14 @@ def select_pages(choices, count, budget):
     return selected
 
 
+def select_saved_pages(choices, budget):
+    # 第3版では転送領域を再利用する。切替命令の1枚と長さ欄の1枚を確保する。
+    selected = [entry for entry in choices if entry[3] or entry[4]]
+    if len(selected) > WINDOW_PAGES - 2 or sum(100 + len(entry[2]) for entry in selected) > budget:
+        raise ValueError("Linux rules exceed staging area")
+    return selected
+
+
 def require_user_bounds(elf, table, selected):
     # 切替命令の専用規則は上限値を変更しない。通常の規則だけで両端を覆う。
     length, virtual, physical, _ = table[".text"]
@@ -740,7 +829,16 @@ def build(elf, table, names, dispatch, reject):
 
     # 一覧ヘッダー、各規則の長さと固定部、切替命令の本文を先に確保する。
     budget = (WINDOW_PAGES - 1) * PAGE - 8 - 20 - 4 - len(dispatch)
-    selected = select_pages(choices, TARGET_PAGES - 1, budget)
+    saved = "mboot_saved_rules" in names
+    if saved:
+        selected = select_saved_pages(choices, budget)
+        if isolated_return(names):
+            _, text, physical, _ = table[".text"]
+            thunk = physical + names["__x86_return_thunk"] - text
+            if not any(entry[0] == thunk for entry in selected):
+                raise ValueError("missing Linux return warning")
+    else:
+        selected = select_pages(choices, TARGET_PAGES - 1, budget)
     if "mboot_read_code" in names:
         require_user_bounds(elf, table, selected)
 
@@ -748,8 +846,9 @@ def build(elf, table, names, dispatch, reject):
     selected.append((dispatch_page, count, dispatch[96:], False, False))
     selected.sort(key=lambda entry: entry[0])
     page_count = len(selected)
-    limit = (WINDOW_PAGES - page_count) * PAGE - 8
-    result = bytearray(struct.pack("<16sI", b"mBoot-CodeList-2", page_count))
+    limit = (WINDOW_PAGES - (1 if saved else page_count)) * PAGE - 8
+    version = b"mBoot-CodeList-3" if saved else b"mBoot-CodeList-2"
+    result = bytearray(struct.pack("<16sI", version, page_count))
     total = 0
     for i, (page, number, body, _, _) in enumerate(selected):
         rule = bytearray(dispatch[:80]) + struct.pack("<QII", page, domain, number) + body

@@ -1,0 +1,72 @@
+Subject: [PATCH] x86/mboot: retain boot rules while reusing the transfer pages
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -134,6 +134,7 @@
+ #define MBOOT_BASE_WINDOW 32
+ #define MBOOT_LIST_WINDOW 448
+ static unsigned int rule_pages __initdata = 1;
++static u8 *mboot_saved_rules __initdata;
+ 
+ static u8 *__init mboot_candidate(u8 *window, u32 index)
+ {
+@@ -143,15 +144,17 @@
+ static int __init mboot_prepare_batch(u8 *window, unsigned long *targets,
+ 				      u8 *recheck)
+ {
+-	const u8 *body = window + PAGE_SIZE + 8;
+-	size_t size = get_unaligned_le64(window + PAGE_SIZE);
++	const u8 *data = mboot_saved_rules ?: window + PAGE_SIZE;
++	const u8 *body = data + 8;
++	size_t size = get_unaligned_le64(data);
+ 	u32 count = 1, i;
+ 	size_t cursor = 0;
+ 
+-	bool extended = !memcmp(body, "mBoot-CodeList-2", 16);
++	bool extended = mboot_saved_rules || !memcmp(body, "mBoot-CodeList-2", 16);
++	unsigned int storage = mboot_saved_rules ? MBOOT_LIST_WINDOW - 1 : rule_pages;
+ 	unsigned int pages = extended ? MBOOT_LIST_WINDOW : MBOOT_BASE_WINDOW;
+ 
+-	if (size < 102 || size > rule_pages * PAGE_SIZE - 8)
++	if (size < 102 || size > storage * PAGE_SIZE - 8)
+ 		return -EINVAL;
+ 	if (extended || !memcmp(body, "mBoot-CodeList-1", 16)) {
+ 		count = get_unaligned_le32(body + 16);
+@@ -248,16 +251,26 @@
+ 	window = memremap(address, MBOOT_BASE_WINDOW * PAGE_SIZE, MEMREMAP_WB);
+ 	if (!window)
+ 		panic("mboot: code window unavailable");
+-	if (!memcmp(window + PAGE_SIZE + 8, "mBoot-CodeList-2", 16)) {
++	if (!memcmp(window + PAGE_SIZE + 8, "mBoot-CodeList-2", 16) ||
++	    !memcmp(window + PAGE_SIZE + 8, "mBoot-CodeList-3", 16)) {
+ 		size_t size = get_unaligned_le64(window + PAGE_SIZE);
+ 
+ 		if (size > (MBOOT_LIST_WINDOW - 1) * PAGE_SIZE - 8)
+ 			panic("mboot: oversized code rules");
+-		rule_pages = DIV_ROUND_UP(size + 8, PAGE_SIZE);
+ 		memunmap(window);
+ 		window = memremap(address, MBOOT_LIST_WINDOW * PAGE_SIZE, MEMREMAP_WB);
+ 		if (!window)
+ 			panic("mboot: extended code window unavailable");
++
++		/* 第3版は Linux の照合用に一時退避し、2枚目の後ろを候補に戻す。
++		 * 認可には mBoot と IPM が保持する署名済み原本だけを使う。 */
++		if (!memcmp(window + PAGE_SIZE + 8, "mBoot-CodeList-3", 16)) {
++			mboot_saved_rules = kvmemdup(window + PAGE_SIZE, size + 8, GFP_KERNEL);
++			if (!mboot_saved_rules || get_unaligned_le64(mboot_saved_rules) != size)
++				panic("mboot: cannot retain code rules");
++		} else {
++			rule_pages = DIV_ROUND_UP(size + 8, PAGE_SIZE);
++		}
+ 	}
+ 	count = mboot_prepare_batch(window, code_targets, NULL);
+ 	if (count < 0)
+@@ -420,6 +433,8 @@
+ 
+ 	mboot_code_status = mboot_publish_code();
+ 	boot_code.count = 0;
++	kvfree(mboot_saved_rules);
++	mboot_saved_rules = NULL;
+ 	memunmap(boot_code.window);
+ 	if (mboot_code_status) {
+ 		mboot_code_failure();

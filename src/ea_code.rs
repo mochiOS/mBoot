@@ -57,9 +57,10 @@ pub fn reserve(id: u32, image: &[u8], digest: [u8; 32]) -> Result<Option<Reserva
     }
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
     let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Status::SECURITY_VIOLATION)?;
-    let extended = body.starts_with(b"mBoot-CodeList-2");
+    let extended = mboot::effect::extended_code_list(body);
     let capacity = if extended {
-        CodeStaging::list_capacity(body.len()).map_err(|_| Status::SECURITY_VIOLATION)?
+        CodeStaging::list_capacity(body.len(), body.starts_with(b"mBoot-CodeList-3"))
+            .map_err(|_| Status::SECURITY_VIOLATION)?
     } else {
         CodeStaging::CAPACITY
     };

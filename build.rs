@@ -50,7 +50,7 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE");
-        let valid = if bytes.starts_with(b"mBoot-CodeList-2") {
+        let valid = if bytes.starts_with(b"mBoot-CodeList-2") || bytes.starts_with(b"mBoot-CodeList-3") {
             (4097..=448 * 4096).contains(&bytes.len())
         } else {
             (166..=4096).contains(&bytes.len())

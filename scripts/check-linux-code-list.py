@@ -79,10 +79,13 @@ for page, _, body, cpu, limit in entries:
         optional.append((len(body), page))
 
 # EFI 内の件数を信用せず、元の ELF から必須ページと追加可能なページを確認する。
-headers = list(re.finditer(b"mBoot-CodeList-2.{8}mBoot-CodeRule-1", image, re.DOTALL))
+headers = list(re.finditer(b"mBoot-CodeList-[23].{8}mBoot-CodeRule-1", image, re.DOTALL))
 if len(headers) != 1:
     raise SystemExit("missing or ambiguous Linux code list")
 start = headers[0].start()
+saved = image[start:start + 16] == b"mBoot-CodeList-3"
+if saved != ("mboot_saved_rules" in names):
+    raise SystemExit("Linux rule version mismatch")
 count, = struct.unpack_from("<I", image, start + 16)
 if not 2 <= count < 448:
     raise SystemExit("invalid Linux page count")
@@ -105,13 +108,25 @@ for _ in range(count):
     pages.append(page)
     cursor += 4 + size
 required.add(dispatch)
-remaining = 448 * 4096 - count * 4096 - 8 - (cursor - start)
+remaining = (447 if saved else 448 - count) * 4096 - 8 - (cursor - start)
 extra = count - len(required)
 optional.sort()
 if remaining < 0 or extra < 0 or set(pages) != required | {p for _, p in optional[:extra]}:
     raise SystemExit("incorrect Linux page selection")
-if count < 417 and (extra >= len(optional) or remaining >= 4096 + 100 + optional[extra][0]):
+if saved and extra:
+    raise SystemExit("unexpected optional Linux page")
+if not saved and count < 417 and (extra >= len(optional) or remaining >= 4096 + 100 + optional[extra][0]):
     raise SystemExit("Linux list omitted a page that fits")
+# 復帰先が専用ページなら、警告処理への実際の分岐先も ELF のシンボルから確かめる。
+thunk = names["__x86_return_thunk"]
+if saved and thunk % 4096 == 0:
+    target = physical + thunk - table[".text"][1]
+    branch = restored.get(target)
+    if not branch or branch[0] != 0xe9 or branch[5:] != b"\xcc" * 4091:
+        raise SystemExit("missing isolated Linux return warning")
+    if thunk + 5 + struct.unpack_from("<i", branch, 1)[0] != names["warn_thunk_thunk"]:
+        raise SystemExit("wrong Linux return warning target")
+
 # 隣接ページをまとめて変更できるカーネルでは、境界を含む全件を要求する。
 if "mboot_read_code" in names:
     check_user_bounds(elf, table, restored)

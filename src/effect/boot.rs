@@ -330,13 +330,17 @@ pub fn write_code_member(
     16 + rule.len()
 }
 
+pub fn extended_code_list(file: &[u8]) -> bool {
+    file.starts_with(b"mBoot-CodeList-2") || file.starts_with(b"mBoot-CodeList-3")
+}
+
 /// 変更規則専用の鍵は信頼済み起動設定から受け取る。ゲストが渡した鍵は使用しない。
 /// 返した署名対象の内容と対象ページは IPM が照合する。
 pub fn verify_code_rule(file: &[u8], pinned_key: [u8; 32]) -> Result<&[u8]> {
     const HEADER: usize = 96;
     const MAX_EDITS: usize = 256;
     const MAX_BODY: usize = HEADER + 4 * MAX_EDITS + 2 * 4096;
-    let valid = if file.starts_with(b"mBoot-CodeList-2") {
+    let valid = if extended_code_list(file) {
         (4097..=crate::memory::CodeStaging::LIST_SIZE as usize).contains(&file.len())
     } else {
         (HEADER + 6 + SIGNATURE_LEN..=MAX_BODY + SIGNATURE_LEN).contains(&file.len())
@@ -735,9 +739,15 @@ mod tests {
 
     #[test]
     fn extended_signature_covers_the_last_rule_and_version() {
+        for version in [b"mBoot-CodeList-2", b"mBoot-CodeList-3"] {
+            check_list_signature(version);
+        }
+    }
+
+    fn check_list_signature(version: &[u8]) {
         let key = SigningKey::from_bytes(&[8; 32]);
         let pinned = key.verifying_key().to_bytes();
-        let mut file = b"mBoot-CodeList-2".to_vec();
+        let mut file = version.to_vec();
         file.extend(417_u32.to_le_bytes());
         file.resize(20 + 417 * 108, 0);
         let size = file.len();

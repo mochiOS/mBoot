@@ -1466,7 +1466,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
             let window = if DRIVER_STAGE_SIZE == CodeStaging::LIST_SIZE {
-                unsafe { CodeStaging::install_list(&mut nested, STAGING_START, prepared.stage_table, BOOT_CODE_RULE.len() - 64) }
+                let saved = BOOT_CODE_RULE.starts_with(b"mBoot-CodeList-3");
+                unsafe {
+                    CodeStaging::install_list(
+                        &mut nested, STAGING_START, prepared.stage_table, BOOT_CODE_RULE.len() - 64, saved,
+                    )
+                }
             } else {
                 unsafe { CodeStaging::install(&mut nested, STAGING_START, prepared.stage_table) }
             };
@@ -5347,8 +5352,8 @@ fn verify_code_rule(caller: &RuntimeDomain, size: u64) -> Option<u64> {
 
     // IPM の専用制御ページ。署名確認中は単一の vCPU が停止している。
     let file = unsafe { core::slice::from_raw_parts(address as *const u8, size as usize) };
-    // 第2版の短い応答は、起動時に固定した一覧全体の署名でのみ認証する。
-    if size == 84 && BOOT_CODE_RULE.starts_with(b"mBoot-CodeList-2") {
+    // 拡張一覧の短い応答は、起動時に固定した一覧全体の署名でのみ認証する。
+    if size == 84 && mboot::effect::extended_code_list(BOOT_CODE_RULE) {
         let body = mboot::effect::verify_code_rule(BOOT_CODE_RULE, key).ok()?;
         if file[..20] != body[..20] || file[20..] != BOOT_CODE_RULE[body.len()..] {
             return None;

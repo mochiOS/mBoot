@@ -396,6 +396,59 @@ for prefix in (b"", b"\x2e"):
             if (1 in excluded) != (0 <= delta < width):
                 raise SystemExit("incorrect branch overlap")
 
+# 第3版の追加分岐は旧版に混ぜない。検査する機能の位置も照合する。
+for feature in (124, 158, 226, 235, 236, 247, 248, 297, 298, 306, 366, 372, 449, 455, 456, 463, 677, 710, 712):
+    test = struct.pack("<2siB2siBi", b"\xf6\x05", 0x3000 + 48 + feature // 8 - 0x2007,
+                       1 << (feature % 8), b"\x0f\x85", 0x1005 - 0x200d, 0xe9, 0x1010 - 0x2012)
+    table = {".altinstr_aux": (18, 0x2000, 0, 0), ".text": (4096, 0x1000, 0, 0)}
+    names = {"boot_cpu_data": 0x3000}
+    args = (0x1000, struct.pack("<Bi", 0xe9, 0xffb), 0x4000, struct.pack("<Bi", 0xe9, 0x1010-0x4005), feature)
+    branch = rules["cpu_branch"]
+    if branch(test, table, names, *args) is not None:
+        raise SystemExit("changed legacy Linux branch coverage")
+    names["mboot_saved_rules"] = 0x5000
+    names["__x86_return_thunk"] = 0x6000
+    expected = "0f1f440000" if feature in (710, 712) else "eb0ecccccc"
+    if branch(test, table, names, *args) != bytes.fromhex(expected):
+        raise SystemExit("wrong saved Linux branch")
+    names["boot_cpu_data"] += 1
+    if branch(test, table, names, *args) is not None:
+        raise SystemExit("wrong Linux capability location accepted")
+
+warning = rules["return_warning"]
+names = {"__x86_return_thunk": 0x6000, "mboot_saved_rules": 0x5000, "warn_thunk_thunk": 0x4000}
+original = b"\xc3" + b"\x90" * 4 + b"\xcc" * 4091
+jump = struct.pack("<Bi", 0xe9, 0x4000 - 0x9005)
+if warning(original, 0x6000, 0x9000, jump, names) != struct.pack("<Bi", 0xe9, 0x4000 - 0x6005):
+    raise SystemExit("incorrect Linux return warning")
+for data, offset, source in ((original[:-1] + b"x", 0x6000, 0x9000),
+                             (original, 0x6001, 0x9000), (original, 0x6000, 0x9001)):
+    if warning(data, offset, source, jump, names) is not None:
+        raise SystemExit("unverified Linux return warning")
+
+for (feature, old), new in rules["SAVED_ALTERNATIVES"].items():
+    before, after = bytes.fromhex(old), bytes.fromhex(new)
+    expected = bytes.fromhex("0f1f440000") if feature == 308 else before
+    if rules["replacement"](feature, before, after, 0, 0, names) != expected:
+        raise SystemExit("incorrect saved Linux alternative")
+    for i in range(len(after)):
+        changed = after[:i] + bytes([after[i] ^ 1]) + after[i + 1:]
+        if rules["replacement"](feature, before, changed, 0, 0, names) is not None:
+            raise SystemExit("incorrect Linux alternative operand accepted")
+
+saved = rules["select_saved_pages"]
+required = [(i * 4096, 1, bytes(6), True, False) for i in range(446)]
+optional = (446 * 4096, 1, bytes(6), False, False)
+budget = 446 * 106
+if saved(required + [optional], budget) != required:
+    raise SystemExit("wrong candidate reservation")
+for entries, space in ((required + [required[0]], budget + 106), (required, budget - 1)):
+    try:
+        saved(entries, space)
+    except ValueError:
+        continue
+    raise SystemExit("accepted oversized candidate list")
+
 select = rules["select_pages"]
 required = (1, 1, bytes(10), False, True)
 small = (2, 1, bytes(6), True, False)

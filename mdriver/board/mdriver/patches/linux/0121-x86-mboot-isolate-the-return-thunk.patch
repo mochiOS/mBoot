@@ -1,0 +1,24 @@
+Subject: [PATCH] x86/mboot: publish return sites and the warning branch together
+
+--- a/arch/x86/lib/retpoline.S
++++ b/arch/x86/lib/retpoline.S
+@@ -418,6 +418,10 @@
+  * whatever reason like miscompilation or failure of
+  * objtool/alternatives/etc to patch all the return sites.
+  */
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++/* 復帰命令と警告先への切替を一括公開する。可変の静的呼び出し表と分離する。 */
++	.balign 4096, 0xcc
++#endif
+ SYM_CODE_START(__x86_return_thunk)
+ 	UNWIND_HINT_FUNC
+ 	ANNOTATE_NOENDBR
+@@ -433,5 +437,8 @@
+ 	int3
+ SYM_CODE_END(__x86_return_thunk)
+ EXPORT_SYMBOL(__x86_return_thunk)
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	.balign 4096, 0xcc
++#endif
+ 
+ #endif /* CONFIG_MITIGATION_RETHUNK */

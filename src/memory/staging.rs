@@ -154,13 +154,14 @@ impl CodeStaging {
     pub const LIST_PAGES: usize = (Self::LIST_SIZE / PAGE_SIZE) as usize;
 
     // 規則は先頭の候補の直後に連続して置く。長さの 8 バイトも含める。
-    pub fn list_capacity(body_size: usize) -> Result<usize, Error> {
+    pub fn list_capacity(body_size: usize, saved: bool) -> Result<usize, Error> {
         let bytes = body_size.checked_add(8).ok_or(Error::InvalidPage)?;
         let rules = bytes.div_ceil(PAGE_SIZE as usize);
         if body_size < 20 || rules >= Self::LIST_PAGES {
             return Err(Error::InvalidPage);
         }
-        Ok(Self::LIST_PAGES - rules)
+        // 第3版も最初は全文を転送する。退避後は2枚目だけを候補から外す。
+        Ok(Self::LIST_PAGES - if saved { 1 } else { rules })
     }
 
     // 第1版の利用者には、規則が1ページの配置を維持する。
@@ -206,9 +207,9 @@ impl CodeStaging {
     /// # Safety
     /// install と同じ排他条件で、署名済み一覧用に予約した領域だけを渡す。
     pub unsafe fn install_list(
-        memory: &mut NestedPageTable, start: u64, spare: u64, body_size: usize,
+        memory: &mut NestedPageTable, start: u64, spare: u64, body_size: usize, saved: bool,
     ) -> Result<Self, Error> {
-        let rules = Self::LIST_PAGES - Self::list_capacity(body_size)?;
+        let rules = Self::LIST_PAGES - Self::list_capacity(body_size, saved)?;
         unsafe { Self::install_window(memory, start, spare, Self::LIST_SIZE, rules) }
     }
 
@@ -720,7 +721,10 @@ mod tests {
 
     #[test]
     fn extended_list_counts_the_length_word_and_all_rule_pages() {
-        let capacity = CodeStaging::list_capacity;
+        let capacity = |size| CodeStaging::list_capacity(size, false);
+        let max = (CodeStaging::LIST_PAGES - 1) * 4096 - 8;
+        assert_eq!(CodeStaging::list_capacity(max, true).unwrap(), 447);
+        assert!(CodeStaging::list_capacity(max + 1, true).is_err());
         assert!(capacity(usize::MAX).is_err());
         assert!(capacity(19).is_err());
         assert_eq!(capacity(4096 - 8).unwrap(), 447);
@@ -732,13 +736,14 @@ mod tests {
 
     #[test]
     fn extended_publication_checks_last_target_before_first_write() {
-        check_extended_publication(true);
-        check_extended_publication(false);
+        for invalid in [true, false] {
+            check_extended_publication::<417>(invalid, false);
+            check_extended_publication::<447>(invalid, true);
+        }
     }
 
-    fn check_extended_publication(invalid: bool) {
+    fn check_extended_publication<const COUNT: usize>(invalid: bool, saved: bool) {
         extern crate std;
-        const COUNT: usize = 417;
         let mut links = super::super::TestDirectories::new();
         let mut leaves = [Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT])];
         let host = 0x4000_0000;
@@ -757,10 +762,12 @@ mod tests {
             for i in 1..COUNT {
                 targets.push(targets[i - 1].next_in_table(&memory, i as u64 * PAGE_SIZE).unwrap());
             }
-            let mut stage = CodeStaging::install_list(&mut memory, LARGE_PAGE_SIZE, 0, 31 * 4096 - 8).unwrap();
+            let mut stage = CodeStaging::install_list(
+                &mut memory, LARGE_PAGE_SIZE, 0, 31 * 4096 - 8, saved,
+            ).unwrap();
             assert!(stage.candidate(0).is_err());
             stage.freeze().unwrap();
-            assert_eq!(stage.candidate(1).unwrap(), host + LARGE_PAGE_SIZE + 32 * PAGE_SIZE);
+            assert_eq!(stage.candidate(1).unwrap(), host + LARGE_PAGE_SIZE + (if saved { 2 } else { 32 }) * PAGE_SIZE);
             assert!(stage.candidate(COUNT).is_err());
 
             let last = stage.candidate(COUNT - 1).unwrap();
