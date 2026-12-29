@@ -171,11 +171,17 @@ if ($process_test =~ /\A[2345]\z/) {
         $features .= ',ea-process-fault-test';
     }
 }
-if ($process_test eq '6' || $process_test eq '7') {
+if ($process_test =~ /\A[6789]\z/) {
     $config->{application_messages} && !length($prebuilt_system // '')
         or die "delayed receipt requires a source-built IPC application profile\n";
     $system_feature = 'system-process-ipc-delayed';
-    $features .= ',ea-process-receipt-test' if $process_test eq '7';
+    $features .= ',ea-process-receipt-test' unless $process_test eq '6';
+    if ($process_test eq '8' || $process_test eq '9') {
+        $system_feature = 'system-process-ipc-ended';
+        $probe_feature = $process_test eq '8' ? 'domain-ipc-exit' : 'domain-ipc-fault';
+        $probe_feature .= ',domain-ipc-yield';
+        $features .= ',ea-process-fault-test' if $process_test eq '9';
+    }
 }
 if ($process_test eq '1') {
     $config->{process_create} && !length($prebuilt_system // '')
