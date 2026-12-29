@@ -216,6 +216,7 @@ version = "0.1.0"
 [[package]]
 name = "mnu-time-core"
 version = "0.1.0"
+source = "git+https://github.com/mochiOS/mnu#133c24ccb31fccf43cc12870dd7ab9efcfe3c8eb"
 
 [[package]]
 name = "png"
@@ -416,8 +417,8 @@ name = "mochios-fonts"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "ext4plus"
-version = "0.1.0-rc.2"
+name = "viewkit"
+version = "2.0.0"
 
 [[patch.unused]]
 name = "mboot-protocol"
@@ -432,24 +433,20 @@ name = "viewkit"
 version = "2.0.0"
 
 [[patch.unused]]
-name = "mochios-appcore"
+name = "ext4plus"
+version = "0.1.0-rc.2"
+
+[[patch.unused]]
+name = "mochios-boot-selection"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-device-consent"
+name = "mochios-mdriver-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-file-publication"
+name = "mochios-system-image"
 version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-linker-driver"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "viewkit"
-version = "2.0.0"
 
 [[patch.unused]]
 name = "mnu"
@@ -580,13 +577,17 @@ name = "mochios-workspace-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-boot-selection"
+name = "mochios-appcore"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-mdriver-protocol"
+name = "mochios-device-consent"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-system-image"
+name = "mochios-file-publication"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-linker-driver"
 version = "0.1.0"
