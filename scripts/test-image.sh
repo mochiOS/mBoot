@@ -845,7 +845,11 @@ if [[ $PROTECTED == 1 ]]; then
             if [[ ${HV_TEST_SYSTEM_PROCESS:-0} == @(4|9) ]]; then
                 source "$ROOT/scripts/nested-fault.sh"
                 fault=$(grep -F '[mBoot] Domain 3 crashed and was isolated:' "$SERIAL_LOG" | tr -d '\r')
-                nested_page_fault "$fault" write 0x31000
+                target=0x31000
+                if [[ -n $("$ROOT/scripts/config-value.pl" "$CONFIG" application_share) ]]; then
+                    target=0x32000
+                fi
+                nested_page_fault "$fault" write "$target"
             fi
             awk -v control="$control" -v process_test="${HV_TEST_SYSTEM_PROCESS:-0}" '
                 BEGIN {

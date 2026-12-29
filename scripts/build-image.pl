@@ -158,7 +158,7 @@ my $system_feature = $config->{application_share} ? 'system-process-share' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
 my $process_test = $ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0';
 if ($config->{application_channels}) {
-    $process_test =~ /\A[017]\z/ or die "unsupported combined application test\n";
+    $process_test =~ /\A[01789]\z/ or die "unsupported combined application test\n";
     $probe_feature .= ',domain-ipc';
     $system_feature .= ',system-process-ipc';
 }
@@ -180,17 +180,17 @@ if ($process_test =~ /\A[6789]\z/) {
     $config->{application_messages} && !length($prebuilt_system // '')
         or die "delayed receipt requires a source-built IPC application profile\n";
     $system_feature = 'system-process-ipc-delayed';
-    if ($config->{application_channels}) {
-        $system_feature .= ',system-process-share';
-        $probe_feature = 'domain-share-test,domain-ipc-test';
-        $features .= ',ea-process-share-test';
-    }
     $features .= ',ea-process-receipt-test' unless $process_test eq '6';
     if ($process_test eq '8' || $process_test eq '9') {
         $system_feature = 'system-process-ipc-ended';
         $probe_feature = $process_test eq '8' ? 'domain-ipc-exit' : 'domain-ipc-fault';
         $probe_feature .= ',domain-ipc-yield';
         $features .= ',ea-process-fault-test' if $process_test eq '9';
+    }
+    if ($config->{application_channels}) {
+        $system_feature .= ',system-process-share';
+        $probe_feature .= ',domain-share-test,domain-ipc-test';
+        $features .= ',ea-process-share-test';
     }
 }
 if ($process_test eq '1') {

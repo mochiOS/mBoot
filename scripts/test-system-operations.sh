@@ -172,34 +172,37 @@ if [[ ${2:-} == system-process-share-test ]]; then
     exit 0
 fi
 
-if [[ ${2:-} == system-process-@(share-layout|dual|dual-limits|dual-retry)-test ]]; then
+if [[ ${2:-} == system-process-@(share-layout|dual|dual-limits|dual-retry|dual-exit-retry|dual-fault-retry)-test ]]; then
     process_test=1
     profile=qemu-system-process-share.toml
     if [[ $2 == system-process-dual* ]]; then profile=qemu-system-process-dual.toml; fi
     if [[ $2 == system-process-dual-test ]]; then process_test=0; fi
     if [[ $2 == system-process-dual-retry-test ]]; then process_test=7; fi
+    if [[ $2 == system-process-dual-exit-retry-test ]]; then process_test=8; fi
+    if [[ $2 == system-process-dual-fault-retry-test ]]; then process_test=9; fi
     sign_module process
     MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 "config/$profile"
     log="$evidence/$profile-0-0.log"
     if [[ $2 == system-process-dual* ]]; then
         awk -v mode="$process_test" '
+            BEGIN { retry = mode >= 7 && mode <= 9 }
             index($0, "IPM application message received") { received++ }
             index($0, "IPM queued application message cancelled") { exit 1 }
             index($0, "IPM application offer cancelled") { if (received != 1) exit 1; closed++ }
             index($0, "Application receipt deferred") {
-                if (mode != 7 || closed != 1 || settled) exit 1
+                if (!retry || closed != 1 || settled) exit 1
                 deferred++
             }
             index($0, "IPM process control committed") {
-                if (mode == 7 && (!deferred || retired)) exit 1
+                if (retry && (!deferred || retired)) exit 1
                 confirmed++
             }
             index($0, "IPM application delivery confirmed on stop") {
-                if (mode != 7 || confirmed != 1 || retired) exit 1
+                if (!retry || confirmed != 1 || retired) exit 1
                 settled++
             }
             index($0, "IPM application record retired") {
-                if (closed != 1 || settled != (mode == 7)) exit 1
+                if (closed != 1 || settled != retry) exit 1
                 retired++
             }
             index($0, "[BOOT] init registered") { if (retired != 1) exit 1; started++ }
@@ -207,7 +210,8 @@ if [[ ${2:-} == system-process-@(share-layout|dual|dual-limits|dual-retry)-test 
         ' "$log"
         if [[ $process_test == 0 ]]; then echo 'System application IPC and sharing: PASS'; exit 0; fi
     fi
-    awk '
+    awk -v mode="$process_test" '
+        BEGIN { spontaneous = mode == 8 || mode == 9 }
         { sub(/\r$/, "") }
         index($0, "[mBoot] Application 3 created, execution held") { created++ }
         index($0, "[mBoot] Application 3 private share window verified and zeroed") { if (created != 1) exit 1; checked++ }
@@ -220,8 +224,12 @@ if [[ ${2:-} == system-process-@(share-layout|dual|dual-limits|dual-retry)-test 
         index($0, "[Domain 1] IPM application mapping reference verified once") { if (published != 1 || closed) exit 1; disclosed++ }
         index($0, "[mBoot] Application share closed serial=") { if (published != 1 || disclosed != 1 || verified != 1 || moved != 2 || $NF != "serial=5") exit 1; closed++ }
         index($0, "[Domain 4] IPM application offer cancelled") { if (closed != 1) exit 1; cancelled++ }
-        index($0, "[mBoot] Application 3 execution stopped") { if (cancelled != 1) exit 1; stopped++ }
-        index($0, "[Domain 4] IPM application record retired") { if (stopped != 1) exit 1; retired++ }
+        index($0, "[mBoot] Application 3 execution stopped") { if (spontaneous || cancelled != 1) exit 1; stopped++ }
+        index($0, "[mBoot] Application 3 completed") || index($0, "[mBoot] Domain 3 crashed and was isolated:") {
+            if (!spontaneous || disclosed != 1 || closed) exit 1
+            stopped++
+        }
+        index($0, "[Domain 4] IPM application record retired") { if (stopped != 1 || cancelled != 1) exit 1; retired++ }
         END {
             if (created != 1 || checked != 1 || started != 1 || reserved != 1 || verified != 1 ||
                 published != 1 || moved != 2 || closed != 1 || cancelled != 1 || stopped != 1 || retired != 1) exit 1
