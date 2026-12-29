@@ -292,6 +292,14 @@ impl CodeRanges {
         Ok(())
     }
 
+    pub fn range_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn range_at(&self, index: usize) -> Option<EffectGuestRange> {
+        self.ranges.get(index).copied().flatten()
+    }
+
     pub fn page_count(&self) -> usize {
         self.ranges[..self.count].iter().flatten()
             .map(|range| (range.length() / PAGE_SIZE) as usize)
@@ -651,6 +659,14 @@ impl NestedPageTable {
             guest_base: resources.guest_base,
             guest_pages: resources.guest_pages,
         })
+    }
+
+    pub fn linux_code_ranges(&self) -> usize {
+        self.linux_code.range_count()
+    }
+
+    pub fn linux_code_range(&self, index: usize) -> Option<EffectGuestRange> {
+        self.linux_code.range_at(index)
     }
 
     pub fn linux_code_pages(&self) -> usize {

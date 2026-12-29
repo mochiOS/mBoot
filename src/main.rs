@@ -5377,7 +5377,7 @@ fn read_code_image(
         }).nth(position);
         let Some(target) = target else { return Some(0) };
         out[..8].copy_from_slice(&u64::from(target.domain.id().get()).to_le_bytes());
-        out[8..16].copy_from_slice(&(target.domain.nested_pages().linux_code_pages() as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&(target.domain.nested_pages().linux_code_ranges() as u64).to_le_bytes());
         return Some(16);
     }
 
@@ -5387,9 +5387,10 @@ fn read_code_image(
     })?;
     if selector == 4 && !caller.ready && !target.started {
         let position = usize::try_from(page).ok()?;
-        let guest_page = target.domain.nested_pages().linux_code_page(position)?;
-        out[..8].copy_from_slice(&guest_page.to_le_bytes());
-        return Some(8);
+        let range = target.domain.nested_pages().linux_code_range(position)?;
+        out[..8].copy_from_slice(&range.start().to_le_bytes());
+        out[8..16].copy_from_slice(&(range.start() + range.length()).to_le_bytes());
+        return Some(16);
     }
     if selector == 2 && !caller.ready && !target.started
         && target.domain.nested_pages().contains_linux_code(page)
