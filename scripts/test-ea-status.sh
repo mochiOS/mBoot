@@ -1254,6 +1254,7 @@ passed() {
                 grep -Fq '[Domain 4] IPM: UDP receive retained until matching receipt, early ACK refused' "$log" || return 1
                 if [[ $mode == network-stop ]]; then
                     grep -Fq '[Domain 1] EA network: UDP stop retained prior delivery' "$log" || return 1
+                    grep -Fq '[Domain 4] IPM: UDP replacement clock ignored during receipt recovery' "$log" || return 1
                     grep -Fq '[Domain 4] IPM: UDP stop settled by late receipt without refund' "$log" || return 1
                 else
                     grep -Fq '[Domain 4] IPM: revoked and unread datagrams discarded' "$log" || return 1
