@@ -172,11 +172,41 @@ if [[ ${2:-} == system-process-share-test ]]; then
     exit 0
 fi
 
-if [[ ${2:-} == system-process-share-layout-test ]]; then
+if [[ ${2:-} == system-process-@(share-layout|dual|dual-limits|dual-retry)-test ]]; then
     process_test=1
+    profile=qemu-system-process-share.toml
+    if [[ $2 == system-process-dual* ]]; then profile=qemu-system-process-dual.toml; fi
+    if [[ $2 == system-process-dual-test ]]; then process_test=0; fi
+    if [[ $2 == system-process-dual-retry-test ]]; then process_test=7; fi
     sign_module process
-    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 config/qemu-system-process-share.toml
-    log="$evidence/qemu-system-process-share.toml-0-0.log"
+    MBOOT_DEVELOPMENT_TRANSFER=1 boot process 0 0 "config/$profile"
+    log="$evidence/$profile-0-0.log"
+    if [[ $2 == system-process-dual* ]]; then
+        awk -v mode="$process_test" '
+            index($0, "IPM application message received") { received++ }
+            index($0, "IPM queued application message cancelled") { exit 1 }
+            index($0, "IPM application offer cancelled") { if (received != 1) exit 1; closed++ }
+            index($0, "Application receipt deferred") {
+                if (mode != 7 || closed != 1 || settled) exit 1
+                deferred++
+            }
+            index($0, "IPM process control committed") {
+                if (mode == 7 && (!deferred || retired)) exit 1
+                confirmed++
+            }
+            index($0, "IPM application delivery confirmed on stop") {
+                if (mode != 7 || confirmed != 1 || retired) exit 1
+                settled++
+            }
+            index($0, "IPM application record retired") {
+                if (closed != 1 || settled != (mode == 7)) exit 1
+                retired++
+            }
+            index($0, "[BOOT] init registered") { if (retired != 1) exit 1; started++ }
+            END { if (received != 1 || closed != 1 || retired != 1 || started != 1) exit 1 }
+        ' "$log"
+        if [[ $process_test == 0 ]]; then echo 'System application IPC and sharing: PASS'; exit 0; fi
+    fi
     awk '
         { sub(/\r$/, "") }
         index($0, "[mBoot] Application 3 created, execution held") { created++ }

@@ -21,9 +21,11 @@ const PUBLISH_SHARE: u64 = 0x4541_014e;
 // 通常のポート集合と配達長の組み合わせでは表せない待機解除理由。
 pub const APPLICATION_EXIT: u64 = 1 << 63;
 
-pub fn guest_call(exit: VmExit, connected: bool) -> bool {
+pub fn guest_call(exit: VmExit, connected: bool, separate: bool) -> bool {
     let number = exit.hypercall_number;
-    if connected && exit.arg0 == u64::from(super::ea_mailbox::APPLICATION.port)
+    let endpoint = exit.arg0 == u64::from(super::ea_mailbox::APPLICATION.port)
+        || (separate && exit.arg0 == u64::from(super::ea_mailbox::APPLICATION_SHARE_PORT));
+    if connected && endpoint
         && matches!(number, super::ea_mailbox::SEND_WAIT | super::ea_mailbox::RECEIVE)
     {
         return true;
@@ -166,6 +168,7 @@ impl Template {
 
     fn describe(&mut self, monitor: &RuntimeDomain) -> Option<u64> {
         let size = match (self.share.is_some(), self.budget, &self.control) {
+            (true, Some(_), Control::Enabled) => 128,
             (true, None, Control::Enabled) => 112,
             (false, Some(_), Control::Enabled) => 88,
             (false, None, Control::Enabled) => 72,
@@ -192,7 +195,8 @@ impl Template {
 
             // 送信元はこのテンプレート。受信先、範囲、READ、回数を固定し、物理アドレスは渡さない。
             let grant = [u64::from(MAPPING_DOMAIN), MAPPING_PAGE, MAPPING_WINDOW, 1, 1];
-            for (slot, value) in page[72..].chunks_exact_mut(8).zip(grant) {
+            let offset = if self.budget.is_some() { 88 } else { 72 };
+            for (slot, value) in page[offset..].chunks_exact_mut(8).zip(grant) {
                 slot.copy_from_slice(&value.to_le_bytes());
             }
         }

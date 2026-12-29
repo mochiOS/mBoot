@@ -108,6 +108,18 @@ rejects($application_share . $profile, qr/dedicated channels and control/);
 rejects("application_share = true\n" . $profile, qr/fixed read-only contract/);
 rejects(qq{application_share = "system-to-application"\n} . $profile, qr/fixed read-only contract/);
 
+my $dual_path = "$FindBin::Bin/../config/qemu-system-process-dual.toml";
+my $dual = read_mboot_config($dual_path);
+is($dual->{application_channels}, 'separate', 'signed application channels are separate');
+open my $dual_file, '<', $dual_path or die "$dual_path: $!";
+my $dual_text = do { local $/; <$dual_file> };
+close $dual_file;
+rejects($dual_text =~ s/^application_channels = .*\n//mr, qr/dedicated channels and control/);
+rejects($dual_text =~ s/^application_share = .*\n//mr, qr/require both application contracts/);
+rejects($dual_text =~ s/^application_bytes = 8\n//mr, qr/requires control and both budgets/);
+rejects($dual_text =~ s/domain_a = 3\nport_a = 32/domain_a = 1\nport_a = 32/r, qr/incorrect IPM peer/);
+rejects($dual_text =~ s/port_b = 31/port_b = 37/r, qr/missing IPM/);
+
 my $shared_path = "$FindBin::Bin/../config/qemu-system-process-share.toml";
 my $shared = read_mboot_config($shared_path);
 open my $shared_file, '<', $shared_path or die "$shared_path: $!\n";

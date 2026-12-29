@@ -23,6 +23,8 @@ pub const LIMIT: usize = 128;
 pub const PREFIX: usize = 16;
 
 pub const MEMORY_PORT: u32 = 11;
+pub const SYSTEM_SHARE_PORT: u32 = 31;
+pub const APPLICATION_SHARE_PORT: u32 = 32;
 pub const APPLICATION: Endpoint = Endpoint { domain: DomainId::new(3), port: 12 };
 pub const OPERATIONS_PORT: u32 = 17;
 pub const PROCESS_PORT: u32 = 20;
@@ -32,6 +34,7 @@ pub struct SystemPorts {
     pub memory: bool,
     pub operations: bool,
     pub process: bool,
+    pub separate_share: bool,
 }
 
 impl SystemPorts {
@@ -40,6 +43,7 @@ impl SystemPorts {
             MEMORY_PORT => self.memory,
             OPERATIONS_PORT => self.operations,
             PROCESS_PORT => self.process,
+            SYSTEM_SHARE_PORT => self.separate_share,
             _ => false,
         }
     }
@@ -131,6 +135,8 @@ impl<const N: usize, const SLOTS: usize> Mailbox<N, SLOTS> {
     fn session(&self, endpoint: Endpoint) -> Option<&Session> {
         match &self.system_session {
             Some((ports, session)) if endpoint.domain.get() == 1 && ports.contains(endpoint.port) => Some(session),
+            Some((ports, _)) if ports.separate_share && endpoint.domain == APPLICATION.domain
+                && endpoint.port == APPLICATION_SHARE_PORT => self.application_session.as_ref(),
             _ if endpoint == APPLICATION => self.application_session.as_ref(),
             _ => None,
         }
@@ -340,7 +346,7 @@ mod tests {
     use crate::effect::ClockSample;
 
     const IPM: DomainId = DomainId::new(4);
-    const OPERATIONS: SystemPorts = SystemPorts { memory: false, operations: true, process: false };
+    const OPERATIONS: SystemPorts = SystemPorts { memory: false, operations: true, process: false, separate_share: false };
     const SYSTEM: Endpoint = Endpoint { domain: DomainId::new(1), port: 17 };
     const OTHER: Endpoint = Endpoint { domain: DomainId::new(1), port: 11 };
 
@@ -369,7 +375,7 @@ mod tests {
     #[test]
     fn memory_requests_require_the_current_session_on_the_bound_port_only() {
         let mut queue = Mailbox::<8, 2>::new();
-        let ports = SystemPorts { memory: true, operations: false, process: false };
+        let ports = SystemPorts { memory: true, operations: false, process: false, separate_share: false };
         let mut bytes = [0; PREFIX + 4];
         bytes[..PREFIX].copy_from_slice(&queue.bind_system(ports, 12.try_into().unwrap()).unwrap());
         bytes[PREFIX..].copy_from_slice(b"EA01");
@@ -387,6 +393,27 @@ mod tests {
         for sender in [OTHER, SYSTEM] {
             assert_eq!(next.outgoing(sender, &bytes), Some(&bytes[PREFIX..]));
         }
+    }
+
+    #[test]
+    fn separate_share_ports_follow_their_own_vm_session() {
+        let mut queue = Mailbox::<8, 2>::new();
+        let epoch = 23.try_into().unwrap();
+        let ports = SystemPorts { memory: true, process: true, operations: false, separate_share: true };
+        let system = queue.bind_system(ports, epoch).unwrap();
+        let application = queue.bind_application(epoch).unwrap();
+        let map = Endpoint { domain: SYSTEM.domain, port: SYSTEM_SHARE_PORT };
+        let offer = Endpoint { domain: APPLICATION.domain, port: APPLICATION_SHARE_PORT };
+        let mut bytes = [0; PREFIX + 1];
+        bytes[..PREFIX].copy_from_slice(&application);
+        assert_eq!(queue.outgoing(offer, &bytes), Some(&bytes[PREFIX..]));
+        assert_eq!(queue.outgoing(map, &bytes), None);
+        queue.disconnect(APPLICATION.domain);
+        assert_eq!(queue.outgoing(offer, &bytes), None);
+        bytes[..PREFIX].copy_from_slice(&system);
+        assert_eq!(queue.outgoing(map, &bytes), Some(&bytes[PREFIX..]));
+        queue.disconnect(SYSTEM.domain);
+        assert_eq!(queue.outgoing(map, &bytes), None);
     }
 
     #[test]

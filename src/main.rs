@@ -742,7 +742,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
                     || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process) }
-                    || manifest.event_channel_count() != if block_adapter || manifest.application_channel() { 3 } else { usize::from(system_channel) }))
+                    || manifest.event_channel_count() != if manifest.separate_application_channels() { 5 }
+                        else if block_adapter || manifest.application_channel() { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
             || (role == DomainRole::Hardware) != ((block_adapter || data_disk) && config.id == 2)
             || (role == DomainRole::Hardware
@@ -1870,6 +1871,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             memory: connected(system, ea_mailbox::MEMORY_PORT),
             operations: connected(system, ea_mailbox::OPERATIONS_PORT),
             process: connected(system, ea_mailbox::PROCESS_PORT),
+            separate_share: manifest.separate_application_channels(),
         };
         #[cfg(any(feature = "ea-system-query-test", feature = "ea-system-effect-test"))]
         serial::print(format_args!("[mBoot] System test epoch {}\n", control_epoch));
@@ -2518,7 +2520,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // アプリの申請は署名設定で有効な IPM 専用ポートに限る。
         #[cfg(feature = "ea-protected")]
         if application.as_ref().is_some_and(|app| app.index() == index)
-            && !ea_process::guest_call(vm_exit, manifest.application_channel())
+            && !ea_process::guest_call(vm_exit, manifest.application_channel(), manifest.separate_application_channels())
         {
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
             continue;

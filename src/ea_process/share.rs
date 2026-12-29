@@ -74,7 +74,8 @@ impl Template {
         let window = self.share.as_mut()?;
         let page = ea_control_page(&domains[caller], 32)?;
         if exit.hypercall_number == RESERVE_SHARE {
-            if !waiting(app, runnable[index], ea_mailbox::APPLICATION.port) {
+            let port = if self.budget.is_some() { ea_mailbox::APPLICATION_SHARE_PORT } else { ea_mailbox::APPLICATION.port };
+            if !waiting(app, runnable[index], port) {
                 return None;
             }
             #[cfg(feature = "ea-process-share-test")]
@@ -90,7 +91,8 @@ impl Template {
             return Some(0);
         }
 
-        if !waiting(&domains[target], runnable[target], ea_mailbox::MEMORY_PORT)
+        let port = if self.budget.is_some() { ea_mailbox::SYSTEM_SHARE_PORT } else { ea_mailbox::MEMORY_PORT };
+        if !waiting(&domains[target], runnable[target], port)
             || window.active() != Some(serial) || window.published()
         {
             return None;

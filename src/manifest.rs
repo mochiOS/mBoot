@@ -277,7 +277,7 @@ impl<'a> LaunchManifest<'a> {
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
             || !matches!((read_u16(bytes, 28)?, bytes[30], bytes[31]),
-                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00 | 0x3c00, 0, 0) | (0x1c00, 1.., 1..))
+                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00 | 0x3c00, 0, 0) | (0x1c00 | 0x7c00, 1.., 1..))
         {
             return Err(Error::InvalidManifest);
         }
@@ -432,7 +432,11 @@ impl<'a> LaunchManifest<'a> {
 
     /// 共有の申請とメッセージ送信は別の契約。送信予算を共有に流用しない。
     pub fn application_share(self) -> bool {
-        self.bytes[29] == 0x3c
+        self.bytes[29] == 0x3c || self.separate_application_channels()
+    }
+
+    pub fn separate_application_channels(self) -> bool {
+        self.bytes[29] == 0x7c
     }
 
     pub fn application_channel(self) -> bool {
@@ -450,7 +454,9 @@ impl<'a> LaunchManifest<'a> {
         {
             return Err(Error::InvalidManifest);
         }
-        let endpoints: &[(u32, u32)] = if self.application_channel() {
+        let endpoints: &[(u32, u32)] = if self.separate_application_channels() {
+            &[(1, 20), (1, 11), (3, 12), (1, 31), (3, 32)]
+        } else if self.application_channel() {
             &[(1, 20), (1, 11), (3, 12)]
         } else {
             &[(1, 20)]
@@ -1047,6 +1053,34 @@ mod tests {
             let mut changed = bytes.clone();
             changed[index] = value;
             assert_eq!(parse(&changed), Err(Error::InvalidManifest), "offset {index}");
+        }
+    }
+
+    #[test]
+    fn combined_contract_requires_distinct_signed_endpoints_and_budgets() {
+        let mut bytes = process_manifest();
+        let parse = |data: &[u8]| LaunchManifest::parse(data, Sha256::digest(data).into())
+            .map(|m| (m.application_share(), m.application_budget()));
+        bytes[29] = 0x7c;
+        assert_eq!(parse(&bytes), Err(Error::InvalidManifest));
+
+        let start = bytes.len();
+        bytes.resize(start + 2 * EVENT_CHANNEL_ENTRY_SIZE, 0);
+        let size = bytes.len() as u32;
+        bytes[16..20].copy_from_slice(&size.to_le_bytes());
+        bytes[20] = 5;
+        for (at, owner, port) in [(start, 1, 31), (start + EVENT_CHANNEL_ENTRY_SIZE, 3, 32)] {
+            bytes[at] = owner;
+            bytes[at + 4] = port;
+            bytes[at + 8] = 4;
+            bytes[at + 12] = port;
+        }
+        assert_eq!(parse(&bytes), Ok((true, Some((1, 8)))));
+        for (index, value) in [(29, 0x3c), (29, 0x1c), (30, 0), (31, 0), (start, 3),
+                               (start + 4, 11), (start + 8, 3), (start + 12, 12)] {
+            let mut changed = bytes.clone();
+            changed[index] = value;
+            assert_eq!(parse(&changed), Err(Error::InvalidManifest));
         }
     }
 
