@@ -148,28 +148,51 @@ def preserve_retpolines(elf, table, names, changes, excluded, targets):
 # Linux 6.12 の x86 機能番号。対象は development-image.sh の固定 CPU 構成だけ。
 ALWAYS = 117
 DIRECT_CALL = (2 << 16) | ALWAYS
+MTRR = 12
+PGE = 13
 CLFLUSH = 19
+SELFSNOOP = 27
 NX = 52
 RDTSCP = 59
 REP_GOOD = 112
 CX16 = 141
+PCID = 145
 XMM4_1 = 147
 POPCNT = 151
 XSAVE = 154
 HYPERVISOR = 159
 PREFETCHW = 200
+TOPOEXT = 214
+BPEXT = 218
+XCOMPACTED = 234
+ZEN = 252
 FSGSBASE = 288
 ERMS = 297
 AVX512F = 304
+SMAP = 308
+XSAVES = 323
+XFD = 324
+ZEN2 = 380
+ZEN4 = 382
+ZEN1 = 383
+LKGS = 402
+AMD_SSBD = 440
+VIRT_SSBD = 441
+CPPC = 443
 UMIP = 514
+PKU = 515
 OSPKE = 516
 SHSTK = 519
 LA57 = 528
+SRBDS_CTRL = 585
 SERIALIZE = 590
 HYBRID_CPU = 591
 ARCH_LBR = 595
+IBT = 596
+AMX_TILE = 600
+SPEC_CTRL_SSBD = 607
 LFENCE_RDTSC = 642
-SMAP = 308
+AMD_LBR_PMC_FREEZE = 672
 NOT_FSRS = (1 << 16) | 395
 NOT_FSRM = (1 << 16) | 580
 
@@ -207,7 +230,14 @@ def direct_call(elf, table, names, site, before, source, alternative):
 # Linux 6.12 x86_64 の CONFIG_X86_VMX_FEATURE_NAMES 有効時の配置に限る。
 CAPABILITY_OFFSET = 48
 PRESENT = (NX, HYPERVISOR, FSGSBASE)
-ABSENT = (CLFLUSH, XMM4_1, XSAVE, AVX512F, UMIP, OSPKE, SHSTK, LA57, SERIALIZE, HYBRID_CPU, ARCH_LBR)
+# 署名する AMD family 6 の CPU 構成に限定する。XSAVE は未提供で、
+# 基本リーフの上限は 0x0b、拡張リーフは 0x80000008 まで。
+ABSENT = (
+    MTRR, PGE, CLFLUSH, SELFSNOOP, PCID, XMM4_1, XSAVE, TOPOEXT, BPEXT,
+    XCOMPACTED, ZEN, AVX512F, SMAP, XSAVES, XFD, ZEN2, ZEN4, ZEN1, LKGS,
+    AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, SHSTK, LA57, SRBDS_CTRL,
+    SERIALIZE, HYBRID_CPU, ARCH_LBR, IBT, AMX_TILE, SPEC_CTRL_SSBD, AMD_LBR_PMC_FREEZE,
+)
 
 
 def cpu_branch(elf, table, names, site, before, source, alternative, feature):
@@ -417,6 +447,28 @@ def encode_changes(original, changes):
     return len(spans), body
 
 
+def address_limits(elf, table, changes, excluded):
+    size, address, _, offset = table[".text"]
+    # Linux 6.12 は CPU 別の命令を選んだ後でユーザーアドレスの上限を埋める。
+    # 開発用プロファイルのページテーブルは4段。ゲストの申告値は使用しない。
+    limits = set()
+    for site in sites(elf, table["runtime_ptr_USER_PTR_MAX"], 4):
+        index, at = divmod(site, PAGE)
+        if at + 8 > PAGE:
+            excluded.update((index, index + 1))
+            continue
+        if site < address or site + 8 > address + size:
+            continue
+        pos = offset + site - address
+        before = elf[pos:pos + 8]
+        if before != struct.pack("<Q", 0x0123456789abcdef):
+            raise ValueError("unexpected user address limit placeholder")
+        limits.add(index)
+        changes[index].append((at, before, struct.pack("<Q", (1 << 47) - PAGE)))
+
+    return limits
+
+
 def edits(elf, table, names, dispatch_page, targets):
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
@@ -425,12 +477,16 @@ def edits(elf, table, names, dispatch_page, targets):
     excluded = excluded_pages(elf, table)
     changes = defaultdict(list)
     alternatives(elf, table, names, changes, excluded, targets)
+    limits = address_limits(elf, table, changes, excluded)
+
+    # 上限値だけを更新するページにも同じ命令検査を適用する。
+    review = targets | limits
     # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
     for site in sites(elf, table[".smp_locks"], 4):
         index, at = divmod(site, PAGE)
         if site < address or (index + 1) * PAGE > address + size:
             continue
-        if index not in targets or elf[offset + site - address] != 0xf0:
+        if index not in review or elf[offset + site - address] != 0xf0:
             excluded.add(index)
             continue
         changes[index].append((at, b"\xf0", b"\x3e"))
@@ -456,25 +512,8 @@ def edits(elf, table, names, dispatch_page, targets):
                 continue
             changes[index].append((at, before, after))
 
-    # Linux 6.12 は CPU 別の命令を選んだ後でユーザーアドレスの上限を埋める。
-    # 開発用プロファイルのページテーブルは4段。ゲストの申告値は使用しない。
-    limits = set()
-    for site in sites(elf, table["runtime_ptr_USER_PTR_MAX"], 4):
-        index, at = divmod(site, PAGE)
-        if at + 8 > PAGE:
-            excluded.update((index, index + 1))
-            continue
-        if site < address or site + 8 > address + size:
-            continue
-        pos = offset + site - address
-        before = elf[pos:pos + 8]
-        if before != struct.pack("<Q", 0x0123456789abcdef):
-            raise ValueError("unexpected user address limit placeholder")
-        limits.add(index)
-        changes[index].append((at, before, struct.pack("<Q", (1 << 47) - PAGE)))
-
-    static_calls(elf, table, names, changes, excluded, targets)
-    preserve_retpolines(elf, table, names, changes, excluded, targets)
+    static_calls(elf, table, names, changes, excluded, review)
+    preserve_retpolines(elf, table, names, changes, excluded, review)
     for index in sorted(changes.keys() - excluded):
         page = physical + index * PAGE - address
         if page == dispatch_page:

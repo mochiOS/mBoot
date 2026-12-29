@@ -131,20 +131,8 @@ mboot_hypercall:
     .balign 8
 __start_static_call_sites:
     .popsection
-    .set probe,0
-.rept 415
-    .if probe == 0
-    .set feature,288
-    .elseif probe == 1
-    .set feature,514
-    .elseif probe == 2
-    .set feature,519
-    .elseif probe == 3
-    .set feature,591
-    .else
-    .set feature,528
-    .endif
-    .set probe,probe+1
+.macro probe_page id
+    .set feature,\id
 1:  jmp __x86_return_thunk
 3:  .quad 0x0123456789abcdef
 4:  jmp 5f
@@ -194,6 +182,15 @@ __start_static_call_sites:
     .long 1b - .
     .popsection
     .balign 4096,0xcc
+.endm
+
+.set probes,0
+.irp id,288,514,519,591,12,13,27,145,214,218,234,252,323,324,380,382,383,402,440,441,443,515,585,596,600,607,672
+    probe_page \id
+    .set probes,probes+1
+.endr
+.rept 415-probes
+    probe_page 528
 .endr
 .global __x86_return_thunk
 __x86_return_thunk:
@@ -218,7 +215,7 @@ pv_ops:
     .quad native_io_delay
 .global boot_cpu_data
 boot_cpu_data:
-    .zero 128
+    .zero 160
 .section .rodata,"a"
 .global __start_static_call_sites, __stop_static_call_sites
 __stop_static_call_sites:
@@ -308,6 +305,25 @@ for invalid in ([(0, b"ab", b"Ab"), (1, b"b", b"B")], [(0, b"ab", b"a")],
     except ValueError:
         continue
     raise SystemExit("invalid Linux patch accepted")
+
+# CPU 別の変更表にないページも、上限値と LOCK 接頭辞をまとめて検査する。
+def bound_page(prefix):
+    page = bytearray(4096)
+    page[0] = prefix
+    struct.pack_into("<Q", page, 8, 0x0123456789abcdef)
+    image = page + struct.pack("<ii", -4096, 8 - 4100)
+    table = {name: (0, 0, 0, 0) for name in (
+        ".altinstructions", ".altinstr_replacement", ".return_sites",
+        ".ibt_endbr_seal", ".retpoline_sites", ".rodata")}
+    table[".text"] = (4096, 0x1000, 0x1000, 0)
+    table[".smp_locks"] = (4, 0x2000, 0, 4096)
+    table["runtime_ptr_USER_PTR_MAX"] = (4, 0x2004, 0, 4100)
+    names = {"__start_static_call_sites": 0, "__stop_static_call_sites": 0}
+    return list(rules["edits"](image, table, names, 0x3000, set()))
+
+body = struct.pack("<HHBBHHQQ", 0, 1, 0xf0, 0x3e, 8, 8, 0x0123456789abcdef, (1 << 47) - 4096)
+if bound_page(0xf0) != [(0x1000, 2, body, False, True)] or bound_page(0x90):
+    raise SystemExit("incorrect user limit page outside CPU alternatives")
 
 select = rules["select_pages"]
 required = (1, 1, bytes(10), False, True)
