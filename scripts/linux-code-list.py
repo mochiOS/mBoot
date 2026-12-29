@@ -1028,7 +1028,7 @@ def require_user_bounds(elf, table, selected):
             raise ValueError("missing signed Linux user address limit page")
 
 
-def build(elf, table, names, dispatch, reject):
+def build(elf, table, names, dispatch, reject, member=None):
     if dispatch[:16] != b"mBoot-CodeRule-1" or dispatch[16:48] != sha256(elf).digest():
         raise ValueError("wrong dispatch image")
     dispatch_page, domain, count = struct.unpack_from("<QII", dispatch, 80)
@@ -1063,6 +1063,9 @@ def build(elf, table, names, dispatch, reject):
     selected.append((dispatch_page, count, dispatch[96:], False, False))
     selected.sort(key=lambda entry: entry[0])
     page_count = len(selected)
+    # 拒否試験の位置は署名する一覧の先頭を1とする。既定は従来どおり末尾。
+    if member is not None and (not reject or not 1 <= member <= page_count):
+        raise ValueError("invalid Linux rejection member")
     limit = (WINDOW_PAGES - (1 if saved else page_count)) * PAGE - 8
     version = b"mBoot-CodeList-3" if saved else b"mBoot-CodeList-2"
     result = bytearray(struct.pack("<16sI", version, page_count))
@@ -1072,7 +1075,7 @@ def build(elf, table, names, dispatch, reject):
         if len(result) + 4 + len(rule) > limit:
             raise ValueError("Linux rules exceed staging area")
         total += number
-        if reject and i == page_count - 1:
+        if reject and i + 1 == (member or page_count):
             rule[48] ^= 1
         result += struct.pack("<I", len(rule)) + rule
 
@@ -1096,5 +1099,6 @@ if __name__ == "__main__":
     work = Path(sys.argv[1])
     body = work / "body"
     result = build(Path(sys.argv[2]).read_bytes(), sections(work / "sections"),
-                   symbols(work / "symbols"), body.read_bytes(), sys.argv[3].endswith("-reject"))
+                   symbols(work / "symbols"), body.read_bytes(), sys.argv[3].endswith("-reject"),
+                   int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None)
     body.write_bytes(result)

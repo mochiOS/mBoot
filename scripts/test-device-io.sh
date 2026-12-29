@@ -323,7 +323,7 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
     nm --defined-only "$kernel" > "$WORK/symbols"
     objdump -h "$kernel" > "$WORK/sections"
     read -r expected_page expected_count < <(python3 "$ROOT/scripts/check-linux-code-list.py" \
-        "$WORK" "$kernel" "$expected_page")
+        "$WORK" "$kernel" "$expected_page" "$1" "${MBOOT_TEST_REJECT_MEMBER-}")
 fi
 
 if [[ ${1:-} == nvme-code-alt-linux-reject ]]; then

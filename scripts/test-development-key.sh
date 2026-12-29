@@ -279,6 +279,22 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
     tail -c 64 "$work/$mode.rule" > "$work/signature"
     verify "$mode"
 done
+# 末尾以外の不一致でも、署名される差分は指定した1件の CPU 識別値だけに限る。
+MBOOT_TEST_REJECT_MEMBER=32 bash "$script" nvme-code-alt-linux-reject bash -eu -c '
+    cp "$MBOOT_CODE_RULE" "$TMPDIR/linux-interior.rule"
+    cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/linux-interior.der"
+'
+head -c -64 "$work/linux-interior.rule" > "$work/body"
+tail -c 64 "$work/linux-interior.rule" > "$work/signature"
+verify linux-interior
+
+for member in 0 418; do
+    if MBOOT_TEST_REJECT_MEMBER=$member bash "$script" nvme-code-alt-linux-reject true 2>"$work/reason"; then exit 1; fi
+    grep -Fq 'invalid Linux rejection member' "$work/reason"
+done
+if MBOOT_TEST_REJECT_MEMBER=32 bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'invalid Linux rejection member' "$work/reason"
+
 objcopy --dump-section .text="$work/original.text" "$MDRIVER_KERNEL" "$work/original.elf"
 python3 - "$work" <<'CHECK'
 import runpy
@@ -739,6 +755,11 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
     if good[:-1] != bad[:-1] or bad[-1] != expected:
         raise SystemExit('unexpected change outside final CPU profile')
     if mode.endswith('linux'):
+        interior = list(members("linux-interior"))
+        expected = bytearray(good[31])
+        expected[48] ^= 1
+        if interior != good[:31] + [expected] + good[32:]:
+            raise SystemExit("unexpected change outside Linux profile 32")
         if good[0][92:] != struct.pack('<IHH', 1, 0, 3) + bytes.fromhex('90 90 90 0f 1f 00'):
             raise SystemExit('invalid rule before dispatch')
         if good[1] != list(members('nvme-code-alt-list'))[0]:

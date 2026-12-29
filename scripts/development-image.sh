@@ -155,7 +155,7 @@ prepare_rule() {
         }
     ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
     if [[ $mode == nvme-code-alt-linux* ]]; then
-        python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode"
+        python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
     fi
     python3 "$ROOT/scripts/sign-development-rule.py" "$WORK"
 }

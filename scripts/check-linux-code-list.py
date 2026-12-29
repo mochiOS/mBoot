@@ -161,6 +161,17 @@ if saved != ("mboot_saved_rules" in names):
 count, = struct.unpack_from("<I", image, start + 16)
 if not 2 <= count < 448:
     raise SystemExit("invalid Linux page count")
+# 生成処理から独立に固定 CPU の識別値を計算し、拒否試験での相違が
+# 指定位置の1件だけであることを実際の起動イメージから確認する。
+edx = sum(1 << bit for bit in (0, 4, 5, 6, 8, 9, 15, 23, 24, 25, 26))
+cpu = struct.pack("<II12s16I", 2, 11, b"AuthcAMDenti", 0x6a0, 1 << 16, 0x80200000, edx,
+                  0, 1, 0, 0, 0, 0, 0, 0x20100800, 0x3024, 0, 0, 0)
+profile = sha256(b"mBoot-x86-code-v1" + cpu).digest()
+reject = len(sys.argv) > 4 and sys.argv[4] == "nvme-code-alt-linux-reject"
+position = sys.argv[5] if len(sys.argv) > 5 else ""
+member = int(position) if position else count
+if not 1 <= member <= count or (position and not reject):
+    raise SystemExit("invalid Linux rejection member")
 cursor = start + 20
 length, _, physical, code = table[".text"]
 restored = {}
@@ -170,6 +181,11 @@ for _ in range(count):
     rule = image[cursor + 4:cursor + 4 + size]
     if not 102 <= size <= 4096 or len(rule) != size or rule[:48] != b"mBoot-CodeRule-1" + digest:
         raise SystemExit("invalid Linux code rule")
+    expected = bytearray(profile)
+    if reject and len(pages) + 1 == member:
+        expected[0] ^= 1
+    if rule[48:80] != expected:
+        raise SystemExit("incorrect signed Linux CPU profile")
     page, domain = struct.unpack_from("<QI", rule, 80)
     if domain != 5 or page % 4096 or (pages and page <= pages[-1]):
         raise SystemExit("invalid Linux code target")
@@ -204,4 +220,6 @@ if saved and thunk % 4096 == 0:
 if "mboot_read_code" in names:
     check_user_bounds(elf, table, restored)
     check_population_counts(elf, table, names, restored, unchanged)
+if reject:
+    print(f"verified Linux profile mismatch only at member {member}/{count}", file=sys.stderr)
 print(hex(pages[0]), count)

@@ -735,14 +735,23 @@ mod tests {
     }
 
     #[test]
-    fn extended_publication_checks_last_target_before_first_write() {
-        for invalid in [true, false] {
-            check_extended_publication::<417>(invalid, false);
-            check_extended_publication::<447>(invalid, true);
-        }
+    fn extended_publication_checks_each_mapping_before_first_write() {
+        check_extended_publication::<417>(false);
+        check_extended_publication::<447>(true);
     }
 
-    fn check_extended_publication<const COUNT: usize>(invalid: bool, saved: bool) {
+    fn check_extended_publication<const COUNT: usize>(saved: bool) {
+        // 元ページと凍結した転送領域のどこに書き込みの痕跡があっても公開しない。
+        for index in 0..COUNT {
+            check_publication::<COUNT>(saved, Some((0, index)));
+        }
+        for index in 0..448 {
+            check_publication::<COUNT>(saved, Some((1, index)));
+        }
+        check_publication::<COUNT>(saved, None);
+    }
+
+    fn check_publication<const COUNT: usize>(saved: bool, dirty: Option<(usize, usize)>) {
         extern crate std;
         let mut links = super::super::TestDirectories::new();
         let mut leaves = [Page([0; ENTRY_COUNT]), Page([0; ENTRY_COUNT])];
@@ -772,17 +781,18 @@ mod tests {
 
             let last = stage.candidate(COUNT - 1).unwrap();
             assert_eq!(last + PAGE_SIZE, host + LARGE_PAGE_SIZE + CodeStaging::LIST_SIZE);
-            if invalid {
-                leaves[0].0[COUNT - 1] |= DIRTY;
-            }
-            let before = leaves[0].0;
-            let published = CodeTarget::publish_batch(&targets, stage);
-            if invalid {
-                assert!(published.is_err());
-                assert_eq!(leaves[0].0, before);
+            if let Some((table, index)) = dirty {
+                leaves[table].0[index] |= DIRTY;
+                let before = [leaves[0].0, leaves[1].0];
+                assert!(stage.verify_pending(&memory, &targets).is_err());
+                assert!(CodeTarget::publish_batch(&targets, stage).is_err());
+                assert_eq!(leaves[0].0, before[0]);
+                assert_eq!(leaves[1].0, before[1]);
                 return;
             }
-            published.unwrap().verify(&targets).unwrap();
+
+            stage.verify_pending(&memory, &targets).unwrap();
+            CodeTarget::publish_batch(&targets, stage).unwrap().verify(&targets).unwrap();
             assert_eq!(leaves[0].0[COUNT - 1], last | EXECUTABLE);
             assert_eq!(leaves[1].0[447], last | NPT_PRESENT_USER_NO_EXECUTE);
         }
