@@ -98,19 +98,22 @@ def replacement(feature, before, alternative, site, source, names):
     return struct.pack("<Bi", 0xe8, target - site - 5)
 
 
-def alternatives(elf, table, names, changes, excluded):
+def alternatives(elf, table, names, changes, excluded, targets):
     size, base, _, offset = table[".altinstructions"]
     text_size, text, _, code = table[".text"]
     length, start, _, data = table[".altinstr_replacement"]
     if size % 14 or offset + size > len(elf) or data + length > len(elf):
         raise ValueError("invalid alternative sections")
 
-    covered = set()
     for i in range(0, size, 14):
         old, new, feature, n, m = struct.unpack_from("<iiIBB", elf, offset + i)
         site = base + i + old
         source = base + i + 4 + new
         index, at = divmod(site, PAGE)
+        if text <= site < text + text_size:
+            targets.add(index)
+            if at + n > PAGE and (index + 1) * PAGE < text + text_size:
+                targets.add(index + 1)
         if at + n > PAGE:
             excluded.update((index, index + 1))
             continue
@@ -126,20 +129,18 @@ def alternatives(elf, table, names, changes, excluded):
         if after is None:
             excluded.add(index)
             continue
-        covered.add(index)
         if before != after:
             changes[index].append((at, before, after))
-    return covered
 
 
-def edits(elf, table, names, first):
+def edits(elf, table, names, first, targets):
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
         raise ValueError("invalid text mapping")
 
     excluded = excluded_pages(elf, table, names)
     changes = defaultdict(list)
-    covered = alternatives(elf, table, names, changes, excluded)
+    alternatives(elf, table, names, changes, excluded, targets)
     for name, after in ((".return_sites", RETURN), (".ibt_endbr_seal", SEALED)):
         for site in sites(elf, table[name], 4):
             index, at = divmod(site, PAGE)
@@ -193,7 +194,7 @@ def edits(elf, table, names, first):
             body += struct.pack("<HH", at, len(before)) + before + after
             end = at + len(before)
         if 96 + len(body) <= PAGE:
-            yield page, len(ordered), body, index in covered, index in limits
+            yield page, len(ordered), body, index in targets, index in limits
 
 
 def build(elf, table, names, dispatch, reject):
@@ -209,10 +210,15 @@ def build(elf, table, names, dispatch, reject):
     pages = 1
     total = 1
     # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。送信順は物理ページ順。
-    choices = sorted(edits(elf, table, names, first),
+    targets = set()
+    choices = sorted(edits(elf, table, names, first, targets),
                      key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
     selected = sorted(choices[:COUNT - 1])
-    covered = 1 + sum(entry[3] for entry in selected)
+    # 一覧の件数と、CPU 別の変更表に載るページの網羅率は別に集計する。
+    _, address, physical, _ = table[".text"]
+    selected_pages = {first, *(entry[0] for entry in selected)}
+    target_pages = {physical + index * PAGE - address for index in targets}
+    covered = len(selected_pages & target_pages)
     limits = sum(entry[4] for entry in selected)
     if not limits:
         raise ValueError("no signed user address limit")
@@ -227,7 +233,8 @@ def build(elf, table, names, dispatch, reject):
         result += struct.pack("<I", len(rule)) + rule
         if pages == COUNT:
             print(f"Linux code list: {pages} pages, {total} changes, {len(result)} bytes, "
-                  f"{covered} pages with CPU alternatives, {limits} pages with user bounds")
+                  f"{covered}/{len(target_pages)} .text pages with CPU alternatives, "
+                  f"{limits} pages with user bounds")
             return result
     raise ValueError("too few eligible Linux code pages")
 

@@ -145,6 +145,13 @@ __stop_static_call_sites:
     .long 2f - .
     .long 271
     .byte 5,5
+    # 同じページの重複と、別の変更表と重なる対象外ページ。
+    .rept 2
+    .long mboot_call_slow - .
+    .long 2f - .
+    .long 271
+    .byte 5,5
+    .endr
 .section .altinstr_replacement,"ax"
 2:  jmp mboot_call_svm
 .section .ibt_endbr_seal,"a"
@@ -175,7 +182,10 @@ for mode in nvme-code-alt-list nvme-code-alt-list-reject nvme-code-alt-linux nvm
     bash "$script" "$mode" bash -eu -c '
         cp "$MBOOT_CODE_RULE" "$TMPDIR/$1.rule"
         cp "$MBOOT_CODE_RULE_KEY" "$TMPDIR/$1.der"
-    ' _ "$mode"
+    ' _ "$mode" > "$work/$mode.log"
+    if [[ $mode == nvme-code-alt-linux* ]]; then
+        grep -Fq '1/2 .text pages with CPU alternatives' "$work/$mode.log"
+    fi
     head -c -64 "$work/$mode.rule" > "$work/body"
     tail -c 64 "$work/$mode.rule" > "$work/signature"
     verify "$mode"
