@@ -38,7 +38,7 @@ PV_CALLS = (
 def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"rep_movs_alternative", "rep_stos_alternative",
-                "__x86_indirect_thunk_array", "mboot_keep_static_call",
+                "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
                 "pv_ops", "BUG_func", *PV_CALLS}
     result = {}
     for line in path.read_text().splitlines():
@@ -147,9 +147,13 @@ ALWAYS = 117
 DIRECT_CALL = (2 << 16) | ALWAYS
 POPCNT = 151
 HYPERVISOR = 159
+FSGSBASE = 288
+UMIP = 514
 OSPKE = 516
+SHSTK = 519
 LA57 = 528
 SERIALIZE = 590
+HYBRID_CPU = 591
 ARCH_LBR = 595
 SMAP = 308
 NOT_FSRS = (1 << 16) | 395
@@ -185,9 +189,16 @@ def direct_call(elf, table, names, site, before, source, alternative):
     return struct.pack("<BiB", 0xe8, target - site - 5, 0x90)
 
 
-def cpu_branch(elf, table, site, before, source, alternative, feature):
+# mBoot の CPUID では leaf 7 の EBX bit 0 だけが立つ。
+# Linux 6.12 x86_64 の CONFIG_X86_VMX_FEATURE_NAMES 有効時の配置に限る。
+CAPABILITY_OFFSET = 48
+PRESENT = (HYPERVISOR, FSGSBASE)
+ABSENT = (UMIP, OSPKE, SHSTK, LA57, SERIALIZE, HYBRID_CPU, ARCH_LBR)
+
+
+def cpu_branch(elf, table, names, site, before, source, alternative, feature):
     # static_cpu_has は同じ位置に既定の分岐と、機能が有効な場合の空命令を重ねる。
-    if feature not in (HYPERVISOR, OSPKE, LA57, SERIALIZE, ARCH_LBR):
+    if feature not in PRESENT + ABSENT or "boot_cpu_data" not in names:
         return None
     if len(before) != 5 or before[0] != 0xe9 or len(alternative) != 5 or alternative[0] != 0xe9:
         return None
@@ -200,6 +211,10 @@ def cpu_branch(elf, table, site, before, source, alternative, feature):
     test = elf[pos:pos + 18]
     if test[:2] != b"\xf6\x05" or test[6] != 1 << (feature % 8):
         return None
+    # ビット番号の下位3ビットだけでなく、検査する機能のバイト位置も確認する。
+    operand = aux + 7 + struct.unpack_from("<i", test, 2)[0]
+    if operand != names["boot_cpu_data"] + CAPABILITY_OFFSET + feature // 8:
+        return None
     if test[7:9] != b"\x0f\x85" or test[13] != 0xe9:
         return None
 
@@ -210,7 +225,7 @@ def cpu_branch(elf, table, site, before, source, alternative, feature):
         return None
     if not text <= target < text + length:
         return None
-    if feature == HYPERVISOR:
+    if feature in PRESENT:
         return bytes.fromhex("0f 1f 44 00 00")
 
     # Linux の __apply_relocation と同じく、届く場合だけ短い分岐に変換する。
@@ -221,7 +236,8 @@ def cpu_branch(elf, table, site, before, source, alternative, feature):
 
 
 def replacement(feature, before, alternative, site, source, names):
-    if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xbe"):
+    if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xb9", b"\x48\xba",
+                                             b"\x48\xbe", b"\x48\xbf"):
         if before[2:] == struct.pack("<Q", (1 << 47) - PAGE) and alternative == before[:2] + struct.pack("<Q", (1 << 56) - PAGE):
             return before
 
@@ -283,7 +299,7 @@ def alternatives(elf, table, names, changes, excluded, targets):
             if not start <= base + i + 18 + repl <= start + length:
                 excluded.add(index)
                 continue
-            after = cpu_branch(elf, table, site, before, source, alternative, condition)
+            after = cpu_branch(elf, table, names, site, before, source, alternative, condition)
             next(entries)
         else:
             after = replacement(feature, before, alternative, site, source, names)
@@ -370,6 +386,29 @@ def edits(elf, table, names, dispatch_page, targets):
             yield page, len(ordered), body, index in targets, index in limits
 
 
+def select_pages(choices, count, budget):
+    # 上限値の修正を優先し、次に CPU 別の対象をできるだけ多く収める。
+    # 同じ分類では短い規則から選び、署名対象を決めた後には削らない。
+    required = [entry for entry in choices if entry[4]]
+    cpu = [entry for entry in choices if entry[3] and not entry[4]]
+    other = [entry for entry in choices if not entry[3] and not entry[4]]
+    slots = count - len(required)
+    if slots < 0:
+        raise ValueError("too many user address limit pages")
+    if len(choices) < count:
+        raise ValueError("too few eligible Linux code pages")
+
+    used = sum(len(entry[2]) for entry in required)
+    n = min(slots, len(cpu))
+    used += sum(len(entry[2]) for entry in cpu[:n] + other[:slots - n])
+    while used > budget and n and slots - n < len(other):
+        used += len(other[slots - n][2]) - len(cpu[n - 1][2])
+        n -= 1
+    if used > budget:
+        raise ValueError("Linux rules exceed staging area")
+    return required + cpu[:n] + other[:slots - n]
+
+
 def build(elf, table, names, dispatch, reject):
     if dispatch[:16] != b"mBoot-CodeRule-1" or dispatch[16:48] != sha256(elf).digest():
         raise ValueError("wrong dispatch image")
@@ -381,17 +420,18 @@ def build(elf, table, names, dispatch, reject):
     targets = set()
     choices = sorted(edits(elf, table, names, dispatch_page, targets),
                      key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
-    selected = choices[:COUNT - 1]
-    limits = sum(entry[4] for entry in selected)
+    limits = sum(entry[4] for entry in choices)
     if not limits:
         raise ValueError("no signed user address limit")
-    if len(selected) != COUNT - 1:
-        raise ValueError("too few eligible Linux code pages")
+
+    # 一覧ヘッダー、各規則の長さと固定部、切替命令の本文を先に確保する。
+    limit = (448 - COUNT) * PAGE - 8
+    budget = limit - 20 - COUNT * (4 + 96) - len(dispatch[96:])
+    selected = select_pages(choices, COUNT - 1, budget)
 
     # 呼び出し方式の切替も一つの規則として、全体を物理ページ順に並べる。
     selected.append((dispatch_page, count, dispatch[96:], False, False))
     selected.sort(key=lambda entry: entry[0])
-    limit = (448 - COUNT) * PAGE - 8
     result = bytearray(struct.pack("<16sI", b"mBoot-CodeList-2", COUNT))
     total = 0
     for i, (page, number, body, _, _) in enumerate(selected):

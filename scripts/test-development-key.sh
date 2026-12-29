@@ -131,7 +131,20 @@ mboot_hypercall:
     .balign 8
 __start_static_call_sites:
     .popsection
+    .set probe,0
 .rept 415
+    .if probe == 0
+    .set feature,288
+    .elseif probe == 1
+    .set feature,514
+    .elseif probe == 2
+    .set feature,519
+    .elseif probe == 3
+    .set feature,591
+    .else
+    .set feature,528
+    .endif
+    .set probe,probe+1
 1:  jmp __x86_return_thunk
 3:  .quad 0x0123456789abcdef
 4:  jmp 5f
@@ -159,8 +172,8 @@ __start_static_call_sites:
     .popsection
     .pushsection .altinstr_aux,"ax"
 5:  .byte 0xf6,0x05
-    .long 0
-    .byte 1,0x0f,0x85
+    .long boot_cpu_data + 48 + (feature >> 3) - . - 5
+    .byte (1 << (feature & 7)),0x0f,0x85
     .long 4b + 5 - . - 4
     jmp 6b
     .popsection
@@ -171,7 +184,7 @@ __start_static_call_sites:
     .pushsection .altinstructions,"a"
     .long 4b - .,7b - .,117
     .byte 5,5
-    .long 4b - .,8b - .,528
+    .long 4b - .,8b - .,feature
     .byte 5,0
     .popsection
     .pushsection runtime_ptr_USER_PTR_MAX,"a"
@@ -203,6 +216,9 @@ BUG_func:
 .section .data,"aw"
 pv_ops:
     .quad native_io_delay
+.global boot_cpu_data
+boot_cpu_data:
+    .zero 128
 .section .rodata,"a"
 .global __start_static_call_sites, __stop_static_call_sites
 __stop_static_call_sites:
@@ -270,6 +286,32 @@ import struct
 import sys
 from pathlib import Path
 
+import runpy
+
+rules = runpy.run_path("scripts/linux-code-list.py")
+select = rules["select_pages"]
+required = (1, 1, bytes(10), False, True)
+small = (2, 1, bytes(6), True, False)
+large = (3, 1, bytes(12), True, False)
+other = (4, 1, bytes(8), False, False)
+choices = [required, small, large, other]
+if select(choices, 3, 28) != choices[:3] or select(choices, 3, 27) != [required, small, other]:
+    raise SystemExit("incorrect rule budget")
+try:
+    select(choices, 3, 23)
+except ValueError:
+    pass
+else:
+    raise SystemExit("missing mandatory limit page")
+
+for opcode in (0xb8, 0xb9, 0xba, 0xbe, 0xbf):
+    before = struct.pack('<BBQ', 0x48, opcode, (1 << 47) - 4096)
+    after = struct.pack('<BBQ', 0x48, opcode, (1 << 56) - 4096)
+    if rules["replacement"](528, before, after, 0, 0, {}) != before:
+        raise SystemExit("unexpected LA57 replacement")
+    if rules["replacement"](528, before, after[:-1] + b"x", 0, 0, {}) is not None:
+        raise SystemExit("invalid LA57 bound accepted")
+
 def members(name):
     body = (Path(sys.argv[1]) / (name + '.rule')).read_bytes()[:-64]
     if struct.unpack_from('<16sI', body) != (b'mBoot-CodeList-2', 417):
@@ -306,7 +348,8 @@ for mode in ('nvme-code-alt-list', 'nvme-code-alt-linux'):
             limit = struct.pack('<HHQQ', 5, 8, 0x0123456789abcdef, (1 << 47) - 4096)
             if rule[92:130] != head + bytes.fromhex('c3 cc cc cc cc') + limit:
                 raise SystemExit('invalid Linux return rule')
-            if rule[130:135] != struct.pack('<HHB', 13, 5, 0xe9) or rule[139:144] != bytes.fromhex('eb 0b cc cc cc'):
+            branch = '0f 1f 44 00 00' if i == 0 else 'eb 0b cc cc cc'
+            if rule[130:135] != struct.pack('<HHB', 13, 5, 0xe9) or rule[139:144] != bytes.fromhex(branch):
                 raise SystemExit('invalid nested Linux alternative')
             if rule[144:150] != struct.pack('<HHBB', 27, 1, 0xf0, 0x3e):
                 raise SystemExit('invalid single CPU lock prefix')
@@ -328,6 +371,20 @@ for at in 14 $((419*4096+27)) $((419*4096+30)) $((419*4096+38)) $((834*4096+45))
         grep -Fq 'too few eligible Linux code pages' "$work/reason"
     fi
 done
+
+# 判定ビットが合っていても、別の機能のバイトを読む命令は採用しない。
+objcopy --dump-section .altinstr_aux="$work/aux" "$MDRIVER_KERNEL" "$work/copy"
+python3 - "$work/aux" <<'CHECK'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+data = bytearray(path.read_bytes())
+data[2] ^= 1
+path.write_bytes(data)
+CHECK
+objcopy --update-section .altinstr_aux="$work/aux" "$MDRIVER_KERNEL" "$work/bad-feature"
+if MDRIVER_KERNEL="$work/bad-feature" bash "$script" nvme-code-alt-linux true 2>"$work/reason"; then exit 1; fi
+grep -Fq 'too few eligible Linux code pages' "$work/reason"
 
 # 間接呼び出しの表が期待する関数と異なる場合、直接呼び出しを署名しない。
 printf '\x01\x00\x00\x81\xff\xff\xff\xff' > "$work/wrong-pointer"
