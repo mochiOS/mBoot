@@ -106,9 +106,11 @@ impl Admission {
             return None;
         }
         let review = self.review.next_request()?;
+        self.review = review;
+        self.state = ExecState::Cancelled;
         let id = driver.domain.id().get();
 
-        // 全機器を止めてから一覧と NPT を読む。失敗時は VM を再開しない。
+        // 全機器を止めてから一覧と NPT を読む。無効な候補は公開せずに拒否する。
         let mut paused: [Option<PausedDma>; mboot::manifest::MAX_DEVICE_COUNT] =
             core::array::from_fn(|_| None);
         let mut requesters = [0_u16; mboot::manifest::MAX_DEVICE_COUNT];
@@ -149,7 +151,9 @@ impl Admission {
         }
         self.sorted.copy_from_slice(&self.pages);
         self.sorted.sort_unstable();
-        if self.sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        if self.sorted.windows(2).any(|pair| pair[0] == pair[1])
+            || unsafe { memory.validate_linux_runtime_code(&self.sorted, limit) }.is_err()
+        {
             resume_all(pci, &mut paused[..count]);
             return None;
         }
@@ -166,7 +170,6 @@ impl Admission {
         }
         resume_all(pci, &mut paused[..count]);
 
-        self.review = review;
         self.state = ExecState::Checking(0);
         serial::print(format_args!(
             "[mBoot] Linux executable pages frozen count={}\n", self.count()

@@ -727,12 +727,11 @@ impl NestedPageTable {
         Ok(())
     }
 
-    /// Linux の実行候補をまとめて読み取り専用・実行禁止にする。
+    /// Linux の実行候補を変更せずに検査する。
     ///
     /// # Safety
     /// 呼び出し側は対象 VM の全 vCPU、機器 DMA と共有先の書き込みを停止する。
-    /// 成功後はネストした変換を無効化してから IPM に内容を提示すること。
-    pub unsafe fn freeze_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+    pub unsafe fn validate_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
         if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
             || pages.is_empty() || limit > self.guest_memory_size()
             || pages.windows(2).any(|pair| pair[0] >= pair[1])
@@ -754,6 +753,16 @@ impl NestedPageTable {
                 return Err(Error::InvalidState);
             }
         }
+        Ok(())
+    }
+
+    /// Linux の検査済み実行候補をまとめて読み取り専用・実行禁止にする。
+    ///
+    /// # Safety
+    /// 呼び出し側は対象 VM の全 vCPU、機器 DMA と共有先の書き込みを停止する。
+    /// 成功後はネストした変換を無効化してから IPM に内容を提示すること。
+    pub unsafe fn freeze_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+        unsafe { self.validate_linux_runtime_code(pages, limit)? };
         for &page in pages {
             let (table, slot) = self.page_entry(page)?;
             let value = self.guest_base + page | NPT_PRESENT_USER_NO_EXECUTE;
@@ -1850,6 +1859,11 @@ mod tests {
         let original = layout.guest_base + 2 * PAGE_SIZE | NPT_PRESENT_WRITE_USER | (1 << 63);
         leaves.0[3] &= !2;
         assert_eq!(
+            unsafe { table.validate_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidState)
+        );
+        assert_eq!(leaves.0[2], original);
+        assert_eq!(
             unsafe { table.freeze_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
             Err(Error::InvalidState)
         );
@@ -1861,6 +1875,11 @@ mod tests {
         assert_eq!(leaves.0[2], original);
         leaves.0[3] |= 2;
 
+        assert_eq!(
+            unsafe { table.validate_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Ok(())
+        );
+        assert_eq!(leaves.0[2], original);
         assert_eq!(
             unsafe { table.freeze_linux_runtime_code(&[3 * PAGE_SIZE, 2 * PAGE_SIZE], 4 * PAGE_SIZE) },
             Err(Error::InvalidPage)
