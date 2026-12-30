@@ -243,6 +243,15 @@ for my $domain (@{$config->{domains}}) {
     if (($domain->{role} eq 'ipm') != ($domain->{image} eq 'ipm')) {
         die "IPM image and role must be selected together\n";
     }
+    if ($domain->{role} eq 'driver' && $domain->{image} ne 'mdriver') {
+        (my $suffix = $domain->{image}) =~ s/^mdriver-//;
+        $suffix = uc($suffix);
+        $domain_images{$domain->{image}} = {
+            path => $ENV{"MBOOT_MDRIVER_KERNEL_$suffix"},
+        };
+        $initramfs_images{$domain->{initramfs}} =
+            $ENV{"MBOOT_MDRIVER_INITRAMFS_$suffix"};
+    }
     exists $domain_images{$domain->{image}}
         or die "no builder is available for Domain image '$domain->{image}'\n";
     $required_images{$domain->{image}} = 1;
@@ -252,17 +261,16 @@ for my $domain (@{$config->{domains}}) {
         $required_initramfs{$domain->{initramfs}} = 1;
     }
 }
-if ($required_images{'mdriver'}) {
-    defined $domain_images{'mdriver'}->{path}
-        && length $domain_images{'mdriver'}->{path}
-        or die "mDriver kernel is required; set MDRIVER_KERNEL=/path/to/vmlinux\n";
-    defined $initramfs_images{'mdriver'}
-        && length $initramfs_images{'mdriver'}
-        or die "mDriver initramfs is required; set MDRIVER_INITRAMFS=/path/to/initramfs.cpio\n";
-    $domain_images{'mdriver'}->{path}
-        = absolute_existing($domain_images{'mdriver'}->{path});
-    $initramfs_images{'mdriver'}
-        = absolute_existing($initramfs_images{'mdriver'});
+for my $name (sort grep { /^mdriver(?:-|$)/ } keys %required_images) {
+    (my $suffix = $name) =~ s/^mdriver-?//;
+    my $kernel_variable = $suffix eq '' ? 'MDRIVER_KERNEL' : 'MBOOT_MDRIVER_KERNEL_' . uc($suffix);
+    my $initramfs_variable = $suffix eq '' ? 'MDRIVER_INITRAMFS' : 'MBOOT_MDRIVER_INITRAMFS_' . uc($suffix);
+    defined $domain_images{$name}->{path} && length $domain_images{$name}->{path}
+        or die "mDriver kernel '$name' is required; set $kernel_variable=/path/to/vmlinux\n";
+    defined $initramfs_images{$name} && length $initramfs_images{$name}
+        or die "mDriver initramfs '$name' is required; set $initramfs_variable=/path/to/initramfs.cpio\n";
+    $domain_images{$name}->{path} = absolute_existing($domain_images{$name}->{path});
+    $initramfs_images{$name} = absolute_existing($initramfs_images{$name});
 }
 if (length($initramfs_images{eam} // '') && !$required_initramfs{eam}) {
     die "IPM_MODULES requires an IPM Domain with initramfs = \"eam\"\n";
@@ -505,6 +513,20 @@ for my $name (sort keys %required_initramfs) {
     $initramfs_images{$name} = stage_input($initramfs_images{$name}, "$inputs/ramdisk-$name");
 }
 
+my %destinations;
+for my $domain (@{$config->{domains}}) {
+    my @assets = ([$domain->{path}, "image:$domain->{image}"]);
+    if (exists $domain->{initramfs}) {
+        push @assets, [$domain->{initramfs_path}, "initramfs:$domain->{initramfs}"];
+    }
+    for my $asset (@assets) {
+        my ($path, $name) = @$asset;
+        defined $destinations{$path} && $destinations{$path} ne $name
+            and die "different signed assets share EFI path $path\n";
+        $destinations{$path} = $name;
+    }
+}
+
 run(
     "$mboot_dir/scripts/create-launch-manifest.pl",
     '--config', $config_file,
@@ -561,7 +583,7 @@ for my $domain (@{$config->{domains}}) {
 }
 my $uefi_rustflags = '-C panic=abort --cfg curve25519_dalek_backend="serial"';
 my $network_bundle = "$output_dir/mboot.bundle";
-write_network_bundle($network_bundle, \@network_files);
+write_network_bundle($network_bundle, \@network_files) if defined $uefi_net_stage;
 
 run_env(
     {

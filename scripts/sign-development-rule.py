@@ -116,10 +116,14 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         if not original.startswith(b"mBoot-LinuxExec1"):
             raise ValueError("driver pair requires a Linux executable list")
         bundle = b"mBoot-ExecSet-1\0" + pack("<I", 2)
-        for owner in (5, 6):
+        alternate = directory / "driver-6.body"
+        second = alternate.read_bytes() if alternate.exists() else original
+        if not second.startswith(b"mBoot-LinuxExec1"):
+            raise ValueError("second driver requires a Linux executable list")
+        for owner, candidate in ((5, original), (6, second)):
             member = directory / f"driver-{owner}.body"
             member.write_bytes(
-                b"mBoot-LinuxExec2" + original[16:24] + pack("<I", owner) + original[24:]
+                b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", owner) + candidate[24:]
             )
             signature = openssl(
                 "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", member,

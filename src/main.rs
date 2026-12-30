@@ -751,8 +751,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 || assignments.iter().any(|access| access.owner() == config.id))
             || (role == DomainRole::Driver
                 && (!config.is_required()
-                    || config.image_path != "\\EFI\\MBOOT\\MDRIVER.ELF"
-                    || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
+                    || !config.image_path.starts_with("\\EFI\\MBOOT\\")
+                    || !config.image_path.ends_with(".ELF")
+                    || !config.initramfs_path.is_some_and(|path| {
+                        path.starts_with("\\EFI\\MBOOT\\") && path.ends_with(".CPIO")
+                    })))
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
                     || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process || private_application) }

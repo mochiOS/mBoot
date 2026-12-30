@@ -496,6 +496,10 @@ my $pair_path = "$FindBin::Bin/../config/qemu-isolated-pair.toml";
 my $pair_config = read_mboot_config($pair_path);
 is_deeply([map { $_->{domain} } @{$pair_config->{devices}}], [5, 6],
     'one owner per isolated NVMe');
+my $images_config = read_mboot_config("$FindBin::Bin/../config/qemu-isolated-pair-images.toml");
+is_deeply([map { $_->{image} } @{$images_config->{domains}}],
+    [qw(mochios-system ipm mdriver mdriver-alt)],
+    'each isolated Driver VM has its own signed image');
 open my $pair_input, '<', $pair_path or die "$!\n";
 my $pair = do { local $/; <$pair_input> };
 close $pair_input;
@@ -503,5 +507,26 @@ rejects($pair =~ s/requester = 0x28/requester = 0x18/r, qr/invalid isolated/);
 rejects($pair =~ s/domain = 6/domain = 5/r, qr/invalid isolated/);
 rejects($pair =~ s/domain = 6/domain = 7/r, qr/invalid isolated/);
 rejects($pair =~ s/id = 6/id = 7/r, qr/invalid isolated/);
+
+my $alternate = $pair;
+$alternate =~ s/image = "mdriver"/image = "mdriver-usb"/
+    or die "first driver image missing\n";
+$alternate =~ s/initramfs = "mdriver"/initramfs = "mdriver-usb"/
+    or die "first driver initramfs missing\n";
+$alternate =~ s/MDRIVER\.ELF/USB.ELF/ or die "first driver image path missing\n";
+$alternate =~ s/MDRIVER\.CPIO/USB.CPIO/ or die "first driver initramfs path missing\n";
+my $alternate_file = File::Temp->new();
+print {$alternate_file} $alternate;
+close $alternate_file;
+my $alternate_config = read_mboot_config($alternate_file->filename);
+is_deeply([map { $_->{image} } @{$alternate_config->{domains}}],
+    [qw(mochios-system ipm mdriver-usb mdriver)],
+    'two Driver VMs may select different signed images');
+rejects($alternate =~ s/initramfs = "mdriver-usb"/initramfs = "mdriver"/r,
+    qr/invalid protected mDriver/);
+rejects($alternate =~ s/image = "mdriver-usb"/image = "mdriver-USB"/r,
+    qr/invalid protected mDriver/);
+rejects($alternate =~ s/USB\.ELF/USB.CPIO/r,
+    qr/invalid protected mDriver/);
 
 done_testing();

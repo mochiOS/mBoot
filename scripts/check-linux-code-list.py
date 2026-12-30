@@ -1,5 +1,6 @@
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
 import runpy
 import struct
@@ -154,7 +155,7 @@ for page, _, body, cpu, limit in entries:
 
 # EFI 内の件数を信用せず、元の ELF から必須ページと追加可能なページを確認する。
 headers = list(re.finditer(b"mBoot-CodeList-[23].{8}mBoot-CodeRule-1", image, re.DOTALL))
-pair = len(sys.argv) > 4 and sys.argv[4] == "nvme-code-alt-linux-pair"
+pair = len(sys.argv) > 4 and sys.argv[4].startswith("nvme-code-alt-linux-pair")
 if pair:
     catalogs = list(re.finditer(b"mBoot-ExecSet-1\x00", image))
     if len(catalogs) != 1:
@@ -177,7 +178,16 @@ if pair:
             raise SystemExit("Linux executable owner is not signed")
         catalogs.append(member)
         cursor += length
-    if catalogs[0][28:-64] != catalogs[1][28:-64]:
+    alternate_archive = os.environ.get("MBOOT_MDRIVER_INITRAMFS_ALT")
+    if alternate_archive:
+        first_archive = os.environ["MDRIVER_INITRAMFS"]
+        if (catalogs[0][28:60] != catalogs[1][28:60]
+                or catalogs[0][92:-64] != catalogs[1][92:-64]
+                or catalogs[0][60:92] != sha256(Path(first_archive).read_bytes()).digest()
+                or catalogs[1][60:92] != sha256(Path(alternate_archive).read_bytes()).digest()
+                or catalogs[0][60:92] == catalogs[1][60:92]):
+            raise SystemExit("Linux executable members do not match their signed archives")
+    elif catalogs[0][28:-64] != catalogs[1][28:-64]:
         raise SystemExit("Linux executable members differ")
     sets = list(re.finditer(b"mBoot-CodeSet-1\x00", image))
     if len(sets) != 1 or len(headers) != 2:

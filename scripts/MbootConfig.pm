@@ -224,15 +224,19 @@ sub read_mboot_config {
             $root{protected} && @devices && ($isolated || $domain->{id} == 5 || ($input && $domain->{id} == 6))
                 && $domain->{required} && $domain->{restart} eq 'never'
                 && $domain->{capabilities} == 0 && $domain->{format} eq 'linux-pvh'
-                && $domain->{image} eq 'mdriver' && $domain->{path} eq '\EFI\MBOOT\MDRIVER.ELF'
-                && ($domain->{initramfs} // '') eq 'mdriver'
-                && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\MDRIVER.CPIO'
+                && $domain->{image} =~ /\Amdriver(?:-[a-z][a-z0-9]{0,31})?\z/
+                && ($domain->{initramfs} // '') eq $domain->{image}
+                && index($domain->{path}, '\\EFI\\MBOOT\\') == 0
+                && $domain->{path} =~ /\.ELF\z/
+                && index($domain->{initramfs_path} // '', '\\EFI\\MBOOT\\') == 0
+                && ($domain->{initramfs_path} // '') =~ /\.CPIO\z/
                 && ($isolated || $display
                     ? ($domain->{command_line} // '') eq 'rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1'
                     : valid_driver_command_line($domain->{command_line} // ''))
                 or die "$path: invalid protected mDriver configuration\n";
         }
-        if ($domain->{image} eq 'mdriver' && $domain->{role} ne 'driver') {
+        if ($domain->{image} =~ /\Amdriver(?:-[a-z][a-z0-9]{0,31})?\z/
+            && $domain->{role} ne 'driver') {
             die "$path: mDriver requires the unprivileged driver role\n";
         }
         if ($domain->{format} eq 'linux-pvh') {

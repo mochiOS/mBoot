@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
+    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -39,9 +39,12 @@ case ${1:-} in
             CONFIG="${HV_NVME_CONFIG:-$ROOT/config/qemu-isolated-nvme.toml}"
             MEMORY_MIB=2048
             ISOLATED=1
-            if [[ $1 == nvme-pair || $1 == nvme-pair-* || $1 == nvme-code-alt-linux-pair ]]; then
+            if [[ $1 == nvme-pair || $1 == nvme-pair-* || $1 == nvme-code-alt-linux-pair* ]]; then
                 PAIR=1
-                CONFIG="$ROOT/config/qemu-isolated-pair.toml"
+                CONFIG="${HV_NVME_CONFIG:-$ROOT/config/qemu-isolated-pair.toml}"
+                if [[ $1 == nvme-code-alt-linux-pair-images ]]; then
+                    CONFIG="$ROOT/config/qemu-isolated-pair-images.toml"
+                fi
                 MEMORY_MIB=3072
             fi
             requester=$("$ROOT/scripts/config-value.pl" "$CONFIG" isolated_requester)
@@ -59,7 +62,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -81,6 +84,14 @@ cleanup() {
     rm -rf -- "$WORK"
 }
 trap cleanup EXIT
+if [[ ${1:-} == nvme-code-alt-linux-pair-images ]]; then
+    export MDRIVER_KERNEL=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
+    export MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}
+    export MBOOT_MDRIVER_KERNEL_ALT=$MDRIVER_KERNEL
+    export MBOOT_MDRIVER_INITRAMFS_ALT="$WORK/driver-alt.cpio.gz"
+    gzip -dc "$MDRIVER_INITRAMFS" | gzip -n -1 > "$MBOOT_MDRIVER_INITRAMFS_ALT"
+    export UEFI_NET_DIR=
+fi
 
 BOOT_IMAGE="$WORK/mochiOS.img"
 TEST_DISK="$WORK/virtio-test.img"
@@ -327,7 +338,7 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
 fi
 
 if [[ ${1:-} == nvme-code-alt-linux-pair ]]; then
-    # 二つの VM が同じ署名済み一覧をそれぞれ提示し、IPM が別番号で承認する。
+    # 二つの VM の署名済み一覧をそれぞれ提示し、IPM が別番号で承認する。
     if ! awk '
         /Linux executable list verified: 1 pages for Driver 5/ { verified5++ }
         /Linux executable list verified: 1 pages for Driver 6/ { verified6++ }
@@ -618,7 +629,7 @@ elif [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?51\)' "$TRACE" || verified=0
 fi
 
-if [[ ${1:-} == nvme-code* && ${1:-} != nvme-code-alt-linux-pair ]]; then
+if [[ ${1:-} == nvme-code* && ${1:-} != nvme-code-alt-linux-pair* ]]; then
     awk -v mode="$1" -v page="$expected_page" -v count="$expected_count" '
         BEGIN { if (!count) count = mode ~ /alt-list/ ? 417 : (mode ~ /batch/ ? 3 : 1) }
         /IPM approved code page/ && page && !index($0, "page " page " for Driver 5 ") { bad = 1 }

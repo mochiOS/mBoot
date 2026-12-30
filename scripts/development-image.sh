@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -163,10 +163,21 @@ prepare_rule() {
             MBOOT_LINUX_INIT="$WORK/driver-init" python3 "$ROOT/scripts/exec-pages.py" \
                 "$kernel" "$archive" "$WORK/driver.body" linux-init
             export MBOOT_LINUX_EXEC="$WORK/driver"
+            if [[ -n ${MBOOT_MDRIVER_INITRAMFS_ALT:-} ]]; then
+                archive=$MBOOT_MDRIVER_INITRAMFS_ALT
+                if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \\n') == 1f8b ]]; then
+                    gzip -dc "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init-alt"
+                else
+                    cpio -i --quiet --to-stdout init < "$archive" > "$WORK/driver-init-alt"
+                fi
+                test -s "$WORK/driver-init-alt"
+                MBOOT_LINUX_INIT="$WORK/driver-init-alt" python3 "$ROOT/scripts/exec-pages.py" \
+                    "$kernel" "$archive" "$WORK/driver-6.body" linux-init
+            fi
         fi
     fi
     local sign_options=()
-    if [[ $mode == nvme-code-alt-linux-pair ]]; then
+    if [[ $mode == nvme-code-alt-linux-pair* ]]; then
         sign_options+=(--driver-pair)
     fi
     python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" "${sign_options[@]}"
