@@ -135,6 +135,10 @@ sub read_mboot_config {
             $current == \%root && $raw =~ /\A(["'])[0-9a-f:,]*\1\z/
                 or die "$path:$line_number: data_metadata must be a root string\n";
         }
+        if ($key eq 'private_application') {
+            $current == \%root && $raw eq '5'
+                or die "$path:$line_number: private_application must name application domain 5\n";
+        }
         if ($key eq 'application_channels') {
             $current == \%root && $raw =~ /\A(["'])separate\1\z/
                 or die "$path:$line_number: application_channels must be separate\n";
@@ -544,6 +548,16 @@ sub read_mboot_config {
         }
     }
 
+    if ($root{private_application}) {
+        my ($app) = grep { $_->{id} == 5 } @domains;
+        $root{version} == 6 && $root{protected} && $queries && !$root{process_create}
+            && !$window && !$root{recovery} && !@devices && @domains == 3 && @channels == 1
+            && $app && $app->{role} eq 'application' && $app->{image} eq 'private'
+            && $app->{path} eq '\EFI\MBOOT\PRIVATE.ELF' && $app->{memory_mib} == 40
+            && !exists $app->{initramfs} && !grep { $_->{capabilities} || !$_->{required}
+                || $_->{vcpus} != 1 || $_->{restart} ne 'never' } @domains
+            or die "$path: invalid private Application topology\n";
+    }
     if ($root{protected}) {
         # The current IPM policy binds the memory owner and its two receive ports.
         my %roles = map { $_->{id} => $_->{role} } @domains;
@@ -554,7 +568,7 @@ sub read_mboot_config {
                 or die "$path: isolated NVMe requires System and Linux\n";
         }
         if ($desktop) {
-            my ($guests, $ports) = $root{process_create} ? (3, $process_ports) : $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
+            my ($guests, $ports) = $root{private_application} ? (3, 1) : $root{process_create} ? (3, $process_ports) : $isolated ? (2 + scalar(@devices), 0) : $data_volume ? (3 + $windows, 0) : @devices ? (4, 3) : (2, ($queries || $window) ? 1 : 0);
             $system->{id} == 1 && $system->{image} eq 'mochios-system'
                 && @domains == $guests && @channels == $ports
                 or die "$path: unexpected protected System topology\n";

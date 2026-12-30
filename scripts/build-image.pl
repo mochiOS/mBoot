@@ -107,6 +107,7 @@ if (($ENV{MBOOT_TEST_QEMU_BOOTSTRAP} // '0') eq '1') {
 }
 my %domain_images = (
     recovery => { path => "$work/ipm/domain/RECOVERY.ELF" },
+    private => { path => $ENV{MBOOT_PRIVATE_ELF} },
     ipm => { path => "$work/ipm/domain/IPM.ELF" },
     bootstrap => {
         bin => 'domain-bootstrap',
@@ -302,6 +303,12 @@ if (@native_images) {
     );
 }
 my $inputs = File::Temp->newdir('inputs-XXXXXXXX', DIR => $work);
+my ($private_image, $private_policy) = ('', '');
+if ($config->{private_application}) {
+    $private_image = stage_input(absolute_existing($ENV{MBOOT_PRIVATE_ELF}), "$inputs/private.elf");
+    $private_policy = stage_input(absolute_existing($ENV{MBOOT_PRIVATE_POLICY}), "$inputs/private.policy");
+    $domain_images{private}->{path} = $private_image;
+}
 my $process_image = '';
 if ($config->{process_create}) {
     my ($app) = grep { $_->{role} eq 'application' } @{$config->{domains}};
@@ -455,6 +462,7 @@ if ($protected) {
         '-DIPM_TEST_WINDOW_STALL=' . ($stall ? 'ON' : 'OFF'),
         '-DIPM_BUILD_MBOOT_STATUS_GUESTS=OFF', '-DIPM_TEST_SECOND_USE=OFF',
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
+        "-DIPM_PRIVATE_IMAGE=$private_image", "-DIPM_PRIVATE_POLICY=$private_policy",
         "-DIPM_PROCESS_IMAGE=$process_image",
         '-DIPM_APPLICATION_SHARE=' . $config->{application_share},
         '-DIPM_MEMORY_ALLOCATE=' . $config->{memory_allocate},
@@ -506,7 +514,7 @@ run(
 );
 
 # 確定した全イメージのハッシュを含む起動設定に署名する。
-if ($config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create}) {
+if ($config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create} || $config->{private_application}) {
     my $key = $ENV{MBOOT_TRANSFER_KEY} // '';
     my $signature = $ENV{MBOOT_TRANSFER_SIGNATURE} // '';
     if (($ENV{MBOOT_DEVELOPMENT_TRANSFER} // '') eq '1') {

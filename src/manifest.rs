@@ -277,7 +277,7 @@ impl<'a> LaunchManifest<'a> {
         if read_u32(bytes, 16)? as usize != expected_size
             || bytes.len() != expected_size
             || !matches!((read_u16(bytes, 28)?, bytes[30], bytes[31]),
-                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00 | 0x3c00, 0, 0) | (0x1c00 | 0x7c00, 1.., 1..))
+                (0..=2 | 0x100 | 0x200 | 0xc00 | 0x1c00 | 0x3c00 | 0x8000, 0, 0) | (0x1c00 | 0x7c00, 1.., 1..))
         {
             return Err(Error::InvalidManifest);
         }
@@ -383,6 +383,9 @@ impl<'a> LaunchManifest<'a> {
                 }
             }
         }
+        if manifest.private_application() {
+            manifest.check_private_application()?;
+        }
         if manifest.process_create() {
             manifest.check_process_template()?;
         }
@@ -420,6 +423,37 @@ impl<'a> LaunchManifest<'a> {
     /// ヘッダー末尾には追加枠数を格納する。従来のゼロは一件のまま。
     pub fn mapping_limit(self) -> usize {
         usize::from(self.bytes[28]) + 1
+    }
+
+    pub fn private_application(self) -> bool {
+        self.bytes[29] == 0x80
+    }
+
+    fn check_private_application(self) -> Result<(), Error> {
+        if read_u16(self.bytes, 8)? != MANIFEST_VERSION || self.domain_count != 3
+            || self.device_count != 0 || self.event_channel_count != 1 {
+            return Err(Error::InvalidManifest);
+        }
+        let channel = self.event_channel(0)?;
+        if (channel.domain_a, channel.port_a, channel.domain_b, channel.port_b) != (1, 17, 4, 17) {
+            return Err(Error::InvalidManifest);
+        }
+        for index in 0..self.domain_count {
+            let domain = self.domain(index)?;
+            if domain.vcpu_count != 1 || domain.capabilities != 0 || !domain.is_required()
+                || !domain.auto_starts() || domain.restart_policy != ManifestRestartPolicy::Never
+                || domain.image_format != ManifestImageFormat::NativeElf || domain.image_sha256 == [0; 32] {
+                return Err(Error::InvalidManifest);
+            }
+            match (domain.id, domain.role) {
+                (1, ManifestDomainRole::System) if domain.initramfs_path.is_some() => {}
+                (4, ManifestDomainRole::Ipm) if domain.initramfs_path == Some(r"\EFI\MBOOT\IPM.EAM") => {}
+                (5, ManifestDomainRole::Application) if domain.image_path == r"\EFI\MBOOT\PRIVATE.ELF"
+                    && domain.memory_size == 40 * 1024 * 1024 && domain.initramfs_path.is_none() => {}
+                _ => return Err(Error::InvalidManifest),
+            }
+        }
+        Ok(())
     }
 
     pub fn process_create(self) -> bool {

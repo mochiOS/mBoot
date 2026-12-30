@@ -41,6 +41,7 @@ impl Admission {
         system_change: bool,
         system_channel: bool,
         process: bool,
+        private_application: bool,
         drivers: &[usize],
         data: bool,
         mediated: bool,
@@ -79,7 +80,7 @@ impl Admission {
             admission.mediated_driver = Some(index);
         }
         // 起動マニフェストと IOMMU の所有者照合を済ませた専用 VM だけを追加する。
-        if domains.len() != 2 + drivers.len() + 2 * usize::from(mediated) + usize::from(data) + usize::from(process)
+        if domains.len() != 2 + drivers.len() + 2 * usize::from(mediated) + usize::from(data) + usize::from(process || private_application)
             || drivers
                 .iter()
                 .any(|&i| domains[i].domain.role() != DomainRole::Driver)
@@ -113,7 +114,7 @@ impl Admission {
         .map_err(|_| Error::InvalidImage)?;
         admission.system = index;
 
-        if admission.catalog.additional() && (mediated || system_channel || (!drivers.is_empty() && !data)) {
+        if admission.catalog.additional() && (mediated || (system_channel && !private_application) || (!drivers.is_empty() && !data)) {
             return Err(Error::InvalidState);
         }
         admission.entries = admission.catalog.initial;
@@ -143,6 +144,10 @@ impl Admission {
                 "[mBoot] System CPL3 in initial executable range\n"
             ));
         }
+    }
+
+    pub fn supports_applications(&self) -> bool {
+        !self.entries.is_empty() && self.catalog.additional()
     }
 
     pub fn published_for(&self, index: usize) -> bool {

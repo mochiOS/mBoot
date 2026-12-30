@@ -22,6 +22,7 @@ pub mod manifest;
 #[cfg(target_arch = "x86_64")]
 pub mod memory;
 pub mod pages;
+pub mod protected;
 #[cfg(target_arch = "x86_64")]
 pub mod pci;
 pub mod scheduler;

@@ -25,6 +25,8 @@ mod ea_exec;
 #[cfg(feature = "ea-protected")]
 mod ea_process;
 #[cfg(feature = "ea-protected")]
+mod ea_private;
+#[cfg(feature = "ea-protected")]
 use mboot::ea_mailbox;
 #[cfg(feature = "ea-protected")]
 mod ea_publication;
@@ -543,7 +545,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     };
-    if manifest.signed_window() || manifest.process_create() {
+    if manifest.signed_window() || manifest.process_create() || manifest.private_application() {
         if !cfg!(feature = "ea-protected") || mboot::effect::verify_transfer_manifest(
             TRANSFER_KEY, &manifest_bytes, TRANSFER_SIGNATURE,
         ).is_err() {
@@ -622,7 +624,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let query_only = ipm_index.is_some() && manifest.system_query_only();
     let window_only = ipm_index.is_some() && manifest.system_window_only();
     let process = manifest.process_create();
-    let system_channel = query_only || window_only || process;
+    let private_application = manifest.private_application();
+    let system_channel = query_only || window_only || process || private_application;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
@@ -741,7 +744,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     || config.initramfs_path != Some("\\EFI\\MBOOT\\MDRIVER.CPIO")))
             || (role == DomainRole::System && config.initramfs_path.is_some()
                 && (config.id != 1
-                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process) }
+                    || manifest.domain_count() != if block_adapter { 4 } else { 2 + assignments.len() + usize::from(data_disk) + usize::from(process || private_application) }
                     || manifest.event_channel_count() != if manifest.separate_application_channels() { 5 }
                         else if block_adapter || manifest.application_channel() { 3 } else { usize::from(system_channel) }))
             || config.restart_policy != ManifestRestartPolicy::Never
@@ -1406,6 +1409,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Err(_) => halt_with_error("host AP startup", mboot::Error::InvalidState),
     }
     let preemption_timer = unsafe { timer::initialize() };
+    if private_application && (!preemption_timer || dma_remapper.is_none()
+        || deferred_display.is_some() || !iommu_topology.is_some_and(|t| t.reserved_mappings().is_empty()))
+    {
+        halt_with_error("Private Application DMA or timer", mboot::Error::InvalidState);
+    }
     if direct_pci && !preemption_timer {
         halt_with_error("Isolated device timer", mboot::Error::InvalidState);
     }
@@ -1453,7 +1461,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             match image::native_code(&prepared.images.image) {
                 Ok(code) if prepared.role == DomainRole::Ipm && image::ipm_code_allowed(code) => Some(code),
                 Ok(code) if code.start() + code.length() <= ea_mailbox::PAGE
-                    || (prepared.role == DomainRole::Application && manifest.application_channel()
+                    || (prepared.role == DomainRole::Application && (manifest.application_channel() || private_application)
                         && code.start() >= ea_mailbox::PAGE + 4096)
                     || (prepared.role == DomainRole::System && prepared.images.initramfs.is_some()
                         && (!system_channel || code.start() >= ea_mailbox::PAGE + 4096)) => Some(code),
@@ -1958,7 +1966,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     // Admission must not invoke the firmware allocator after ExitBootServices.
     let mut exec = ea_exec::Admission::new(
-        &runtime_domains, system_change, system_channel, process, &direct_indices, data_disk,
+        &runtime_domains, system_change, system_channel, process, private_application, &direct_indices, data_disk,
         block_adapter && system_disk.is_some(), exec_pages.leak(), control_epoch,
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
@@ -1974,6 +1982,25 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     for (slot, runtime) in owners.iter_mut().zip(&runtime_domains) {
         *slot = runtime.virtualization.owner();
     }
+    #[cfg(feature = "ea-protected")]
+    let mut private = private_application.then(|| {
+        for vm in &runtime_domains {
+            // SAFETY: no Domain has entered, all RAM and page tables are exclusively owned.
+            let memory = vm.domain.nested_pages();
+            let clock = (vm.domain.role() == DomainRole::Ipm && vm.clock.is_some()).then_some(clock_page);
+            unsafe { memory.verify_ram_ownership(clock) }
+                .unwrap_or_else(|error| halt_with_error("Private Application ownership", error));
+        }
+        serial::print(format_args!("[mBoot] Private Application RAM ownership verified\n"));
+        if ea_clock::boundary().is_none() {
+            halt_with_error("Private Application clock unavailable", mboot::Error::InvalidState);
+        }
+        if !exec.supports_applications() {
+            halt_with_error("Private Application executable catalog", mboot::Error::InvalidImage);
+        }
+        ea_private::Connection::new(&runtime_domains, control_epoch.get(), flush_pages)
+            .unwrap_or_else(|| halt_with_error("Private Application", mboot::Error::InvalidState))
+    });
     let mut completed = None;
     let frequency = timer::tsc_frequency_hz();
     // CPUID に周波数がない場合も、機器用に較正した1 ms の残り時間だけを使う。
@@ -2001,6 +2028,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let monitor_running = ipm_index.is_some_and(|ipm| {
             runtime_domains[ipm].domain.state() == DomainState::Running
         });
+        #[cfg(feature = "ea-protected")]
+        if let Some(link) = &mut private {
+            link.poll(&mut runtime_domains, &mut runnable, monitor_running);
+        }
         #[cfg(feature = "ea-protected")]
         if let (Some(template), Some(ipm)) = (&mut application, ipm_index) {
             template.observe_exit(&mut runtime_domains, &mut runnable, ipm, &mut mailboxes);
@@ -2262,6 +2293,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             #[cfg(not(feature = "ea-protected"))]
             let wake_at = None;
             if wake_at.is_none() && !pci_assignments.has_active() {
+                #[cfg(feature = "ea-protected")]
+                if let Some(link) = &mut private {
+                    link.abort();
+                    link.poll(&mut runtime_domains, &mut runnable, monitor_running);
+                    if runnable.iter().any(|active| *active) {
+                        continue;
+                    }
+                }
                 break;
             }
             if wake_at.is_some_and(|at| !timer::prepare_idle(dispatch_time, at)) {
@@ -2299,7 +2338,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &ea_publication,
             );
             let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index)
-                .filter(|_| review.is_none())
+                .filter(|_| review.is_none() && !private_application)
                 // IPM の停止確認時に、アプリの未処理の退出を残さない。
                 .filter(|&peer| !process || !(ipm_index == Some(index) || ipm_index == Some(peer))
                     || (runtime_domains[index].domain.role() != DomainRole::Application
@@ -2371,6 +2410,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             true
         };
         let runtime = &mut runtime_domains[index];
+        #[cfg(feature = "ea-protected")]
+        if let Some(link) = private.as_mut().filter(|link| link.is_guest(index)) {
+            // Do not forward private fault addresses or register state to crash reporting.
+            if !matches!(&vm_exit, Ok(exit) if matches!(exit.exit.reason,
+                VmExitReason::Hypercall | VmExitReason::Preempted | VmExitReason::Cpuid)) {
+                link.abort();
+                continue;
+            }
+        }
         let smp::GuestExit { exit: vm_exit, kernel_hypercall, .. } = match vm_exit {
             Ok(exit) => exit,
             Err(mboot::Error::UnexpectedVmExit(raw_reason)) => {
@@ -2505,6 +2553,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 grant_window_start(runtime.domain.nested_pages()),
                 grant_window_size(runtime.domain.nested_pages()),
             );
+            #[cfg(feature = "ea-protected")]
+            let result = if vm_exit.cpuid_leaf == 1 && private.as_ref().is_some_and(|link| link.is_guest(index)) {
+                // Expose RDRAND only when supported, and only to this measured guest.
+                let mut guest = result;
+                guest.ecx |= core::arch::x86_64::__cpuid(1).ecx & (1 << 30);
+                guest
+            } else {
+                result
+            };
             runtime.resume_kind = ResumeKind::Cpuid(result);
             continue;
         }
@@ -2583,6 +2640,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if ipm_index != Some(index) && (lease.is_some() || deadline.is_some())
             && isolated::access_expired(&assignments, lease.as_mut(), deadline.as_mut(), timer::now())
         {
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if let Some(link) = private.as_mut().filter(|link| link.handles(index, vm_exit.hypercall_number)) {
+            link.dispatch(&mut runtime_domains, &mut runnable, index, vm_exit, exec.published_for(index));
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::FirmwareRealtimeSeconds as u64 {
@@ -2858,6 +2920,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             let runtime = &mut runtime_domains[index];
             // 先行する送信は上で完了させる。保留中の受信本文は次の待機までキューに残す。
+            if monitor && private.as_mut().is_some_and(ea_private::Connection::take_retired) {
+                runtime.pending_result = mboot::protected::RETIRED;
+                continue;
+            }
             if monitor && application.as_mut().is_some_and(ea_process::Template::take_exit) {
                 runtime.pending_result = ea_process::APPLICATION_EXIT;
                 continue;
@@ -4162,7 +4228,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     runtime.ready = true;
                     if runtime.domain.role() == DomainRole::Ipm {
                         // Only the measured IPM could run before this point.
+                        // The private Application runs only after an accepted transport submission.
                         runnable.fill(true);
+                        #[cfg(feature = "ea-protected")]
+                        if let Some(link) = &private {
+                            link.park(&mut runnable);
+                        }
                         #[cfg(feature = "ea-protected")]
                         if let Some(template) = &application {
                             runnable[template.index()] = false;

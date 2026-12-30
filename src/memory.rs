@@ -905,6 +905,31 @@ impl NestedPageTable {
         unsafe { self.verified_private_range(range) }
     }
 
+    /// Check the complete RAM aperture before admitting a private Application.
+    /// Permission changes (e.g. the IPM clock) cannot introduce a foreign frame.
+    ///
+    /// # Safety
+    /// All guests are stopped and the tables remain owned for the inspection.
+    pub unsafe fn verify_ram_ownership(&self, ipm_clock: Option<u64>) -> Result<(), Error> {
+        let range = EffectGuestRange::new(0, self.guest_memory_size())?;
+        self.verify_ram_links(range)?;
+        for page in (0..range.end).step_by(PAGE_SIZE as usize) {
+            if page == crate::image::IPM_CLOCK_PAGE {
+                if let Some(host) = ipm_clock {
+                    let clock = EffectGuestRange::new(page, PAGE_SIZE)?;
+                    unsafe { self.readonly_leaves(clock, host)? };
+                    continue;
+                }
+            }
+            let (table, index) = self.page_entry(page)?;
+            let entry = unsafe { read_volatile((table as *const u64).add(index)) };
+            if entry != 0 && entry & 0x000f_ffff_ffff_f000 != self.guest_base + page {
+                return Err(Error::InvalidPage);
+            }
+        }
+        Ok(())
+    }
+
     // 初期化時に確保した表だけを読み、検査中のリンク先を直接参照しない。
     fn verify_ram_links(&self, range: EffectGuestRange) -> Result<(), Error> {
         if range.end > self.guest_memory_size() {
@@ -1975,6 +2000,20 @@ mod tests {
                 target.restore_owned_range(0, 3).unwrap();
                 assert!(MappingBacking::inspect(&source, &target, full).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn private_admission_rejects_a_foreign_frame_in_either_backend() {
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let mut leaves = Page([0; ENTRY_COUNT]);
+            let mut table = NestedPageTable::test_new(backend, leaves.0.as_mut_ptr() as u64, 0x20_0000, 3);
+            let mut directories = TestDirectories::new();
+            directories.link(&mut table);
+            unsafe { table.restore_owned_range(0, 3).unwrap() };
+            assert_eq!(unsafe { table.verify_ram_ownership(None) }, Ok(()));
+            unsafe { core::ptr::write_volatile(&raw mut leaves.0[2], 0x60_2007) };
+            assert_eq!(unsafe { table.verify_ram_ownership(None) }, Err(Error::InvalidPage));
         }
     }
 

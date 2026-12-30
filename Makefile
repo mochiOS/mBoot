@@ -32,7 +32,7 @@ MOCHIOS_SYSTEM_INPUTS := $(shell find $(MOCHIOS_SYSTEM_DIR)/src $(MOCHIOS_SYSTEM
 IPM_DIR ?= $(abspath $(CURDIR)/../ipm)
 ifeq ($(shell $(CURDIR)/scripts/config-value.pl "$(CONFIG)" protected),1)
 IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 2>/dev/null) \
-	$(wildcard $(IPM_DIR)/CMakeLists.txt) $(IPM_MODULES)
+	$(wildcard $(IPM_DIR)/CMakeLists.txt) $(IPM_MODULES) $(MBOOT_PRIVATE_ELF) $(MBOOT_PRIVATE_POLICY)
 endif
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF) $(MBOOT_DATA_ADAPTER))
