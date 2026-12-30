@@ -727,6 +727,44 @@ impl NestedPageTable {
         Ok(())
     }
 
+    /// Linux の実行候補をまとめて読み取り専用・実行禁止にする。
+    ///
+    /// # Safety
+    /// 呼び出し側は対象 VM の全 vCPU、機器 DMA と共有先の書き込みを停止する。
+    /// 成功後はネストした変換を無効化してから IPM に内容を提示すること。
+    pub unsafe fn freeze_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+        if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
+            || pages.is_empty() || limit > self.guest_memory_size()
+            || pages.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::InvalidPage);
+        }
+        let writable = NPT_PRESENT_WRITE_USER | (1 << 63);
+        for &page in pages {
+            if page & (PAGE_SIZE - 1) != 0 || page >= limit
+                || self.linux_code.overlaps(page, page + PAGE_SIZE)
+            {
+                return Err(Error::InvalidPage);
+            }
+            let range = EffectGuestRange::new(page, PAGE_SIZE)?;
+            unsafe { self.verified_private_range(range)? };
+            let (table, slot) = self.page_entry(page)?;
+            let current = unsafe { read_volatile((table as *const u64).add(slot)) };
+            if current & !((1 << 5) | (1 << 6)) != self.guest_base + page | writable {
+                return Err(Error::InvalidState);
+            }
+        }
+        for &page in pages {
+            let (table, slot) = self.page_entry(page)?;
+            let value = self.guest_base + page | NPT_PRESENT_USER_NO_EXECUTE;
+            unsafe { write_volatile((table as *mut u64).add(slot), value) };
+            if unsafe { read_volatile((table as *const u64).add(slot)) } != value {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     /// IPM が承認した Linux ページ群を一括で実行専用にする。
     ///
     /// # Safety
@@ -740,7 +778,7 @@ impl NestedPageTable {
         {
             return Err(Error::InvalidPage);
         }
-        let old_flags = NPT_PRESENT_WRITE_USER | (1 << 63);
+        let old_flags = NPT_PRESENT_USER_NO_EXECUTE;
         let new_flags = NPT_PRESENT_WRITE_USER & !2;
         for &page in pages {
             if page & (PAGE_SIZE - 1) != 0 || page >= limit
@@ -748,8 +786,6 @@ impl NestedPageTable {
             {
                 return Err(Error::InvalidPage);
             }
-            let range = EffectGuestRange::new(page, PAGE_SIZE)?;
-            unsafe { self.verified_private_range(range)? };
             let (table, slot) = self.page_entry(page)?;
             let current = unsafe { read_volatile((table as *const u64).add(slot)) };
             if current & !((1 << 5) | (1 << 6)) != self.guest_base + page | old_flags {
@@ -1796,11 +1832,27 @@ mod tests {
         let original = layout.guest_base + 2 * PAGE_SIZE | NPT_PRESENT_WRITE_USER | (1 << 63);
         leaves.0[3] &= !2;
         assert_eq!(
+            unsafe { table.freeze_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidState)
+        );
+        assert_eq!(leaves.0[2], original);
+        assert_eq!(
             unsafe { table.publish_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
             Err(Error::InvalidState)
         );
         assert_eq!(leaves.0[2], original);
         leaves.0[3] |= 2;
+
+        assert_eq!(
+            unsafe { table.freeze_linux_runtime_code(&[3 * PAGE_SIZE, 2 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidPage)
+        );
+        assert_eq!(
+            unsafe { table.freeze_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Ok(())
+        );
+        assert_eq!(leaves.0[2], layout.guest_base + 2 * PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+        assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
 
         assert_eq!(
             unsafe { table.publish_linux_runtime_code(&[3 * PAGE_SIZE, 2 * PAGE_SIZE], 4 * PAGE_SIZE) },
