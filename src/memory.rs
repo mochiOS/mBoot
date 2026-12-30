@@ -727,6 +727,46 @@ impl NestedPageTable {
         Ok(())
     }
 
+    /// IPM が承認した Linux ページ群を一括で実行専用にする。
+    ///
+    /// # Safety
+    /// 呼び出し側は対象 VM の全 vCPU、機器の DMA、共有先の書き込みを停止し、
+    /// 全ページの内容と署名済み権限を照合しておくこと。失敗時も停止を維持する。
+    /// 成功後は再開前にネストした変換キャッシュを無効化すること。
+    pub unsafe fn publish_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+        if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
+            || pages.is_empty() || limit > self.guest_memory_size()
+            || pages.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::InvalidPage);
+        }
+        let old_flags = NPT_PRESENT_WRITE_USER | (1 << 63);
+        let new_flags = NPT_PRESENT_WRITE_USER & !2;
+        for &page in pages {
+            if page & (PAGE_SIZE - 1) != 0 || page >= limit
+                || self.linux_code.overlaps(page, page + PAGE_SIZE)
+            {
+                return Err(Error::InvalidPage);
+            }
+            let range = EffectGuestRange::new(page, PAGE_SIZE)?;
+            unsafe { self.verified_private_range(range)? };
+            let (table, slot) = self.page_entry(page)?;
+            let current = unsafe { read_volatile((table as *const u64).add(slot)) };
+            if current & !((1 << 5) | (1 << 6)) != self.guest_base + page | old_flags {
+                return Err(Error::InvalidState);
+            }
+        }
+        for &page in pages {
+            let (table, slot) = self.page_entry(page)?;
+            let value = self.guest_base + page | new_flags;
+            unsafe { write_volatile((table as *mut u64).add(slot), value) };
+            if unsafe { read_volatile((table as *const u64).add(slot)) } != value {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     pub const fn root(&self) -> u64 {
         self.root
     }
@@ -1730,6 +1770,57 @@ mod tests {
         assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
         assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
         assert_eq!(unsafe { table.publish_linux_code() }, Err(Error::InvalidState));
+    }
+
+    #[test]
+    fn linux_runtime_pages_publish_only_after_the_whole_batch_is_private() {
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut ram = [const { Page([0; ENTRY_COUNT]) }; 4];
+        let mut guest = Page([0; ENTRY_COUNT]);
+        let layout = NestedPageResources {
+            guest_pages: ram.len(),
+            guest_base: ram.as_mut_ptr() as u64,
+            ..resources(&mut root, &mut level3, &mut level2, &mut leaves,
+                        &mut devices, &mut state, &mut guest)
+        };
+        let mut code = CodeRanges::default();
+        code.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let table = unsafe {
+            NestedPageTable::initialize_with_linux_code(BackendKind::AmdSvm, layout, code).unwrap()
+        };
+        let original = layout.guest_base + 2 * PAGE_SIZE | NPT_PRESENT_WRITE_USER | (1 << 63);
+        leaves.0[3] &= !2;
+        assert_eq!(
+            unsafe { table.publish_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidState)
+        );
+        assert_eq!(leaves.0[2], original);
+        leaves.0[3] |= 2;
+
+        assert_eq!(
+            unsafe { table.publish_linux_runtime_code(&[3 * PAGE_SIZE, 2 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidPage)
+        );
+        assert_eq!(
+            unsafe { table.publish_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 3 * PAGE_SIZE) },
+            Err(Error::InvalidPage)
+        );
+        assert_eq!(
+            unsafe { table.publish_linux_runtime_code(&[2 * PAGE_SIZE, 3 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Ok(())
+        );
+        assert_eq!(leaves.0[2], layout.guest_base + 2 * PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | NPT_PRESENT_USER_NO_EXECUTE);
+        assert_eq!(
+            unsafe { table.publish_linux_runtime_code(&[2 * PAGE_SIZE], 4 * PAGE_SIZE) },
+            Err(Error::InvalidState)
+        );
     }
 
     #[test]
