@@ -91,6 +91,8 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     public.write_bytes(openssl("pkey", "-pubout", "-outform", "DER", data=key))
     pages = directory / "pages.body"
     names = ["pages"] if pages.exists() else []
+    if (directory / "driver.body").exists():
+        names.append("driver")
     data = directory / "data.body"
     if data.exists() and data.stat().st_size:
         names.append("data")

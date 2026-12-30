@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -v MBOOT_DATA_POLICY || -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE ]]; then
+if [[ -v MBOOT_DATA_POLICY || -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE || -v MBOOT_LINUX_EXEC ]]; then
     echo 'development-image: external keys and rules are not accepted' >&2
     exit 1
 fi
@@ -152,6 +152,18 @@ prepare_rule() {
     ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
     if [[ $mode == nvme-code-alt-linux* ]]; then
         python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
+        if [[ -n ${MDRIVER_INITRAMFS:-} ]]; then
+            archive=$MDRIVER_INITRAMFS
+            if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \\n') == 1f8b ]]; then
+                gzip -dc "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init"
+            else
+                cpio -i --quiet --to-stdout init < "$archive" > "$WORK/driver-init"
+            fi
+            test -s "$WORK/driver-init"
+            MBOOT_LINUX_INIT="$WORK/driver-init" python3 "$ROOT/scripts/exec-pages.py" \
+                "$kernel" "$archive" "$WORK/driver.body" linux-init
+            export MBOOT_LINUX_EXEC="$WORK/driver"
+        fi
     fi
     python3 "$ROOT/scripts/sign-development-rule.py" "$WORK"
 }

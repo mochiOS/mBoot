@@ -42,7 +42,7 @@ mod tests;
 pub use admission::{read_exec_list, ExecReview, ExecState, MAX_EXEC_PAGES};
 pub use block::BlockAccess;
 pub use boot::{
-    extended_code_list, write_code_member, system_disk, verify_code_rule, verify_exec_catalog, verify_exec_pages, verify_transfer_manifest, BootAuthorizationError,
+    extended_code_list, write_code_member, system_disk, verify_code_rule, verify_exec_catalog, verify_exec_pages, verify_linux_exec_pages, verify_transfer_manifest, BootAuthorizationError,
     ExecCatalog, ModuleCatalog,
     SystemDisk, VerifiedModules,
 };

@@ -105,6 +105,24 @@ fn main() {
         assert_eq!(actual, expected, "executable page list changed");
     }
 
+    println!("cargo:rerun-if-env-changed=MBOOT_LINUX_EXEC");
+    println!("cargo:rerun-if-env-changed=MBOOT_LINUX_EXEC_DIGEST");
+    let linux_exec = env::var_os("MBOOT_LINUX_EXEC").filter(|path| !path.is_empty()).map(|path| {
+        assert!(env::var_os("CARGO_FEATURE_EA_PROTECTED").is_some(), "Linux executable list requires EA");
+        assert!(key.is_some(), "MBOOT_LINUX_EXEC requires a pinned key");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_LINUX_EXEC");
+        assert!((192..=20632).contains(&bytes.len()), "invalid signed Linux executable list size");
+        bytes
+    }).unwrap_or_default();
+    if let Ok(expected) = env::var("MBOOT_LINUX_EXEC_DIGEST") {
+        let actual = if linux_exec.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&linux_exec))
+        };
+        assert_eq!(actual, expected, "Linux executable list changed");
+    }
+
     println!("cargo:rerun-if-env-changed=MBOOT_DATA_POLICY");
     println!("cargo:rerun-if-env-changed=MBOOT_DATA_DIGEST");
     let data = env::var_os("MBOOT_DATA_POLICY").filter(|path| !path.is_empty()).map(|path| {
@@ -147,6 +165,7 @@ fn main() {
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
              pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
+             pub const BOOT_LINUX_EXEC: &[u8] = &{linux_exec:?};\n\
              static BOOT_CODE_BYTES: [u8; {}] = *include_bytes!(\"boot-code-rule.bin\");\n\
              pub const BOOT_CODE_RULE: &[u8] = &BOOT_CODE_BYTES;\n",
             rule.len(),

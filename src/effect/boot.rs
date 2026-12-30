@@ -538,6 +538,29 @@ pub fn verify_exec_catalog<'a>(
     Ok(catalog)
 }
 
+/// Linux の起動アーカイブと実行ページを、専用の署名用途に固定する。
+pub fn verify_linux_exec_pages<'a>(
+    file: &'a [u8], key: [u8; 32], kernel: [u8; 32], initramfs: &[u8],
+) -> Result<&'a [u8]> {
+    if file.len() < 88 + 40 + SIGNATURE_LEN || file.get(..16) != Some(b"mBoot-LinuxExec1") {
+        return Err(BootAuthorizationError::Format);
+    }
+    let count = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
+    if file[16..20] != 1u32.to_le_bytes() || !(1..=512).contains(&count)
+        || file.len() != 88 + count * 40 + SIGNATURE_LEN
+    {
+        return Err(BootAuthorizationError::Format);
+    }
+    let (body, signature) = file.split_at(file.len() - SIGNATURE_LEN);
+    verify_signature(key, body, signature)?;
+    if body[24..56] != kernel || body[56..88] != sha256(initramfs) {
+        return Err(BootAuthorizationError::ModuleIdentity);
+    }
+    let rows = &body[88..];
+    check_rows(rows)?;
+    Ok(rows)
+}
+
 pub fn verify_exec_pages<'a>(
     file: &'a [u8], key: [u8; 32], system: [u8; 32], initial: &[u8],
 ) -> Result<&'a [u8]> {
@@ -722,6 +745,36 @@ mod tests {
         let last = file.len() - SIGNATURE_LEN - 1;
         file[last] ^= 1;
         assert!(verify_exec_catalog(&file, key, [7; 32], b"init").is_err());
+    }
+
+    #[test]
+    fn linux_executable_catalog_binds_kernel_archive_and_every_page() {
+        let signer = SigningKey::from_bytes(&[4; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let mut body = Vec::new();
+        body.extend(b"mBoot-LinuxExec1");
+        body.extend(1u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend([7; 32]);
+        body.extend(sha256(b"archive"));
+        for (address, digest) in [(0x401000u64, [3; 32]), (0x402000, [5; 32])] {
+            body.extend(address.to_le_bytes());
+            body.extend(digest);
+        }
+        let mut file = body.clone();
+        file.extend(signer.sign(&body).to_bytes());
+        assert_eq!(verify_linux_exec_pages(&file, key, [7; 32], b"archive").unwrap().len(), 80);
+        assert!(verify_linux_exec_pages(&file, key, [8; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&file, key, [7; 32], b"changed").is_err());
+
+        let mut tampered = file.clone();
+        tampered[88 + 40 + 8] ^= 1;
+        assert!(verify_linux_exec_pages(&tampered, key, [7; 32], b"archive").is_err());
+
+        let mut wrong_order = body;
+        wrong_order[88 + 40..88 + 48].copy_from_slice(&0x403000u64.to_le_bytes());
+        wrong_order.extend(signer.sign(&wrong_order).to_bytes());
+        assert!(verify_linux_exec_pages(&wrong_order, key, [7; 32], b"archive").is_err());
     }
 
     #[test]

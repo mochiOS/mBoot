@@ -899,6 +899,30 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         });
         runnable.push(ipm_index.is_none() || ipm_index == Some(index));
     }
+    #[cfg(feature = "ea-protected")]
+    if !BOOT_LINUX_EXEC.is_empty() {
+        let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
+        let mut drivers = prepared_domains.iter().filter(|item| {
+            item.role == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
+        });
+        let Some(driver) = drivers.next() else { return Status::SECURITY_VIOLATION };
+        let Some(archive) = driver.images.initramfs.as_deref() else { return Status::SECURITY_VIOLATION };
+        if !direct_pci || ipm_index.is_none() || drivers.next().is_some() {
+            return Status::SECURITY_VIOLATION;
+        }
+        let rows = match mboot::effect::verify_linux_exec_pages(
+            BOOT_LINUX_EXEC, key, driver.images.image_digest, archive,
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                serial::print(format_args!("[mBoot] Linux executable list rejected: {:?}\n", error));
+                return Status::SECURITY_VIOLATION;
+            }
+        };
+        serial::print(format_args!(
+            "[mBoot] Linux executable list verified: {} pages\n", rows.len() / 40,
+        ));
+    }
     if system_domains != 1 {
         log!("Launch Manifest must contain exactly one System Domain");
         display::failure(9);

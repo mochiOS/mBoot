@@ -119,8 +119,21 @@ def manifest(system, module, mode):
                 sha256(system.read_bytes()).digest(), sha256(image).digest()) + disk + entries + extra
 
 
+def linux_init_manifest(kernel, archive, initial):
+    rows = executable_pages(initial.read_bytes())
+    addresses = [unpack_from("<Q", rows, i)[0] for i in range(0, len(rows), 40)]
+    if any(address != addresses[0] + i * 4096 for i, address in enumerate(addresses)):
+        raise ValueError("Linux init executable pages are not contiguous")
+    return pack("<16sII32s32s", b"mBoot-LinuxExec1", 1, len(addresses),
+                sha256(kernel.read_bytes()).digest(), sha256(archive.read_bytes()).digest()) + rows
+
+
 if __name__ == "__main__":
-    body = manifest(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4])
+    if sys.argv[4] == "linux-init":
+        body = linux_init_manifest(Path(sys.argv[1]), Path(sys.argv[2]),
+                                   Path(os.environ["MBOOT_LINUX_INIT"]))
+    else:
+        body = manifest(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4])
     if sys.argv[4] in ("system-code-page-reject", "nvme-pages-reject", "system-disk-pages-reject"):
         body = body[:-1] + bytes([body[-1] ^ 1])
     Path(sys.argv[3]).write_bytes(body)
