@@ -758,20 +758,23 @@ impl DmaRemapper {
         unsafe { self.attach_units(request) }
     }
 
-    /// 実行許可の前に、指定したゲストページへの DMA を停止する。
+    /// 実行許可の前に、指定ページ群への DMA をまとめて停止する。
     ///
     /// # Safety
     /// 呼び出し側は機器とドメインを所有すること。バスマスターを停止し、
     /// 保留中の書き込みを排出してから呼ぶ。失敗時は機器を停止したままにする。
-    pub unsafe fn exclude_dma_page(
+    pub unsafe fn exclude_dma_pages(
         &mut self,
         segment: u16,
         requester: u16,
         domain_id: u32,
-        iova: u64,
+        pages: &[u64],
     ) -> Result<(), Error> {
         self.check_revocation()?;
-        if self.topology.kind != IommuKind::AmdVi || requester == 0 || iova & 0xfff != 0 {
+        if self.topology.kind != IommuKind::AmdVi || requester == 0 || pages.is_empty()
+            || pages.iter().any(|page| page & 0xfff != 0)
+            || pages.windows(2).any(|pair| pair[0] >= pair[1])
+        {
             return Err(Error::InvalidResources);
         }
         let domain_id = u16::try_from(domain_id).ok().filter(|id| *id != 0)
@@ -786,7 +789,7 @@ impl DmaRemapper {
             let runtime = &mut self.units[index];
             let mapping = runtime.domains.iter().find(|mapping| mapping.domain_id == domain_id)
                 .copied().ok_or(Error::InvalidResources)?;
-            if iova >= mapping.size {
+            if pages.last().is_none_or(|page| *page >= mapping.size) {
                 return Err(Error::InvalidResources);
             }
             let dte = (runtime.resources.remapping_table + u64::from(requester) * 32) as *const u64;
@@ -800,7 +803,12 @@ impl DmaRemapper {
                 next_page: runtime.next_domain_page,
                 page_count: runtime.resources.domain_table_pages,
             };
-            unsafe { revoke::exclude_amd_dma_page(mapping, iova, &mut arena)? };
+            for &page in pages {
+                if let Err(error) = unsafe { revoke::exclude_amd_dma_page(mapping, page, &mut arena) } {
+                    runtime.revocation_error = Some(error);
+                    return Err(error);
+                }
+            }
             runtime.next_domain_page = arena.next_page;
             unsafe {
                 dma_table_fence();

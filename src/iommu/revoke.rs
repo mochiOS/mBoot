@@ -200,17 +200,19 @@ mod tests {
             }
         }
 
-        let result = unsafe { remapper.exclude_dma_page(0, 1, 7, 4096) };
+        let result = unsafe { remapper.exclude_dma_pages(0, 1, 7, &[4096, 8192]) };
         assert_eq!(result, Err(Error::CommandTimeout));
         assert_eq!(remapper.check_revocation(), Err(Error::CommandTimeout));
         assert_eq!(
-            unsafe { remapper.exclude_dma_page(0, 1, 7, 8192) },
+            unsafe { remapper.exclude_dma_pages(0, 1, 7, &[12288]) },
             Err(Error::CommandTimeout)
         );
         let child =
             unsafe { read_volatile((arena.base + 2 * 4096) as *const u64) } & 0x000f_ffff_ffff_f000;
         assert_eq!(unsafe { read_volatile((child + 8) as *const u64) }, 0);
-        assert_ne!(unsafe { read_volatile((child + 16) as *const u64) }, 0);
+        assert_eq!(unsafe { read_volatile((child + 16) as *const u64) }, 0);
+        assert_ne!(unsafe { read_volatile((child + 24) as *const u64) }, 0);
+        assert_eq!(remapper.units[0].command_tail, 64);
     }
 
     #[repr(align(4096))]
