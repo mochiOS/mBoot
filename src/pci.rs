@@ -278,6 +278,14 @@ pub struct AssignmentTable {
     assignments: [Assignment; MAX_ASSIGNMENTS],
 }
 
+/// DMA の一時停止を確認した機器だけを再開するための識別子。
+#[derive(Debug, Eq, PartialEq)]
+pub struct PausedDma {
+    domain_id: u32,
+    requester: u16,
+    command: u16,
+}
+
 impl Default for AssignmentTable {
     fn default() -> Self {
         Self::new()
@@ -537,6 +545,90 @@ impl AssignmentTable {
     pub fn assigned_devices(&self) -> impl Iterator<Item = (u16, u32)> + Clone + '_ {
         self.assignments.iter().filter(|entry| entry.valid)
             .map(|entry| (entry.descriptor.requester, entry.domain_id))
+    }
+
+    /// 実行ページへの DMA 許可を取り消す間、機器を停止する。
+    ///
+    /// # Safety
+    /// 呼び出し元は対象 VM と PCI 構成空間を排他し、失敗時は機器を隔離する。
+    /// PCIe の未完了転送が消えるまで確認し、確認できない機器は再開しない。
+    pub unsafe fn pause_dma(
+        &self,
+        domain_id: u32,
+        requester: u16,
+    ) -> Result<PausedDma, PciError> {
+        let assignment = self.assignment(domain_id, requester).ok_or(PciError::InvalidState)?;
+        if !assignment.active {
+            return Err(PciError::InvalidState);
+        }
+        let descriptor = &assignment.descriptor;
+        let cap = descriptor.pcie_capability;
+        let wait = RESET_WAIT_TICKS.load(Ordering::Acquire);
+        if !(0x40..=0xf4).contains(&cap) || wait == 0 {
+            return Err(PciError::QuarantineLost);
+        }
+        let (bus, device, function) = requester_parts(requester)?;
+        if unsafe { read_u32(bus, device, function, 0) } != descriptor.identity
+            || unsafe { find_capability(requester, CAPABILITY_PCIE) } != Ok(cap)
+        {
+            return Err(PciError::QuarantineLost);
+        }
+        let command = descriptor.activation_command() | COMMAND_BUS_MASTER;
+        if unsafe { read_u16(bus, device, function, 4) } != command {
+            return Err(PciError::QuarantineLost);
+        }
+
+        unsafe { write_u16(bus, device, function, 4, command & !COMMAND_BUS_MASTER) };
+        if unsafe { read_u16(bus, device, function, 4) } != (command & !COMMAND_BUS_MASTER) {
+            return Err(PciError::QuarantineLost);
+        }
+        let start = timer::now();
+        loop {
+            let pending = unsafe { read_u16(bus, device, function, cap + 10) };
+            if pending == u16::MAX {
+                return Err(PciError::QuarantineLost);
+            }
+            if pending & PCIE_TRANSACTIONS_PENDING == 0 {
+                break;
+            }
+            if timer::now().wrapping_sub(start) >= wait {
+                return Err(PciError::QuarantineLost);
+            }
+            spin_loop();
+        }
+        asm_fence();
+        Ok(PausedDma { domain_id, requester, command })
+    }
+
+    /// IOMMU の許可表を更新し、無効化を確認した後だけ DMA を再開する。
+    ///
+    /// # Safety
+    /// 呼び出し元は対象 VM と PCI 構成空間を排他し、IOMMU の更新を確定していること。
+    /// 失敗時はバスマスターを停止したまま機器を隔離する。
+    pub unsafe fn resume_dma(&self, paused: PausedDma) -> Result<(), PciError> {
+        let assignment = self.assignment(paused.domain_id, paused.requester)
+            .ok_or(PciError::InvalidState)?;
+        if !assignment.active || (assignment.descriptor.activation_command() | COMMAND_BUS_MASTER)
+            != paused.command
+        {
+            return Err(PciError::QuarantineLost);
+        }
+        let descriptor = &assignment.descriptor;
+        let (bus, device, function) = requester_parts(paused.requester)?;
+        if unsafe { read_u32(bus, device, function, 0) } != descriptor.identity
+            || unsafe { find_capability(paused.requester, CAPABILITY_PCIE) } != Ok(descriptor.pcie_capability)
+            || unsafe { read_u16(bus, device, function, 4) } != (paused.command & !COMMAND_BUS_MASTER)
+            || unsafe { read_u16(bus, device, function, descriptor.pcie_capability + 10) }
+                & PCIE_TRANSACTIONS_PENDING != 0
+        {
+            return Err(PciError::QuarantineLost);
+        }
+        unsafe { write_u16(bus, device, function, 4, paused.command) };
+        if unsafe { read_u16(bus, device, function, 4) } != paused.command {
+            unsafe { write_u16(bus, device, function, 4, paused.command & !COMMAND_BUS_MASTER) };
+            return Err(PciError::QuarantineLost);
+        }
+        Ok(())
     }
 
     pub unsafe fn deactivate(
