@@ -11,6 +11,7 @@ mod assignment;
 mod containment;
 mod events;
 mod review;
+mod revoke;
 
 const ACPI_HEADER_SIZE: usize = 36;
 const IOMMU_TABLE_HEADER_SIZE: usize = 48;
@@ -498,6 +499,15 @@ impl IommuResources {
         pages
     }
 
+    /// 実行中にどの大ページを分割しても足りるだけの変換表を予約する。
+    pub fn isolated_amd_dynamic_pages(host: u64, size: u64, code: &CodeRanges) -> usize {
+        let initial = Self::isolated_amd_pages(host, size, code);
+        if size == 0 || size > 1 << 30 {
+            return initial;
+        }
+        initial.max(4 + size.div_ceil(DMA_LARGE_PAGE) as usize)
+    }
+
     pub const fn required_pages(kind: IommuKind) -> (usize, usize, usize, usize) {
         match kind {
             IommuKind::IntelVtd => (INTEL_TABLE_PAGES, 0, 0, 0),
@@ -746,6 +756,59 @@ impl DmaRemapper {
             segment, requester, domain: domain_id, base: host_base, size, code,
         };
         unsafe { self.attach_units(request) }
+    }
+
+    /// 実行許可の前に、指定したゲストページへの DMA を停止する。
+    ///
+    /// # Safety
+    /// 呼び出し側は機器とドメインを所有すること。バスマスターを停止し、
+    /// 保留中の書き込みを排出してから呼ぶ。失敗時は機器を停止したままにする。
+    pub unsafe fn exclude_dma_page(
+        &mut self,
+        segment: u16,
+        requester: u16,
+        domain_id: u32,
+        iova: u64,
+    ) -> Result<(), Error> {
+        self.check_revocation()?;
+        if self.topology.kind != IommuKind::AmdVi || requester == 0 || iova & 0xfff != 0 {
+            return Err(Error::InvalidResources);
+        }
+        let domain_id = u16::try_from(domain_id).ok().filter(|id| *id != 0)
+            .ok_or(Error::DomainIdUnavailable)?;
+        let mut matched = false;
+        for index in 0..self.topology.unit_count {
+            if !self.unit_handles(index, segment, requester) {
+                continue;
+            }
+            matched = true;
+            let unit = &self.topology.units[index];
+            let runtime = &mut self.units[index];
+            let mapping = runtime.domains.iter().find(|mapping| mapping.domain_id == domain_id)
+                .copied().ok_or(Error::InvalidResources)?;
+            if iova >= mapping.size {
+                return Err(Error::InvalidResources);
+            }
+            let dte = (runtime.resources.remapping_table + u64::from(requester) * 32) as *const u64;
+            if unsafe { read_volatile(dte) } != amd_dte(mapping.root, domain_id)[0]
+                || unsafe { read_volatile(dte.add(1)) } as u16 != domain_id
+            {
+                return Err(Error::InvalidResources);
+            }
+            let mut arena = TableArena {
+                base: runtime.resources.domain_tables,
+                next_page: runtime.next_domain_page,
+                page_count: runtime.resources.domain_table_pages,
+            };
+            unsafe { revoke::exclude_amd_dma_page(mapping, iova, &mut arena)? };
+            runtime.next_domain_page = arena.next_page;
+            unsafe {
+                dma_table_fence();
+                let result = invalidate_amd_requester(unit, runtime, requester, Some(domain_id));
+                runtime.confirm_revocation(result)?;
+            }
+        }
+        if matched { Ok(()) } else { Err(Error::DeviceNotCovered) }
     }
 
     /// Replaces the firmware VT-d state kept for the boot display with mBoot's

@@ -622,9 +622,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(not(feature = "ea-protected"))]
     let data_disk = false;
     let query_only = ipm_index.is_some() && manifest.system_query_only();
+    #[cfg(feature = "ea-protected")]
     let window_only = ipm_index.is_some() && manifest.system_window_only();
     let process = manifest.process_create();
     let private_application = manifest.private_application();
+    #[cfg(feature = "ea-protected")]
     let system_channel = query_only || window_only || process || private_application;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
@@ -969,9 +971,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if let Some(reservation) = &prepared_domains[index].code_reservation {
             nested_pages += reservation.tables.len();
         }
-        isolated_pages += iommu::IommuResources::isolated_amd_pages(
+        #[cfg(feature = "ea-protected")]
+        let table_pages = iommu::IommuResources::isolated_amd_dynamic_pages(
             memory.guest_base, mboot::manifest::ISOLATED_DMA_BYTES, &code,
         );
+        #[cfg(not(feature = "ea-protected"))]
+        let table_pages = iommu::IommuResources::isolated_amd_pages(
+            memory.guest_base, mboot::manifest::ISOLATED_DMA_BYTES, &code,
+        );
+        isolated_pages += table_pages;
         nested_pages += 2 + usize::from(prepared_domains[index].stage_table != 0)
             + memory.level3_pages + memory.level2_pages
             + memory.level1_pages + memory.device_level1_pages;
