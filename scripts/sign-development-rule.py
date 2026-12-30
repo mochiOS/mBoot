@@ -84,7 +84,8 @@ def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     )
 
 
-def sign(directory, pages_only=False, config=None, unregistered=False, input_fault=None):
+def sign(directory, pages_only=False, config=None, unregistered=False, input_fault=None,
+         driver_pair=False):
     body = directory / "body"
     public = directory / "rule.der"
     key = openssl("genpkey", "-algorithm", "ED25519")
@@ -110,6 +111,12 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     if "input" in names:
         windows = (directory / "window").read_bytes() + (directory / "input").read_bytes()
         (directory / "windows").write_bytes(windows)
+    if driver_pair:
+        driver = (directory / "driver").read_bytes()
+        bundle = b"mBoot-ExecSet-1\0" + pack("<I", 2)
+        bundle += pack("<II", 5, len(driver)) + driver
+        bundle += pack("<II", 6, len(driver)) + driver
+        (directory / "driver").write_bytes(bundle)
     if pages_only:
         if not pages.exists():
             raise ValueError("missing executable page list")
@@ -118,12 +125,52 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     signature = openssl(
         "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", body, data=key,
     )
-    del key
-
     # ビルド開始前に今回の公開鍵で署名を確認する。
     openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
             "-inkey", public, "-in", body, "-sigfile", "/dev/stdin", data=signature)
-    (directory / "rule").write_bytes(body.read_bytes() + signature)
+    first = body.read_bytes() + signature
+    if not driver_pair:
+        (directory / "rule").write_bytes(first)
+        return
+
+    original = body.read_bytes()
+    updated = bytearray(original)
+    if original.startswith(b"mBoot-CodeRule-1"):
+        members = [0]
+    elif original.startswith((b"mBoot-CodeList-2", b"mBoot-CodeList-3")):
+        count = int.from_bytes(original[16:20], "little")
+        cursor, members = 20, []
+        for _ in range(count):
+            if cursor + 4 > len(original):
+                raise ValueError("invalid driver code list")
+            length = int.from_bytes(original[cursor:cursor + 4], "little")
+            cursor += 4
+            if length < 102 or cursor + length > len(original):
+                raise ValueError("invalid driver code member")
+            members.append(cursor)
+            cursor += length
+        if cursor != len(original):
+            raise ValueError("trailing driver code members")
+    else:
+        raise ValueError("driver pair requires a signed code rule or list")
+    for offset in members:
+        owner = int.from_bytes(original[offset + 88:offset + 92], "little")
+        if not original[offset:].startswith(b"mBoot-CodeRule-1") or owner != 5:
+            raise ValueError("driver pair rule belongs to another domain")
+        updated[offset + 88:offset + 92] = pack("<I", 6)
+    second_body = directory / "second.body"
+    second_body.write_bytes(updated)
+    second_signature = openssl(
+        "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", second_body, data=key,
+    )
+    openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+            "-inkey", public, "-in", second_body, "-sigfile", "/dev/stdin",
+            data=second_signature)
+    second = second_body.read_bytes() + second_signature
+    bundle = b"mBoot-CodeSet-1\0" + pack("<I", 2)
+    bundle += pack("<II", 5, len(first)) + first
+    bundle += pack("<II", 6, len(second)) + second
+    (directory / "rule").write_bytes(bundle)
 
 
 if __name__ == "__main__":
@@ -131,6 +178,7 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("directory", type=Path)
     args.add_argument("--pages-only", action="store_true")
+    args.add_argument("--driver-pair", action="store_true")
     args.add_argument("--window", type=Path)
     fault = args.add_mutually_exclusive_group()
     fault.add_argument("--unregistered-profile", action="store_true")
@@ -142,4 +190,5 @@ if __name__ == "__main__":
     input_fault = "group" if options.wrong_group else options.oversized_window
     if input_fault and not options.window:
         args.error("input window test requires --window")
-    sign(options.directory, options.pages_only, options.window, options.unregistered_profile, input_fault)
+    sign(options.directory, options.pages_only, options.window, options.unregistered_profile,
+         input_fault, options.driver_pair)

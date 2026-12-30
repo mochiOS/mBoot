@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
+use mboot::domain::DomainState;
 use mboot::effect::{read_exec_list, ExecReview, ExecState};
 use mboot::iommu::DmaRemapper;
 use mboot::memory::EffectGuestRange;
@@ -22,6 +23,50 @@ const DECIDE: u64 = 0x4541_0162;
 const ROW: usize = 40;
 const BATCH: usize = 50;
 const _: () = assert!(ExecReview::HEADER + BATCH * 80 <= 4096);
+const SET_MAGIC: &[u8; 16] = b"mBoot-ExecSet-1\0";
+
+pub fn signed_catalog(id: u32) -> Result<Option<&'static [u8]>, Error> {
+    if BOOT_LINUX_EXEC.is_empty() {
+        return Ok(None);
+    }
+    if !BOOT_LINUX_EXEC.starts_with(SET_MAGIC) {
+        return Ok(Some(BOOT_LINUX_EXEC));
+    }
+
+    let (header, mut rest) = BOOT_LINUX_EXEC.split_at_checked(20).ok_or(Error::InvalidImage)?;
+    let count = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    if !(2..=mboot::manifest::MAX_DOMAIN_COUNT).contains(&count) {
+        return Err(Error::InvalidImage);
+    }
+    let mut seen = [0_u32; mboot::manifest::MAX_DOMAIN_COUNT];
+    let mut selected = None;
+    for slot in 0..count {
+        let (entry, tail) = rest.split_at_checked(8).ok_or(Error::InvalidImage)?;
+        let owner = u32::from_le_bytes(entry[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+        let (file, tail) = tail.split_at_checked(size).ok_or(Error::InvalidImage)?;
+        rest = tail;
+        if owner == 0 || seen[..slot].contains(&owner)
+            || !(192..=20632).contains(&size) || !file.starts_with(b"mBoot-LinuxExec1")
+        {
+            return Err(Error::InvalidImage);
+        }
+        seen[slot] = owner;
+        if owner == id {
+            selected = Some(file);
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Error::InvalidImage);
+    }
+    Ok(selected)
+}
+
+pub fn catalog_count() -> Option<usize> {
+    BOOT_LINUX_EXEC.starts_with(SET_MAGIC).then(|| {
+        u32::from_le_bytes(BOOT_LINUX_EXEC[16..20].try_into().unwrap()) as usize
+    })
+}
 
 pub fn handles(number: u64) -> bool {
     (INFO..=DECIDE).contains(&number)
@@ -35,12 +80,14 @@ fn resume_all(pci: &AssignmentTable, paused: &mut [Option<PausedDma>]) {
 }
 
 pub struct Admission {
-    driver: usize,
-    rows: &'static [u8],
+    drivers: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
+    states: [ExecState; mboot::manifest::MAX_DOMAIN_COUNT],
+    current: Option<usize>,
+    parked: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
+    rows: [Option<&'static [u8]>; mboot::manifest::MAX_DOMAIN_COUNT],
     pages: Vec<u64>,
     sorted: Vec<u64>,
     review: ExecReview,
-    state: ExecState,
 }
 
 impl Admission {
@@ -53,156 +100,178 @@ impl Admission {
         if BOOT_LINUX_EXEC.is_empty() {
             return Ok(None);
         }
-        let mut drivers = domains.iter().enumerate().filter(|(_, domain)| {
-            domain.domain.role() == DomainRole::Driver
-                && domain.image_format == ManifestImageFormat::LinuxPvh
-        });
-        let (driver, domain) = drivers.next().ok_or(Error::InvalidState)?;
-        if drivers.next().is_some() {
-            return Err(Error::InvalidState);
-        }
-        let archive = domain.images.initramfs.as_deref().ok_or(Error::InvalidImage)?;
+        let mut drivers = [false; mboot::manifest::MAX_DOMAIN_COUNT];
+        let mut rows = [None; mboot::manifest::MAX_DOMAIN_COUNT];
+        let mut maximum = 0;
         let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
-        let rows = mboot::effect::verify_linux_exec_pages(
-            BOOT_LINUX_EXEC, key, domain.images.image_digest, archive,
-        )
-        .map_err(|_| Error::InvalidImage)?;
-        let count = rows.len() / ROW;
-        if pages.capacity() < count || sorted.capacity() < count {
+        for (index, domain) in domains.iter().enumerate() {
+            if domain.domain.role() != DomainRole::Driver
+                || domain.image_format != ManifestImageFormat::LinuxPvh
+            {
+                continue;
+            }
+            let archive = domain.images.initramfs.as_deref().ok_or(Error::InvalidImage)?;
+            let file = signed_catalog(domain.domain.id().get())?.ok_or(Error::InvalidImage)?;
+            let verified = mboot::effect::verify_linux_exec_pages(
+                file, key, domain.images.image_digest, archive,
+            )
+            .map_err(|_| Error::InvalidImage)?;
+            *drivers.get_mut(index).ok_or(Error::InvalidState)? = true;
+            maximum = maximum.max(verified.len() / ROW);
+            rows[index] = Some(verified);
+        }
+        if maximum == 0 || pages.capacity() < maximum || sorted.capacity() < maximum {
             return Err(Error::InvalidState);
         }
-        pages.resize(count, 0);
-        sorted.resize(count, 0);
+        pages.resize(maximum, 0);
+        sorted.resize(maximum, 0);
         Ok(Some(Self {
-            driver,
+            drivers,
+            states: [ExecState::Idle; mboot::manifest::MAX_DOMAIN_COUNT],
+            current: None,
+            parked: [false; mboot::manifest::MAX_DOMAIN_COUNT],
             rows,
             pages,
             sorted,
             review: ExecReview::new(epoch),
-            state: ExecState::Idle,
         }))
     }
 
-    fn count(&self) -> usize {
-        self.pages.len()
+    fn rows(&self, index: usize) -> Option<&'static [u8]> {
+        self.rows.get(index).copied().flatten()
     }
 
-    fn start(&self) -> u64 {
-        u64::from_le_bytes(self.rows[..8].try_into().unwrap())
+    fn count(&self, index: usize) -> usize {
+        self.rows(index).map_or(0, |rows| rows.len() / ROW)
+    }
+
+    fn start(&self, index: usize) -> Option<u64> {
+        let rows = self.rows(index)?;
+        Some(u64::from_le_bytes(rows[..8].try_into().ok()?))
     }
 
     fn freeze(
         &mut self,
         driver: &mut RuntimeDomain,
+        index: usize,
         scratch: u64,
         pci: &AssignmentTable,
         dma: &mut DmaRemapper,
         assignments: &[mboot::effect::isolated::Assignment],
         exit: VmExit,
     ) -> Option<()> {
-        if self.state != ExecState::Idle || driver.restart_count != 0
-            || exit.arg1 != self.start() || exit.arg2 != self.count() as u64
+        let page_count = self.count(index);
+        if self.current.is_some() || self.states[index] != ExecState::Idle
+            || driver.restart_count != 0
+            || Some(exit.arg1) != self.start(index) || exit.arg2 != page_count as u64
         {
             return None;
         }
         let review = self.review.next_request()?;
-        self.review = review;
-        self.state = ExecState::Cancelled;
+        self.states[index] = ExecState::Cancelled;
         let id = driver.domain.id().get();
 
         // 全機器を止めてから一覧と NPT を読む。無効な候補は公開せずに拒否する。
         let mut paused: [Option<PausedDma>; mboot::manifest::MAX_DEVICE_COUNT] =
             core::array::from_fn(|_| None);
         let mut requesters = [0_u16; mboot::manifest::MAX_DEVICE_COUNT];
-        let mut count = 0;
+        let mut device_count = 0;
         for (requester, owner) in pci.assigned_devices() {
             if owner != id {
                 continue;
             }
-            if count == paused.len() || !assignments.iter().any(|entry| {
+            if device_count == paused.len() || !assignments.iter().any(|entry| {
                 entry.permits(id, requester)
                     && entry.phase() == mboot::effect::isolated::Phase::Active
             }) {
                 return None;
             }
-            requesters[count] = requester;
-            count += 1;
+            requesters[device_count] = requester;
+            device_count += 1;
         }
-        if count == 0 {
+        if device_count == 0 {
             return None;
         }
-        for (slot, &requester) in requesters[..count].iter().enumerate() {
+        for (slot, &requester) in requesters[..device_count].iter().enumerate() {
             paused[slot] = Some(unsafe { pci.pause_dma(id, requester) }
                 .unwrap_or_else(|_| halt_with_error("Linux executable DMA pause", Error::InvalidState)));
         }
 
         let memory = driver.domain.nested_pages();
         let limit = memory.guest_memory_size();
-        let valid = read_exec_list(exit.arg0, &mut self.pages, |address, target| {
+        let valid = read_exec_list(exit.arg0, &mut self.pages[..page_count], |address, target| {
             let range = EffectGuestRange::new(address, 4096).ok()?;
             let host = unsafe { memory.verified_private_range(range).ok()? };
             let input = unsafe { core::slice::from_raw_parts(host as *const u64, target.len()) };
             target.copy_from_slice(input);
             Some(())
         }).is_some();
-        if !valid || self.pages.iter().any(|&page| page == 0 || page >= limit) {
-            resume_all(pci, &mut paused[..count]);
+        if !valid || self.pages[..page_count].iter().any(|&page| page == 0 || page >= limit) {
+            resume_all(pci, &mut paused[..device_count]);
             return None;
         }
-        self.sorted.copy_from_slice(&self.pages);
-        self.sorted.sort_unstable();
-        if self.sorted.windows(2).any(|pair| pair[0] == pair[1])
-            || unsafe { memory.validate_linux_runtime_code(&self.sorted, limit) }.is_err()
+        let sorted = &mut self.sorted[..page_count];
+        sorted.copy_from_slice(&self.pages[..page_count]);
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1])
+            || unsafe { memory.validate_linux_runtime_code(sorted, limit) }.is_err()
         {
-            resume_all(pci, &mut paused[..count]);
+            resume_all(pci, &mut paused[..device_count]);
             return None;
         }
 
         unsafe {
-            memory.freeze_linux_runtime_code(&self.sorted, limit)
+            memory.freeze_linux_runtime_code(&self.sorted[..page_count], limit)
                 .unwrap_or_else(|error| halt_with_error("Linux executable freeze", error));
             driver.virtualization.drain_nested(scratch, driver.guest)
                 .unwrap_or_else(|error| halt_with_error("Linux executable drain", error));
         }
-        for &requester in &requesters[..count] {
-            unsafe { dma.exclude_dma_pages(0, requester, id, &self.sorted) }
+        for &requester in &requesters[..device_count] {
+            unsafe { dma.exclude_dma_pages(0, requester, id, &self.sorted[..page_count]) }
                 .unwrap_or_else(|_| halt_with_error("Linux executable DMA exclusion", Error::InvalidState));
         }
-        resume_all(pci, &mut paused[..count]);
+        resume_all(pci, &mut paused[..device_count]);
 
-        self.state = ExecState::Checking(0);
+        self.review = review;
+        self.states[index] = ExecState::Checking(0);
+        self.current = Some(index);
         serial::print(format_args!(
-            "[mBoot] Linux executable pages frozen count={}\n", self.count()
+            "[mBoot] Linux executable pages frozen count={} Driver {}\n",
+            page_count, id
         ));
         Some(())
     }
 
     fn read(&mut self, driver: &RuntimeDomain, ipm: &RuntimeDomain, cursor: usize) -> Option<u64> {
-        if self.state.cursor()? != cursor || cursor >= self.count() {
+        let index = self.current?;
+        let count = self.count(index);
+        let rows = self.rows(index)?;
+        if self.states[index].cursor()? != cursor || cursor >= count {
             return None;
         }
         let address = ea_control_page(ipm, 4096)?;
         let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, 4096) };
-        let end = self.count().min(cursor + BATCH);
-        out[..ExecReview::HEADER].copy_from_slice(&self.review.header(self.count(), cursor));
+        let end = count.min(cursor + BATCH);
+        out[..ExecReview::HEADER].copy_from_slice(&self.review.header(count, cursor));
         let memory = driver.domain.nested_pages();
         let limit = memory.guest_memory_size();
         for index in cursor..end {
             let row = &mut out[ExecReview::HEADER + (index - cursor) * 80..][..80];
             let host = unsafe { memory.frozen_linux_runtime_page(self.pages[index], limit).ok()? };
             let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
-            row[..ROW].copy_from_slice(&self.rows[index * ROW..][..ROW]);
+            row[..ROW].copy_from_slice(&rows[index * ROW..][..ROW]);
             row[40..48].copy_from_slice(&self.pages[index].to_le_bytes());
             row[48..].copy_from_slice(&Sha256::digest(bytes));
         }
-        self.state.advance(cursor, end)?;
+        self.states[index].advance(cursor, end)?;
         Some((end - cursor) as u64)
     }
 
-    fn decide(&mut self, driver: &mut RuntimeDomain, exit: VmExit, active: bool) -> u64 {
+    fn decide(&mut self, driver: &mut RuntimeDomain, index: usize, exit: VmExit, active: bool) -> u64 {
+        let count = self.count(index);
         let approved = active && self.review.matches(exit.arg1, exit.arg2)
-            && self.state.approved(self.count(), exit.arg0);
-        self.state = if approved { ExecState::Published } else { ExecState::Cancelled };
+            && self.states[index].approved(count, exit.arg0);
+        self.states[index] = if approved { ExecState::Published } else { ExecState::Cancelled };
         if !approved {
             serial::print(format_args!("[mBoot] Linux executable pages denied; NX retained\n"));
             return HYPERCALL_INVALID_ARGUMENT;
@@ -210,13 +279,14 @@ impl Admission {
 
         let memory = driver.domain.nested_pages();
         unsafe {
-            memory.publish_linux_runtime_code(&self.sorted, memory.guest_memory_size())
+            memory.publish_linux_runtime_code(&self.sorted[..count], memory.guest_memory_size())
                 .unwrap_or_else(|error| halt_with_error("Linux executable publication", error));
             driver.virtualization.flush_nested(memory.hardware_root())
                 .unwrap_or_else(|error| halt_with_error("Linux executable flush", error));
         }
         serial::print(format_args!(
-            "[mBoot] IPM approved Linux executable pages count={}\n", self.count()
+            "[mBoot] IPM approved Linux executable pages count={} Driver {}\n",
+            count, driver.domain.id().get()
         ));
         HYPERCALL_SUCCESS
     }
@@ -239,13 +309,14 @@ impl Admission {
             return None;
         }
         if caller == ipm {
-            if runnable[self.driver] || !self.review.matches(exit.arg1, exit.arg2) {
+            let driver = self.current?;
+            if runnable[driver] || !self.review.matches(exit.arg1, exit.arg2) {
                 return None;
             }
             return match exit.hypercall_number {
-                READ => self.read(&domains[self.driver], &domains[ipm], exit.arg0 as usize),
-                DECIDE if matches!(self.state, ExecState::Checking(_)) => {
-                    let id = domains[self.driver].domain.id().get();
+                READ => self.read(&domains[driver], &domains[ipm], exit.arg0 as usize),
+                DECIDE if matches!(self.states[driver], ExecState::Checking(_)) => {
+                    let id = domains[driver].domain.id().get();
                     let assigned = assignments.iter().filter(|entry| entry.owner() == id);
                     let allowed = active && pci.has_active_for_domain(id)
                         && assigned.clone().count() != 0
@@ -256,29 +327,54 @@ impl Admission {
                             remapper.check_revocation().is_ok()
                                 && !unsafe { remapper.device_fault(true) }
                         });
-                    let result = self.decide(&mut domains[self.driver], exit, allowed);
-                    domains[self.driver].pending_result = result;
-                    runnable[self.driver] = true;
+                    let result = self.decide(&mut domains[driver], driver, exit, allowed);
+                    domains[driver].pending_result = result;
+                    runnable[driver] = active && domains[driver].domain.state() == DomainState::Running;
                     runnable[ipm] = false;
+                    self.current = None;
+                    for (index, parked) in self.parked.iter_mut().take(domains.len()).enumerate() {
+                        if !core::mem::take(parked) || !active
+                            || domains[index].domain.state() != DomainState::Running
+                        {
+                            continue;
+                        }
+                        let id = domains[index].domain.id().get();
+                        let owned = assignments.iter().filter(|entry| entry.owner() == id);
+                        let assigned = owned.clone().next().is_some();
+                        let reserved = owned.clone().all(|entry| {
+                            entry.phase() == mboot::effect::isolated::Phase::Reserved
+                        });
+                        let active_device = pci.has_active_for_domain(id) && owned.into_iter().all(|entry| {
+                            entry.phase() == mboot::effect::isolated::Phase::Active
+                        });
+                        runnable[index] = assigned && (reserved || active_device);
+                    }
                     Some(HYPERCALL_SUCCESS)
                 }
                 _ => None,
             };
         }
-        if caller != self.driver || runnable[ipm] || !active {
+        if !self.drivers.get(caller).copied().unwrap_or(false)
+            || runnable[ipm] || !active {
             return None;
         }
         match exit.hypercall_number {
-            INFO if self.state == ExecState::Idle && exit.arg0 | exit.arg1 | exit.arg2 == 0 => {
-                Some(self.start() | self.count() as u64)
+            INFO if self.states[caller] == ExecState::Idle && exit.arg0 | exit.arg1 | exit.arg2 == 0 => {
+                Some(self.start(caller)? | self.count(caller) as u64)
             }
             SUBMIT => {
                 let dma = dma?;
-                self.freeze(&mut domains[self.driver], scratch, pci, dma, assignments, exit)?;
+                self.freeze(&mut domains[caller], caller, scratch, pci, dma, assignments, exit)?;
                 domains[ipm].waiting = mboot::scheduler::WaitState::Running;
                 domains[ipm].pending_result = SUBMIT;
-                runnable[self.driver] = false;
+                runnable[caller] = false;
                 runnable[ipm] = true;
+                for (index, parked) in self.parked.iter_mut().take(domains.len()).enumerate() {
+                    if index != caller && self.drivers[index] && runnable[index] {
+                        *parked = true;
+                        runnable[index] = false;
+                    }
+                }
                 Some(HYPERCALL_SUCCESS)
             }
             _ => Some(HYPERCALL_UNSUPPORTED),

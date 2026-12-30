@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use uefi::Status;
+use mboot::domain::DomainState;
 use mboot::memory::{CodeStaging, PublishedCode};
 
 use super::{
@@ -52,6 +53,20 @@ pub fn handles(call: u64) -> bool {
     (OFFER..=DECIDE).contains(&call)
 }
 
+pub fn review_rule(domains: &[RuntimeDomain]) -> Option<&'static [u8]> {
+    let mut checking = domains.iter().filter_map(|domain| {
+        domain.change.as_ref().filter(|change| matches!(change.state, State::Checking))
+    });
+    let file = checking.next()?.reservation.file;
+    checking.next().is_none().then_some(file)
+}
+
+#[derive(Default)]
+pub struct Turn {
+    current: Option<usize>,
+    parked: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
+}
+
 pub struct Reservation {
     images: Arc<BootImages>,
     source: image::OriginalCodeSpan,
@@ -59,15 +74,73 @@ pub struct Reservation {
     pub tables: Vec<u64>,
     targets: Vec<CodeTarget>,
     rules: Vec<&'static [u8]>,
+    file: &'static [u8],
+}
+
+impl Reservation {
+    pub fn file(&self) -> &'static [u8] {
+        self.file
+    }
+}
+
+const SET_MAGIC: &[u8; 16] = b"mBoot-CodeSet-1\0";
+
+pub fn signed_rule(id: u32) -> Result<Option<&'static [u8]>, Status> {
+    if BOOT_CODE_RULE.is_empty() {
+        return Ok(None);
+    }
+    if !BOOT_CODE_RULE.starts_with(SET_MAGIC) {
+        return Ok(Some(BOOT_CODE_RULE));
+    }
+
+    let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
+    let (header, mut rest) = BOOT_CODE_RULE.split_at_checked(20)
+        .ok_or(Status::SECURITY_VIOLATION)?;
+    let count = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    if !(2..=mboot::manifest::MAX_DOMAIN_COUNT).contains(&count) {
+        return Err(Status::SECURITY_VIOLATION);
+    }
+    let mut seen = [0_u32; mboot::manifest::MAX_DOMAIN_COUNT];
+    let mut selected = None;
+    for slot in 0..count {
+        let (entry, tail) = rest.split_at_checked(8).ok_or(Status::SECURITY_VIOLATION)?;
+        let owner = u32::from_le_bytes(entry[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+        let (file, tail) = tail.split_at_checked(size).ok_or(Status::SECURITY_VIOLATION)?;
+        rest = tail;
+        if owner == 0 || seen[..slot].contains(&owner) || size > CodeStaging::LIST_SIZE as usize {
+            return Err(Status::SECURITY_VIOLATION);
+        }
+        seen[slot] = owner;
+        let body = verify_code_rule(file, key).map_err(|_| Status::SECURITY_VIOLATION)?;
+        let first = if body.starts_with(b"mBoot-CodeRule-1") {
+            body
+        } else {
+            let (length, tail) = body.get(20..).and_then(|rest| rest.split_at_checked(4))
+                .ok_or(Status::SECURITY_VIOLATION)?;
+            let size = u32::from_le_bytes(length.try_into().unwrap()) as usize;
+            tail.get(..size).ok_or(Status::SECURITY_VIOLATION)?
+        };
+        if first.len() < 92 || u32::from_le_bytes(first[88..92].try_into().unwrap()) != owner {
+            return Err(Status::SECURITY_VIOLATION);
+        }
+        if owner == id {
+            selected = Some(file);
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Status::SECURITY_VIOLATION);
+    }
+    Ok(selected)
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
 pub fn reserve(id: u32, images: &Arc<BootImages>) -> Result<Option<Reservation>, Status> {
-    if BOOT_CODE_RULE.is_empty() {
+    let Some(file) = signed_rule(id)? else {
         return Ok(None);
-    }
+    };
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
-    let body = verify_code_rule(BOOT_CODE_RULE, key).map_err(|_| Status::SECURITY_VIOLATION)?;
+    let body = verify_code_rule(file, key).map_err(|_| Status::SECURITY_VIOLATION)?;
     let extended = mboot::effect::extended_code_list(body);
     let capacity = if extended {
         CodeStaging::list_capacity(body.len(), body.starts_with(b"mBoot-CodeList-3"))
@@ -128,6 +201,7 @@ pub fn reserve(id: u32, images: &Arc<BootImages>) -> Result<Option<Reservation>,
         tables: Vec::new(),
         targets: super::reserve_vec(count)?,
         rules,
+        file,
     }))
 }
 
@@ -177,7 +251,8 @@ pub unsafe fn bind(
         targets.push(target);
     }
     let page = reservation.pages[0];
-    let rule = &BOOT_CODE_RULE[..BOOT_CODE_RULE.len() - 64];
+    let file = reservation.file;
+    let rule = &file[..file.len() - 64];
     let length = 8 + rule.len();
     let address = memory.guest_host_address(stage + 4096, length as u64).ok_or(Error::InvalidPage)?;
     let output = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length) };
@@ -222,8 +297,9 @@ fn fetch(driver: &RuntimeDomain, monitor: &RuntimeDomain, selector: u64, index: 
             Some(4096)
         }
         2 if index == 0 && !change.reservation.rules.is_empty() => {
-            out[..20].copy_from_slice(&BOOT_CODE_RULE[..20]);
-            out[20..84].copy_from_slice(&BOOT_CODE_RULE[BOOT_CODE_RULE.len() - 64..]);
+            let file = change.reservation.file;
+            out[..20].copy_from_slice(&file[..20]);
+            out[20..84].copy_from_slice(&file[file.len() - 64..]);
             Some(84)
         }
         3 => {
@@ -231,9 +307,10 @@ fn fetch(driver: &RuntimeDomain, monitor: &RuntimeDomain, selector: u64, index: 
             out[..rule.len()].copy_from_slice(rule);
             Some(rule.len() as u64)
         }
-        2 if BOOT_CODE_RULE.len() <= out.len() => {
-            out[..BOOT_CODE_RULE.len()].copy_from_slice(BOOT_CODE_RULE);
-            Some(BOOT_CODE_RULE.len() as u64)
+        2 if change.reservation.file.len() <= out.len() => {
+            let file = change.reservation.file;
+            out[..file.len()].copy_from_slice(file);
+            Some(file.len() as u64)
         }
         _ => None,
     }
@@ -300,10 +377,10 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
     ipm: Option<usize>, assignments: &[Assignment], system_channel: bool,
-    epoch: NonZeroU64, exit: VmExit,
+    turn: &mut Turn, epoch: NonZeroU64, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
-    // 署名規則の対象は起動ごとに一つで再申請はない。IPM の取得と判定を同じ起動に限定する。
+    // 申請は VM ごとに一回。IPM の取得と判定を停止中の一件に限定する。
     if caller == ipm && exit.arg2 != epoch.get() {
         serial::print(format_args!("[mBoot] rejected code review epoch for call {:#x}\n", exit.hypercall_number));
         return None;
@@ -311,7 +388,11 @@ pub fn dispatch(
     if !domains[ipm].ready || (caller != ipm && exit.arg2 != 0) {
         return None;
     }
-    let driver = domains.iter().position(|item| item.change.is_some())?;
+    let driver = if caller == ipm { turn.current? } else { caller };
+    let change = domains.get(driver)?.change.as_ref()?;
+    if caller == ipm && !matches!(change.state, State::Checking) {
+        return None;
+    }
     let id = domains[driver].domain.id().get();
     let system = domains[driver].domain.role() == DomainRole::System;
     let eligible = match domains[driver].domain.role() {
@@ -328,14 +409,27 @@ pub fn dispatch(
             DECIDE if exit.arg1 == 0 => {
                 let result = decide(&mut domains[driver], exit.arg0)?;
                 domains[driver].pending_result = result;
-                runnable[driver] = true;
+                runnable[driver] = domains[driver].domain.state() == DomainState::Running;
                 runnable[ipm] = system && system_channel;
+                turn.current = None;
+                for (index, parked) in turn.parked.iter_mut().take(domains.len()).enumerate() {
+                    if !core::mem::take(parked)
+                        || domains[index].domain.state() != DomainState::Running
+                    {
+                        continue;
+                    }
+                    let owner = domains[index].domain.id().get();
+                    runnable[index] = assignments.iter().any(|entry| {
+                        entry.owner() == owner
+                            && matches!(entry.phase(), Phase::Reserved | Phase::Active)
+                    });
+                }
                 return Some(0);
             }
             _ => return None,
         }
     }
-    if caller != driver || runnable[ipm] {
+    if runnable[ipm] || turn.current.is_some() {
         return None;
     }
 
@@ -364,6 +458,15 @@ pub fn dispatch(
             runnable[driver] = false;
             domains[ipm].pending_result = SUBMIT;
             runnable[ipm] = true;
+            turn.current = Some(driver);
+            for (index, parked) in turn.parked.iter_mut().take(domains.len()).enumerate() {
+                if index != driver && runnable[index]
+                    && domains[index].domain.role() == DomainRole::Driver
+                {
+                    *parked = true;
+                    runnable[index] = false;
+                }
+            }
         }
         _ => return None,
     }

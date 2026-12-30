@@ -50,7 +50,9 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE");
-        let valid = if bytes.starts_with(b"mBoot-CodeList-2") || bytes.starts_with(b"mBoot-CodeList-3") {
+        let valid = if bytes.starts_with(b"mBoot-CodeSet-1") {
+            (20 + 2 * (8 + 166)..=8 * (8 + 448 * 4096) + 20).contains(&bytes.len())
+        } else if bytes.starts_with(b"mBoot-CodeList-2") || bytes.starts_with(b"mBoot-CodeList-3") {
             (4097..=448 * 4096).contains(&bytes.len())
         } else {
             (166..=4096).contains(&bytes.len())
@@ -113,7 +115,12 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_LINUX_EXEC");
-        assert!((192..=20632).contains(&bytes.len()), "invalid signed Linux executable list size");
+        let valid = if bytes.starts_with(b"mBoot-ExecSet-1") {
+            (20 + 2 * (8 + 192)..=20 + 8 * (8 + 20632)).contains(&bytes.len())
+        } else {
+            (192..=20632).contains(&bytes.len())
+        };
+        assert!(valid, "invalid signed Linux executable list size");
         bytes
     }).unwrap_or_default();
     if let Ok(expected) = env::var("MBOOT_LINUX_EXEC_DIGEST") {

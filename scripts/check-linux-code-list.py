@@ -154,9 +154,62 @@ for page, _, body, cpu, limit in entries:
 
 # EFI 内の件数を信用せず、元の ELF から必須ページと追加可能なページを確認する。
 headers = list(re.finditer(b"mBoot-CodeList-[23].{8}mBoot-CodeRule-1", image, re.DOTALL))
-if len(headers) != 1:
-    raise SystemExit("missing or ambiguous Linux code list")
-start = headers[0].start()
+pair = len(sys.argv) > 4 and sys.argv[4] == "nvme-code-alt-linux-pair"
+if pair:
+    catalogs = list(re.finditer(b"mBoot-ExecSet-1\x00", image))
+    if len(catalogs) != 1:
+        raise SystemExit("missing or ambiguous Linux executable set")
+    cursor = catalogs[0].start() + 16
+    if struct.unpack_from("<I", image, cursor)[0] != 2:
+        raise SystemExit("invalid Linux executable set count")
+    cursor += 4
+    catalogs = []
+    for owner in (5, 6):
+        domain, length = struct.unpack_from("<II", image, cursor)
+        cursor += 8
+        if domain != owner or not 192 <= length <= 20632:
+            raise SystemExit("invalid Linux executable member")
+        catalogs.append(image[cursor:cursor + length])
+        cursor += length
+    if catalogs[0] != catalogs[1] or not catalogs[0].startswith(b"mBoot-LinuxExec1"):
+        raise SystemExit("Linux executable members differ")
+    sets = list(re.finditer(b"mBoot-CodeSet-1\x00", image))
+    if len(sets) != 1 or len(headers) != 2:
+        raise SystemExit("missing or ambiguous Linux code set")
+    cursor = sets[0].start() + 16
+    size, = struct.unpack_from("<I", image, cursor)
+    if size != 2:
+        raise SystemExit("invalid Linux code set count")
+    cursor += 4
+    files = []
+    for expected in (5, 6):
+        domain, length = struct.unpack_from("<II", image, cursor)
+        cursor += 8
+        if domain != expected or not 166 <= length <= 448 * 4096:
+            raise SystemExit("invalid Linux code set member")
+        files.append((cursor, image[cursor:cursor + length]))
+        cursor += length
+    if [header.start() for header in headers] != [file[0] for file in files]:
+        raise SystemExit("Linux code set is not embedded in full")
+    left, right = (file[1][:-64] for file in files)
+    if len(left) != len(right) or left[:20] != right[:20]:
+        raise SystemExit("Linux code set members differ")
+    copy = bytearray(left)
+    at = 20
+    for _ in range(struct.unpack_from("<I", left, 16)[0]):
+        length, = struct.unpack_from("<I", left, at)
+        at += 4
+        if struct.unpack_from("<I", left, at + 88)[0] != 5:
+            raise SystemExit("incorrect first Linux code owner")
+        copy[at + 88:at + 92] = struct.pack("<I", 6)
+        at += length
+    if at != len(left) or copy != right:
+        raise SystemExit("Linux code set changed more than the owner")
+    start = files[0][0]
+else:
+    if len(headers) != 1:
+        raise SystemExit("missing or ambiguous Linux code list")
+    start = headers[0].start()
 saved = image[start:start + 16] == b"mBoot-CodeList-3"
 if saved != ("mboot_saved_rules" in names):
     raise SystemExit("Linux rule version mismatch")

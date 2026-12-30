@@ -1,0 +1,31 @@
+Subject: [PATCH] x86/mboot: admit signed user code before the first entry
+
+An executable page can already be resident before the first instruction fetch.
+The fault hook alone then cannot submit it before nested NX rejects the fetch.
+Request the signed batch while the new mm is active and before returning to user mode.
+
+--- a/arch/x86/kernel/process_64.c
++++ b/arch/x86/kernel/process_64.c
+@@ -18,6 +18,10 @@
+ #include <linux/cpu.h>
+ #include <linux/errno.h>
+ #include <linux/sched.h>
++#ifdef CONFIG_X86_MBOOT_GUEST
++#include <linux/mboot_guest.h>
++#include <linux/sched/signal.h>
++#endif
+ #include <linux/sched/task.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/fs.h>
+@@ -581,6 +585,11 @@
+ void
+ start_thread(struct pt_regs *regs, unsigned long new_ip, unsigned long new_sp)
+ {
++#ifdef CONFIG_X86_MBOOT_GUEST
++	/* 読み込み済みのページではゲストのページフォルトが発生しない。 */
++	if (!mboot_user_exec_page(new_ip))
++		force_sig_fault(SIGSEGV, SEGV_ACCERR, (void __user *)new_ip);
++#endif
+ 	start_thread_common(regs, new_ip, new_sp,
+ 			    __USER_CS, __USER_DS, 0);
+ }

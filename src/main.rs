@@ -616,7 +616,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let Ok(mut prepared_domains) = reserve_vec::<PreparedDomain>(manifest.domain_count()) else {
         return Status::OUT_OF_RESOURCES;
     };
-    let mut driver_source: Option<usize> = None;
     let Ok(mut runtime_domains) = reserve_vec::<RuntimeDomain>(manifest.domain_count()) else {
         return Status::OUT_OF_RESOURCES;
     };
@@ -783,14 +782,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             display::failure(6);
             return Status::UNSUPPORTED;
         }
-        let shared = driver_source.filter(|_| direct_pci && role == DomainRole::Driver);
+        let shared = if direct_pci && role == DomainRole::Driver {
+            (0..prepared_domains.len()).find(|&source| {
+                manifest.domain(source).is_ok_and(|first| config.same_driver_images(&first))
+            })
+        } else {
+            None
+        };
         let images = if let Some(source) = shared {
-            let Ok(first) = manifest.domain(source) else {
-                return Status::SECURITY_VIOLATION;
-            };
-            if !config.same_driver_images(&first) {
-                return Status::SECURITY_VIOLATION;
-            }
             Arc::clone(&prepared_domains[source].images)
         } else {
             let images = match load_domain_images(
@@ -799,9 +798,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Ok(images) => images,
                 Err(status) => return status,
             };
-            if direct_pci && role == DomainRole::Driver {
-                driver_source = Some(index);
-            }
             Arc::new(images)
         };
 
@@ -912,26 +908,38 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     if !BOOT_LINUX_EXEC.is_empty() {
         let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
-        let mut drivers = prepared_domains.iter().filter(|item| {
-            item.role == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
-        });
-        let Some(driver) = drivers.next() else { return Status::SECURITY_VIOLATION };
-        let Some(archive) = driver.images.initramfs.as_deref() else { return Status::SECURITY_VIOLATION };
-        if !direct_pci || ipm_index.is_none() || drivers.next().is_some() {
+        if !direct_pci || ipm_index.is_none() {
             return Status::SECURITY_VIOLATION;
         }
-        let rows = match mboot::effect::verify_linux_exec_pages(
-            BOOT_LINUX_EXEC, key, driver.images.image_digest, archive,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                serial::print(format_args!("[mBoot] Linux executable list rejected: {:?}\n", error));
+        let mut count = 0;
+        for driver in prepared_domains.iter().filter(|item| {
+            item.role == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
+        }) {
+            let Some(archive) = driver.images.initramfs.as_deref() else {
                 return Status::SECURITY_VIOLATION;
-            }
-        };
-        serial::print(format_args!(
-            "[mBoot] Linux executable list verified: {} pages\n", rows.len() / 40,
-        ));
+            };
+            let file = match ea_linux_exec::signed_catalog(driver.id) {
+                Ok(Some(file)) => file,
+                _ => return Status::SECURITY_VIOLATION,
+            };
+            let rows = match mboot::effect::verify_linux_exec_pages(
+                file, key, driver.images.image_digest, archive,
+            ) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    serial::print(format_args!("[mBoot] Linux executable list rejected: {:?}\n", error));
+                    return Status::SECURITY_VIOLATION;
+                }
+            };
+            count += 1;
+            serial::print(format_args!(
+                "[mBoot] Linux executable list verified: {} pages for Driver {}\n",
+                rows.len() / 40, driver.id,
+            ));
+        }
+        if count == 0 || ea_linux_exec::catalog_count().is_some_and(|listed| listed != count) {
+            return Status::SECURITY_VIOLATION;
+        }
     }
     if system_domains != 1 {
         log!("Launch Manifest must contain exactly one System Domain");
@@ -1538,10 +1546,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
             let window = if DRIVER_STAGE_SIZE == CodeStaging::LIST_SIZE {
-                let saved = BOOT_CODE_RULE.starts_with(b"mBoot-CodeList-3");
+                let file = prepared.code_reservation.as_ref()
+                    .map(|reservation| reservation.file())
+                    .unwrap_or(BOOT_CODE_RULE);
+                let saved = file.starts_with(b"mBoot-CodeList-3");
                 unsafe {
                     CodeStaging::install_list(
-                        &mut nested, STAGING_START, prepared.stage_table, BOOT_CODE_RULE.len() - 64, saved,
+                        &mut nested, STAGING_START, prepared.stage_table, file.len() - 64, saved,
                     )
                 }
             } else {
@@ -2025,6 +2036,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         None
     };
     let mut scheduler = CooperativeScheduler::new();
+    #[cfg(feature = "ea-protected")]
+    let mut code_turn = ea_code::Turn::default();
     let mut owners = [None; mboot::manifest::MAX_DOMAIN_COUNT];
     for (slot, runtime) in owners.iter_mut().zip(&runtime_domains) {
         *slot = runtime.virtualization.owner();
@@ -2620,6 +2633,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         if vm_exit.reason == VmExitReason::NestedPageFault {
+            let rip = unsafe { runtime_domains[index].virtualization.guest_instruction_pointer() }
+                .unwrap_or(0);
+            serial::print(format_args!(
+                "[mBoot] NPF Domain {} rip={:#x} gpa={:#x} info={:#x}\n",
+                runtime_domains[index].domain.id().get(), rip,
+                vm_exit.fault_address, vm_exit.fault_info,
+            ));
             isolate_crashed_domain(
                 index,
                 &mut runtime_domains,
@@ -2929,7 +2949,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if ea_code::handles(vm_exit.hypercall_number) {
             let result = ea_code::dispatch(
-                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, system_channel, control_epoch, vm_exit,
+                &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, system_channel,
+                &mut code_turn, control_epoch, vm_exit,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -3084,13 +3105,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::VERIFY_CODE_RULE {
-            runtime.pending_result = if ipm_index == Some(index)
+            let result = if ipm_index == Some(index)
                 && vm_exit.arg1 == 0 && vm_exit.arg2 == 0
             {
-                verify_code_rule(runtime, vm_exit.arg0).unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+                ea_code::review_rule(&runtime_domains)
+                    .and_then(|rule| verify_code_rule(&runtime_domains[index], vm_exit.arg0, rule))
+                    .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
             } else {
                 HYPERCALL_INVALID_ARGUMENT
             };
+            runtime_domains[index].pending_result = result;
             continue;
         }
         #[cfg(feature = "ea-protected")]
@@ -4472,6 +4496,12 @@ fn isolate_crashed_domain(
     fault_info: u64,
 ) {
     let domain_id = runtime_domains[index].domain.id();
+    if runtime_domains[index].domain.role() == DomainRole::Driver {
+        serial::print(format_args!(
+            "[mBoot] Driver {} crashed exit={:#x} fault={:#x} info={:#x}\n",
+            domain_id.get(), raw_reason, fault_address, fault_info,
+        ));
+    }
     if let Err(error) = runtime_domains[index].domain.mark_crashed() {
         halt_with_error("Domain crash transition", error)
     }
@@ -5578,7 +5608,7 @@ fn decide_linux_boot_code(
 }
 
 #[cfg(feature = "ea-protected")]
-fn verify_code_rule(caller: &RuntimeDomain, size: u64) -> Option<u64> {
+fn verify_code_rule(caller: &RuntimeDomain, size: u64, rule: &[u8]) -> Option<u64> {
     let key = CODE_RULE_KEY?;
     if size > 4096 || caller.restart_count != 0 {
         return None;
@@ -5588,9 +5618,9 @@ fn verify_code_rule(caller: &RuntimeDomain, size: u64) -> Option<u64> {
     // IPM の専用制御ページ。署名確認中は単一の vCPU が停止している。
     let file = unsafe { core::slice::from_raw_parts(address as *const u8, size as usize) };
     // 拡張一覧の短い応答は、起動時に固定した一覧全体の署名でのみ認証する。
-    if size == 84 && mboot::effect::extended_code_list(BOOT_CODE_RULE) {
-        let body = mboot::effect::verify_code_rule(BOOT_CODE_RULE, key).ok()?;
-        if file[..20] != body[..20] || file[20..] != BOOT_CODE_RULE[body.len()..] {
+    if size == 84 && mboot::effect::extended_code_list(rule) {
+        let body = mboot::effect::verify_code_rule(rule, key).ok()?;
+        if file[..20] != body[..20] || file[20..] != rule[body.len()..] {
             return None;
         }
         return Some(20);
