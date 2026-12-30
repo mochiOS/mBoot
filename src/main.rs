@@ -923,7 +923,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 _ => return Status::SECURITY_VIOLATION,
             };
             let rows = match mboot::effect::verify_linux_exec_pages(
-                file, key, driver.images.image_digest, archive,
+                file, key, driver.id, driver.images.image_digest, archive,
             ) {
                 Ok(rows) => rows,
                 Err(error) => {
@@ -937,7 +937,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 rows.len() / 40, driver.id,
             ));
         }
-        if count == 0 || ea_linux_exec::catalog_count().is_some_and(|listed| listed != count) {
+        if count == 0 || (count > 1 && ea_linux_exec::catalog_count() != Some(count))
+            || ea_linux_exec::catalog_count().is_some_and(|listed| listed != count) {
             return Status::SECURITY_VIOLATION;
         }
     }

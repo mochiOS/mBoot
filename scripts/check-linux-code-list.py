@@ -167,11 +167,17 @@ if pair:
     for owner in (5, 6):
         domain, length = struct.unpack_from("<II", image, cursor)
         cursor += 8
-        if domain != owner or not 192 <= length <= 20632:
+        if domain != owner or not 196 <= length <= 20636:
             raise SystemExit("invalid Linux executable member")
-        catalogs.append(image[cursor:cursor + length])
+        member = image[cursor:cursor + length]
+        version, pages, signed_owner = struct.unpack_from("<III", member, 16)
+        if (len(member) != length or not member.startswith(b"mBoot-LinuxExec2")
+                or version != 1 or not 1 <= pages <= 512
+                or length != 92 + pages * 40 + 64 or signed_owner != owner):
+            raise SystemExit("Linux executable owner is not signed")
+        catalogs.append(member)
         cursor += length
-    if catalogs[0] != catalogs[1] or not catalogs[0].startswith(b"mBoot-LinuxExec1"):
+    if catalogs[0][28:-64] != catalogs[1][28:-64]:
         raise SystemExit("Linux executable members differ")
     sets = list(re.finditer(b"mBoot-CodeSet-1\x00", image))
     if len(sets) != 1 or len(headers) != 2:

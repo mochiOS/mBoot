@@ -112,10 +112,25 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         windows = (directory / "window").read_bytes() + (directory / "input").read_bytes()
         (directory / "windows").write_bytes(windows)
     if driver_pair:
-        driver = (directory / "driver").read_bytes()
+        original = (directory / "driver.body").read_bytes()
+        if not original.startswith(b"mBoot-LinuxExec1"):
+            raise ValueError("driver pair requires a Linux executable list")
         bundle = b"mBoot-ExecSet-1\0" + pack("<I", 2)
-        bundle += pack("<II", 5, len(driver)) + driver
-        bundle += pack("<II", 6, len(driver)) + driver
+        for owner in (5, 6):
+            member = directory / f"driver-{owner}.body"
+            member.write_bytes(
+                b"mBoot-LinuxExec2" + original[16:24] + pack("<I", owner) + original[24:]
+            )
+            signature = openssl(
+                "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", member,
+                data=key,
+            )
+            openssl(
+                "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                "-inkey", public, "-in", member, "-sigfile", "/dev/stdin", data=signature,
+            )
+            file = member.read_bytes() + signature
+            bundle += pack("<II", owner, len(file)) + file
         (directory / "driver").write_bytes(bundle)
     if pages_only:
         if not pages.exists():

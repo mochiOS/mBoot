@@ -47,7 +47,7 @@ pub fn signed_catalog(id: u32) -> Result<Option<&'static [u8]>, Error> {
         let (file, tail) = tail.split_at_checked(size).ok_or(Error::InvalidImage)?;
         rest = tail;
         if owner == 0 || seen[..slot].contains(&owner)
-            || !(192..=20632).contains(&size) || !file.starts_with(b"mBoot-LinuxExec1")
+            || !(196..=20636).contains(&size) || !file.starts_with(b"mBoot-LinuxExec2")
         {
             return Err(Error::InvalidImage);
         }
@@ -113,7 +113,7 @@ impl Admission {
             let archive = domain.images.initramfs.as_deref().ok_or(Error::InvalidImage)?;
             let file = signed_catalog(domain.domain.id().get())?.ok_or(Error::InvalidImage)?;
             let verified = mboot::effect::verify_linux_exec_pages(
-                file, key, domain.images.image_digest, archive,
+                file, key, domain.domain.id().get(), domain.images.image_digest, archive,
             )
             .map_err(|_| Error::InvalidImage)?;
             *drivers.get_mut(index).ok_or(Error::InvalidState)? = true;

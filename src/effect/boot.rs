@@ -540,23 +540,40 @@ pub fn verify_exec_catalog<'a>(
 
 /// Linux の起動アーカイブと実行ページを、専用の署名用途に固定する。
 pub fn verify_linux_exec_pages<'a>(
-    file: &'a [u8], key: [u8; 32], kernel: [u8; 32], initramfs: &[u8],
+    file: &'a [u8], key: [u8; 32], owner: u32, kernel: [u8; 32], initramfs: &[u8],
 ) -> Result<&'a [u8]> {
-    if file.len() < 88 + 40 + SIGNATURE_LEN || file.get(..16) != Some(b"mBoot-LinuxExec1") {
+    let header = if file.starts_with(b"mBoot-LinuxExec1") {
+        88
+    } else if file.starts_with(b"mBoot-LinuxExec2") {
+        92
+    } else {
+        return Err(BootAuthorizationError::Format);
+    };
+    if file.len() < header + 40 + SIGNATURE_LEN {
         return Err(BootAuthorizationError::Format);
     }
     let count = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
     if file[16..20] != 1u32.to_le_bytes() || !(1..=512).contains(&count)
-        || file.len() != 88 + count * 40 + SIGNATURE_LEN
+        || file.len() != header + count * 40 + SIGNATURE_LEN
     {
         return Err(BootAuthorizationError::Format);
     }
     let (body, signature) = file.split_at(file.len() - SIGNATURE_LEN);
     verify_signature(key, body, signature)?;
-    if body[24..56] != kernel || body[56..88] != sha256(initramfs) {
+    let offset = if header == 92 {
+        if file[24..28] != owner.to_le_bytes() {
+            return Err(BootAuthorizationError::ModuleIdentity);
+        }
+        28
+    } else {
+        24
+    };
+    if body[offset..offset + 32] != kernel
+        || body[offset + 32..offset + 64] != sha256(initramfs)
+    {
         return Err(BootAuthorizationError::ModuleIdentity);
     }
-    let rows = &body[88..];
+    let rows = &body[header..];
     check_rows(rows)?;
     Ok(rows)
 }
@@ -763,18 +780,33 @@ mod tests {
         }
         let mut file = body.clone();
         file.extend(signer.sign(&body).to_bytes());
-        assert_eq!(verify_linux_exec_pages(&file, key, [7; 32], b"archive").unwrap().len(), 80);
-        assert!(verify_linux_exec_pages(&file, key, [8; 32], b"archive").is_err());
-        assert!(verify_linux_exec_pages(&file, key, [7; 32], b"changed").is_err());
+        assert_eq!(verify_linux_exec_pages(&file, key, 5, [7; 32], b"archive").unwrap().len(), 80);
+        assert!(verify_linux_exec_pages(&file, key, 5, [8; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&file, key, 5, [7; 32], b"changed").is_err());
 
         let mut tampered = file.clone();
         tampered[88 + 40 + 8] ^= 1;
-        assert!(verify_linux_exec_pages(&tampered, key, [7; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&tampered, key, 5, [7; 32], b"archive").is_err());
 
         let mut wrong_order = body;
         wrong_order[88 + 40..88 + 48].copy_from_slice(&0x403000u64.to_le_bytes());
         wrong_order.extend(signer.sign(&wrong_order).to_bytes());
-        assert!(verify_linux_exec_pages(&wrong_order, key, [7; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&wrong_order, key, 5, [7; 32], b"archive").is_err());
+
+        let mut owner_body = Vec::new();
+        owner_body.extend(b"mBoot-LinuxExec2");
+        owner_body.extend(&file[16..24]);
+        owner_body.extend(5u32.to_le_bytes());
+        owner_body.extend(&file[24..file.len() - SIGNATURE_LEN]);
+        let mut owner_file = owner_body.clone();
+        owner_file.extend(signer.sign(&owner_body).to_bytes());
+        assert_eq!(
+            verify_linux_exec_pages(&owner_file, key, 5, [7; 32], b"archive").unwrap().len(),
+            80,
+        );
+        assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
+        owner_file[24..28].copy_from_slice(&6u32.to_le_bytes());
+        assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
     }
 
     #[test]

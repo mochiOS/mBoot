@@ -116,9 +116,9 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_LINUX_EXEC");
         let valid = if bytes.starts_with(b"mBoot-ExecSet-1") {
-            (20 + 2 * (8 + 192)..=20 + 8 * (8 + 20632)).contains(&bytes.len())
+            (20 + 2 * (8 + 196)..=20 + 8 * (8 + 20636)).contains(&bytes.len())
         } else {
-            (192..=20632).contains(&bytes.len())
+            (192..=20636).contains(&bytes.len())
         };
         assert!(valid, "invalid signed Linux executable list size");
         bytes
