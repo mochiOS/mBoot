@@ -1,0 +1,75 @@
+Subject: [PATCH] x86/mboot: compile fixed returns for the signed CPU profile
+
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -23,7 +23,11 @@
+ RETPOLINE_CFLAGS	+= $(call cc-option,-mindirect-branch-cs-prefix)
+ 
+ ifdef CONFIG_MITIGATION_RETHUNK
++ifeq ($(CONFIG_X86_MBOOT_GUEST),y)
++RETHUNK_CFLAGS		:= -mfunction-return=keep
++else
+ RETHUNK_CFLAGS		:= -mfunction-return=thunk-extern
++endif
+ RETHUNK_RUSTFLAGS	:= -Zfunction-return=thunk-extern
+ RETPOLINE_CFLAGS	+= $(RETHUNK_CFLAGS)
+ RETPOLINE_RUSTFLAGS	+= $(RETHUNK_RUSTFLAGS)
+--- a/scripts/Makefile.lib
++++ b/scripts/Makefile.lib
+@@ -252,7 +252,9 @@
+ endif
+ objtool-args-$(CONFIG_UNWINDER_ORC)			+= --orc
+ objtool-args-$(CONFIG_MITIGATION_RETPOLINE)		+= --retpoline
++ifneq ($(CONFIG_X86_MBOOT_GUEST),y)
+ objtool-args-$(CONFIG_MITIGATION_RETHUNK)		+= --rethunk
++endif
+ objtool-args-$(CONFIG_MITIGATION_SLS)			+= --sls
+ objtool-args-$(CONFIG_STACK_VALIDATION)			+= --stackval
+ objtool-args-$(CONFIG_HAVE_STATIC_CALL_INLINE)		+= --static-call
+--- a/arch/x86/include/asm/linkage.h
++++ b/arch/x86/include/asm/linkage.h
+@@ -40,7 +40,7 @@
+ 
+ #ifdef __ASSEMBLY__
+ 
+-#if defined(CONFIG_MITIGATION_RETHUNK) && !defined(__DISABLE_EXPORTS) && !defined(BUILD_VDSO)
++#if defined(CONFIG_MITIGATION_RETHUNK) && !defined(CONFIG_X86_MBOOT_GUEST) && !defined(__DISABLE_EXPORTS) && !defined(BUILD_VDSO)
+ #define RET	jmp __x86_return_thunk
+ #else /* CONFIG_MITIGATION_RETPOLINE */
+ #ifdef CONFIG_MITIGATION_SLS
+@@ -52,7 +52,7 @@
+ 
+ #else /* __ASSEMBLY__ */
+ 
+-#if defined(CONFIG_MITIGATION_RETHUNK) && !defined(__DISABLE_EXPORTS) && !defined(BUILD_VDSO)
++#if defined(CONFIG_MITIGATION_RETHUNK) && !defined(CONFIG_X86_MBOOT_GUEST) && !defined(__DISABLE_EXPORTS) && !defined(BUILD_VDSO)
+ #define ASM_RET	"jmp __x86_return_thunk\n\t"
+ #else /* CONFIG_MITIGATION_RETPOLINE */
+ #ifdef CONFIG_MITIGATION_SLS
+--- a/arch/x86/lib/retpoline.S
++++ b/arch/x86/lib/retpoline.S
+@@ -425,7 +425,10 @@
+ SYM_CODE_START(__x86_return_thunk)
+ 	UNWIND_HINT_FUNC
+ 	ANNOTATE_NOENDBR
+-#if defined(CONFIG_MITIGATION_UNRET_ENTRY) || \
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	ANNOTATE_UNRET_SAFE
++	ret
++#elif defined(CONFIG_MITIGATION_UNRET_ENTRY) || \
+     defined(CONFIG_MITIGATION_SRSO) || \
+     defined(CONFIG_MITIGATION_CALL_DEPTH_TRACKING)
+ 	ALTERNATIVE __stringify(ANNOTATE_UNRET_SAFE; ret), \
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -1943,6 +1943,10 @@
+ 	 * those can rewrite the retpoline thunks.
+ 	 */
+ 	apply_retpolines(__retpoline_sites, __retpoline_sites_end);
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	if (cpu_wants_rethunk())
++		panic("mboot: CPU return mitigation requires code changes");
++#endif
+ 	apply_returns(__return_sites, __return_sites_end);
+ 
+ 	apply_alternatives(__alt_instructions, __alt_instructions_end);

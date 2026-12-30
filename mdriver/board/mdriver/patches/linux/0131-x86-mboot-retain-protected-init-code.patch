@@ -1,0 +1,17 @@
+Subject: [PATCH] x86/mboot: retain protected init pages after boot
+
+--- a/arch/x86/mm/init.c
++++ b/arch/x86/mm/init.c
+@@ -977,8 +977,10 @@
+ 
+ 	mem_encrypt_free_decrypted_mem();
+ 
+-	free_kernel_image_pages("unused kernel image (initmem)",
+-				&__init_begin, &__init_end);
++	/* 保護した起動用コードと同じ領域は、起動後も再利用しない。 */
++	if (!IS_ENABLED(CONFIG_X86_MBOOT_GUEST))
++		free_kernel_image_pages("unused kernel image (initmem)",
++					&__init_begin, &__init_end);
+ }
+ 
+ #ifdef CONFIG_BLK_DEV_INITRD

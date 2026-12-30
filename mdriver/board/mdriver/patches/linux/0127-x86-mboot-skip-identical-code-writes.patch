@@ -1,0 +1,11 @@
+Subject: [PATCH] x86/mboot: skip identical writes outside staged code pages
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -373,2 +373,4 @@ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
+-	if (!mboot_staged_range(addr, len, &span))
+-		return false;
++	if (!mboot_staged_range(addr, len, &span)) {
++		/* An unchanged instruction needs no executable-page write. */
++		return !memcmp(addr, opcode, len);
++	}

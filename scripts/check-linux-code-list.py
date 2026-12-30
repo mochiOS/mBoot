@@ -79,7 +79,7 @@ def check_copy_branches(elf, table, names, pages):
         if not text <= site < text + length:
             continue
         entry = next((key for key in pending if names[key] + 4 == site), None)
-        move = feature == 297 and n == 20 and names["__memmove"] <= site < names["__memset"]
+        move = feature == 297 and n in (16, 20) and names["__memmove"] <= site < names["__memset"]
         if not entry and not move:
             continue
         address = physical + site - text
@@ -87,10 +87,10 @@ def check_copy_branches(elf, table, names, pages):
         actual = pages.get(address - start, b"")[start:start + n]
         pos = code + site - text
         if not actual or len(actual) != n:
-            raise SystemExit("missing signed Linux copy branch")
+            raise SystemExit(f"missing signed Linux copy branch at {site:#x} feature {feature}")
         if move:
             moves += 1
-            if actual[:10] != elf[pos:pos + 10] or actual[10:] != bytes.fromhex("662e0f1f840000000000"):
+            if actual[:10] != elf[pos:pos + 10] or actual[10:] != bytes.fromhex("660f1f440000" if n == 16 else "662e0f1f840000000000"):
                 raise SystemExit("incorrect Linux memmove branch")
             continue
         expected, target = pending.pop(entry)
@@ -141,7 +141,9 @@ rules = runpy.run_path(str(Path(__file__).with_name("linux-code-list.py")))
 table = rules["sections"](work / "sections")
 names = rules["symbols"](work / "symbols")
 unchanged = set()
-entries = rules["edits"](elf, table, names, dispatch, set(), unchanged)
+entries = list(rules["edits"](elf, table, names, dispatch, set(), unchanged))
+if ".init.text" in table:
+    entries.extend(rules["edits"](elf, table, names, dispatch, set(), unchanged, ".init.text"))
 required = set()
 optional = []
 for page, _, body, cpu, limit in entries:
@@ -189,9 +191,12 @@ for _ in range(count):
     page, domain = struct.unpack_from("<QI", rule, 80)
     if domain != 5 or page % 4096 or (pages and page <= pages[-1]):
         raise SystemExit("invalid Linux code target")
-    if not physical <= page <= physical + length - 4096:
-        raise SystemExit("Linux page outside text")
-    pos = code + page - physical
+    source = next((section for name in (".text", ".init.text")
+                   if (section := table.get(name)) is not None
+                   and section[2] <= page <= section[2] + section[0] - 4096), None)
+    if source is None:
+        raise SystemExit("Linux page outside executable sections")
+    pos = source[3] + page - source[2]
     restored[page] = restore_page(rule, elf[pos:pos + 4096])
     pages.append(page)
     cursor += 4 + size
@@ -205,16 +210,21 @@ if saved and extra:
     raise SystemExit("unexpected optional Linux page")
 if not saved and count < 417 and (extra >= len(optional) or remaining >= 4096 + 100 + optional[extra][0]):
     raise SystemExit("Linux list omitted a page that fits")
-# 復帰先が専用ページなら、警告処理への実際の分岐先も ELF のシンボルから確かめる。
+# 復帰先が専用ページなら、ELF の構成に合った復帰命令を確かめる。
 thunk = names["__x86_return_thunk"]
 if saved and thunk % 4096 == 0:
     check_copy_branches(elf, table, names, restored)
     target = physical + thunk - table[".text"][1]
     branch = restored.get(target)
-    if not branch or branch[0] != 0xe9 or branch[5:] != b"\xcc" * 4091:
-        raise SystemExit("missing isolated Linux return warning")
-    if thunk + 5 + struct.unpack_from("<i", branch, 1)[0] != names["warn_thunk_thunk"]:
-        raise SystemExit("wrong Linux return warning target")
+    if ".return_sites" in table:
+        if not branch or branch[0] != 0xe9 or branch[5:] != bytes([0xcc]) * 4091:
+            raise SystemExit("missing isolated Linux return warning")
+        if thunk + 5 + struct.unpack_from("<i", branch, 1)[0] != names["warn_thunk_thunk"]:
+            raise SystemExit("wrong Linux return warning target")
+    else:
+        offset = table[".text"][3] + thunk - table[".text"][1]
+        if elf[offset] != 0xc3 or (branch and branch[0] != 0xc3):
+            raise SystemExit("missing fixed Linux return")
 
 # 隣接ページをまとめて変更できるカーネルでは、境界を含む全件を要求する。
 if "mboot_read_code" in names:

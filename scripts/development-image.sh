@@ -114,11 +114,7 @@ prepare_rule() {
             die "unexpected dispatch instruction" if $before eq $after ||
                 substr($elf, $offset + $pos, 5) ne $before;
             $profile ^= chr(1) if $ARGV[3] eq "nvme-code-alt-reject";
-            if ($seal) {
-                $at -= 4;
-                $before = $endbr . $before;
-                $after = pack("V", 0x001f0f66) . $after;
-            }
+            # この署名済み CPU プロファイルには IBT がないため、ENDBR は変更しない。
             die "dispatch crosses page" if $at + length($before) > 4096;
             my $rule = pack("a16 a32 a32 Q< V V v v", "mBoot-CodeRule-1",
                 $digest, $profile, $base + $page, 5, 1, $at, length($before)) . $before . $after;

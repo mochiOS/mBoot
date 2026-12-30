@@ -261,8 +261,8 @@ import sys
 
 with open(sys.argv[1], 'rb') as body:
     actual = body.read()[80:]
-expected = struct.pack('<QIIHHIBiIBi', 0x1002000, 5, 1, 16, 9,
-                       0xfa1e0ff3, 0xe9, -8217, 0x001f0f66, 0xe9, -8216)
+expected = struct.pack('<QIIHHBiBi', 0x1002000, 5, 1, 20, 5,
+                       0xe9, -8217, 0xe9, -8216)
 if actual != expected:
     raise SystemExit('invalid alternative rule')
 CHECK

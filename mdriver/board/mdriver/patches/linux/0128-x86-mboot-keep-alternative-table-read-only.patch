@@ -1,0 +1,81 @@
+Subject: [PATCH] x86/mboot: keep alternative instruction table read only
+
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -611,6 +611,8 @@
+ 	 */
+ 	for (a = start; a < end; a++) {
+ 		int insn_buff_sz = 0;
++		u8 insn_len = a->instrlen;
++		struct alt_instr adjusted;
+ 
+ 		/*
+ 		 * In case of nested ALTERNATIVE()s the outer alternative might
+@@ -618,14 +620,16 @@
+ 		 * padding for all alt_instr entries for this site (nested
+ 		 * alternatives result in consecutive entries).
+ 		 */
+-		for (b = a+1; b < end && instr_va(b) == instr_va(a); b++) {
+-			u8 len = max(a->instrlen, b->instrlen);
+-			a->instrlen = b->instrlen = len;
+-		}
++		for (b = a+1; b < end && instr_va(b) == instr_va(a); b++)
++			insn_len = max(insn_len, b->instrlen);
++		for (b = a; b > start && instr_va(b-1) == instr_va(a); b--)
++			insn_len = max(insn_len, (b-1)->instrlen);
++		adjusted = *a;
++		adjusted.instrlen = insn_len;
+ 
+ 		instr = instr_va(a);
+ 		replacement = (u8 *)&a->repl_offset + a->repl_offset;
+-		BUG_ON(a->instrlen > sizeof(insn_buff));
++		BUG_ON(insn_len > sizeof(insn_buff));
+ 		BUG_ON(a->cpuid >= (NCAPINTS + NBUGINTS) * 32);
+ 
+ 		/*
+@@ -636,36 +640,36 @@
+ 		 */
+ 		if (!boot_cpu_has(a->cpuid) == !(a->flags & ALT_FLAG_NOT)) {
+ #if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
+-			mboot_read_code(insn_buff, instr, a->instrlen);
++			mboot_read_code(insn_buff, instr, insn_len);
+ #else
+-			memcpy(insn_buff, instr, a->instrlen);
++			memcpy(insn_buff, instr, insn_len);
+ #endif
+-			optimize_nops(instr, insn_buff, a->instrlen);
+-			text_poke_early(instr, insn_buff, a->instrlen);
++			optimize_nops(instr, insn_buff, insn_len);
++			text_poke_early(instr, insn_buff, insn_len);
+ 			continue;
+ 		}
+ 
+ 		DPRINTK(ALT, "feat: %d*32+%d, old: (%pS (%px) len: %d), repl: (%px, len: %d) flags: 0x%x",
+ 			a->cpuid >> 5,
+ 			a->cpuid & 0x1f,
+-			instr, instr, a->instrlen,
++			instr, instr, insn_len,
+ 			replacement, a->replacementlen, a->flags);
+ 
+ 		memcpy(insn_buff, replacement, a->replacementlen);
+ 		insn_buff_sz = a->replacementlen;
+ 
+ 		if (a->flags & ALT_FLAG_DIRECT_CALL) {
+-			insn_buff_sz = alt_replace_call(instr, insn_buff, a);
++			insn_buff_sz = alt_replace_call(instr, insn_buff, &adjusted);
+ 			if (insn_buff_sz < 0)
+ 				continue;
+ 		}
+ 
+-		for (; insn_buff_sz < a->instrlen; insn_buff_sz++)
++		for (; insn_buff_sz < insn_len; insn_buff_sz++)
+ 			insn_buff[insn_buff_sz] = 0x90;
+ 
+-		text_poke_apply_relocation(insn_buff, instr, a->instrlen, replacement, a->replacementlen);
++		text_poke_apply_relocation(insn_buff, instr, insn_len, replacement, a->replacementlen);
+ 
+-		DUMP_BYTES(ALT, instr, a->instrlen, "%px:   old_insn: ", instr);
++		DUMP_BYTES(ALT, instr, insn_len, "%px:   old_insn: ", instr);
+ 		DUMP_BYTES(ALT, replacement, a->replacementlen, "%px:   rpl_insn: ", replacement);
+ 		DUMP_BYTES(ALT, insn_buff, insn_buff_sz, "%px: final_insn: ", instr);
+ 

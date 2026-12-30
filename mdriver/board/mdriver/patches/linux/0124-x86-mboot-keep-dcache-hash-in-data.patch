@@ -1,0 +1,52 @@
+Subject: [PATCH] x86/mboot: keep dcache hash configuration in data
+
+--- a/fs/dcache.c
++++ b/fs/dcache.c
+@@ -107,12 +107,17 @@
+ 
+ static struct hlist_bl_head *dentry_hashtable __ro_after_init __used;
+ 
+ static inline struct hlist_bl_head *d_hash(unsigned long hashlen)
+ {
++#if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
++	/* mBoot では命令を書き換えず、初期化後に固定されるデータを読む。 */
++	return dentry_hashtable + ((u32)hashlen >> d_hash_shift);
++#else
+ 	return runtime_const_ptr(dentry_hashtable) +
+ 		runtime_const_shift_right_32(hashlen, d_hash_shift);
++#endif
+ }
+ 
+ #define IN_LOOKUP_SHIFT 10
+ static struct hlist_bl_head in_lookup_hashtable[1 << IN_LOOKUP_SHIFT];
+ 
+@@ -3129,12 +3134,14 @@
+ 					NULL,
+ 					2,
+ 					0);
+ 	d_hash_shift = 32 - d_hash_shift;
+ 
++#if !defined(CONFIG_X86_MBOOT_GUEST) || defined(CONFIG_MODULES)
+ 	runtime_const_init(shift, d_hash_shift);
+ 	runtime_const_init(ptr, dentry_hashtable);
++#endif
+ }
+ 
+ static void __init dcache_init(void)
+ {
+ 	/*
+@@ -3160,12 +3167,14 @@
+ 					NULL,
+ 					2,
+ 					0);
+ 	d_hash_shift = 32 - d_hash_shift;
+ 
++#if !defined(CONFIG_X86_MBOOT_GUEST) || defined(CONFIG_MODULES)
+ 	runtime_const_init(shift, d_hash_shift);
+ 	runtime_const_init(ptr, dentry_hashtable);
++#endif
+ }
+ 
+ /* SLAB cache for __getname() consumers */
+ struct kmem_cache *names_cachep __ro_after_init;
+ EXPORT_SYMBOL(names_cachep);

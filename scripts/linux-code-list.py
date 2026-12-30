@@ -40,10 +40,12 @@ def symbols(path):
     names = {"__x86_return_thunk", "__start_static_call_sites", "__stop_static_call_sites"}
     optional = {"__sw_hweight32", "__sw_hweight64", "__memcpy", "__memmove", "__memset",
                 "memcpy_orig", "memset_orig", "copy_page", "copy_page_regs", "rep_movs_alternative", "rep_stos_alternative",
-                "__entry_text_start", "__entry_text_end", "x86_verw_sel", "entry_ibpb",
+                "__entry_text_start", "__entry_text_end", "error_entry", "xen_error_entry", "x86_verw_sel", "entry_ibpb",
                 "srso_alias_untrain_ret", "clear_bhb_loop", "swapgs_restore_regs_and_return_to_usermode",
                 "entry_untrain_ret", "retbleed_untrain_ret", "srso_untrain_ret",
-                "__x86_indirect_thunk_array", "mboot_keep_static_call", "boot_cpu_data",
+                "__x86_indirect_thunk_array", "__x86_indirect_jump_thunk_r11", "x86_return_thunk",
+                "mboot_keep_static_call", "boot_cpu_data",
+                "alt_reloc_selftest", "__alt_reloc_selftest", "__alt_reloc_selftest_addr",
                 "this_cpu_cmpxchg16b_emu", "mboot_read_code", "mboot_saved_rules", "pcpu_hot", "warn_thunk_thunk",
                 "clear_page_orig", "clear_page_rep", "clear_page_erms",
                 "pv_ops", "BUG_func", *PV_CALLS}
@@ -83,9 +85,10 @@ def static_table(table, names):
 def branch_boundaries(elf, table, names):
     # 直接分岐は5バイト。間接分岐では接頭辞を含めて範囲を決める。
     size, text, _, code = table[".text"]
-    for site in sites(elf, static_table(table, names), 8):
-        if text <= site < text + size and site % PAGE + 5 > PAGE:
-            yield site // PAGE
+    if ".main.text" not in table and not immutable_static_calls(elf, table, names):
+        for site in sites(elf, static_table(table, names), 8):
+            if text <= site < text + size and site % PAGE + 5 > PAGE:
+                yield site // PAGE
     for site in sites(elf, table[".retpoline_sites"], 4):
         if text <= site < text + size and site % PAGE + 6 > PAGE:
             width = 6 if elf[code + site - text] == 0x2e else 5
@@ -102,7 +105,53 @@ def overlaps_change(changes, site, width):
     return False
 
 
+def immutable_static_calls(elf, table, names):
+    # mBoot 専用 Linux は命令を固定し、.data のキーと復帰先だけを更新する。
+    trampolines = [(name, address) for name, address in names.items()
+                   if name.startswith("__SCT__")]
+    if not trampolines:
+        return False
+
+    _, text, _, code = table[".text"]
+    _, data, _, _ = table[".data"]
+    data_end = data + table[".data"][0]
+    _, rodata, _, _ = table[".rodata"]
+    rodata_end = rodata + table[".rodata"][0]
+    first = min(address for _, address in trampolines)
+    if elf[code + first - text:code + first - text + 3] != bytes.fromhex("4c 8b 1d"):
+        return False
+
+    indirect = names.get("__x86_indirect_jump_thunk_r11")
+    returned = names.get("x86_return_thunk")
+    if (indirect is None or returned is None or
+            not rodata <= returned <= rodata_end - 8):
+        raise ValueError("missing immutable Linux static call target")
+
+    for name, address in trampolines:
+        key = names.get("__SCK__" + name[7:])
+        start = code + address - text
+        insn = elf[start:start + 27]
+        if (key is None or not data <= key <= data_end - 8 or
+                not text <= address <= text + table[".text"][0] - 27 or
+                insn[:3] != bytes.fromhex("4c 8b 1d") or
+                address + 7 + struct.unpack_from("<i", insn, 3)[0] != key):
+            raise ValueError("invalid immutable Linux static call key")
+
+        valid = (insn[7:12] == bytes.fromhex("4d 85 db 75 07")
+                 and insn[12:15] == bytes.fromhex("4c 8b 1d")
+                 and address + 19 + struct.unpack_from("<i", insn, 15)[0] == returned
+                 and insn[19] == 0xe9
+                 and address + 24 + struct.unpack_from("<i", insn, 20)[0] == indirect
+                 and insn[24:27] == bytes.fromhex("0f b9 cc"))
+        if not valid:
+            raise ValueError("invalid immutable Linux static call branch")
+    return True
+
+
 def static_calls(elf, table, names, changes, excluded, targets):
+    if immutable_static_calls(elf, table, names):
+        return
+
     # 静的呼び出しは同じキーの中継先を指す元の命令だけを残す。
     # 中継先は Linux が更新するため、この一括公開には含めない。
     static = static_table(table, names)
@@ -226,7 +275,9 @@ XSAVEC = 321
 XSAVES = 323
 XFD = 324
 ENTRY_IBPB = 362
+RETPOLINE = 364
 RETPOLINE_LFENCE = 365
+INDIRECT_THUNK_ITS = 21 * 32 + 6
 UNRET = 367
 RETHUNK = 366
 CALL_DEPTH = 371
@@ -249,7 +300,15 @@ UMIP = 514
 PKU = 515
 OSPKE = 516
 SHSTK = 519
+WAITPKG = 517
 LA57 = 528
+TSC = 4
+PAT = 16
+MWAIT = 131
+MSR_SPEC_CTRL = 240
+TSC_ADJUST = 289
+ZEN3 = 381
+ZEN5 = 101
 SMCA = 547
 FSRM = 580
 SRBDS_CTRL = 585
@@ -269,6 +328,9 @@ BUG_FXSAVE_LEAK = 22 * 32 + 6
 BUG_CLFLUSH_MONITOR = 22 * 32 + 7
 BUG_SYSRET_SS_ATTRS = 22 * 32 + 8
 BUG_NULL_SEG = 22 * 32 + 10
+BUG_SWAPGS_FENCE = 22 * 32 + 11
+FENCE_SWAPGS_USER = 11 * 32 + 4
+FENCE_SWAPGS_KERNEL = 11 * 32 + 5
 BUG_MONITOR = 22 * 32 + 12
 BUG_DIV0 = 23 * 32 + 1
 BUG_IBPB_NO_RET = 23 * 32 + 4
@@ -300,8 +362,10 @@ def direct_call(elf, table, names, site, before, source, alternative):
         return None
 
     target, = struct.unpack_from("<Q", elf, offset + slot - start)
-    length, text, _, _ = table[".text"]
-    if target != names.get(PV_CALLS[index]) or not text <= target < text + length:
+    spans = [table[".text"]]
+    if ".main.text" in table:
+        spans.append(table[".main.text"])
+    if target != names.get(PV_CALLS[index]) or not any(start <= target < start + size for size, start, _, _ in spans):
         return None
     if target == names.get("nop_func"):
         return bytes.fromhex("66 0f 1f 44 00 00")
@@ -312,14 +376,14 @@ def direct_call(elf, table, names, site, before, source, alternative):
 # Linux 6.12 x86_64 の CONFIG_X86_VMX_FEATURE_NAMES 有効時の配置に限る。
 CAPABILITY_OFFSET = 48
 # NULL_SEL_CLR_BASE を公開しない x86_64 ゲストでは Linux が NULL_SEG を設定する。
-PRESENT = (NX, HYPERVISOR, FSGSBASE, BUG_NULL_SEG)
+PRESENT = (NX, HYPERVISOR, FSGSBASE, BUG_NULL_SEG, TSC)
 # 署名する AMD family 6 の CPU 構成に限定する。XSAVE は未提供で、
 # 基本リーフの上限は 0x0b、拡張リーフは 0x80000008 まで。
 ABSENT = (
-    MTRR, PGE, CLFLUSH, SELFSNOOP, PCID, XMM4_1, XSAVE, TOPOEXT, BPEXT,
+    MTRR, PGE, CLFLUSH, SELFSNOOP, PAT, MWAIT, MSR_SPEC_CTRL, TSC_ADJUST, ZEN3, ZEN5, XSAVEC, PCID, XMM4_1, XSAVE, TOPOEXT, BPEXT,
     XCOMPACTED, ZEN, AVX512F, SMAP, XSAVES, XFD, ZEN2, ZEN4, ZEN1, LKGS,
     IBPB_EXIT_TO_USER,
-    AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, SHSTK, LA57, SMCA, SRBDS_CTRL,
+    AMD_SSBD, VIRT_SSBD, CPPC, UMIP, PKU, OSPKE, WAITPKG, SHSTK, LA57, SMCA, SRBDS_CTRL,
     SERIALIZE, HYBRID_CPU, ARCH_LBR, IBT, AMX_TILE, SPEC_CTRL_SSBD, AMD_LBR_PMC_FREEZE,
 )
 
@@ -329,7 +393,7 @@ ABSENT = (
 # AMD 既定値、SYSRET の属性処理は Xen PV 以外での init_amd に従う。
 SAVED_ABSENT = (
     APERFMPERF, RDRAND, CPB, PTI, KERNEL_IBRS, SSBD, LS_CFG_SSBD, ERMS,
-    INVPCID, RDSEED, RETHUNK, MSR_TSX_CTRL, IDA, HWP, HWP_NOTIFY, HWP_HIGHEST_PERF_CHANGE, FAST_CPPC,
+    INVPCID, RDSEED, RETHUNK, RETPOLINE_LFENCE, INDIRECT_THUNK_ITS, CALL_DEPTH, MSR_TSX_CTRL, IDA, HWP, HWP_NOTIFY, HWP_HIGHEST_PERF_CHANGE, FAST_CPPC,
     BUG_MONITOR,
 )
 
@@ -352,10 +416,23 @@ def return_warning(page, site, source, alternative, names):
     return struct.pack("<Bi", 0xe9, target - site - 5)
 
 
+def relocation_selftest(site, before, source, alternative, names):
+    # Linux 自身の相対 LEA/CALL 試験も、実行前に署名済みの内容へ切り替える。
+    if (site != names.get("alt_reloc_selftest") or before != bytes([0x90]) * 12
+            or len(alternative) != 12 or alternative[:3] != bytes.fromhex("488d3d")
+            or alternative[7] != 0xe8):
+        return None
+    data = source + 7 + struct.unpack_from("<i", alternative, 3)[0]
+    call = source + 12 + struct.unpack_from("<i", alternative, 8)[0]
+    if data != names.get("__alt_reloc_selftest_addr") or call != names.get("__alt_reloc_selftest"):
+        return None
+    return alternative[:3] + struct.pack("<i", data - site - 7) + bytes([0xe8]) + struct.pack("<i", call - site - 12)
+
+
 def cpu_branch(elf, table, names, site, before, source, alternative, feature):
     # static_cpu_has は同じ位置に既定の分岐と、機能が有効な場合の空命令を重ねる。
     saved = isolated_return(names)
-    enabled = feature in PRESENT or (saved and feature in (BUG_SYSRET_SS_ATTRS, BUG_FXSAVE_LEAK))
+    enabled = feature in PRESENT or (saved and feature in (BUG_SYSRET_SS_ATTRS, BUG_FXSAVE_LEAK, RETPOLINE))
     disabled = feature in ABSENT or (saved and feature in SAVED_ABSENT)
     if not (enabled or disabled) or "boot_cpu_data" not in names:
         return None
@@ -431,6 +508,10 @@ def copy_branch(feature, code, alternative, site, names):
             return None
         target = site + 2 + struct.unpack_from("<b", code, 1)[0]
         return code[:2] if target == names.get("copy_page_regs") else None
+
+    if (feature == ERMS and site == names.get("rep_movs_alternative", 0) + 0x4a
+            and alternative == bytes.fromhex("f3a4") and code[:2] == bytes.fromhex("eb01")):
+        return code[:2]
 
     if feature == ERMS and alternative == b"\xf3\xa4" and code[:3] == b"\xeb\x05\xe9":
         if code[7:13] != b"\x48\x8b\x06\x48\x89\x07":
@@ -548,7 +629,7 @@ def replacement(feature, before, alternative, site, source, names):
         return prefetch_write(before, alternative)
 
     if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xb9", b"\x48\xba",
-                                             b"\x48\xbe", b"\x48\xbf"):
+                                             b"\x48\xbe", b"\x48\xbf", b"\x48\xbd"):
         if before[2:] == struct.pack("<Q", (1 << 47) - PAGE) and alternative == before[:2] + struct.pack("<Q", (1 << 56) - PAGE):
             return before
 
@@ -580,8 +661,10 @@ def replacement(feature, before, alternative, site, source, names):
 
 
 def entry_site(site, size, names):
-    return (isolated_return(names) and names.get("__entry_text_start", site + 1) <= site
-            and site + size <= names.get("__entry_text_end", 0))
+    start = names.get("__entry_text_start", site + 1)
+    end = names.get("__entry_text_end", 0)
+    # Linux の entry_64.S は IRQ 入口の終端後も同じページに続く。
+    return isolated_return(names) and start <= site and site + size <= (end + PAGE - 1) // PAGE * PAGE
 
 
 def entry_call(code, source, target):
@@ -614,6 +697,20 @@ def entry_pair(feature, site, before, source, first, second, fallback, names):
 def entry_branch(feature, site, before, source, alt, names):
     if not entry_site(site, len(before), names):
         return None
+    if feature == PTI and before == bytes([0x90]) * 5 and len(alt) == 5 and alt[0] == 0xe9:
+        target = source + 5 + struct.unpack_from("<i", alt, 1)[0]
+        return bytes.fromhex("0f1f440000") if site < target < (site & ~(PAGE - 1)) + PAGE else None
+    if feature == FSGSBASE and len(before) == 2 and before[0] == 0xeb and not alt:
+        target = site + 2 + struct.unpack_from("<b", before, 1)[0]
+        return bytes.fromhex("6690") if site < target < (site & ~(PAGE - 1)) + PAGE else None
+    if feature == BUG_SWAPGS_FENCE and before == bytes([0x90]) * 3 and alt == bytes.fromhex("0faef0"):
+        # この AMD ゲストでは元の NOP が Linux の共通処理で 3 バイトへ整形される。
+        return bytes.fromhex("0f1f00") if isolated_return(names) else alt
+    if feature == BUG_NULL_SEG and before == bytes([0x90]) * 7 and alt == bytes.fromhex("b82b0000008ee8"):
+        return alt
+    if feature in (FENCE_SWAPGS_USER, FENCE_SWAPGS_KERNEL):
+        if before == bytes([0x90]) * 3 and alt == bytes.fromhex("0faee8"):
+            return bytes.fromhex("0f1f00") if feature == FENCE_SWAPGS_USER else alt
     if feature in (PTI, KERNEL_IBRS, PCID):
         if len(before) == 2 and before[0] == 0xeb and not alt and 0 < before[1] < 128:
             return before if entry_site(site + 2 + before[1], 1, names) else None
@@ -623,6 +720,10 @@ def entry_branch(feature, site, before, source, alt, names):
     if feature == CLEAR_BHB_LOOP and before == b"\x90" * 5 and entry_call(alt, source, names.get("clear_bhb_loop")):
         return bytes.fromhex("0f1f440000")
     if feature == XENPV and len(before) == 8 and len(alt) == 5:
+        if (before[0] == 0xe8 and before[5:] == bytes.fromhex("4889c4")
+                and entry_call(before[:5], site, names.get("error_entry"))
+                and entry_call(alt, source, names.get("xen_error_entry"))):
+            return before
         if before[:4] == bytes.fromhex("84c00f84") and alt[0] == 0xe9:
             old = site + 8 + struct.unpack_from("<i", before, 4)[0]
             new = source + 5 + struct.unpack_from("<i", alt, 1)[0]
@@ -635,15 +736,21 @@ def move_padding(site, before, source, first, second, fallback, names):
     if not isolated_return(names) or "__memmove" not in names or "__memset" not in names:
         return None
     compare = bytes.fromhex("4883fa200f82")
-    if len(before) != 20 or not before.startswith(compare) or before[10:] != b"\x90" * 10:
+    width = len(before)
+    if width not in (16, 20) or not before.startswith(compare) or before[10:] != bytes([0x90]) * (width - 10):
         return None
-    if len(first) != 20 or not first.startswith(compare) or len(fallback) != 10:
+    if len(first) != width or not first.startswith(compare) or len(fallback) != width - 10:
         return None
     small = site + 10 + struct.unpack_from("<i", before, 6)[0]
-    if not names["__memmove"] <= site < site + 20 <= small < names["__memset"]:
+    if not names["__memmove"] <= site < site + width <= small < names["__memset"]:
         return None
     if small != source + 10 + struct.unpack_from("<i", first, 6)[0]:
         return None
+    if width == 16:
+        if first[10:] != bytes.fromhex("4889d1f3a4c3") or fallback != first[10:]:
+            return None
+        return before[:10] + bytes.fromhex("660f1f440000")
+
     for code, origin in ((first, source), (fallback, second)):
         if code[-10:-4] != bytes.fromhex("4889d1f3a4e9"):
             return None
@@ -660,15 +767,20 @@ def indirect_return(site, before, first, second, names):
     if base is None or not isolated_return(names):
         return None
     register, offset = divmod(site - base, 32)
-    if offset or not 0 <= register < 16 or len(before) != 15:
+    if offset or not 0 <= register < 16 or len(before) not in (11, 15):
         return None
 
     low = register & 7
     store = bytes((0x48 if register < 8 else 0x4c, 0x89, 4 + low * 8, 0x24))
-    if before[:11] != bytes.fromhex("e801000000cc") + store + b"\xe9":
-        return None
-    if site + 15 + struct.unpack_from("<i", before, 11)[0] != names["__x86_return_thunk"]:
-        return None
+    prefix = bytes.fromhex("e801000000cc") + store
+    if len(before) == 11:
+        if before != prefix + bytes([0xc3]):
+            return None
+    else:
+        if before[:11] != prefix + bytes([0xe9]):
+            return None
+        if site + 15 + struct.unpack_from("<i", before, 11)[0] != names["__x86_return_thunk"]:
+            return None
 
     jump = (b"" if register < 8 else b"\x41") + bytes((0xff, 0xe0 + low))
     if first != b"\x0f\xae\xe8" + jump + b"\xcc" or second != jump:
@@ -791,7 +903,7 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             after = entry_pair(feature, site, before, source, alternative, second, fallback, names)
             next(entries)
         elif i + 28 <= size and (feature in (BUG_IBPB_NO_RET, RETPOLINE_LFENCE) or
-                                (isolated_return(names) and (feature == RSB_CTXSW or (feature == ERMS and n == 20)))):
+                                (isolated_return(names) and (feature == RSB_CTXSW or (feature == ERMS and n in (16, 20))))):
             other, repl, condition, width, count = struct.unpack_from("<iiIBB", elf, offset + i + 14)
             second = base + i + 18 + repl
             expected = {RETPOLINE_LFENCE: NOT_RETPOLINE, ERMS: FSRM}.get(feature, NOT_ALWAYS)
@@ -809,6 +921,8 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
                 switch = site if feature == RSB_CTXSW else None
                 after = return_buffer_padding(before, alternative, fallback, source, names, switch)
             next(entries)
+        elif feature == ALWAYS and site == names.get("alt_reloc_selftest"):
+            after = relocation_selftest(site, before, source, alternative, names)
         elif feature == ALWAYS and site == names["__x86_return_thunk"] and n == 5:
             page = code + site - text
             after = return_warning(elf[page:page + PAGE], site, source, alternative, names)
@@ -911,7 +1025,9 @@ def address_limits(elf, table, changes, excluded, links):
     return limits
 
 
-def edits(elf, table, names, dispatch_page, targets, unchanged=None):
+def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".text"):
+    if section != ".text":
+        table = {**table, ".main.text": table[".text"], ".text": table[section]}
     size, address, physical, offset = table[".text"]
     if (physical | address) % PAGE or offset + size > len(elf):
         raise ValueError("invalid text mapping")
@@ -922,7 +1038,12 @@ def edits(elf, table, names, dispatch_page, targets, unchanged=None):
     alternatives(elf, table, names, changes, excluded, targets, links)
     limits = address_limits(elf, table, changes, excluded, links)
 
-    for name, after in ((".return_sites", RETURN), (".ibt_endbr_seal", SEALED)):
+    tables = [(".return_sites", RETURN)]
+    if not isolated_return(names):
+        tables.append((".ibt_endbr_seal", SEALED))
+    for name, after in tables:
+        if name not in table:
+            continue
         for site in sites(elf, table[name], 4):
             index = site // PAGE
             if site < address or site + len(after) > address + size:
@@ -952,7 +1073,7 @@ def edits(elf, table, names, dispatch_page, targets, unchanged=None):
             excluded.update(group)
 
     # 単一 CPU の専用 VM で Linux が解除する LOCK 接頭辞だけを照合する。
-    for site in sites(elf, table[".smp_locks"], 4):
+    for site in (() if isolated_return(names) else sites(elf, table[".smp_locks"], 4)):
         index, at = divmod(site, PAGE)
         if site < address or (index + 1) * PAGE > address + size:
             continue
@@ -961,7 +1082,8 @@ def edits(elf, table, names, dispatch_page, targets, unchanged=None):
             continue
         changes[index].append((at, b"\xf0", b"\x3e"))
 
-    static_calls(elf, table, names, changes, excluded, review)
+    if section == ".text":
+        static_calls(elf, table, names, changes, excluded, review)
     preserve_retpolines(elf, table, names, changes, excluded, review)
     encoded = {}
     for index in sorted(changes.keys() - excluded):
@@ -1038,8 +1160,17 @@ def build(elf, table, names, dispatch, reject, member=None):
     # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。
     targets = set()
     unchanged = set()
-    choices = sorted(edits(elf, table, names, dispatch_page, targets, unchanged),
-                     key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
+    main_targets = set()
+    choices = list(edits(elf, table, names, dispatch_page, main_targets, unchanged))
+    target_pages = {table[".text"][2] + index * PAGE - table[".text"][1] for index in main_targets}
+    for section in (".init.text",):
+        if section not in table:
+            continue
+        section_targets = set()
+        choices.extend(edits(elf, table, names, dispatch_page, section_targets, unchanged, section))
+        _, virtual, physical, _ = table[section]
+        target_pages.update(physical + index * PAGE - virtual for index in section_targets)
+    choices.sort(key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
     limits = sum(entry[4] for entry in choices)
     if not limits:
         raise ValueError("no signed user address limit")
@@ -1049,7 +1180,7 @@ def build(elf, table, names, dispatch, reject, member=None):
     saved = "mboot_saved_rules" in names
     if saved:
         selected = select_saved_pages(choices, budget)
-        if isolated_return(names):
+        if isolated_return(names) and ".return_sites" in table:
             _, text, physical, _ = table[".text"]
             thunk = physical + names["__x86_return_thunk"] - text
             if not any(entry[0] == thunk for entry in selected):
@@ -1080,7 +1211,6 @@ def build(elf, table, names, dispatch, reject, member=None):
         result += struct.pack("<I", len(rule)) + rule
 
     _, address, physical, _ = table[".text"]
-    target_pages = {physical + index * PAGE - address for index in targets}
     eligible = {entry[0] for entry in choices} | {dispatch_page}
     covered = len({entry[0] for entry in selected} & target_pages)
     unavailable = len(target_pages - eligible - unchanged)

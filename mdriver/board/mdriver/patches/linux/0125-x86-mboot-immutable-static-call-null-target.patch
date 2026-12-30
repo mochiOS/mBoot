@@ -1,0 +1,29 @@
+Subject: [PATCH] x86/mboot: preserve disabled immutable static calls
+
+--- a/arch/x86/include/asm/static_call.h
++++ b/arch/x86/include/asm/static_call.h
+@@ -44,18 +44,17 @@
+ 	    ".popsection					\n")
+ 
+ #if defined(CONFIG_X86_MBOOT_GUEST) && !defined(CONFIG_MODULES)
+-/* Keep the trampoline immutable. Updates change only static_call_key::func. */
++/* Linux changes the key, while mBoot keeps the call-site code immutable. */
+ #define ARCH_DEFINE_STATIC_CALL_TRAMP(name, func)			\
+ 	__ARCH_DEFINE_STATIC_CALL_TRAMP(name,				\
+ 		"mov " STATIC_CALL_KEY_STR(name) "(%rip), %r11; " \
+-		"jmp __x86_indirect_jump_thunk_r11")
++		"test %r11, %r11; jnz 1f; " \
++		"mov x86_return_thunk(%rip), %r11; " \
++		"1: jmp __x86_indirect_jump_thunk_r11")
+ 
+-/* A conditional static call with no target must still return to its caller. */
++/* A disabled call returns through the CPU-selected protected return thunk. */
+ #define ARCH_DEFINE_STATIC_CALL_NULL_TRAMP(name)			\
+-	__ARCH_DEFINE_STATIC_CALL_TRAMP(name,				\
+-		"mov " STATIC_CALL_KEY_STR(name) "(%rip), %r11; " \
+-		"test %r11, %r11; jnz 1f; " \
+-		"jmp __x86_return_thunk; 1: jmp __x86_indirect_jump_thunk_r11")
++	ARCH_DEFINE_STATIC_CALL_TRAMP(name, __x86_return_thunk)
+ #else
+ #define ARCH_DEFINE_STATIC_CALL_TRAMP(name, func)			\
+ 	__ARCH_DEFINE_STATIC_CALL_TRAMP(name, ".byte 0xe9; .long " #func " - (. + 4)")

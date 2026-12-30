@@ -1,0 +1,14 @@
+Subject: [PATCH] x86/mboot: retain SMP locks in the protected guest
+
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -1973,7 +1973,8 @@
+ 
+ #ifdef CONFIG_SMP
+ 	/* Patch to UP if other cpus not imminent. */
+-	if (!noreplace_smp && (num_present_cpus() == 1 || setup_max_cpus <= 1)) {
++	if (!IS_ENABLED(CONFIG_X86_MBOOT_GUEST) &&
++	    !noreplace_smp && (num_present_cpus() == 1 || setup_max_cpus <= 1)) {
+ 		uniproc_patched = true;
+ 		alternatives_smp_module_add(NULL, "core kernel",
+ 					    __smp_locks, __smp_locks_end,
