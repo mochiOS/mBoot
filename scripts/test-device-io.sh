@@ -326,6 +326,20 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
         "$WORK" "$kernel" "$expected_page" "$1" "${MBOOT_TEST_REJECT_MEMBER-}")
 fi
 
+if [[ ${1:-} == nvme-code-alt-linux ]]; then
+    # 機器の正常終了だけでは実行候補の承認を証明できない。順序も確認する。
+    if ! awk '
+        /Linux executable list verified: 1 pages/ { if (++order != 1) bad = 1 }
+        /Linux executable pages frozen count=1/ { if (++order != 2) bad = 1 }
+        /IPM approved Linux executable pages count=1/ { if (++order != 3) bad = 1 }
+        /isolated NVMe driver ready; DMA revoked/ { if (++order != 4) bad = 1 }
+        END { exit (bad || order != 4) }
+    ' "$SERIAL"; then
+        tail -n 40 "$SERIAL" >&2
+        exit 1
+    fi
+fi
+
 if [[ ${1:-} == nvme-code-alt-linux-reject ]]; then
     # アドレス上限が未確定なら、機器を取得する前に停止する必要がある。
     if [[ $verified -ne 1 ]] || grep -Eq 'pci_nvme_read |amdvi_ir_remap_msi ' "$TRACE" ||

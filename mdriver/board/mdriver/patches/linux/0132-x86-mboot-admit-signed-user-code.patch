@@ -1,0 +1,158 @@
+Subject: [PATCH] x86/mboot: request signed user executable pages before entry
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -15,6 +15,7 @@
+ #include <linux/sizes.h>
+ #include <drm/intel/i915_drm.h>
+ #include <asm/apic.h>
++#include <asm/io.h>
+ #include <asm/cpufeature.h>
+ #include <asm/cpuid.h>
+ #include <asm/hypervisor.h>
+@@ -543,6 +544,61 @@
+ 
+ 
+ bool mboot_arch_present(void) { return hypervisor_is_type(X86_HYPER_MBOOT); }
++
++#define MBOOT_EXEC_INFO 0x4541015f
++#define MBOOT_EXEC_SUBMIT 0x45410160
++static unsigned long mboot_exec_info;
++
++bool mboot_user_exec_page(unsigned long address)
++{
++	unsigned long info = READ_ONCE(mboot_exec_info);
++	unsigned long start, count, *list = NULL;
++	struct page **pages = NULL;
++	long pinned = 0;
++	bool approved = false;
++	unsigned long proposed;
++
++	if (!mboot_arch_present())
++		return true;
++	if (!info) {
++		proposed = mboot_hypercall(MBOOT_EXEC_INFO, 0, 0, 0);
++		count = proposed & (PAGE_SIZE - 1);
++		start = proposed & PAGE_MASK;
++		if (!count || count > 512 || start < 0x400000 ||
++		    start >= (1UL << 47) - count * PAGE_SIZE)
++			proposed = ~0UL;
++		info = cmpxchg(&mboot_exec_info, 0UL, proposed);
++		if (!info)
++			info = proposed;
++	}
++	if (info == ~0UL)
++		return true;
++
++	count = info & (PAGE_SIZE - 1);
++	start = info & PAGE_MASK;
++	if ((address & PAGE_MASK) < start ||
++	    (address & PAGE_MASK) >= start + count * PAGE_SIZE)
++		return false;
++
++	pages = kcalloc(count, sizeof(*pages), GFP_KERNEL);
++	list = (unsigned long *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
++	if (!pages || !list)
++		goto out;
++	pinned = get_user_pages_fast(start, count, 0, pages);
++	if (pinned != count)
++		goto out;
++	for (unsigned long i = 0; i < count; i++)
++		list[i] = page_to_pfn(pages[i]) << PAGE_SHIFT;
++
++	approved = !mboot_hypercall(MBOOT_EXEC_SUBMIT, virt_to_phys(list), start, count);
++out:
++	for (long i = 0; i < pinned; i++)
++		put_page(pages[i]);
++	if (list)
++		free_page((unsigned long)list);
++	kfree(pages);
++	return approved;
++}
+ bool mboot_arch_grant_window(u64 *start, u64 *size)
+ {
+     u32 eax, ebx, ecx, edx;
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -21,6 +21,9 @@
+ #include <linux/mm_types.h>
+ #include <linux/mm.h>			/* find_and_lock_vma() */
+ #include <linux/vmalloc.h>
++#ifdef CONFIG_X86_MBOOT_GUEST
++#include <linux/mboot_guest.h>
++#endif
+ 
+ #include <asm/cpufeature.h>		/* boot_cpu_has, ...		*/
+ #include <asm/traps.h>			/* dotraplinkage, ...		*/
+@@ -1215,6 +1218,9 @@
+ 	struct mm_struct *mm;
+ 	vm_fault_t fault;
+ 	unsigned int flags = FAULT_FLAG_DEFAULT;
++#ifdef CONFIG_X86_MBOOT_GUEST
++	bool mboot_exec = false;
++#endif
+ 
+ 	tsk = current;
+ 	mm = tsk->mm;
+@@ -1333,6 +1339,9 @@
+ 		count_vm_vma_lock_event(VMA_LOCK_SUCCESS);
+ 		return;
+ 	}
++#ifdef CONFIG_X86_MBOOT_GUEST
++	mboot_exec = (flags & FAULT_FLAG_INSTRUCTION) && (vma->vm_flags & VM_EXEC);
++#endif
+ 	fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, regs);
+ 	if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))
+ 		vma_end_read(vma);
+@@ -1384,6 +1393,9 @@
+ 	 * userland). The return to userland is identified whenever
+ 	 * FAULT_FLAG_USER|FAULT_FLAG_KILLABLE are both set in flags.
+ 	 */
++#ifdef CONFIG_X86_MBOOT_GUEST
++	mboot_exec = (flags & FAULT_FLAG_INSTRUCTION) && (vma->vm_flags & VM_EXEC);
++#endif
+ 	fault = handle_mm_fault(vma, address, flags, regs);
+ 
+ 	if (fault_signal_pending(fault, regs)) {
+@@ -1399,8 +1411,13 @@
+ 	}
+ 
+ 	/* The fault is fully completed (including releasing mmap lock) */
+-	if (fault & VM_FAULT_COMPLETED)
+-		return;
++	if (fault & VM_FAULT_COMPLETED) {
++#ifdef CONFIG_X86_MBOOT_GUEST
++		if (mboot_exec && !mboot_user_exec_page(address))
++			force_sig_fault(SIGSEGV, SEGV_ACCERR, (void __user *)address);
++#endif
++		return;
++	}
+ 
+ 	/*
+ 	 * If we need to retry the mmap_lock has already been released,
+@@ -1414,8 +1431,13 @@
+ 
+ 	mmap_read_unlock(mm);
+ done:
+-	if (likely(!(fault & VM_FAULT_ERROR)))
+-		return;
++	if (likely(!(fault & VM_FAULT_ERROR))) {
++#ifdef CONFIG_X86_MBOOT_GUEST
++		if (mboot_exec && !mboot_user_exec_page(address))
++			force_sig_fault(SIGSEGV, SEGV_ACCERR, (void __user *)address);
++#endif
++		return;
++	}
+ 
+ 	if (fatal_signal_pending(current) && !user_mode(regs)) {
+ 		kernelmode_fixup_or_oops(regs, error_code, address,
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -12,6 +12,7 @@
+ bool mboot_pci_mmio_valid(u64 address, unsigned long size);
+ int mboot_arch_irq_vector(unsigned int irq);
+ bool mboot_arch_present(void);
++bool mboot_user_exec_page(unsigned long address);
+ int __init mboot_arch_code_status(void);
+ void __init mboot_defer_static_calls(void);
+ bool mboot_keep_static_call(void *site);

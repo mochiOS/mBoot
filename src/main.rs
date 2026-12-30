@@ -23,6 +23,8 @@ mod ea_shared;
 #[cfg(feature = "ea-protected")]
 mod ea_exec;
 #[cfg(feature = "ea-protected")]
+mod ea_linux_exec;
+#[cfg(feature = "ea-protected")]
 mod ea_process;
 #[cfg(feature = "ea-protected")]
 mod ea_private;
@@ -602,6 +604,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         pages.resize(mboot::effect::MAX_EXEC_PAGES, 0);
         pages
+    };
+    #[cfg(feature = "ea-protected")]
+    let (linux_exec_pages, linux_exec_sorted) = if BOOT_LINUX_EXEC.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let Ok(pages) = reserve_vec(512) else { return Status::OUT_OF_RESOURCES };
+        let Ok(sorted) = reserve_vec(512) else { return Status::OUT_OF_RESOURCES };
+        (pages, sorted)
     };
     let Ok(mut prepared_domains) = reserve_vec::<PreparedDomain>(manifest.domain_count()) else {
         return Status::OUT_OF_RESOURCES;
@@ -2003,6 +2013,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
+    let mut linux_exec = ea_linux_exec::Admission::new(
+        &runtime_domains, linux_exec_pages, linux_exec_sorted, control_epoch,
+    )
+    .unwrap_or_else(|error| halt_with_error("Linux executable list", error));
+    #[cfg(feature = "ea-protected")]
     let mut application = if process {
         Some(ea_process::Template::reserve(&runtime_domains, control_epoch, manifest)
             .unwrap_or_else(|| halt_with_error("Application template", mboot::Error::InvalidImage)))
@@ -2885,6 +2900,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 );
             }
             runtime_domains[index].pending_result = if dispatched { 0 } else { HYPERCALL_INVALID_ARGUMENT };
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if ea_linux_exec::handles(vm_exit.hypercall_number) {
+            let result = linux_exec.as_mut().and_then(|admission| admission.dispatch(
+                &mut runtime_domains, &mut runnable, index, ipm_index, flush_pages,
+                &pci_assignments, dma_remapper.as_mut(), &assignments,
+                pending_quarantine.is_none(), vm_exit,
+            ));
+            runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
         }
         #[cfg(feature = "ea-protected")]
