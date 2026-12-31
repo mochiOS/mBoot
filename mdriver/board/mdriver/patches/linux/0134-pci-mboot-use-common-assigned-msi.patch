@@ -1,0 +1,76 @@
+From: mochiOS developers
+Subject: [PATCH] pci/msi: handle mBoot-assigned legacy MSI in common PCI API
+
+Handle the legacy MSI API in the common PCI layer. The guest must not
+program or free physical MSI routing owned by mBoot. i915 can use the
+normal driver path, as other PCI drivers do.
+
+--- a/drivers/pci/msi/api.c
++++ b/drivers/pci/msi/api.c
+@@ -30,7 +30,17 @@
+  */
+ int pci_enable_msi(struct pci_dev *dev)
+ {
+-	int rc = __pci_enable_msi_range(dev, 1, 1, NULL);
++	int rc;
++
++#ifdef CONFIG_MBOOT_GUEST
++	if (mboot_pci_fixed_irqs(dev)) {
++		int irq = mboot_pci_irq_vector(dev, 0);
++
++		/* mBoot owns physical MSI routing and the IRQ allocation. */
++		return irq > 0 && irq == dev->irq ? 0 : -ENODEV;
++	}
++#endif
++	rc = __pci_enable_msi_range(dev, 1, 1, NULL);
+ 	if (rc < 0)
+ 		return rc;
+ 	return 0;
+@@ -51,6 +61,10 @@
+  */
+ void pci_disable_msi(struct pci_dev *dev)
+ {
++#ifdef CONFIG_MBOOT_GUEST
++	if (dev && mboot_pci_fixed_irqs(dev))
++		return;
++#endif
+ 	if (!pci_msi_enabled() || !dev || !dev->msi_enabled)
+ 		return;
+ 
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -39,11 +39,6 @@
+ #include <linux/vga_switcheroo.h>
+ #include <linux/vt.h>
+ 
+-#ifdef CONFIG_X86_MBOOT_GUEST
+-#include <asm/hypervisor.h>
+-extern int mboot_pci_irq_vector(struct pci_dev *pdev, unsigned int index);
+-#endif
+-
+ #include <drm/drm_aperture.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_ioctl.h>
+@@ -571,20 +566,6 @@
+ 	 * device. The kernel then disables that interrupt source and so
+ 	 * prevents the other device from working properly.
+ 	 */
+-#ifdef CONFIG_X86_MBOOT_GUEST
+-	if (hypervisor_is_type(X86_HYPER_MBOOT)) {
+-		int irq = mboot_pci_irq_vector(pdev, 0);
+-
+-		/* mBoot owns physical MSI routing; config writes are shadow-only.
+-		 * Do not allocate a native MSI descriptor or free this host IRQ.
+-		 */
+-		ret = irq > 0 && irq == pdev->irq ? 0 : -ENODEV;
+-		mboot_gpu_probe_trace(dev_priv->drm.dev, "i915-hw",
+-				      "MBOOT ASSIGNED IRQ", ret);
+-		if (ret)
+-			goto err_mem_regions;
+-	} else
+-#endif
+ 	if (GRAPHICS_VER(dev_priv) >= 5) {
+ 		int msi_ret = pci_enable_msi(pdev);
+ 
+-- 
+2.39.5
