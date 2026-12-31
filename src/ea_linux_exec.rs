@@ -158,6 +158,7 @@ impl Admission {
         pci: &AssignmentTable,
         dma: &mut DmaRemapper,
         assignments: &[mboot::effect::isolated::Assignment],
+        mediated: bool,
         exit: VmExit,
     ) -> Option<()> {
         let page_count = self.count(index);
@@ -189,7 +190,10 @@ impl Admission {
             requesters[device_count] = requester;
             device_count += 1;
         }
-        if device_count == 0 {
+        // 仲介方式では Linux は PCI 機器を一つも所有しない。直接方式は全機器を停止する。
+        if mediated && (id != 5 || !assignments.is_empty() || device_count != 0)
+            || !mediated && device_count == 0
+        {
             return None;
         }
         for (slot, &requester) in requesters[..device_count].iter().enumerate() {
@@ -302,6 +306,7 @@ impl Admission {
         dma: Option<&mut DmaRemapper>,
         assignments: &[mboot::effect::isolated::Assignment],
         active: bool,
+        mediated: bool,
         exit: VmExit,
     ) -> Option<u64> {
         let ipm = monitor?;
@@ -317,20 +322,23 @@ impl Admission {
                 READ => self.read(&domains[driver], &domains[ipm], exit.arg0 as usize),
                 DECIDE if matches!(self.states[driver], ExecState::Checking(_)) => {
                     let id = domains[driver].domain.id().get();
-                    let assigned = assignments.iter().filter(|entry| entry.owner() == id);
-                    let allowed = active && pci.has_active_for_domain(id)
-                        && assigned.clone().count() != 0
-                        && assigned.into_iter().all(|entry| {
-                            entry.phase() == mboot::effect::isolated::Phase::Active
-                        })
-                        && dma.as_ref().is_some_and(|remapper| {
-                            remapper.check_revocation().is_ok()
-                                && !unsafe { remapper.device_fault(true) }
-                        });
+                    let ownership = if mediated {
+                        id == 5 && assignments.is_empty()
+                            && !pci.assigned_devices().any(|(_, owner)| owner == id)
+                    } else {
+                        let mut assigned = assignments.iter().filter(|entry| entry.owner() == id);
+                        pci.has_active_for_domain(id)
+                            && assigned.clone().next().is_some()
+                            && assigned.all(|entry| entry.phase() == mboot::effect::isolated::Phase::Active)
+                    };
+                    let allowed = active && ownership && dma.as_ref().is_some_and(|remapper| {
+                        remapper.check_revocation().is_ok()
+                            && !unsafe { remapper.device_fault(true) }
+                    });
                     let result = self.decide(&mut domains[driver], driver, exit, allowed);
                     domains[driver].pending_result = result;
                     runnable[driver] = active && domains[driver].domain.state() == DomainState::Running;
-                    runnable[ipm] = false;
+                    runnable[ipm] = mediated;
                     self.current = None;
                     for (index, parked) in self.parked.iter_mut().take(domains.len()).enumerate() {
                         if !core::mem::take(parked) || !active
@@ -364,7 +372,7 @@ impl Admission {
             }
             SUBMIT => {
                 let dma = dma?;
-                self.freeze(&mut domains[caller], caller, scratch, pci, dma, assignments, exit)?;
+                self.freeze(&mut domains[caller], caller, scratch, pci, dma, assignments, mediated, exit)?;
                 domains[ipm].waiting = mboot::scheduler::WaitState::Running;
                 domains[ipm].pending_result = SUBMIT;
                 runnable[caller] = false;

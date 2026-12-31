@@ -29,7 +29,7 @@ REQUESTER=0x18
 DEVICE=virtio-blk-pci,drive=test,addr=0x3,disable-legacy=on,iommu_platform=on
 case ${1:-} in
     '') ;;
-    protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
+    protected|protected-reject|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure)
         CONFIG="$ROOT/config/qemu-protected-block.toml"
         MEMORY_MIB=1536
         if [[ $1 == system ]]; then
@@ -62,7 +62,7 @@ case ${1:-} in
             "MDRIVER_INITRAMFS=${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}"
         )
         ;;
-    *) echo 'usage: test-device-io.sh [protected|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
+    *) echo 'usage: test-device-io.sh [protected|protected-reject|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
 OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
 OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
@@ -114,7 +114,13 @@ if [[ ${1:-} == nvme-quarantine-stall ]]; then
     DRIVER_ARGS+=("TEST_NVME_STALL=1")
     confirmation='[mBoot] stopped at IPM quarantine unconfirmed'
 fi
-if [[ ${1:-} == nvme-code* ]]; then
+if [[ ${1:-} == system ]]; then
+    target=development-image
+    DRIVER_ARGS+=("DEVELOPMENT_CASE=protected-block")
+elif [[ ${1:-} == protected* ]]; then
+    target=development-image
+    DRIVER_ARGS+=("DEVELOPMENT_CASE=${1/protected/protected-block}")
+elif [[ ${1:-} == nvme-code* ]]; then
     target=development-image
     DRIVER_ARGS+=("DEVELOPMENT_CASE=$1")
 fi
@@ -257,7 +263,12 @@ QEMU_PID=$!
 
 verified=0
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
-    if ((ISOLATED)); then
+    if [[ ${1:-} == protected-reject ]]; then
+        if grep -Fq 'stopped at mediated Linux code admission' "$SERIAL" 2>/dev/null; then
+            verified=1
+            break
+        fi
+    elif ((ISOLATED)); then
         if [[ $1 == nvme-pages-reject ]]; then
             if grep -Fq '[mBoot] stopped at init admission' "$SERIAL" 2>/dev/null; then
                 verified=1
@@ -316,6 +327,24 @@ fi
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
+if [[ ${1:-} == protected-reject ]]; then
+    [[ $verified == 1 ]]
+    grep -F 'IPM denied code change;' "$SERIAL"
+    if grep -Eq 'IPM approved code page|Hardware Domain 2 ready|mDriver protected block device ready' "$SERIAL" ||
+        grep -q 'amdvi_ir_remap_msi ' "$TRACE"; then exit 1; fi
+    echo 'test-device-io: PASS'
+    exit 0
+fi
+if [[ ${1:-} == protected || ${1:-} == system ]]; then
+    awk '
+        /IPM approved code page .* for Driver 5 count=/ { if (++step != 1) bad = 1 }
+        /PCI requester 0018 returned to IOMMU deny-all/ { if (++step != 2) bad = 1 }
+        /Linux executable pages frozen count=.* Driver 5/ { if (++step != 3) bad = 1 }
+        /IPM approved Linux executable pages count=.* Driver 5/ { if (++step != 4) bad = 1 }
+        /mDriver protected block device ready/ { if (++step != 5) bad = 1 }
+        END { exit (bad || step != 5) }
+    ' "$SERIAL" || verified=0
+fi
 expected_page=
 expected_count=
 if [[ ${1:-} == nvme-code-alt* ]]; then

@@ -47,14 +47,17 @@ make system-device-io-test MOCHIOS_INITFS="$PWD/../out/images/system/initfs.img"
 
 mDriverはmBootの外でビルドします。mBootは完成済みのkernelとinitramfsを受け取ります。
 
-mDriverを含む設定でイメージを作る場合は、2つの成果物を渡します。
+保護ストレージの開発用イメージでは、Linuxの起動時の命令変更とinitの実行ページ一覧に一時鍵で署名します。
 
 ```sh
-make image \
-  CONFIG=config/qemu-protected-block.toml \
+make development-image DEVELOPMENT_CASE=protected-block \
   MDRIVER_KERNEL=/path/to/vmlinux \
   MDRIVER_INITRAMFS=/path/to/initramfs.cpio
 ```
+
+規則の最後の1件が一致しない場合の停止は、標準のmDriverをビルドした後に
+`scripts/test-device-io.sh protected-reject` で確認できます。
+配布用には公開鍵と変更規則に加えて、署名済みのinitの一覧を `MBOOT_LINUX_EXEC` に指定します。
 
 指定したファイルがない場合、mBootは代わりのLinuxを自動生成せず、その場でエラーにします。古いBuildrootの出力を黙って使うこともありません。
 

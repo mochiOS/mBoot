@@ -63,7 +63,9 @@ test: development-key-test
 .PHONY: development-image development-key-test
 DEVELOPMENT_CASE ?= nvme-code-batch
 DEVELOPMENT_CONFIG := $(if $(filter system-%,$(DEVELOPMENT_CASE)),qemu-system,qemu-isolated-nvme)
-ifeq ($(DEVELOPMENT_CASE),system-disk-data)
+ifneq ($(filter protected-block protected-block-reject,$(DEVELOPMENT_CASE)),)
+DEVELOPMENT_CONFIG := qemu-protected-block
+else ifeq ($(DEVELOPMENT_CASE),system-disk-data)
 DEVELOPMENT_CONFIG := qemu-system-data
 else ifeq ($(DEVELOPMENT_CASE),nvme-code-alt-linux-pair)
 DEVELOPMENT_CONFIG := qemu-isolated-pair

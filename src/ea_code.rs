@@ -377,7 +377,7 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
     ipm: Option<usize>, assignments: &[Assignment], system_channel: bool,
-    turn: &mut Turn, epoch: NonZeroU64, exit: VmExit,
+    mediated: bool, turn: &mut Turn, epoch: NonZeroU64, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
     // 申請は VM ごとに一回。IPM の取得と判定を停止中の一件に限定する。
@@ -397,6 +397,7 @@ pub fn dispatch(
     let system = domains[driver].domain.role() == DomainRole::System;
     let eligible = match domains[driver].domain.role() {
         DomainRole::System => id == 1 && assignments.is_empty() && !domains[driver].ready,
+        DomainRole::Driver if mediated => id == 5 && assignments.is_empty() && !domains[driver].ready,
         DomainRole::Driver => assignments.iter().any(|item| item.owner() == id && item.phase() == Phase::Reserved),
         _ => false,
     };
@@ -408,9 +409,13 @@ pub fn dispatch(
             FETCH => return fetch(&domains[driver], &domains[ipm], exit.arg0, exit.arg1),
             DECIDE if exit.arg1 == 0 => {
                 let result = decide(&mut domains[driver], exit.arg0)?;
+                // 仲介方式では起動コードが確定するまで I/O 要求を受け付けない。
+                if mediated && (result != HYPERCALL_SUCCESS || !before_claim(&domains[driver])) {
+                    halt_with_error("mediated Linux code admission", Error::InvalidState);
+                }
                 domains[driver].pending_result = result;
                 runnable[driver] = domains[driver].domain.state() == DomainState::Running;
-                runnable[ipm] = system && system_channel;
+                runnable[ipm] = mediated || (system && system_channel);
                 turn.current = None;
                 for (index, parked) in turn.parked.iter_mut().take(domains.len()).enumerate() {
                     if !core::mem::take(parked)

@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    protected-block|protected-block-reject|system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -55,7 +55,7 @@ prepare_rule() {
         fi
     fi
     read -r length base offset virtual < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6,$4}')
-    if [[ $mode == nvme-code-alt* ]]; then
+    if [[ $mode == nvme-code-alt* || $mode == protected-block* ]]; then
         nm --defined-only "$kernel" > "$WORK/symbols"
         objdump -h "$kernel" > "$WORK/sections"
     fi
@@ -75,7 +75,7 @@ prepare_rule() {
         my $count = $extended ? 417 : ($ARGV[3] =~ /batch/ ? 3 : 1);
         my $first = 1;
         my $digest = sha256($elf);
-        if ($ARGV[3] =~ /^nvme-code-alt/) {
+        if ($ARGV[3] =~ /^(?:nvme-code-alt|protected-block)/) {
             open my $symbols, "<", $ARGV[4] or die $!;
             my %addr;
             for (split /\n/, <$symbols>) {
@@ -150,7 +150,7 @@ prepare_rule() {
             $i += 4096;
         }
     ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
-    if [[ $mode == nvme-code-alt-linux* ]]; then
+    if [[ $mode == nvme-code-alt-linux* || $mode == protected-block* ]]; then
         python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
         if [[ -n ${MDRIVER_INITRAMFS:-} ]]; then
             archive=$MDRIVER_INITRAMFS

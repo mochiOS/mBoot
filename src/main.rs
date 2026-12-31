@@ -862,7 +862,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             && config.initramfs_path.is_some()
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
-        let mut code_reservation = if private_driver || system_code {
+        let mut code_reservation = if protected_linux || system_code {
             match ea_code::reserve(config.id, &images) {
                 Ok(value) => value,
                 Err(status) => return status,
@@ -871,7 +871,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             None
         };
         #[cfg(feature = "ea-protected")]
-        if private_driver && !BOOT_CODE_RULE.is_empty() && code_reservation.is_none() {
+        if protected_linux && !BOOT_CODE_RULE.is_empty() && code_reservation.is_none() {
             // 他 VM 向けの署名規則を、Linux ドライバの許可として扱わない。
             return Status::SECURITY_VIOLATION;
         }
@@ -919,7 +919,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     if !BOOT_LINUX_EXEC.is_empty() {
         let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
-        if !direct_pci || ipm_index.is_none() {
+        if (!direct_pci && !block_adapter) || ipm_index.is_none() {
             return Status::SECURITY_VIOLATION;
         }
         let mut count = 0;
@@ -1563,7 +1563,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             Err(error) => halt_with_error("nested page table", error),
         };
         // SAFETY: This stopped Domain exclusively owns its guest pages.
-        let staging = if direct_indices.contains(&index) {
+        #[cfg(feature = "ea-protected")]
+        let mediated_code = block_adapter && prepared.role == DomainRole::Driver
+            && prepared.code_reservation.is_some();
+        #[cfg(not(feature = "ea-protected"))]
+        let mediated_code = false;
+        let staging = if direct_indices.contains(&index) || mediated_code {
             if device_window_start(&nested) != STAGING_START + DRIVER_STAGE_SIZE {
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
@@ -2955,7 +2960,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let result = linux_exec.as_mut().and_then(|admission| admission.dispatch(
                 &mut runtime_domains, &mut runnable, index, ipm_index, flush_pages,
                 &pci_assignments, dma_remapper.as_mut(), &assignments,
-                pending_quarantine.is_none(), vm_exit,
+                pending_quarantine.is_none(), block_access == Some(mboot::effect::BlockAccess::Done), vm_exit,
             ));
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -2978,7 +2983,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if ea_code::handles(vm_exit.hypercall_number) {
             let result = ea_code::dispatch(
                 &mut runtime_domains, &mut runnable, index, ipm_index, &assignments, system_channel,
-                &mut code_turn, control_epoch, vm_exit,
+                block_access == Some(mboot::effect::BlockAccess::Closed), &mut code_turn, control_epoch, vm_exit,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -4362,7 +4367,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         }
                         // Without any clients there is no mailbox work. Keep IPM
                         // alive and the initial gate closed without polling.
-                        if !has_clients || system_change {
+                        if !has_clients || system_change || (block_adapter && !BOOT_CODE_RULE.is_empty()) {
                             runnable[index] = false;
                         }
                         // Linux may take many slices to boot. Do not poll a device
