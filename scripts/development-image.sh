@@ -20,14 +20,15 @@ trap 'exit 1' HUP INT TERM
 
 prepare_rule() {
     # 通常の試験は整列領域を使い、alt だけは Linux の命令切り替えを検査する。
-    kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
+    local sign_options=()
+    local kernel=${MDRIVER_KERNEL:-$ROOT/mdriver/output/artifacts/vmlinux}
     if [[ $mode == system-* || $mode == nvme-*-pages || $mode == nvme-pages-reject ]]; then
         local system=${MOCHIOS_SYSTEM_ELF:?built System ELF required}
-        if [[ $mode == system-* ]]; then kernel=$system; fi
+        if [[ $mode == system-code* || $mode == system-pages ]]; then kernel=$system; fi
         python3 "$ROOT/scripts/exec-pages.py" "$system" "$MOCHIOS_INITFS" "$WORK/pages.body" "$mode"
         export MBOOT_EXEC_PAGES="$WORK/pages"
         if [[ $mode == system-disk* || $mode == system-pages || $mode == nvme-pages-reject ]]; then
-            local options=(--pages-only)
+            local options=()
             case "$mode" in
                 *-profile-reject) options+=(--unregistered-profile) ;;
                 system-disk-input-dma-reject) options+=(--oversized-window dma) ;;
@@ -50,12 +51,22 @@ prepare_rule() {
                     if [[ -s "$WORK/data.body" ]]; then export MBOOT_DATA_POLICY="$WORK/data"; fi
                     ;;
             esac
-            python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" "${options[@]}"
-            return
+            if [[ $mode != system-disk-display && $mode != system-disk-input ]]; then
+                python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" --pages-only "${options[@]}"
+                return
+            fi
+
+            # System と機器 VM の規則を同じ開発鍵で署名する。
+            sign_options=("${options[@]}")
+            if [[ $mode == system-disk-input ]]; then sign_options+=(--driver-pair); fi
         fi
     fi
     read -r length base offset virtual < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6,$4}')
-    if [[ $mode == nvme-code-alt* || $mode == protected-block* ]]; then
+    local linux_rules=false
+    case "$mode" in
+        nvme-code-alt-linux*|protected-block*|system-disk-display|system-disk-input) linux_rules=true ;;
+    esac
+    if [[ $mode == nvme-code-alt* || $linux_rules == true ]]; then
         nm --defined-only "$kernel" > "$WORK/symbols"
         objdump -h "$kernel" > "$WORK/sections"
     fi
@@ -75,7 +86,7 @@ prepare_rule() {
         my $count = $extended ? 417 : ($ARGV[3] =~ /batch/ ? 3 : 1);
         my $first = 1;
         my $digest = sha256($elf);
-        if ($ARGV[3] =~ /^(?:nvme-code-alt|protected-block)/) {
+        if ($ARGV[3] =~ /^nvme-code-alt/ || $ARGV[7] eq "true") {
             open my $symbols, "<", $ARGV[4] or die $!;
             my %addr;
             for (split /\n/, <$symbols>) {
@@ -149,8 +160,8 @@ prepare_rule() {
             print $rule;
             $i += 4096;
         }
-    ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" > "$WORK/body"
-    if [[ $mode == nvme-code-alt-linux* || $mode == protected-block* ]]; then
+    ' "$kernel" "$length" "$base" "$offset" "$mode" "$WORK/symbols" "$virtual" "$WORK/sections" "$linux_rules" > "$WORK/body"
+    if $linux_rules; then
         python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
         if [[ -n ${MDRIVER_INITRAMFS:-} ]]; then
             archive=$MDRIVER_INITRAMFS
@@ -176,7 +187,6 @@ prepare_rule() {
             fi
         fi
     fi
-    local sign_options=()
     if [[ $mode == nvme-code-alt-linux-pair* ]]; then
         sign_options+=(--driver-pair)
     fi
@@ -185,7 +195,7 @@ prepare_rule() {
 
 prepare_rule
 export MBOOT_CODE_RULE_KEY="$WORK/rule.der"
-if [[ $mode != system-disk* && $mode != system-pages && $mode != nvme-pages-reject ]]; then
+if [[ -s $WORK/rule ]]; then
     export MBOOT_CODE_RULE="$WORK/rule"
 fi
 "$@"

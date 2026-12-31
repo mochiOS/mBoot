@@ -943,6 +943,18 @@ if [[ $PROTECTED == 1 ]]; then
             fi
             grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
             grep -Fq '[mBoot] IPM reserved display device' "$SERIAL_LOG"
+            # 機器ごとに署名一覧の検査、コード変更、初期プロセスの許可を順に確認する。
+            awk '
+                /Linux executable list verified: .* pages for Driver [56]/ { check(0) }
+                /IPM approved code page .* for Driver [56] count=/ { check(1) }
+                /Linux executable pages frozen count=.* Driver [56]/ { check(2) }
+                /IPM approved Linux executable pages count=.* Driver [56]/ { check(3) }
+                function check(step, id) {
+                    id = substr($0, index($0, "Driver ") + 7, 1)
+                    if (seen[id]++ != step) bad=1
+                }
+                END { exit (bad || seen[5] != 4 || seen[6] != expected) }
+            ' expected=$(( (VERSION - 8) * 4 )) "$SERIAL_LOG"
             grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"

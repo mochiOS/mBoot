@@ -858,7 +858,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             0
         };
         #[cfg(feature = "ea-protected")]
-        let system_code = role == DomainRole::System && DRIVER_STAGE_SIZE == CodeStaging::SIZE
+        let system_code = role == DomainRole::System && window.is_none() && DRIVER_STAGE_SIZE == CodeStaging::SIZE
             && config.initramfs_path.is_some()
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
@@ -917,13 +917,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         runnable.push(ipm_index.is_none() || ipm_index == Some(index));
     }
     #[cfg(feature = "ea-protected")]
+    let mut linux_private = [None; mboot::manifest::MAX_DOMAIN_COUNT];
+    #[cfg(feature = "ea-protected")]
     if !BOOT_LINUX_EXEC.is_empty() {
         let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
         if (!direct_pci && !block_adapter) || ipm_index.is_none() {
             return Status::SECURITY_VIOLATION;
         }
         let mut count = 0;
-        for driver in prepared_domains.iter().filter(|item| {
+        for (index, driver) in prepared_domains.iter().enumerate().filter(|(_, item)| {
             item.role == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
         }) {
             let Some(archive) = driver.images.initramfs.as_deref() else {
@@ -942,6 +944,24 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     return Status::SECURITY_VIOLATION;
                 }
             };
+            if direct_pci {
+                // 各 VM の RAM と DMA マップには含めず、公開前に全バイトを上書きする。
+                let pages = rows.len() / 40;
+                let base = match boot_services.allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+                    Ok(base) => base,
+                    Err(error) => return error.status(),
+                };
+                let Ok(private) = (unsafe { mboot::memory::LinuxExecMemory::new(base, pages) }) else {
+                    return Status::SECURITY_VIOLATION;
+                };
+                let Some(topology) = iommu_topology.as_mut() else {
+                    return Status::SECURITY_VIOLATION;
+                };
+                if topology.exclude_private_ram(base, pages as u64 * 4096).is_err() {
+                    return Status::SECURITY_VIOLATION;
+                }
+                linux_private[index] = Some(private);
+            }
             count += 1;
             serial::print(format_args!(
                 "[mBoot] Linux executable list verified: {} pages for Driver {}\n",
@@ -1146,7 +1166,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             surface.as_ref().map_or((0, 0), |s| (s.region.host, ea_display::PAGES as usize)),
             input.as_ref().map_or((0, 0), |i| (i.region.host, 1)),
         ];
-        if let Err(status) = check_boot_pages(&prepared_domains, &shared, iommu_topology.as_ref(), &iommu_resources) {
+        if let Err(status) = check_boot_pages(
+            &prepared_domains, &shared, &linux_private, iommu_topology.as_ref(), &iommu_resources,
+        ) {
             log!("EA boot page reservation failed: {:?}", status);
             return status;
         }
@@ -1166,7 +1188,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let adapter = prepared_domains.iter().find(|domain| domain.id == 2);
         if data_disk != expected.is_some() || (data_disk && (
             adapter.map(|vm| vm.images.image_digest) != expected || query_only
-            || !BOOT_CODE_RULE.is_empty() || manifest.event_channel_count() != 0
+            || (!BOOT_CODE_RULE.is_empty() && (window.is_none() || BOOT_LINUX_EXEC.is_empty()))
+            || manifest.event_channel_count() != 0
             || manifest.domain_count() != 3 + assignments.len() || ipm_index.is_none()
             || !prepared_domains.iter().any(|vm| vm.id == 1 && vm.role == DomainRole::System
                 && vm.images.initramfs.is_some())
@@ -2063,7 +2086,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
     #[cfg(feature = "ea-protected")]
     let mut linux_exec = ea_linux_exec::Admission::new(
-        &runtime_domains, linux_exec_pages, linux_exec_sorted, control_epoch,
+        &runtime_domains, linux_exec_pages, linux_exec_sorted, linux_private, control_epoch,
     )
     .unwrap_or_else(|error| halt_with_error("Linux executable list", error));
     #[cfg(feature = "ea-protected")]
@@ -2375,8 +2398,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         check_quarantine_deadline(&mut pending_quarantine, dispatch_time);
+        // 表示・入力の起動中は System と Linux が同じ IPM の制御ページを使う。
+        // 審査の応答まで申請元を再入場させず、期限の確認は毎回行う。
+        #[cfg(feature = "ea-protected")]
+        let exclusive = review.or_else(|| ipm_index.filter(|&ipm| {
+            display_device.is_some() && runnable[ipm] && runtime_domains[ipm].ready
+                && pending_quarantine.is_none()
+        }));
+        #[cfg(not(feature = "ea-protected"))]
+        let exclusive = review;
         let queued = completed.take();
-        let Some(index) = queued.as_ref().map(|(index, _)| *index).or(review)
+        let Some(index) = queued.as_ref().map(|(index, _)| *index).or(exclusive)
             .or_else(|| scheduler.next_in_slice(&runnable, dispatch_time, slice_ticks)) else {
             #[cfg(feature = "ea-protected")]
             if pending_quarantine.is_some() {
@@ -2436,7 +2468,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 &ea_publication,
             );
             let peer = mboot::scheduler::parallel_peer(&runnable, &owners[..runnable.len()], index)
-                .filter(|_| review.is_none() && !private_application)
+                .filter(|_| exclusive.is_none() && !private_application)
                 // IPM の停止確認時に、アプリの未処理の退出を残さない。
                 .filter(|&peer| !process || !(ipm_index == Some(index) || ipm_index == Some(peer))
                     || (runtime_domains[index].domain.role() != DomainRole::Application
@@ -6716,12 +6748,14 @@ fn allocate_guest_ram(
 fn check_boot_pages(
     domains: &[PreparedDomain],
     shared: &[(u64, usize)],
+    private: &[Option<mboot::memory::LinuxExecMemory>],
     topology: Option<&iommu::IommuTopology>,
     units: &[iommu::IommuResources],
 ) -> Result<(), Status> {
     let mut runs = Vec::new();
-    runs.try_reserve(shared.len()).map_err(|_| Status::OUT_OF_RESOURCES)?;
+    runs.try_reserve(shared.len() + private.len()).map_err(|_| Status::OUT_OF_RESOURCES)?;
     runs.extend_from_slice(shared);
+    runs.extend(private.iter().flatten().map(|memory| memory.allocation()));
 
     for domain in domains {
         let tables = domain.code_reservation.as_ref().map_or(&[][..], |code| code.tables.as_slice());

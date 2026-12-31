@@ -1,12 +1,12 @@
-//! Linux VM の実行候補を、DMA と CPU の書き込みを止めてから IPM に提示する。
+//! Linux VM の実行候補を、機器から書き込めない状態で IPM に提示する。
 
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use mboot::domain::DomainState;
 use mboot::effect::{read_exec_list, ExecReview, ExecState};
 use mboot::iommu::DmaRemapper;
-use mboot::memory::EffectGuestRange;
-use mboot::pci::{AssignmentTable, PausedDma};
+use mboot::memory::{EffectGuestRange, LinuxExecMemory};
+use mboot::pci::AssignmentTable;
 use mboot::{Error, VmExit};
 use sha2::{Digest, Sha256};
 
@@ -72,14 +72,8 @@ pub fn handles(number: u64) -> bool {
     (INFO..=DECIDE).contains(&number)
 }
 
-fn resume_all(pci: &AssignmentTable, paused: &mut [Option<PausedDma>]) {
-    for token in paused.iter_mut().filter_map(Option::take) {
-        unsafe { pci.resume_dma(token) }
-            .unwrap_or_else(|_| halt_with_error("Linux executable DMA resume", Error::InvalidState));
-    }
-}
-
 pub struct Admission {
+    private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
     drivers: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
     states: [ExecState; mboot::manifest::MAX_DOMAIN_COUNT],
     current: Option<usize>,
@@ -95,6 +89,7 @@ impl Admission {
         domains: &[RuntimeDomain],
         mut pages: Vec<u64>,
         mut sorted: Vec<u64>,
+        private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
         epoch: NonZeroU64,
     ) -> Result<Option<Self>, Error> {
         if BOOT_LINUX_EXEC.is_empty() {
@@ -126,6 +121,7 @@ impl Admission {
         pages.resize(maximum, 0);
         sorted.resize(maximum, 0);
         Ok(Some(Self {
+            private,
             drivers,
             states: [ExecState::Idle; mboot::manifest::MAX_DOMAIN_COUNT],
             current: None,
@@ -156,7 +152,6 @@ impl Admission {
         index: usize,
         scratch: u64,
         pci: &AssignmentTable,
-        dma: &mut DmaRemapper,
         assignments: &[mboot::effect::isolated::Assignment],
         mediated: bool,
         exit: VmExit,
@@ -172,33 +167,17 @@ impl Admission {
         self.states[index] = ExecState::Cancelled;
         let id = driver.domain.id().get();
 
-        // 全機器を止めてから一覧と NPT を読む。無効な候補は公開せずに拒否する。
-        let mut paused: [Option<PausedDma>; mboot::manifest::MAX_DEVICE_COUNT] =
-            core::array::from_fn(|_| None);
-        let mut requesters = [0_u16; mboot::manifest::MAX_DEVICE_COUNT];
-        let mut device_count = 0;
-        for (requester, owner) in pci.assigned_devices() {
-            if owner != id {
-                continue;
-            }
-            if device_count == paused.len() || !assignments.iter().any(|entry| {
-                entry.permits(id, requester)
-                    && entry.phase() == mboot::effect::isolated::Phase::Active
-            }) {
+        let private = self.private[index];
+        let mut owned = pci.assigned_devices().filter(|&(_, owner)| owner == id).peekable();
+        if mediated {
+            if private.is_some() || id != 5 || !assignments.is_empty() || owned.peek().is_some() {
                 return None;
             }
-            requesters[device_count] = requester;
-            device_count += 1;
-        }
-        // 仲介方式では Linux は PCI 機器を一つも所有しない。直接方式は全機器を停止する。
-        if mediated && (id != 5 || !assignments.is_empty() || device_count != 0)
-            || !mediated && device_count == 0
-        {
+        } else if private.is_none() || owned.peek().is_none() || !owned.all(|(requester, _)| {
+            assignments.iter().any(|entry| entry.permits(id, requester)
+                && entry.phase() == mboot::effect::isolated::Phase::Active)
+        }) {
             return None;
-        }
-        for (slot, &requester) in requesters[..device_count].iter().enumerate() {
-            paused[slot] = Some(unsafe { pci.pause_dma(id, requester) }
-                .unwrap_or_else(|_| halt_with_error("Linux executable DMA pause", Error::InvalidState)));
         }
 
         let memory = driver.domain.nested_pages();
@@ -206,36 +185,27 @@ impl Admission {
         let valid = read_exec_list(exit.arg0, &mut self.pages[..page_count], |address, target| {
             let range = EffectGuestRange::new(address, 4096).ok()?;
             let host = unsafe { memory.verified_private_range(range).ok()? };
-            let input = unsafe { core::slice::from_raw_parts(host as *const u64, target.len()) };
-            target.copy_from_slice(input);
+            for (slot, word) in target.iter_mut().enumerate() {
+                *word = unsafe { (host as *const u64).add(slot).read_volatile() };
+            }
             Some(())
         }).is_some();
         if !valid || self.pages[..page_count].iter().any(|&page| page == 0 || page >= limit) {
-            resume_all(pci, &mut paused[..device_count]);
             return None;
         }
         let sorted = &mut self.sorted[..page_count];
         sorted.copy_from_slice(&self.pages[..page_count]);
         sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0] == pair[1])
-            || unsafe { memory.validate_linux_runtime_code(sorted, limit) }.is_err()
-        {
-            resume_all(pci, &mut paused[..device_count]);
+        if unsafe { memory.validate_linux_runtime_code(sorted, limit) }.is_err() {
             return None;
         }
 
         unsafe {
-            memory.freeze_linux_runtime_code(&self.sorted[..page_count], limit)
+            memory.freeze_linux_pages(sorted, limit, private)
                 .unwrap_or_else(|error| halt_with_error("Linux executable freeze", error));
             driver.virtualization.drain_nested(scratch, driver.guest)
                 .unwrap_or_else(|error| halt_with_error("Linux executable drain", error));
         }
-        for &requester in &requesters[..device_count] {
-            unsafe { dma.exclude_dma_pages(0, requester, id, &self.sorted[..page_count]) }
-                .unwrap_or_else(|_| halt_with_error("Linux executable DMA exclusion", Error::InvalidState));
-        }
-        resume_all(pci, &mut paused[..device_count]);
-
         self.review = review;
         self.states[index] = ExecState::Checking(0);
         self.current = Some(index);
@@ -259,9 +229,15 @@ impl Admission {
         out[..ExecReview::HEADER].copy_from_slice(&self.review.header(count, cursor));
         let memory = driver.domain.nested_pages();
         let limit = memory.guest_memory_size();
+        let private = self.private[index];
         for index in cursor..end {
             let row = &mut out[ExecReview::HEADER + (index - cursor) * 80..][..80];
-            let host = unsafe { memory.frozen_linux_runtime_page(self.pages[index], limit).ok()? };
+            let page = self.pages[index];
+            let target = match private {
+                Some(memory) => Some(memory.address(self.sorted[..count].binary_search(&page).ok()?)?),
+                None => None,
+            };
+            let host = unsafe { memory.verify_linux_page(page, limit, target).ok()? };
             let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, 4096) };
             row[..ROW].copy_from_slice(&rows[index * ROW..][..ROW]);
             row[40..48].copy_from_slice(&self.pages[index].to_le_bytes());
@@ -283,7 +259,7 @@ impl Admission {
 
         let memory = driver.domain.nested_pages();
         unsafe {
-            memory.publish_linux_runtime_code(&self.sorted[..count], memory.guest_memory_size())
+            memory.publish_linux_pages(&self.sorted[..count], memory.guest_memory_size(), self.private[index])
                 .unwrap_or_else(|error| halt_with_error("Linux executable publication", error));
             driver.virtualization.flush_nested(memory.hardware_root())
                 .unwrap_or_else(|error| halt_with_error("Linux executable flush", error));
@@ -371,8 +347,8 @@ impl Admission {
                 Some(self.start(caller)? | self.count(caller) as u64)
             }
             SUBMIT => {
-                let dma = dma?;
-                self.freeze(&mut domains[caller], caller, scratch, pci, dma, assignments, mediated, exit)?;
+                dma?;
+                self.freeze(&mut domains[caller], caller, scratch, pci, assignments, mediated, exit)?;
                 domains[ipm].waiting = mboot::scheduler::WaitState::Running;
                 domains[ipm].pending_result = SUBMIT;
                 runnable[caller] = false;

@@ -268,7 +268,16 @@ export HV_DESKTOP_MARKER='IPM approved executable slot 11 count='
 
 # Data 単体の構成はネイティブのストレージ VM だけを使う。
 case "$profile" in
-    display|input) "$make" -C mdriver build ;;
+    display|input)
+        if [[ -z $MDRIVER_KERNEL && -z $MDRIVER_INITRAMFS ]]; then
+            "$make" -C mdriver build
+            export MDRIVER_KERNEL="$PWD/mdriver/output/artifacts/vmlinux"
+            export MDRIVER_INITRAMFS="$PWD/mdriver/output/artifacts/initramfs.cpio"
+        elif [[ ! -s $MDRIVER_KERNEL || ! -s $MDRIVER_INITRAMFS ]]; then
+            echo "MDRIVER_KERNEL and MDRIVER_INITRAMFS must both be supplied" >&2
+            exit 2
+        fi
+        ;;
 esac
 
 # 入力用の標準構成を維持し、操作の入口を持たない二つの不変条件だけを署名する。
@@ -1017,19 +1026,21 @@ for boot in 1 2; do
         exit 0
     fi
     previous=$current
-    if [[ $suite == data-directory-reserved && $boot == 1 ]]; then
+    if [[ $boot == 1 && ( $suite == data-directory-reserved || $suite == display || $suite == input ) ]]; then
         # 同期前に VM が停止したときは、未検査の ext4 を読み取り専用で再起動する。
         state=$(od -An -tu2 -j 1082 -N 2 "$HV_DATA_VOLUME")
         echo "Data ext4 state: $state"
         if ((state == 0)); then
             before=$(sha256sum "$HV_DATA_VOLUME")
             run_boot unclean
-            awk -v expected="$expected_slots" '
+            required_ranges=0
+            if [[ $suite == data-directory-reserved ]]; then required_ranges=1; fi
+            awk -v expected="$expected_slots" -v required="$required_ranges" '
                 /IPM verified Data metadata ranges=4[[:space:]]*$/ { verified++ }
                 /IPM confirmed Data operation 1[[:space:]]*$/ { reads++ }
                 /IPM confirmed Data operation [24]|IPM denied/ { bad=1 }
                 /IPM approved executable slot/ { if ($6 != ++approved) bad=1 }
-                END { if (bad || verified != 1 || !reads || approved != expected) exit 1 }
+                END { if (bad || verified + 0 != required || !reads || approved != expected) exit 1 }
             ' "$HV_SERIAL_LOG"
             [[ $(sha256sum "$HV_DATA_VOLUME") == "$before" ]]
             finish_boot PASS
@@ -1038,8 +1049,10 @@ for boot in 1 2; do
             e2fsck -fp "$HV_DATA_VOLUME" || [[ $? == 1 ]]
             e2fsck -fn "$HV_DATA_VOLUME"
             [[ $(access_time) == "$previous" ]]
-            check_policy_ranges
-            tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+            if [[ $suite == data-directory-reserved ]]; then
+                check_policy_ranges
+                tail -c 4096 "$HV_DATA_VOLUME" | cmp -n 4096 - /dev/zero
+            fi
         fi
     fi
 done

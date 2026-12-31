@@ -50,6 +50,44 @@ impl EffectGuestRange {
     }
 }
 
+/// Linux の初期プロセス用。機器を直接所有する VM には DMA 範囲外の領域を使う。
+#[derive(Clone, Copy)]
+pub struct LinuxExecMemory {
+    base: u64,
+    pages: usize,
+}
+
+impl LinuxExecMemory {
+    /// # Safety
+    /// 起動時に確保した専用領域を VM の寿命まで保持し、機器や他の VM に公開しないこと。
+    pub unsafe fn new(base: u64, pages: usize) -> Result<Self, Error> {
+        let bytes = (pages as u64).checked_mul(PAGE_SIZE).ok_or(Error::InvalidPage)?;
+        let end = base.checked_add(bytes).ok_or(Error::InvalidPage)?;
+        if base == 0 || pages == 0 || base & (PAGE_SIZE - 1) != 0 || end > 1 << 52 {
+            return Err(Error::InvalidPage);
+        }
+        Ok(Self { base, pages })
+    }
+
+    fn check(self, table: &NestedPageTable, count: usize) -> Result<(), Error> {
+        let end = self.base + self.pages as u64 * PAGE_SIZE;
+        if self.pages != count || (self.base < table.guest_base + table.guest_memory_size()
+            && end > table.guest_base)
+        {
+            return Err(Error::InvalidPage);
+        }
+        Ok(())
+    }
+
+    pub const fn allocation(self) -> (u64, usize) {
+        (self.base, self.pages)
+    }
+
+    pub fn address(self, slot: usize) -> Option<u64> {
+        (slot < self.pages).then(|| self.base + slot as u64 * PAGE_SIZE)
+    }
+}
+
 /// 同じゲスト範囲に対する二つの私有領域。実アドレスはホスト内だけで照合する。
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MappingBacking {
@@ -489,6 +527,13 @@ pub struct NestedPageTable {
     guest_pages: usize,
 }
 
+unsafe fn copy_dma_page(source: u64, target: u64) {
+    for word in 0..ENTRY_COUNT {
+        let value = unsafe { read_volatile((source as *const u64).add(word)) };
+        unsafe { (target as *mut u64).add(word).write(value) };
+    }
+}
+
 fn private_flags(backend: BackendKind, code: Option<EffectGuestRange>, linux_code: &CodeRanges, page: u64) -> u64 {
     if !linux_code.is_empty() {
         if linux_code.covers(page, page + PAGE_SIZE) {
@@ -730,7 +775,7 @@ impl NestedPageTable {
     /// Linux の実行候補を変更せずに検査する。
     ///
     /// # Safety
-    /// 呼び出し側は対象 VM の全 vCPU、機器 DMA と共有先の書き込みを停止する。
+    /// 呼び出し側は対象 VM の全 vCPU とページテーブルへの変更を停止する。
     pub unsafe fn validate_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
         if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
             || pages.is_empty() || limit > self.guest_memory_size()
@@ -759,13 +804,35 @@ impl NestedPageTable {
     /// Linux の検査済み実行候補をまとめて読み取り専用・実行禁止にする。
     ///
     /// # Safety
-    /// 呼び出し側は対象 VM の全 vCPU、機器 DMA と共有先の書き込みを停止する。
+    /// 呼び出し側は対象 VM の全 vCPU とページテーブルへの変更を停止する。
+    /// 専用領域を使わない場合は DMA も停止する。専用領域は未使用のものに限る。
     /// 成功後はネストした変換を無効化してから IPM に内容を提示すること。
     pub unsafe fn freeze_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+        unsafe { self.freeze_linux_pages(pages, limit, None) }
+    }
+
+    /// # Safety
+    /// freeze_linux_runtime_code と同じ排他条件を守り、専用領域は一度だけ使うこと。
+    pub unsafe fn freeze_linux_pages(
+        &self, pages: &[u64], limit: u64, private: Option<LinuxExecMemory>,
+    ) -> Result<(), Error> {
         unsafe { self.validate_linux_runtime_code(pages, limit)? };
-        for &page in pages {
+        if let Some(memory) = private {
+            memory.check(self, pages.len())?;
+        }
+        for (index, &page) in pages.iter().enumerate() {
             let (table, slot) = self.page_entry(page)?;
-            let value = self.guest_base + page | NPT_PRESENT_USER_NO_EXECUTE;
+            let source = self.guest_base + page;
+            let target = match private {
+                Some(memory) => {
+                    let host = memory.address(index).ok_or(Error::InvalidPage)?;
+                    // DMA と競合し得る元ページは信頼せず、コピー後の内容だけを検査する。
+                    unsafe { copy_dma_page(source, host) };
+                    host
+                }
+                None => source,
+            };
+            let value = target | NPT_PRESENT_USER_NO_EXECUTE;
             unsafe { write_volatile((table as *mut u64).add(slot), value) };
             if unsafe { read_volatile((table as *const u64).add(slot)) } != value {
                 return Err(Error::InvalidState);
@@ -779,6 +846,14 @@ impl NestedPageTable {
     /// # Safety
     /// 対象 VM と DMA を停止し、ネストした変換を失効させた後に呼ぶこと。
     pub unsafe fn frozen_linux_runtime_page(&self, page: u64, limit: u64) -> Result<u64, Error> {
+        unsafe { self.verify_linux_page(page, limit, None) }
+    }
+
+    /// # Safety
+    /// 凍結時と同じ専用ページを指定し、検査中は割り当てと内容を変更しないこと。
+    pub unsafe fn verify_linux_page(
+        &self, page: u64, limit: u64, private: Option<u64>,
+    ) -> Result<u64, Error> {
         if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
             || page & (PAGE_SIZE - 1) != 0 || page >= limit || limit > self.guest_memory_size()
             || self.linux_code.overlaps(page, page + PAGE_SIZE)
@@ -787,7 +862,7 @@ impl NestedPageTable {
         }
         let range = EffectGuestRange::new(page, PAGE_SIZE)?;
         self.verify_ram_links(range)?;
-        let host = self.owned_page_host_address(page).ok_or(Error::InvalidPage)?;
+        let host = private.unwrap_or(self.owned_page_host_address(page).ok_or(Error::InvalidPage)?);
         self.check_shared_range(page, host, PAGE_SIZE)?;
         let (table, slot) = self.page_entry(page)?;
         let current = unsafe { read_volatile((table as *const u64).add(slot)) };
@@ -804,6 +879,17 @@ impl NestedPageTable {
     /// 全ページの内容と署名済み権限を照合しておくこと。失敗時も停止を維持する。
     /// 成功後は再開前にネストした変換キャッシュを無効化すること。
     pub unsafe fn publish_linux_runtime_code(&self, pages: &[u64], limit: u64) -> Result<(), Error> {
+        unsafe { self.publish_linux_pages(pages, limit, None) }
+    }
+
+    /// # Safety
+    /// IPM が照合した順序と領域を維持し、公開後に変換キャッシュを失効させること。
+    pub unsafe fn publish_linux_pages(
+        &self, pages: &[u64], limit: u64, private: Option<LinuxExecMemory>,
+    ) -> Result<(), Error> {
+        if let Some(memory) = private {
+            memory.check(self, pages.len())?;
+        }
         if self.backend != BackendKind::AmdSvm || self.linux_code.is_empty()
             || pages.is_empty() || limit > self.guest_memory_size()
             || pages.windows(2).any(|pair| pair[0] >= pair[1])
@@ -811,17 +897,14 @@ impl NestedPageTable {
             return Err(Error::InvalidPage);
         }
         let new_flags = NPT_PRESENT_WRITE_USER & !2;
-        for &page in pages {
-            if page & (PAGE_SIZE - 1) != 0 || page >= limit
-                || self.linux_code.overlaps(page, page + PAGE_SIZE)
-            {
-                return Err(Error::InvalidPage);
-            }
-            unsafe { self.frozen_linux_runtime_page(page, limit)? };
+        for (index, &page) in pages.iter().enumerate() {
+            let host = private.and_then(|memory| memory.address(index));
+            unsafe { self.verify_linux_page(page, limit, host)? };
         }
-        for &page in pages {
+        for (index, &page) in pages.iter().enumerate() {
             let (table, slot) = self.page_entry(page)?;
-            let value = self.guest_base + page | new_flags;
+            let host = private.and_then(|memory| memory.address(index)).unwrap_or(self.guest_base + page);
+            let value = host | new_flags;
             unsafe { write_volatile((table as *mut u64).add(slot), value) };
             if unsafe { read_volatile((table as *const u64).add(slot)) } != value {
                 return Err(Error::InvalidState);
@@ -1833,6 +1916,99 @@ mod tests {
         assert_eq!(leaves.0[1], layout.guest_base + PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
         assert_eq!(leaves.0[3], layout.guest_base + 3 * PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
         assert_eq!(unsafe { table.publish_linux_code() }, Err(Error::InvalidState));
+    }
+
+    #[test]
+    #[ignore = "ホストで常駐する 4 KiB のコピー時間だけを測定する"]
+    fn linux_exec_copy_cost() {
+        extern crate std;
+        use core::hint::black_box;
+        use std::time::Instant;
+
+        const COPIES: u32 = 100_000;
+        let source = Page([0x1234; ENTRY_COUNT]);
+        let mut target = Page([0; ENTRY_COUNT]);
+        let src = source.0.as_ptr() as u64;
+        let dst = target.0.as_mut_ptr() as u64;
+        let mut samples = [0.0; 11];
+
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..COPIES {
+                unsafe { copy_dma_page(black_box(src), black_box(dst)) };
+                black_box(&target);
+            }
+            *sample = start.elapsed().as_nanos() as f64 / f64::from(COPIES);
+        }
+        assert_eq!(source.0, target.0);
+        samples.sort_unstable_by(f64::total_cmp);
+        std::println!("4 KiB, {COPIES} copies/sample, ns/copy: {samples:?}");
+    }
+
+    #[test]
+    fn linux_exec_uses_only_the_snapshot_after_dma_changes_the_source() {
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut ram = [const { Page([0; ENTRY_COUNT]) }; 4];
+        let mut guest = Page([0; ENTRY_COUNT]);
+        let layout = NestedPageResources {
+            guest_pages: ram.len(),
+            guest_base: ram.as_mut_ptr() as u64,
+            ..resources(&mut root, &mut level3, &mut level2, &mut leaves,
+                        &mut devices, &mut state, &mut guest)
+        };
+        let mut code = CodeRanges::default();
+        code.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let table = unsafe {
+            NestedPageTable::initialize_with_linux_code(BackendKind::AmdSvm, layout, code).unwrap()
+        };
+        let mut copies = [const { Page([0; ENTRY_COUNT]) }; 2];
+        let base = copies.as_mut_ptr() as u64;
+        let private = unsafe { LinuxExecMemory::new(base, 2).unwrap() };
+        let pages = [2 * PAGE_SIZE, 3 * PAGE_SIZE];
+        let limit = 4 * PAGE_SIZE;
+        let original = leaves.0[2];
+
+        assert_eq!(private.address(2), None);
+        assert_eq!(
+            unsafe { table.freeze_linux_pages(&pages[..1], limit, Some(private)) },
+            Err(Error::InvalidPage)
+        );
+        assert!(private.check(&table, 2).is_ok());
+        assert!(LinuxExecMemory { base: layout.guest_base, pages: 2 }.check(&table, 2).is_err());
+        assert_eq!(leaves.0[2], original);
+
+        ram[2].0[0] = 11;
+        ram[3].0[ENTRY_COUNT - 1] = 22;
+        unsafe { table.freeze_linux_pages(&pages, limit, Some(private)).unwrap() };
+        ram[2].0[0] = 33;
+        ram[3].0[ENTRY_COUNT - 1] = 44;
+        assert_eq!(copies[0].0[0], 11);
+        assert_eq!(copies[1].0[ENTRY_COUNT - 1], 22);
+        assert_eq!(leaves.0[2], base | NPT_PRESENT_USER_NO_EXECUTE);
+        assert_eq!(
+            unsafe { table.verify_linux_page(pages[0], limit, private.address(1)) },
+            Err(Error::InvalidState)
+        );
+
+        // 末尾の参照を元ページに戻した場合も、先頭ページを公開しない。
+        let frozen = leaves.0[3];
+        leaves.0[3] = layout.guest_base + pages[1] | NPT_PRESENT_USER_NO_EXECUTE;
+        assert_eq!(
+            unsafe { table.publish_linux_pages(&pages, limit, Some(private)) },
+            Err(Error::InvalidState)
+        );
+        assert_eq!(leaves.0[2], base | NPT_PRESENT_USER_NO_EXECUTE);
+        leaves.0[3] = frozen;
+        unsafe { table.publish_linux_pages(&pages, limit, Some(private)).unwrap() };
+        assert_eq!(leaves.0[2], base | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(leaves.0[3], base + PAGE_SIZE | (NPT_PRESENT_WRITE_USER & !2));
+        assert_eq!(ram[2].0[0], 33);
+        assert_eq!(ram[3].0[ENTRY_COUNT - 1], 44);
     }
 
     #[test]
