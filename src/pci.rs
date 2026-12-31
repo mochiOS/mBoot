@@ -36,8 +36,11 @@ const MSIX_ENTRY_MASKED: u32 = 1;
 const PCIE_DEVICE_CAP_FLR: u32 = 1 << 28;
 const PCIE_DEVICE_CONTROL_FLR: u16 = 1 << 15;
 const PCIE_TRANSACTIONS_PENDING: u16 = 1 << 5;
+#[cfg(not(feature = "ea-protected"))]
 const PCI_CLASS_STORAGE_RAID: u16 = 0x0104;
+#[cfg(not(feature = "ea-protected"))]
 const VMD_VMCONFIG: u8 = 0x44;
+#[cfg(not(feature = "ea-protected"))]
 const VMD_VMCONFIG_MSI_REMAP: u16 = 1 << 1;
 pub const MAX_DEVICE_BARS: usize = 6;
 const MAX_BARS: usize = MAX_DEVICE_BARS;
@@ -55,9 +58,13 @@ const MAX_INVENTORY_FUNCTIONS: usize = 256;
 
 mod config;
 mod groups;
+#[cfg(not(feature = "ea-protected"))]
 mod firmware;
+#[cfg(any(test, feature = "qemu-nvme-test"))]
+pub mod qemu_nvme;
 pub mod revocation;
 
+#[cfg(not(feature = "ea-protected"))]
 pub use firmware::{
     intel_graphics_opregion_address, intel_graphics_stolen_range, intel_opregion_version,
     firmware_pointer, INTEL_GRAPHICS_ASLS, INTEL_GRAPHICS_OPREGION_SIZE,
@@ -203,6 +210,7 @@ pub struct PciDescriptor {
     msi_capability: u8,
     msix_capability: u8,
     pcie_capability: u8,
+    #[cfg(not(feature = "ea-protected"))]
     original_vmd_config: Option<u16>,
     guest_window: Option<PciBar>,
     identity: u32,
@@ -316,6 +324,7 @@ impl AssignmentTable {
                     msi_capability: 0,
                     msix_capability: 0,
                     pcie_capability: 0,
+                    #[cfg(not(feature = "ea-protected"))]
                     original_vmd_config: None,
                     guest_window: None,
                     identity: 0,
@@ -906,41 +915,6 @@ impl QuarantineReport {
     }
 }
 
-/// Check the endpoint layout used by the disposable Q35 NVMe profile.
-/// The physical controller's MSI-X table and PBA must occupy separate pages.
-///
-/// # Safety
-/// Only mBoot may access PCI configuration space during admission.
-pub unsafe fn isolated_nvme_layout(requester: u16) -> bool {
-    if !crate::effect::isolated::valid_requester(requester) || __cpuid(1).ecx & (1 << 31) == 0 {
-        return false;
-    }
-    let Ok(pcie) = (unsafe { find_capability(requester, CAPABILITY_PCIE) }) else {
-        return false;
-    };
-    let Ok(msix) = (unsafe { find_capability(requester, CAPABILITY_MSIX) }) else {
-        return false;
-    };
-    if !(0x40..=0xf4).contains(&pcie) || !(0x40..=0xf4).contains(&msix) {
-        return false;
-    }
-
-    let Ok((bus, slot, function)) = requester_parts(requester) else {
-        return false;
-    };
-    // Q35 host bridge and QEMU's PCIe NVMe controller, not a host SSD.
-    unsafe {
-        read_u32(0, 0, 0, 0) == 0x29c0_8086
-            && read_u32(bus, slot, function, 0) == 0x0010_1b36
-            && read_u32(bus, slot, function, 0x2c) == 0x1100_1af4
-            && read_u32(bus, slot, function, pcie + 4) & PCIE_DEVICE_CAP_FLR != 0
-            && (read_u16(bus, slot, function, msix + 2) & 0x07ff) + 1
-                == u16::from(crate::effect::isolated::NVME.interrupts)
-            && read_u32(bus, slot, function, msix + 4) == 0x2000
-            && read_u32(bus, slot, function, msix + 8) == 0x3000
-    }
-}
-
 impl PciDescriptor {
     /// The host keeps the physical BARs for MSI-X and reset. Mapping, resource
     /// queries and teardown must all use the same restricted guest view.
@@ -1154,16 +1128,6 @@ impl PciDescriptor {
         self.guest_window = Some(window);
         Some(())
     }
-
-    pub fn restrict_nvme(&mut self) -> Option<()> {
-        let bar = self.bars[0];
-        if self.bar_count != 1 || bar.index != 0 || bar.length != 0x4000
-            || bar.physical_address & 0x3fff != 0
-        {
-            return None;
-        }
-        self.restrict_registers(crate::effect::isolated::NVME, 0x2000)
-    }
 }
 
 /// Reads and validates a Type-0 endpoint's assigned memory BARs while all
@@ -1199,6 +1163,7 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
             original_command,
             ..PciDescriptor::default()
         };
+        #[cfg(not(feature = "ea-protected"))]
         if unsafe { read_u16(bus, device, function, 0x0a) } == PCI_CLASS_STORAGE_RAID {
             descriptor.original_vmd_config =
                 Some(unsafe { read_u16(bus, device, function, VMD_VMCONFIG) });
@@ -1393,6 +1358,7 @@ unsafe fn activate_descriptor(
     };
     let memory_command = descriptor.activation_command();
     unsafe { write_u16(bus, device, function, 4, memory_command) };
+    #[cfg(not(feature = "ea-protected"))]
     if let Some(original) = descriptor.original_vmd_config {
         let remapping = original & !VMD_VMCONFIG_MSI_REMAP;
         unsafe { write_u16(bus, device, function, VMD_VMCONFIG, remapping) };
@@ -1503,6 +1469,7 @@ pub unsafe fn restore_descriptor(descriptor: &PciDescriptor) -> Result<(), PciEr
             descriptor.original_command & !COMMAND_BUS_MASTER | COMMAND_INTERRUPT_DISABLE,
         )
     };
+    #[cfg(not(feature = "ea-protected"))]
     if let Some(original) = descriptor.original_vmd_config {
         unsafe { write_u16(bus, device, function, VMD_VMCONFIG, original) };
     }

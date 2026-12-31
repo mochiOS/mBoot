@@ -127,6 +127,7 @@ macro_rules! log {
     }};
 }
 
+#[cfg(not(feature = "ea-protected"))]
 mod firmware_display;
 mod pci_shutdown;
 use pci_shutdown::release_pci_device;
@@ -167,6 +168,7 @@ struct PreparedDomain {
     stage_table: u64,
     #[cfg(feature = "ea-protected")]
     code_reservation: Option<ea_code::Reservation>,
+    #[cfg(not(feature = "ea-protected"))]
     firmware: Option<alloc::boxed::Box<firmware_display::Handoff>>,
     id: u32,
     role: DomainRole,
@@ -195,6 +197,7 @@ struct RuntimeDomain {
     clock: Option<ea_clock::Clock>,
     #[cfg(feature = "ea-protected")]
     stream: ea_stream::Binding,
+    #[cfg(not(feature = "ea-protected"))]
     firmware: Option<alloc::boxed::Box<firmware_display::Handoff>>,
     domain: Domain<NestedPageTable>,
     virtualization: Virtualization,
@@ -376,6 +379,7 @@ impl BootMemoryMap {
             })
     }
 
+    #[cfg(not(feature = "ea-protected"))]
     fn contains_firmware_memory(&self, start: u64, len: u64) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;
@@ -686,7 +690,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     let direct_pci = !assignments.is_empty();
-    if direct_pci && ipm_index.is_none() {
+    // 通常の直接割り当てには機器ごとに署名済みの資源窓が必要。
+    if direct_pci && ipm_index.is_none()
+        || (!cfg!(feature = "qemu-nvme-test") && assignments.len() != windows.len())
+    {
         return Status::SECURITY_VIOLATION;
     }
     #[cfg(feature = "ea-protected")]
@@ -890,6 +897,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             #[cfg(feature = "ea-protected")]
             code_reservation,
             stage_table,
+            #[cfg(not(feature = "ea-protected"))]
             firmware: (ipm_index.is_none() && role == DomainRole::Hardware)
                 .then(firmware_display::Handoff::allocate),
             id: config.id,
@@ -1231,10 +1239,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
-    if assignments.iter().any(|access| {
-        !iommu_topology.as_ref().is_some_and(|t| {
-            t.kind() == IommuKind::AmdVi && t.unit_count() == 1
-        }) || (window.is_none() && !unsafe { pci::isolated_nvme_layout(access.requester()) })
+    if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
+        topology.kind() == IommuKind::AmdVi && topology.unit_count() == 1
+    }) {
+        halt_with_error("Unsupported isolated PCI topology", mboot::Error::DeviceQuarantineFailed)
+    }
+
+    #[cfg(feature = "qemu-nvme-test")]
+    if window.is_none() && assignments.iter().any(|access| {
+        !unsafe { pci::qemu_nvme::matches_layout(access.requester()) }
     }) {
         halt_with_error("Unsupported isolated PCI endpoint", mboot::Error::DeviceQuarantineFailed)
     }
@@ -1308,9 +1321,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
     }
+    #[cfg(feature = "ea-protected")]
+    let deferred_display: Option<u16> = None;
+
     // VT-d can retain only the firmware-declared GOP and stolen-memory ranges
     // while scanout remains active. AMD-Vi does not use that temporary Intel
     // context: quarantine its display until the Hardware Domain owns it.
+    #[cfg(not(feature = "ea-protected"))]
     let deferred_display = quarantine.display_requester.filter(|requester| {
         ipm_index.is_none()
             && !quarantine.active_requesters().contains(requester)
@@ -1319,6 +1336,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     && topology.covers_requester(0, *requester)
             })
     });
+    #[cfg(not(feature = "ea-protected"))]
     if let Some(requester) = deferred_display {
         log!(
             "PCI display {:02x}:{:02x}.{} keeps its firmware VT-d unit until the Hardware Domain takes ownership",
@@ -1550,6 +1568,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
             let window = if DRIVER_STAGE_SIZE == CodeStaging::LIST_SIZE {
+                #[cfg(not(feature = "ea-protected"))]
+                let file = BOOT_CODE_RULE;
+                #[cfg(feature = "ea-protected")]
                 let file = prepared.code_reservation.as_ref()
                     .map(|reservation| reservation.file())
                     .unwrap_or(BOOT_CODE_RULE);
@@ -1678,7 +1699,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         } else {
             None
         };
+        #[cfg(not(feature = "ea-protected"))]
         let mut firmware = prepared.firmware;
+        #[cfg(not(feature = "ea-protected"))]
         if let (Some(handoff), Some(requester)) = (&mut firmware, deferred_display) {
             handoff.prepare(&nested, &memory_map, requester);
         }
@@ -1853,6 +1876,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             image_format: prepared.image_format,
             command_line: prepared.command_line,
             entropy_root: prepared.entropy_root,
+            #[cfg(not(feature = "ea-protected"))]
             firmware,
             boot_log: mboot::boot_log::BootLog::new(),
         });
@@ -3210,13 +3234,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
                     .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
             } else if block_access.is_some() || direct_pci {
+                #[cfg(feature = "qemu-nvme-test")]
                 let mut frames = [0; isolated::MAX_OFFER_BYTES];
                 let mediated;
                 let offer = if let Some(access) = block_access.as_mut() {
                     mediated = access.offer(quarantine.inventory());
                     mediated.as_ref().map(|frame| frame.as_slice())
                 } else {
-                    isolated::offer_all(&mut assignments, quarantine.inventory(), &mut frames)
+                    #[cfg(feature = "qemu-nvme-test")]
+                    { isolated::offer_all(&mut assignments, quarantine.inventory(), &mut frames) }
+                    #[cfg(not(feature = "qemu-nvme-test"))]
+                    { None }
                 };
                 if let Some(frame) = offer {
                     let Some(page) = ea_control_page(runtime, frame.len() as u64) else {
@@ -3460,10 +3488,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         && direct.as_ref().is_none_or(|access| access.permits(domain_id, requester))
                         && devices.can_read_config(domain_id, requester) =>
                 {
-                    if ipm_index.is_some() {
+                    #[cfg(feature = "ea-protected")]
+                    {
                         unsafe { pci_assignments.config_read(domain_id, requester, offset) }
                             .map_or(HYPERCALL_INVALID_ARGUMENT, u64::from)
-                    } else if let Some(firmware) = &runtime_domains[index].firmware {
+                    }
+                    #[cfg(not(feature = "ea-protected"))]
+                    if let Some(firmware) = &runtime_domains[index].firmware {
                         unsafe { firmware.read_config(requester, offset) }
                     } else {
                         HYPERCALL_INVALID_ARGUMENT
@@ -4228,9 +4259,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 vm_exit.arg0,
                 vm_exit.arg1,
                 vm_exit.arg2,
-                &devices,
-                dma_remapper.as_ref(),
-                runtime.firmware.as_deref(),
+                #[cfg(not(feature = "ea-protected"))]
+                runtime.firmware.as_deref().map(|handoff| (handoff, &devices, dma_remapper.as_ref())),
                 &mut runtime.boot_log,
             ),
             number if number == HypercallNumber::Yield as u64 => {
@@ -4809,6 +4839,7 @@ fn restart_domain(index: usize, runtime_domains: &mut [RuntimeDomain], runnable:
         } else {
             (0, 0)
         };
+    #[cfg(not(feature = "ea-protected"))]
     if let Some(firmware) = &runtime.firmware {
         firmware.restore(runtime.domain.nested_pages());
     }
@@ -4957,9 +4988,8 @@ fn handle_console_write(
     address: u64,
     len: u64,
     detail: u64,
-    devices: &DeviceTable,
-    remapper: Option<&iommu::DmaRemapper>,
-    firmware: Option<&firmware_display::Handoff>,
+    #[cfg(not(feature = "ea-protected"))]
+    firmware: Option<(&firmware_display::Handoff, &DeviceTable, Option<&iommu::DmaRemapper>)>,
     boot_log: &mut mboot::boot_log::BootLog,
 ) -> u64 {
     if len > MAX_CONSOLE_WRITE {
@@ -5119,7 +5149,8 @@ fn handle_console_write(
                     crate::display::mdriver_claim_failure((error - 1) as u16, b"PCI probe failed");
                 } else if bytes.starts_with(b"GPU PROBE REPORT ") || bytes.starts_with(b"GPU MMIO CHECK\n") {
                     boot_log.mark_failure_shown();
-                    if let Some(handoff) = firmware {
+                    #[cfg(not(feature = "ea-protected"))]
+                    if let Some((handoff, devices, remapper)) = firmware {
                         handoff.diagnose(domain_id.get(), memory, devices, remapper);
                     }
                     crate::display::mdriver_claim_failure((error - 1) as u16, b"GPU probe failed");
@@ -5201,7 +5232,10 @@ fn claim_pci_device(
                 )
                 && unsafe { descriptor.restrict_window(policy, runtime_domains[index].domain.nested_pages().guest_memory_size()) }
                     == Some(policy.access()),
-            None => descriptor.restrict_nvme().is_some() && unsafe { pci::isolated_nvme_layout(requester) },
+            #[cfg(feature = "qemu-nvme-test")]
+            None => descriptor.restrict_nvme().is_some() && unsafe { pci::qemu_nvme::matches_layout(requester) },
+            #[cfg(not(feature = "qemu-nvme-test"))]
+            None => false,
         };
         if !valid || runtime_domains[index].domain.nested_pages().guest_memory_size()
             != mboot::manifest::ISOLATED_DMA_BYTES

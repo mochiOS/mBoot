@@ -1,7 +1,9 @@
 //! A dedicated untrusted PCI owner has no legacy hardware capability.
 //! Only the authenticated IPM boot transaction can open this gate.
 
+#[cfg(any(test, feature = "qemu-nvme-test"))]
 use crate::manifest::ISOLATED_DMA_BYTES;
+#[cfg(any(test, feature = "qemu-nvme-test"))]
 use crate::pci::PciFunction;
 
 pub const DRIVER: u32 = 5;
@@ -20,6 +22,7 @@ pub struct Access {
     pub mmio_offset: u32,
 }
 
+#[cfg(any(test, feature = "qemu-nvme-test"))]
 pub const NVME: Access = Access {
     dma_bytes: ISOLATED_DMA_BYTES,
     mmio_bytes: 2 * 4096,
@@ -313,6 +316,7 @@ impl Assignment {
         }
     }
 
+    #[cfg(any(test, feature = "qemu-nvme-test"))]
     pub fn offer(
         &mut self,
         inventory: &[PciFunction],
@@ -398,8 +402,10 @@ impl Assignment {
     }
 }
 
+#[cfg(any(test, feature = "qemu-nvme-test"))]
 pub const MAX_OFFER_BYTES: usize = (crate::manifest::MAX_DOMAIN_COUNT - 2) * OFFER_BYTES;
 
+#[cfg(any(test, feature = "qemu-nvme-test"))]
 pub fn offer_all<'a>(
     assignments: &mut [Assignment],
     inventory: &[PciFunction],

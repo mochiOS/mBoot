@@ -100,6 +100,13 @@ my @mnu_patches = (
 my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
+# 固定の PCI 配置は同梱の QEMU 試験イメージだけに組み込む。
+if ($protected && $config->{version} == 7) {
+    my @profiles = qw(qemu-isolated-nvme qemu-isolated-pair qemu-isolated-pair-images);
+    die "isolated NVMe requires a QEMU test profile\n"
+        unless grep { $config_file eq abs_path("$FindBin::Bin/../config/$_.toml") } @profiles;
+    $features .= ',qemu-nvme-test';
+}
 if (($ENV{MBOOT_TEST_QEMU_BOOTSTRAP} // '0') eq '1') {
     die "bootstrap diagnostics require the QEMU test profile\n"
         if $protected || $config_file ne abs_path("$FindBin::Bin/../config/qemu.toml");
