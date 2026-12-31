@@ -101,7 +101,8 @@ my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
 # 固定の PCI 配置は同梱の QEMU 試験イメージだけに組み込む。
-if ($protected && $config->{version} == 7) {
+my $qemu_nvme = $protected && $config->{version} == 7;
+if ($qemu_nvme) {
     my @profiles = qw(qemu-isolated-nvme qemu-isolated-pair qemu-isolated-pair-images);
     die "isolated NVMe requires a QEMU test profile\n"
         unless grep { $config_file eq abs_path("$FindBin::Bin/../config/$_.toml") } @profiles;
@@ -466,6 +467,7 @@ if ($protected) {
     run('cmake', '-S', $ipm, '-B', "$work/ipm", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DIPM_TEST_CODE_EPOCH=' . ($code_epoch ? 'ON' : 'OFF'),
         '-DIPM_TEST_QUARANTINE_EPOCH=' . ($quarantine_epoch ? 'ON' : 'OFF'),
+        '-DIPM_TEST_QEMU_NVME=' . ($qemu_nvme ? 'ON' : 'OFF'),
         '-DIPM_TEST_NVME_STALL=' . ($nvme_stall ? 'ON' : 'OFF'),
         '-DIPM_TEST_DIRECTORY_STOP=' . ($directory_stop ? 'ON' : 'OFF'),
         "-DIPM_TEST_FILE_SECTOR=$sector",

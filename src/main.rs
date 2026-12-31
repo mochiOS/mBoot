@@ -643,12 +643,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let system_channel = query_only || window_only || process || private_application;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
     let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
+    use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
+    let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device)];
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
     let Ok(mut windows) = reserve_vec(window_count) else {
         return Status::OUT_OF_RESOURCES;
     };
-    if let Some(device) = display_device {
-        use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
+    if display_device.is_some() {
         let Some(key) = CODE_RULE_KEY else {
             return Status::SECURITY_VIOLATION;
         };
@@ -662,7 +663,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
 
-        let roles = [(DISPLAY_PROFILE, Some(device)), (INPUT_PROFILE, input_device)];
         for (policy, (profile, owner)) in windows.iter().zip(roles) {
             if !owner.is_some_and(|d| policy.matches_owner(profile, d.domain_id, d.requester))
                 || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
@@ -1005,7 +1005,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         0
     };
     let mut nested_pages = 0;
-    for access in &assignments {
+    // VM 番号の並びに依存せず、起動時に確認した所有者から割り当てを逆引きする。
+    let mut driver_slots = [None; mboot::manifest::MAX_DOMAIN_COUNT];
+    for (slot, access) in assignments.iter().enumerate() {
         let Some(index) = prepared_domains.iter().position(|domain| domain.id == access.owner()) else {
             return Status::SECURITY_VIOLATION;
         };
@@ -1014,6 +1016,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
 
+        if driver_slots[index].replace(slot).is_some() {
+            return Status::SECURITY_VIOLATION;
+        }
         direct_indices.push(index);
         let Ok(code) = isolated_dma_exclusions(&prepared_domains[index].images.image) else {
             return Status::SECURITY_VIOLATION;
@@ -2256,7 +2261,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     Some(("protected", isolated::StopReason::DataDeviceChanged))
                 }
                 Some((reason, _)) if window.is_none() => Some(("isolated NVMe", reason)),
-                Some((reason, isolated::DRIVER)) => Some(("display", reason)),
+                Some((reason, owner)) if display_device.is_some_and(|d| d.domain_id == owner) => Some(("display", reason)),
                 Some((reason, _)) => Some(("input", reason)),
                 None if data.as_ref().is_some_and(|volume| volume.accepted) => {
                     Some(("protected", isolated::StopReason::PeerStopped))
@@ -2551,9 +2556,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         #[cfg(feature = "ea-protected")]
         exec.observe(index, runtime, vm_exit.reason);
-        let slot = runtime.domain.id().get().wrapping_sub(isolated::DRIVER) as usize;
+        let slot = driver_slots[index];
         #[cfg(feature = "ea-protected")]
-        if window.is_none() && assignments.get(slot).is_some_and(|access| access.phase() == Phase::Active) {
+        if window.is_none() && slot.and_then(|i| assignments.get(i)).is_some_and(|access| access.phase() == Phase::Active) {
             driver_exits[index].record(vm_exit.reason, vm_exit.hypercall_number, vm_exit.msr);
         }
 
@@ -3332,7 +3337,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             runtime.pending_result = handle_ea_status_exchange(&mut ea_publication, runtime, vm_exit);
             continue;
         }
-        let mut direct = assignments.get_mut(slot);
+        let mut direct = slot.and_then(|i| assignments.get_mut(i));
+        let binding = slot.and_then(|i| Some((windows.get(i)?, roles.get(i)?.0)));
         let direct_owner = runtime.domain.role() == DomainRole::Driver
             && direct.as_ref().is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
         let pci_owner = runtime.domain.role() == DomainRole::Hardware || direct_owner;
@@ -3378,7 +3384,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || vm_exit.hypercall_number == HypercallNumber::DeviceActivate as u64)
         {
             // 取得・有効化は全 VM が停止中。ゲストの指定ではなく署名済みの要求元を読む。
-            if windows.get(slot).is_some_and(|policy| !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) }) {
+            if binding.is_some_and(|(policy, _)| !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) }) {
                 let Some(limit) = lease.as_mut() else {
                     halt_with_error("PCI window lease", mboot::Error::InvalidState);
                 };
@@ -3468,7 +3474,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                         &mut dma_remapper,
                         &memory_map,
                         requester,
-                        windows.iter().find(|policy| policy.requester() == requester),
+                        binding,
                     )
                 });
             runtime_domains[index].pending_result = if claimed {
@@ -3577,7 +3583,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                             #[cfg(feature = "ea-protected")]
                             if direct_owner {
                                 if window.is_some() {
-                                    let kind = if domain_id == isolated::DRIVER { "display" } else { "input" };
+                                    let kind = if display_device.is_some_and(|d| d.domain_id == domain_id) { "display" } else { "input" };
                                     serial::print(format_args!("[mBoot] {} device active for Driver {}\n", kind, domain_id));
                                 } else {
                                     serial::print(format_args!(
@@ -3648,7 +3654,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 // ゲストの自己申告。共有の認可や DMA 範囲には使用しない。
                 runtime.ready = true;
                 runtime.pending_result = HYPERCALL_SUCCESS;
-                let kind = if runtime.domain.id().get() == isolated::DRIVER { "framebuffer" } else { "input" };
+                let kind = if display_device.is_some_and(|d| d.domain_id == runtime.domain.id().get()) { "framebuffer" } else { "input" };
                 serial::print(format_args!("[mBoot] Driver {} reported {} ready\n", runtime.domain.id().get(), kind));
                 continue;
             }
@@ -5176,7 +5182,7 @@ fn claim_pci_device(
     dma_remapper: &mut Option<iommu::DmaRemapper>,
     memory_map: &BootMemoryMap,
     requester: u16,
-    window: Option<&mboot::effect::device_window::Window>,
+    window: Option<(&mboot::effect::device_window::Window, u8)>,
 ) -> bool {
     let domain_id = runtime_domains[index].domain.id().get();
     if devices.can_claim(domain_id, requester).is_err() {
@@ -5230,11 +5236,7 @@ fn claim_pci_device(
     let isolated_driver = runtime_domains[index].domain.role() == DomainRole::Driver;
     if isolated_driver {
         let valid = match window {
-            Some(policy) => policy.matches_owner(
-                    if domain_id == isolated::DRIVER { mboot::effect::device_window::DISPLAY_PROFILE }
-                    else { mboot::effect::device_window::INPUT_PROFILE },
-                    domain_id, requester,
-                )
+            Some((policy, profile)) => policy.matches_owner(profile, domain_id, requester)
                 && unsafe { descriptor.restrict_window(policy, runtime_domains[index].domain.nested_pages().guest_memory_size()) }
                     == Some(policy.access()),
             #[cfg(feature = "qemu-nvme-test")]
