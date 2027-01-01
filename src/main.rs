@@ -669,7 +669,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
 
-        for (policy, (profile, owner)) in windows.iter().zip(roles) {
+        for (policy, (profile, owner)) in windows.iter().zip(roles.into_iter().filter(|(_, d)| d.is_some())) {
             if !owner.is_some_and(|d| policy.matches_owner(profile, d.domain_id, d.requester))
                 || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
             {
@@ -1129,6 +1129,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     let firmware_framebuffer = display::framebuffer_info();
+    #[cfg(feature = "ea-protected")]
+    if live_input.is_some() {
+        let (Some(events), Some(info)) = (input.as_mut(), firmware_framebuffer) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        if events.region.place_after_framebuffer(info.size).is_err() {
+            return Status::SECURITY_VIOLATION;
+        }
+    }
     let display_assignment_requested = device_policies
         .iter()
         .any(|policy| policy.kind == ManifestDeviceKind::Display);
@@ -1422,6 +1431,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // 列挙後に別の機能が現れたスロットは、BAR の測定前に拒否する。
         if !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) } {
             halt_with_error("PCI window slot", mboot::Error::DeviceQuarantineFailed);
+        }
+        if policy.policy()[1] == INPUT_PROFILE && !quarantine.inventory().iter().any(|device| {
+            device.requester == policy.requester() &&
+                (device.class, device.subclass, device.programming_interface) == (0x0c, 3, 0x30)
+        }) {
+            halt_with_error("Expected an isolated xHCI controller", mboot::Error::DeviceQuarantineFailed);
         }
         // DMA 停止後に実機の BAR と割り込み配置を測定する。申請時にも再検査する。
         let mut descriptor = unsafe { pci::probe_descriptor(policy.requester()) }
@@ -1946,6 +1961,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             halt_with_error("Input inspection window", error);
         }
     }
+    #[cfg(feature = "ea-protected")]
+    let mut input_offered = false;
     #[cfg(feature = "ea-protected")]
     let plans: &[[u8; 24]] = match (&surface, &input) {
         (Some(pixels), Some(events)) => &[
@@ -2876,7 +2893,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_input::APPROVE {
-            let published = surface.as_ref().is_some_and(|pixels| pixels.region.published());
+            let published = surface.as_ref().map_or(input_offered, |pixels| pixels.region.published());
             let Some(channel) = input.as_mut().filter(|_| published && ipm_index == Some(index)) else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
@@ -3315,6 +3332,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 }
                 volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
                     .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
+            } else if live_input.is_some() {
+                let mut record = [0u8; 2 * isolated::OFFER_BYTES + 24];
+                if input_offered || mboot::effect::device_window::encode_windows(
+                    &mut record, &windows, &measured[..1], plans,
+                ) != Some(record.len()) {
+                    HYPERCALL_INVALID_ARGUMENT
+                } else if let Some(page) = ea_control_page(runtime, record.len() as u64) {
+                    // Only IPM receives the signed window, measured resources and one-way plan.
+                    unsafe { copy_nonoverlapping(record.as_ptr(), page as *mut u8, record.len()) };
+                    input_offered = true;
+                    record.len() as u64
+                } else {
+                    HYPERCALL_INVALID_ARGUMENT
+                }
             } else if block_access.is_some() || direct_pci {
                 #[cfg(feature = "qemu-nvme-test")]
                 let mut frames = [0; isolated::MAX_OFFER_BYTES];

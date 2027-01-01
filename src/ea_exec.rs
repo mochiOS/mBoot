@@ -100,7 +100,11 @@ impl Admission {
             .iter()
             .position(|item| item.domain.role() == DomainRole::System)
             .ok_or(Error::InvalidState)?;
-        if super::LIVE_DATA.is_some() && (domains.len() != 2 || system_channel || system_change || !drivers.is_empty()) {
+        let live_input = super::LIVE_DATA.is_some() && matches!(drivers, [i]
+            if domains[*i].domain.id().get() == 6 && !super::BOOT_LINUX_EXEC.is_empty());
+        if super::LIVE_DATA.is_some() && (domains.len() != 2 + usize::from(live_input)
+            || system_channel || system_change || data || mediated || process || private_application)
+        {
             return Err(Error::InvalidState);
         }
         if (domains[index].domain.backend() == super::BackendKind::IntelVmx
@@ -122,7 +126,7 @@ impl Admission {
         .map_err(|_| Error::InvalidImage)?;
         admission.system = index;
 
-        if admission.catalog.additional() && (mediated || (system_channel && !private_application) || (!drivers.is_empty() && !data)) {
+        if admission.catalog.additional() && (mediated || (system_channel && !private_application) || (!drivers.is_empty() && !data && !live_input)) {
             return Err(Error::InvalidState);
         }
         admission.entries = admission.catalog.initial;

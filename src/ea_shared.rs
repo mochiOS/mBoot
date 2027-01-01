@@ -19,6 +19,7 @@ pub struct Region {
     pub driver: usize,
     monitor: usize,
     offset: u64,
+    system_offset: u64,
     bytes: u64,
     writer: Writer,
     published: bool,
@@ -27,7 +28,16 @@ pub struct Region {
 impl Region {
     pub fn new(host: u64, system: usize, driver: usize, monitor: usize,
                offset: u64, bytes: u64, writer: Writer) -> Self {
-        Self { host, system, driver, monitor, offset, bytes, writer, published: false }
+        Self { host, system, driver, monitor, offset, system_offset: offset, bytes, writer, published: false }
+    }
+
+    // IPM の検査窓は固定。System 側のみファームウェアの表示寸法に合わせる。
+    pub fn place_after_framebuffer(&mut self, size: u64) -> Result<(), Error> {
+        if self.published || size == 0 || self.writer != Writer::Driver {
+            return Err(Error::InvalidState);
+        }
+        self.system_offset = size.checked_add(4095).ok_or(Error::InvalidPage)? & !4095;
+        Ok(())
     }
 
     pub fn published(&self) -> bool {
@@ -36,7 +46,7 @@ impl Region {
 
     pub fn address(&self, index: usize, vm: &RuntimeDomain) -> Option<u64> {
         let offset = if index == self.system {
-            self.offset
+            self.system_offset
         } else if index == self.driver {
             DRIVER_OFFSET
         } else {
