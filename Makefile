@@ -34,7 +34,8 @@ ifeq ($(shell $(CURDIR)/scripts/config-value.pl "$(CONFIG)" protected),1)
 IPM_INPUTS := $(shell find "$(IPM_DIR)/include" "$(IPM_DIR)/src" -type f -print 2>/dev/null) \
 	$(wildcard $(IPM_DIR)/CMakeLists.txt) $(IPM_MODULES) $(MBOOT_PRIVATE_ELF) $(MBOOT_PRIVATE_POLICY)
 endif
-DRIVER_ASSET_INPUTS := $(foreach name,$(filter MBOOT_MDRIVER_KERNEL_% MBOOT_MDRIVER_INITRAMFS_%,$(.VARIABLES)),$($(name)))
+DRIVER_ASSET_NAMES := $(sort $(filter MBOOT_MDRIVER_KERNEL_% MBOOT_MDRIVER_INITRAMFS_%,$(.VARIABLES)))
+DRIVER_ASSET_INPUTS := $(foreach name,$(DRIVER_ASSET_NAMES),$($(name)))
 IMAGE_INPUTS := $(MBOOT_INPUTS) $(IPM_INPUTS) $(MNU_INPUTS) $(MOCHIOS_SYSTEM_INPUTS) $(CONFIG) \
 	$(wildcard $(MDRIVER_KERNEL) $(MDRIVER_INITRAMFS) $(DRIVER_ASSET_INPUTS) $(MOCHIOS_INITFS) $(MOCHIOS_ROOTFS) $(MOCHIOS_SYSTEM_ELF) $(MBOOT_DATA_ADAPTER))
 
@@ -121,6 +122,11 @@ system-code-test:
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
 		bash scripts/test-system-code.sh "$(MAKE)"
 
+.PHONY: driver-image-cache-test
+driver-image-cache-test:
+	+@MOCHIOS_INITFS="$(MOCHIOS_INITFS)" MDRIVER_KERNEL="$(MDRIVER_KERNEL)" \
+		MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)" bash scripts/test-driver-image-cache.sh "$(MAKE)"
+
 .PHONY: isolated-nvme-pages-test
 isolated-nvme-pages-test:
 	+@MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
@@ -194,7 +200,18 @@ $(IMAGE): $(IMAGE_SETUP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$${MBOOT_TRANSFER_KEY:-}$${MBOOT_TRANSFER_SIGNATURE:-}" || test "$${MBOOT_DEVELOPMENT_TRANSFER:-0}" = 1; then \
 		transfer=sign; \
 	fi; \
-	signature="v14 $$transfer $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_response) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$linux_exec $$window $$data $${profile%% *} $$modules"; \
+	if test -n "$${MBOOT_UEFI_SIGNING_DIR:-}$${MBOOT_REQUIRE_SECURE_BOOT:-}"; then \
+		transfer=sign; \
+	fi; \
+	drivers=none; \
+	driver_hash() { \
+		test -n "$$2" || return 0; \
+		hash=$$(sha256sum < "$$2"); drivers="$$drivers $$1=$${hash%% *}"; \
+	}; \
+	if test "$$transfer" = none; then \
+		$(foreach name,MDRIVER_KERNEL MDRIVER_INITRAMFS $(DRIVER_ASSET_NAMES),driver_hash "$(name)" "$($(name))";) \
+	fi; \
+	signature="v15 $$transfer $$drivers $(quarantine_epoch) $(directory_loss) $(directory_stop) $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_response) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$linux_exec $$window $$data $${profile%% *} $$modules"; \
 	if test "$$transfer" = none && test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -349,4 +366,5 @@ help:
 	@echo '  make isolated-nvme-quarantine-stall-test  Check missing quarantine confirmation after return'
 	@echo '  make isolated-nvme-timeout-test   Revoke NVMe when Linux does not acknowledge'
 	@echo '  make isolated-nvme-failure-test   Revoke NVMe after a driver failure'
+	@echo '  make driver-image-cache-test  Verify driver payload changes and EFI signing requirements'
 	@echo '  make mdriver-test Boot externally supplied mDriver artifacts'
