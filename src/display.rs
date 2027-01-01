@@ -504,6 +504,8 @@ pub fn halt_failure(code: u8, stage: &str, error: mboot::Error) {
     let mut reason = mboot::boot_log::ProbeReport::new();
     let _ = write!(reason, "{error:?}");
     let hint = match error {
+        mboot::Error::DeviceQuarantineFailed if stage == "Multiple signed USB controllers" =>
+            "More than one USB controller matches the signed policy.",
         mboot::Error::DeviceQuarantineFailed if stage.contains("USB") || stage.contains("xHCI") =>
             "外付け機器を減らし、別の USB 端子で試してください。",
         mboot::Error::VirtualizationDisabled =>
@@ -554,6 +556,26 @@ pub fn failure(code: u8) {
 pub fn pci_dma_failure(requester: u16) {
     show(b"MBOOT", b"PCI DMA");
     draw_hex(u64::from(requester), 2);
+}
+
+pub fn input_choice(index: usize, count: usize, rid: u16, id: u32) {
+    let label = alloc::format!("Controller {} of {}", index + 1, count);
+    let pci = alloc::format!("PCI {:02x}:{:02x}.{}    {:04x}:{:04x}",
+        rid >> 8, (rid >> 3) & 31, rid & 7, id as u16, id >> 16);
+    show(b"mBoot", b"Select USB input controller");
+    draw_detail(label.as_bytes(), 1);
+    draw_detail(pci.as_bytes(), 2);
+    draw_detail(b"Up / Down to select    Enter to start    Esc to cancel", 4);
+}
+
+pub fn usb_candidates(first: u16, second: u16) {
+    for (i, rid) in [first, second].into_iter().enumerate() {
+        let mut text = *b"xHCI 00:00.0";
+        write_hex_u8(&mut text[5..7], (rid >> 8) as u8);
+        write_hex_u8(&mut text[8..10], ((rid >> 3) & 31) as u8);
+        text[11] += (rid & 7) as u8;
+        draw_detail(&text, i + 2);
+    }
 }
 
 pub fn nvme_candidates(first: (u16, u16, u16), second: (u16, u16, u16)) {

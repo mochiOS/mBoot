@@ -95,6 +95,87 @@ pub fn usb_media(bt: &BootServices, agent: Handle, esp: Handle) -> Option<UsbMed
     })
 }
 
+// A UEFI input path is only a hint among signed placements. Never grant
+// access here. Recheck the selected PCI identity after firmware exit.
+fn input_parent(bt: &BootServices, agent: Handle, handle: Handle) -> Option<u16> {
+    let params = |handle| OpenProtocolParams { handle, agent, controller: None };
+    // SAFETY: GetProtocol borrows firmware-owned interfaces only within this call.
+    let path = unsafe { bt.open_protocol::<DevicePath>(params(handle), OpenProtocolAttributes::GetProtocol) }.ok()?;
+    if path.instance_iter().count() != 1 { return None; }
+    let mut rest: &DevicePath = &path;
+    let pci = bt.locate_device_path::<PciIo>(&mut rest).ok()?;
+    if rest.node_iter().next()?.full_type() != (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB) {
+        return None;
+    }
+    // SAFETY: only read PCI location while the protocol is open.
+    let io = unsafe { bt.open_protocol::<PciIo>(params(pci), OpenProtocolAttributes::GetProtocol) }.ok()?;
+    let (segment, rid) = io.location()?;
+    (segment == 0).then_some(rid)
+}
+
+pub fn choose_input(
+    bt: &BootServices, agent: Handle, policy: &[u8], key: [u8; 32],
+    input: &mut uefi::proto::console::text::Input, warning: bool,
+) -> Result<Option<(u16, u32)>, Status> {
+    use mboot::effect::device_window::Window;
+    use uefi::proto::console::{pointer::Pointer, text::{Input, Key, ScanCode}};
+    let mut candidates = Vec::new();
+    let handles = bt.find_handles::<PciIo>().unwrap_or_default();
+    for handle in handles {
+        let params = OpenProtocolParams { handle, agent, controller: None };
+        // SAFETY: no driver disconnect, no device register writes.
+        let Ok(io) = (unsafe { bt.open_protocol::<PciIo>(params, OpenProtocolAttributes::GetProtocol) }) else { continue };
+        let Some((0, rid)) = io.location() else { continue };
+        if io.word(8).map(|v| v >> 8) != Some(0x0c0330) { continue; }
+        let Some(id) = io.word(0) else { continue };
+        if matches!(id as u16, 0 | 0xffff) { continue; }
+        let device = mboot::pci::PciFunction {
+            requester: rid, vendor: id as u16, device: (id >> 16) as u16,
+            class: 12, subclass: 3, programming_interface: 0x30, revision: 0,
+        };
+        if Window::select_input(policy, key, &[device]).is_some() {
+            candidates.push((rid, id));
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.len() < 2 { return Ok(None); }
+
+    let mut attached = bt.find_handles::<Input>().unwrap_or_default();
+    attached.extend(bt.find_handles::<Pointer>().unwrap_or_default());
+    let mut parents = attached.into_iter().filter_map(|h| input_parent(bt, agent, h));
+    if let Some(rid) = parents.next() {
+        if parents.all(|other| other == rid) {
+            if let Some(&choice) = candidates.iter().find(|c| c.0 == rid) {
+                crate::serial::print(format_args!("[mBoot] UEFI input parent {rid:04x}\n"));
+                return Ok(Some(choice));
+            }
+        }
+    }
+
+    if crate::display::framebuffer_info().is_none() { return Ok(None); }
+    crate::serial::print(format_args!("[mBoot] waiting for USB controller selection\n"));
+    input.reset(false).map_err(|e| e.status())?;
+    let mut index = 0;
+    loop {
+        let (rid, id) = candidates[index];
+        crate::display::input_choice(index, candidates.len(), rid, id);
+        let mut events = [input.wait_for_key_event().ok_or(Status::UNSUPPORTED)?];
+        bt.wait_for_event(&mut events).map_err(|e| e.status())?;
+        match input.read_key().map_err(|e| e.status())? {
+            Some(Key::Special(ScanCode::UP)) => index = (index + candidates.len() - 1) % candidates.len(),
+            Some(Key::Special(ScanCode::DOWN)) => index = (index + 1) % candidates.len(),
+            Some(Key::Special(ScanCode::ESCAPE)) => return Err(Status::ABORTED),
+            Some(Key::Printable(c)) if char::from(c) == '\r' => {
+                crate::display::show_loading(warning);
+                crate::serial::print(format_args!("[mBoot] manual USB choice {rid:04x}\n"));
+                return Ok(Some((rid, id)));
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Device {
     segment: u16,
     rid: u16,

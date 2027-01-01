@@ -766,6 +766,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     } else if !BOOT_PCI_WINDOW.is_empty() || input_device.is_some() {
         return Status::SECURITY_VIOLATION;
     }
+    let input_choice = if live_input.is_some() && second_input.is_none() && !has_physical {
+        let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
+        // SAFETY: the temporary table is dropped here before firmware exit.
+        // No other user of the firmware text input protocol is active.
+        let mut console = unsafe { system_table.unsafe_clone() };
+        match pci_inventory::choose_input(boot_services, image_handle, BOOT_PCI_WINDOW,
+            key, console.stdin(), secure_boot_disabled) {
+            Ok(choice) => choice,
+            Err(status) => return status,
+        }
+    } else {
+        None
+    };
     #[cfg(feature = "ea-protected")]
     let window = windows.first();
     let mut system_domains = 0;
@@ -1413,9 +1426,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     // Select once after firmware exit. The chosen signed record passes
     // through the same isolation, ownership, BAR and renewal checks.
     if let Some(owner) = live_input.filter(|d| second_input.is_none() && d.physical_id.is_none()) {
-        let selected = CODE_RULE_KEY.and_then(|key|
-            Window::select_input(BOOT_PCI_WINDOW, key, quarantine.inventory()))
-            .unwrap_or_else(|| halt_with_error("No unique signed USB controller", mboot::Error::DeviceQuarantineFailed));
+        use mboot::effect::device_window::InputSelectionError;
+        let selected = CODE_RULE_KEY.ok_or(InputSelectionError::Invalid)
+            .and_then(|key| Window::select_input_checked(BOOT_PCI_WINDOW, key, quarantine.inventory(), input_choice))
+            .unwrap_or_else(|failure| {
+                let stage = match failure {
+                    InputSelectionError::Invalid => "Invalid signed USB policy",
+                    InputSelectionError::NoMatch => "No matching signed USB controller",
+                    InputSelectionError::Ambiguous(_, _) => "Multiple signed USB controllers",
+                };
+                serial::print(format_args!("[mBoot] stopped at {stage}: {failure:?}\n"));
+                let error = mboot::Error::DeviceQuarantineFailed;
+                display::halt_failure(halt_error_code(stage, error), stage, error);
+                if let InputSelectionError::Ambiguous(first, second) = failure {
+                    display::usb_candidates(first, second);
+                }
+                halt()
+            });
         let requester = selected.requester();
         assignments[0] = Assignment::new(owner.domain_id, requester)
             .unwrap_or_else(|| halt_with_error("USB requester", mboot::Error::DeviceQuarantineFailed));

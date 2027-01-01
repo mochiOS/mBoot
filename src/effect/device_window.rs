@@ -10,6 +10,13 @@ pub const INPUT_PROFILE: u8 = 5;
 // 下位 4 ビットは構成員数。上位は DMA 別名なし、機能単位リセットの確認。
 const PHYSICAL_GROUP: u8 = 1 | (1 << 4) | (1 << 5);
 const SINGLE_MSI: u8 = 1 << 6;
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputSelectionError {
+    Invalid,
+    NoMatch,
+    Ambiguous(u16, u16),
+}
+
 const TAG: &[u8] = b"mBoot-PCI-Window-1";
 const RECORD: usize = TAG.len() + OFFER_BYTES + 64;
 
@@ -146,30 +153,41 @@ impl Window {
     pub fn select_input(file: &[u8], key: [u8; 32], devices: &[crate::pci::PciFunction])
         -> Option<Self>
     {
+        Self::select_input_checked(file, key, devices, None).ok()
+    }
+
+    pub fn select_input_checked(
+        file: &[u8], key: [u8; 32], devices: &[crate::pci::PciFunction],
+        chosen: Option<(u16, u32)>,
+    )
+        -> Result<Self, InputSelectionError>
+    {
+        use InputSelectionError::*;
         let mut records = Self::input_records(file);
-        let first = Self::authenticate_input(records.next()?, key).ok()?;
+        let first = Self::authenticate_input(records.next().ok_or(Invalid)?, key).map_err(|_| Invalid)?;
         let template = first.policy;
         let first_regions = first.regions;
-        let mut selected = None;
+        let mut selected: Option<Self> = None;
         let mut slots = 0u32;
         for candidate in core::iter::once(Ok(first)).chain(records.map(|r| Self::authenticate_input(r, key))) {
-            let window = candidate.ok()?;
-            if window.is_physical() { return None; }
-            let bit = 1u32.checked_shl(u32::from(window.requester >> 3))?;
+            let window = candidate.map_err(|_| Invalid)?;
+            if window.is_physical() { return Err(Invalid); }
+            let bit = 1u32.checked_shl(u32::from(window.requester >> 3)).ok_or(Invalid)?;
             if slots & bit != 0 || window.policy[..4] != template[..4]
                 || window.policy[8..] != template[8..] || window.regions != first_regions {
-                return None;
+                return Err(Invalid);
             }
             slots |= bit;
             if devices.iter().any(|d| d.requester == window.requester
-                && (d.class, d.subclass, d.programming_interface) == (0x0c, 3, 0x30)) {
-                if selected.is_some() {
-                    return None;
+                && (d.class, d.subclass, d.programming_interface) == (0x0c, 3, 0x30)
+                && chosen.is_none_or(|pair| pair == (d.requester, u32::from(d.vendor) | (u32::from(d.device) << 16)))) {
+                if let Some(other) = selected {
+                    return Err(Ambiguous(other.requester, window.requester));
                 }
                 selected = Some(window);
             }
         }
-        selected
+        selected.ok_or(NoMatch)
     }
 
     pub fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
@@ -510,6 +528,28 @@ pub(crate) mod tests {
             let (file, key) = signed_for(DISPLAY_PROFILE, 2, ms);
             assert!(Window::authenticate(&file, key).is_err());
         }
+    }
+
+    #[test]
+    fn selection_only_narrows_signed_usb_candidates() {
+        let (first, key) = signed(INPUT_PROFILE, 0);
+        let mut second = first;
+        let (body, signature) = second.split_at_mut(TAG.len() + OFFER_BYTES);
+        body[TAG.len() + 4] = 0x68;
+        body[TAG.len() + 6] = 11;
+        signature.copy_from_slice(&SigningKey::from_bytes(&[8; 32]).sign(body).to_bytes());
+        let mut records = [first, second].concat();
+        let devices = [0x38, 0x68, 0x70].map(|requester| crate::pci::PciFunction {
+            requester, vendor: 1, device: 2, class: 12, subclass: 3, programming_interface: 48,
+            ..Default::default()
+        });
+        let choose = |id| Window::select_input_checked(&records, key, &devices, id);
+        assert!(matches!(choose(None), Err(InputSelectionError::Ambiguous(0x38, 0x68))));
+        assert_eq!(choose(Some((0x68, 0x20001))).unwrap().requester(), 0x68);
+        assert!(choose(Some((0x68, 0x20002))).is_err());
+        assert!(choose(Some((0x70, 0x20001))).is_err());
+        records[RECORD] ^= 1;
+        assert!(Window::select_input_checked(&records, key, &devices, Some((0x38, 0x20001))).is_err());
     }
 
     #[test]
