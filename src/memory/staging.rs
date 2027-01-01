@@ -9,11 +9,13 @@ use core::ptr::{read_volatile, write_volatile};
 const EXECUTABLE: u64 = NPT_PRESENT_WRITE_USER & !2;
 const WRITABLE: u64 = NPT_PRESENT_USER_NO_EXECUTE | 2;
 const ACCESSED: u64 = 1 << 5;
+#[cfg(test)]
 const DIRTY: u64 = 1 << 6;
 
 // 起動前に決めた参照元を保存する。再確認時には変更されたリンク先を辿らない。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CodePath {
+    backend: BackendKind,
     root_entry: u64,
     level3_entry: u64,
     parent: u64,
@@ -30,6 +32,7 @@ impl CodePath {
             memory.level1 + slot * PAGE_SIZE
         };
         let path = Self {
+            backend: memory.backend,
             root_entry: memory.root + (page >> 39) * 8,
             level3_entry: memory.level3 + (page >> 30) * 8,
             parent,
@@ -52,7 +55,7 @@ impl CodePath {
         for (entry, child) in links {
             let actual = unsafe { read_volatile(entry as *const u64) };
             let expected = (child & !(PAGE_SIZE - 1)) | NPT_PRESENT_WRITE_USER;
-            if actual & !ACCESSED != expected {
+            if actual & !code_permissions(self.backend).3 != expected {
                 return Err(Error::InvalidState);
             }
         }
@@ -69,16 +72,20 @@ pub struct CodeStaging {
     frozen: bool,
 }
 
-impl NestedPageTable {
-    fn exec_permissions(&self) -> (u64, u64, u64, u64) {
-        // Frozen, published, cancelled, hardware access history allowed while frozen.
-        match self.backend {
-            BackendKind::AmdSvm => (NPT_PRESENT_USER_NO_EXECUTE, EXECUTABLE, WRITABLE, ACCESSED),
-            BackendKind::IntelVmx => {
-                let wb = super::EPT_LEAF_WRITE_BACK;
-                (wb & !6, wb & !2, wb & !4, 1 << 8)
-            }
+// Frozen, published, writable and accessed. EPT bit 5 is a memory type bit, not NPT access history.
+pub(super) fn code_permissions(backend: BackendKind) -> (u64, u64, u64, u64) {
+    match backend {
+        BackendKind::AmdSvm => (NPT_PRESENT_USER_NO_EXECUTE, EXECUTABLE, WRITABLE, ACCESSED),
+        BackendKind::IntelVmx => {
+            let wb = super::EPT_LEAF_WRITE_BACK;
+            (wb & !6, wb & !2, wb & !4, 1 << 8)
         }
+    }
+}
+
+impl NestedPageTable {
+    pub(super) fn exec_permissions(&self) -> (u64, u64, u64, u64) {
+        code_permissions(self.backend)
     }
 
     /// # Safety
@@ -199,7 +206,8 @@ impl CodeStaging {
         let entry = self.path.table + (self.first as u64 + offset / PAGE_SIZE) * 8;
         let value = unsafe { read_volatile(entry as *const u64) };
         let host = self.host + offset;
-        if value & !ACCESSED != host | NPT_PRESENT_USER_NO_EXECUTE {
+        let (frozen, _, _, accessed) = code_permissions(self.path.backend);
+        if value & !accessed != host | frozen {
             return Err(Error::InvalidState);
         }
         Ok(host)
@@ -230,7 +238,8 @@ impl CodeStaging {
     ) -> Result<Self, Error> {
         let range = EffectGuestRange::new(start, size)?;
         let slot = start / LARGE_PAGE_SIZE;
-        if memory.staging.is_some() || memory.backend != BackendKind::AmdSvm || range.end > memory.guest_memory_size()
+        if memory.staging.is_some() || range.end > memory.guest_memory_size()
+            || (memory.backend == BackendKind::IntelVmx && memory.linux_code.is_empty())
             || slot != (range.end - 1) / LARGE_PAGE_SIZE
         {
             return Err(Error::InvalidPage);
@@ -244,11 +253,11 @@ impl CodeStaging {
         let mut window = Self { path, first, pages, rule_pages, host, frozen: false };
         // 固定コードを持つ VM では候補の全ページが既に書込み可・実行不可であること。
         let expected = if memory.code.is_some() || !memory.linux_code.is_empty() {
-            WRITABLE
+            memory.exec_permissions().2
         } else {
             NPT_PRESENT_WRITE_USER
         };
-        unsafe { window.replace(expected, WRITABLE, 0)? };
+        unsafe { window.replace(expected, memory.exec_permissions().2, 0)? };
         memory.staging = Some(range);
         Ok(window)
     }
@@ -260,7 +269,8 @@ impl CodeStaging {
         if self.frozen {
             return Err(Error::InvalidState);
         }
-        unsafe { self.replace(WRITABLE, NPT_PRESENT_USER_NO_EXECUTE, ACCESSED | DIRTY)? };
+        let (frozen, _, writable, accessed) = code_permissions(self.path.backend);
+        unsafe { self.replace(writable, frozen, accessed | (accessed << 1))? };
         self.frozen = true;
         Ok(())
     }
@@ -271,7 +281,8 @@ impl CodeStaging {
         if !self.frozen {
             return Err(Error::InvalidState);
         }
-        unsafe { self.replace(NPT_PRESENT_USER_NO_EXECUTE, WRITABLE, ACCESSED)? };
+        let (frozen, _, writable, accessed) = code_permissions(self.path.backend);
+        unsafe { self.replace(frozen, writable, accessed)? };
         self.frozen = false;
         Ok(())
     }
@@ -326,7 +337,7 @@ impl CodeTarget {
     /// 初回実行前の専用 NPT に限る。対象は通常の割り当てと DMA の双方から除外する。
     pub unsafe fn install(memory: &NestedPageTable, page: u64, spare: u64) -> Result<Self, Error> {
         let original = memory.owned_page_host_address(page).ok_or(Error::InvalidPage)?;
-        if memory.backend != BackendKind::AmdSvm {
+        if memory.backend == BackendKind::IntelVmx && memory.linux_code.is_empty() {
             return Err(Error::InvalidState);
         }
 
@@ -341,7 +352,7 @@ impl CodeTarget {
     pub unsafe fn next_in_table(&self, memory: &NestedPageTable, page: u64) -> Result<Self, Error> {
         let original = memory.owned_page_host_address(page).ok_or(Error::InvalidPage)?;
         let parent = memory.directory_entry(page, false)? as u64;
-        if self.path.root() != memory.root || self.path.parent != parent || original <= self.original {
+        if self.path.backend != memory.backend || self.path.root() != memory.root || self.path.parent != parent || original <= self.original {
             return Err(Error::InvalidPage);
         }
         let entry = self.path.table + (page % LARGE_PAGE_SIZE) / PAGE_SIZE * 8;
@@ -355,7 +366,7 @@ impl CodeTarget {
             if !memory.linux_code.covers(page, page + PAGE_SIZE) {
                 return Err(Error::InvalidPage);
             }
-            unsafe { self.check(self.original | NPT_PRESENT_USER_NO_EXECUTE)? };
+            unsafe { self.check(self.original | memory.exec_permissions().0)? };
         } else {
             match memory.code {
                 Some(code) if !(code.start..code.end).contains(&page) => return Err(Error::InvalidPage),
@@ -381,7 +392,7 @@ impl CodeTarget {
 
     unsafe fn check_leaf(&self, expected: u64) -> Result<(), Error> {
         let value = unsafe { read_volatile(self.entry as *const u64) };
-        if value & !ACCESSED != expected {
+        if value & !code_permissions(self.path.backend).3 != expected {
             return Err(Error::InvalidState);
         }
         Ok(())
@@ -400,7 +411,7 @@ impl CodeTarget {
         // 全 vCPU を止めたまま、全件照合後に一括で更新する。読戻し失敗時は再開しない。
         for (index, target) in targets.iter().enumerate() {
             let replacement = stage.host + stage.candidate_offset(index);
-            unsafe { write_volatile(target.entry as *mut u64, replacement | EXECUTABLE) };
+            unsafe { write_volatile(target.entry as *mut u64, replacement | code_permissions(target.path.backend).1) };
         }
         let published = PublishedCode(stage, targets.len());
         unsafe { published.verify(targets)? };
@@ -427,7 +438,7 @@ impl CodeTarget {
             }
 
             let host = replacement.map_or(target.original, |stage| stage.host + stage.candidate_offset(index));
-            unsafe { target.check_leaf(host | EXECUTABLE)? };
+            unsafe { target.check_leaf(host | code_permissions(target.path.backend).1)? };
             previous = target.original;
         }
         Ok(())
@@ -437,7 +448,7 @@ impl CodeTarget {
 impl CodeStaging {
     fn owns(&self, targets: &[CodeTarget]) -> bool {
         !targets.is_empty() && targets.len() <= self.pages - self.rule_pages &&
-            targets.iter().all(|target| target.path.root() == self.path.root())
+            targets.iter().all(|target| target.path.backend == self.path.backend && target.path.root() == self.path.root())
     }
 
     /// 申請元の NPT と照合してから、候補と元ページを同じ停止期間内に検査する。
@@ -458,7 +469,8 @@ impl CodeStaging {
         if !self.frozen {
             return Err(Error::InvalidState);
         }
-        unsafe { self.check(NPT_PRESENT_USER_NO_EXECUTE, ACCESSED)? };
+        let (frozen, _, _, accessed) = code_permissions(self.path.backend);
+        unsafe { self.check(frozen, accessed)? };
         Ok(self.host)
     }
 }

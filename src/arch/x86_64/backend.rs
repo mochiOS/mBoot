@@ -7,6 +7,20 @@ pub struct VirtualizationResources {
     pub vcpu_control_page: u64,
 }
 
+// Never issue guest PIO on the host. Unsupported widths and string transfers
+// are rejected by the exit decoders before this scalar emulation.
+pub(super) fn absent_port(port: u16, width: u8, input: bool, rax: u64) -> Option<u64> {
+    let value = match width {
+        // Unmapped RTC. Return an invalid date with update-in-progress clear.
+        1 if port == 0x71 => rax & !0xff,
+        1 => rax | 0xff,
+        2 => rax | 0xffff,
+        4 => u64::from(u32::MAX),
+        _ => return None,
+    };
+    Some(if input { value } else { rax })
+}
+
 pub enum Virtualization {
     Intel(vmx::Vmx),
     Amd(svm::Svm),

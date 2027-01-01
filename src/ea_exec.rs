@@ -108,7 +108,7 @@ impl Admission {
             return Err(Error::InvalidState);
         }
         if (domains[index].domain.backend() == super::BackendKind::IntelVmx
-            && (domains.len() != 2 || super::LIVE_DATA.is_none()))
+            && super::LIVE_DATA.is_none())
             || domains[index].domain.id().get() != 1
         {
             return Err(Error::InvalidState);

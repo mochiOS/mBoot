@@ -349,7 +349,7 @@ impl PinnedVirtualization {
         unsafe {
             self.with_mut(|backend| match backend {
                 mboot::Virtualization::Amd(svm) => svm.drain_nested(scratch, guest),
-                _ => Err(mboot::Error::InvalidState),
+                mboot::Virtualization::Intel(vmx) => vmx.flush_nested(guest.nested_root),
             })
         }
     }

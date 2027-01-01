@@ -147,10 +147,18 @@ const CPUID_EXIT_REASON: u64 = 10;
 const HLT_EXIT_REASON: u64 = 12;
 const VMCALL_EXIT_REASON: u64 = 18;
 const CONTROL_REGISTER_ACCESS_EXIT_REASON: u64 = 28;
+const IO_INSTRUCTION_EXIT_REASON: u64 = 30;
+const UNCONDITIONAL_IO_EXITING: u64 = 1 << 24;
+const USE_IO_BITMAPS: u64 = 1 << 25;
+const IA32_MISC_ENABLE: u32 = 0x1a0;
 const RDMSR_EXIT_REASON: u64 = 31;
 const WRMSR_EXIT_REASON: u64 = 32;
 const EPT_VIOLATION_EXIT_REASON: u64 = 48;
 const IA32_PAT: u32 = 0x277;
+// Both PVH and native guests can write PAT and EFER directly. VM exit
+// must save both guest values and restore both host values on every exit.
+const EXIT_SWAP_PAT_EFER: u64 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
+const ENTRY_LOAD_PAT_EFER: u64 = (1 << 14) | (1 << 15);
 const GUEST_MSR_LIST: [u32; 6] = [
     0xc000_0081,
     0xc000_0082,
@@ -341,8 +349,16 @@ impl Vmx {
         validate_page(vmxon_phys)?;
         validate_page(vmcs_phys)?;
 
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
         let features = cpu::detect();
-        if features.backend != Some(BackendKind::IntelVmx) {
+        // This guest profile exposes FSGSBASE and the VMCS switch list
+        // saves IA32_TSC_AUX. Check each pinned CPU before reading that MSR.
+        if features.backend != Some(BackendKind::IntelVmx)
+            || __cpuid(0).eax < 7
+            || __cpuid_count(7, 0).ebx & 1 == 0
+            || __cpuid(0x8000_0000).eax < 0x8000_0001
+            || __cpuid(0x8000_0001).edx & (1 << 27) == 0
+        {
             return Err(Error::UnsupportedCpu);
         }
         // SAFETY: VMX CPUID support and CPL0 are established by the contract.
@@ -650,7 +666,8 @@ impl Vmx {
         unsafe { vmptrld(self.vmcs_phys).map_err(|()| Error::VmcsLoadFailed)? };
         let flags = unsafe { vmread(GUEST_RFLAGS) };
         let interruptibility = unsafe { vmread(GUEST_INTERRUPTIBILITY) };
-        Ok(flags & (1 << 9) != 0 && interruptibility & 0b11 == 0)
+        let pending = unsafe { vmread(ENTRY_INTERRUPTION_INFO) };
+        Ok(flags & (1 << 9) != 0 && interruptibility & 0b11 == 0 && pending & (1 << 31) == 0)
     }
 
     pub unsafe fn set_interrupt_window(&mut self, enabled: bool) -> Result<(), Error> {
@@ -772,6 +789,11 @@ impl Vmx {
     /// # Safety
     /// The vCPU must be stopped and remain owned by the current VMX-enabled CPU.
     pub unsafe fn read_guest_msr(&self, msr: u32) -> Result<u64, Error> {
+        // The guest CPU profile uses REP string operations. Never expose or
+        // modify host feature-control bits through this virtual read-only MSR.
+        if self.active && msr == IA32_MISC_ENABLE {
+            return Ok(1);
+        }
         if !self.active || msr != IA32_EFER {
             return Err(Error::InvalidState);
         }
@@ -794,12 +816,25 @@ impl Vmx {
         unsafe { vmwrite(GUEST_EFER, updated) }
     }
 
-    unsafe fn decode_exit(&self) -> Result<VmExit, Error> {
+    unsafe fn decode_exit(&mut self) -> Result<VmExit, Error> {
         // SAFETY: A VM exit returned through the configured host trampoline.
         let reason = unsafe { vmread(EXIT_REASON) } & 0xffff;
         match reason {
-            INTERRUPT_WINDOW_EXIT_REASON => Ok(VmExit {
-                reason: VmExitReason::InterruptWindow,
+            INTERRUPT_WINDOW_EXIT_REASON | IO_INSTRUCTION_EXIT_REASON => Ok(VmExit {
+                reason: if reason == IO_INSTRUCTION_EXIT_REASON {
+                    let info = unsafe { vmread(EXIT_QUALIFICATION) };
+                    let len = unsafe { vmread(EXIT_INSTRUCTION_LENGTH) };
+                    let rip = unsafe { vmread(GUEST_RIP) };
+                    if !(1..=15).contains(&len) {
+                        return Err(Error::UnexpectedVmExit(reason));
+                    }
+                    self.run_context.rax = absent_port(info, self.run_context.rax)
+                        .ok_or(Error::UnexpectedVmExit(reason))?;
+                    unsafe { vmwrite(GUEST_RIP, rip.wrapping_add(len))? };
+                    VmExitReason::PortIo
+                } else {
+                    VmExitReason::InterruptWindow
+                },
                 raw_reason: reason,
                 hypercall_number: 0,
                 arg0: 0,
@@ -1000,6 +1035,15 @@ fn control_region_address_valid(vmx_basic: u64, phys: u64) -> bool {
     !restricted_to_32_bits || phys <= u32::MAX as u64
 }
 
+fn absent_port(info: u64, rax: u64) -> Option<u64> {
+    // VMX encodes scalar widths as byte count minus one. String and REP I/O
+    // would require emulating guest memory accesses and are unsupported.
+    if info & ((1 << 4) | (1 << 5)) != 0 {
+        return None;
+    }
+    super::backend::absent_port((info >> 16) as u16, (info & 7) as u8 + 1, info & 8 != 0, rax)
+}
+
 fn adjusted_control_register(current: u64, fixed_zero: u64, fixed_one: u64) -> u64 {
     (current | fixed_zero) & fixed_one
 }
@@ -1062,7 +1106,7 @@ unsafe fn initialize_vmcs(config: GuestConfig) -> Result<(), Error> {
         (
             adjusted_vm_control(1, read_msr(pin_msr)),
             adjusted_vm_control(
-                (1 << 7) | (1 << 28) | (1 << 31),
+                (1 << 7) | UNCONDITIONAL_IO_EXITING | (1 << 28) | (1 << 31),
                 read_msr(primary_msr),
             ),
             adjusted_vm_control(
@@ -1070,15 +1114,11 @@ unsafe fn initialize_vmcs(config: GuestConfig) -> Result<(), Error> {
                 read_msr(IA32_VMX_PROCBASED_CTLS2),
             ),
             adjusted_vm_control(
-                (1 << 9)
-                    | (1 << 15)
-                    | (1 << 20)
-                    | (1 << 21)
-                    | if pvh { (1 << 18) | (1 << 19) } else { 0 },
+                (1 << 9) | (1 << 15) | EXIT_SWAP_PAT_EFER,
                 read_msr(exit_msr),
             ),
             adjusted_vm_control(
-                (if pvh { 1 << 14 } else { 1 << 9 }) | (1 << 15),
+                ENTRY_LOAD_PAT_EFER | if pvh { 0 } else { 1 << 9 },
                 read_msr(entry_msr),
             ),
         )
@@ -1086,10 +1126,17 @@ unsafe fn initialize_vmcs(config: GuestConfig) -> Result<(), Error> {
     if secondary & (1 << 1) == 0 {
         return Err(Error::NestedPagingUnavailable);
     }
-    if primary & (1 << 28) == 0 {
+    // A bitmap, if enabled, overrides unconditional interception. We never
+    // accept a VMCS that could issue physical PIO (including PCI config).
+    if primary & (1 << 28) == 0
+        || primary & (UNCONDITIONAL_IO_EXITING | USE_IO_BITMAPS) != UNCONDITIONAL_IO_EXITING
+    {
         return Err(Error::UnsupportedCpu);
     }
-    if pvh && secondary & (1 << 7) == 0 {
+    if (pvh && secondary & (1 << 7) == 0)
+        || exit & EXIT_SWAP_PAT_EFER != EXIT_SWAP_PAT_EFER
+        || entry & ENTRY_LOAD_PAT_EFER != ENTRY_LOAD_PAT_EFER
+    {
         return Err(Error::UnsupportedCpu);
     }
     if pin & 1 == 0 || exit & (1 << 15) == 0 {
@@ -1248,9 +1295,7 @@ unsafe fn initialize_guest_state(config: GuestConfig) -> Result<(), Error> {
                 (1 << 8) | (1 << 10) | (1 << 11)
             },
         )?;
-        if pvh {
-            vmwrite(GUEST_PAT, read_msr(IA32_PAT))?;
-        }
+        vmwrite(GUEST_PAT, read_msr(IA32_PAT))?;
         vmwrite(VMCS_LINK_POINTER, u64::MAX)?;
         vmwrite(GUEST_INTERRUPTIBILITY, 0)?;
         vmwrite(GUEST_ACTIVITY_STATE, 0)?;
@@ -1535,6 +1580,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn port_io_never_reaches_the_host() {
+        let rax = 0xabcd_1234_5678_9abc;
+        assert_eq!(absent_port(0x0cf8_0003, rax), Some(rax));
+        assert_eq!(absent_port(0x0071_0008, rax), Some(rax & !0xff));
+        assert_eq!(absent_port(0x0008, rax), Some(rax | 0xff));
+        assert_eq!(absent_port(0x0009, rax), Some(rax | 0xffff));
+        assert_eq!(absent_port(0x0cfc_000b, rax), Some(0xffff_ffff));
+        assert_eq!(absent_port(0x000a, rax), None);
+        assert_eq!(absent_port(0x0018, rax), None);
+        assert_eq!(absent_port(0x0028, rax), None);
+    }
+
+    #[test]
     fn fixed_bits_are_applied_in_architectural_order() {
         assert_eq!(adjusted_control_register(0b0101, 0b0010, 0b0111), 0b0111);
     }
@@ -1557,7 +1615,7 @@ mod tests {
 
     #[test]
     fn primary_controls_request_msr_bitmap_support() {
-        let desired = (1 << 7) | (1 << 28) | (1 << 31);
+        let desired = (1 << 7) | UNCONDITIONAL_IO_EXITING | (1 << 28) | (1 << 31);
         let capability = desired << 32;
         assert_eq!(adjusted_vm_control(desired, capability), desired);
         assert_ne!(adjusted_vm_control(desired, capability) & (1 << 28), 0);

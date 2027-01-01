@@ -843,16 +843,7 @@ fn absent_port(info: u64, rax: u64) -> Option<u64> {
     if info & (1 << 2) != 0 {
         return None;
     }
-    let value = match (info >> 4) & 7 {
-        // No CMOS is mapped. Return an invalid date with UIP clear so a
-        // guest probing the RTC can fall back without polling indefinitely.
-        1 if info >> 16 == 0x71 => rax & !0xff,
-        1 => rax | 0xff,
-        2 => rax | 0xffff,
-        4 => u64::from(u32::MAX),
-        _ => return None,
-    };
-    Some(if info & 1 != 0 { value } else { rax })
+    super::backend::absent_port((info >> 16) as u16, ((info >> 4) & 7) as u8, info & 1 != 0, rax)
 }
 
 fn validate_page(phys: u64) -> Result<(), Error> {
