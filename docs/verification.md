@@ -47,7 +47,13 @@ make -C mboot isolated-nvme-pages-test MOCHIOS_INITFS="$PWD/out/images/system/in
 
 汎用 mDriver を既にビルドしている場合は、同じビルドの `MDRIVER_KERNEL` と `MDRIVER_INITRAMFS` を絶対パスで指定できます。比較の際は両ファイルと `linux.config` の SHA-256 を保存してください。
 
-同じ更新日時の initramfs を差し替えたときの再構築と、署名必須への切り替えは次の手順で確認できます。汎用 mDriver のビルド後に実行してください。一時ディスクからカーネルと initramfs を読み戻し、指定した成果物と比較します。原本は変更しません。
+汎用版は `make -C mboot/mdriver build`、入力専用版は `make -C mboot/mdriver input` で作ります。
+再利用時は両方とも入力のダイジェストと、`vmlinux`、`initramfs.cpio`、`linux.config` の
+SHA-256 を照合します。ビルド中に入力が変わった場合は再実行してください。
+この照合はローカルのキャッシュ用です。起動時の信頼性は署名で検証します。
+起動イメージ試験ではディスク全体と展開した initramfs に PEM 秘密鍵のヘッダーがないことも検査します。DER 形式や独自形式の鍵はこの検査の対象外です。
+
+同じ更新日時の initramfs とカーネルをそれぞれ差し替えたときの再構築と、署名必須への切り替えは次の手順で確認できます。汎用 mDriver のビルド後に実行してください。一時ディスクからカーネルと initramfs を読み戻し、指定した成果物と比較します。原本は変更しません。
 
 ```sh
 make -C mboot driver-image-cache-test MOCHIOS_INITFS="$PWD/out/images/system/initfs.img" \

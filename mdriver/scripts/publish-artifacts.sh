@@ -31,10 +31,10 @@ if [[ ${2:-} == input ]]; then
         echo "mDriver input: unexpected drivers or modules" >&2
         exit 1
     fi
-    rm -f "$artifacts_dir/SHA256SUMS" "$artifacts_dir/inputs"
 fi
 
 mkdir -p "$artifacts_dir"
+rm -f "$artifacts_dir/SHA256SUMS" "$artifacts_dir/inputs"
 cp "$images_dir/vmlinux" "$artifacts_dir/vmlinux.new"
 # Linux identifies compressed initramfs archives from their contents. Keep the
 # stable artifact name consumed by mBoot while avoiding a large uncompressed
@@ -44,6 +44,4 @@ cp "${kernel_configs[0]}" "$artifacts_dir/linux.config.new"
 mv "$artifacts_dir/vmlinux.new" "$artifacts_dir/vmlinux"
 mv "$artifacts_dir/initramfs.cpio.new" "$artifacts_dir/initramfs.cpio"
 mv "$artifacts_dir/linux.config.new" "$artifacts_dir/linux.config"
-if [[ ${2:-} == input ]]; then
-    (cd "$artifacts_dir" && sha256sum vmlinux initramfs.cpio linux.config >SHA256SUMS)
-fi
+(cd "$artifacts_dir" && sha256sum vmlinux initramfs.cpio linux.config >SHA256SUMS)

@@ -6,15 +6,6 @@ BR2_EXTERNAL := $(MDRIVER_DIR)
 BR2_MAKE := $(MDRIVER_DIR)/scripts/buildroot-make.sh
 SETUP_STAMP := $(MDRIVER_DIR)/.cache/setup-complete
 ARTIFACTS_STAMP := $(OUTPUT_DIR)/.artifacts-ready
-LINUX_INPUT_STATE := $(MDRIVER_DIR)/.cache/linux-inputs.sha256
-LOCAL_INPUT_STATE := $(MDRIVER_DIR)/.cache/local-inputs.sha256
-MDRIVER_INPUTS := $(shell find \
-	$(MDRIVER_DIR)/board \
-	$(MDRIVER_DIR)/configs \
-	$(MDRIVER_DIR)/gpu \
-	$(MDRIVER_DIR)/package \
-	$(MDRIVER_DIR)/scripts \
-	-type f -print 2>/dev/null)
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
 
 .PHONY: all build build-offline clean defconfig distclean legal-info prepare-linux prepare-local setup source
@@ -32,28 +23,46 @@ source: defconfig
 	@$(BR2_MAKE) source
 
 $(SETUP_STAMP): $(MDRIVER_DIR)/../setup.sh \
+		$(MDRIVER_DIR)/scripts/setup-buildroot.sh \
 		$(MDRIVER_DIR)/configs/mdriver_x86_64_defconfig \
 		$(MDRIVER_DIR)/board/mdriver/linux.config
 	@MNU_DIR="$(abspath $(MDRIVER_DIR)/../../core)" $(MDRIVER_DIR)/../setup.sh
 
-build: prepare-linux prepare-local
-	@$(MAKE) $(ARTIFACTS_STAMP)
+# 入力と配布する3ファイルが一致するときだけ、前回のビルドを利用する。
+.PHONY: generic-build generic-offline generic-digest
+generic-digest:
+	@scripts/artifact-cache.sh digest generic
+
+build build-offline:
+	@set -eu; digest=$$($(MAKE) --no-print-directory -s generic-digest); \
+	if test -f "$(ARTIFACTS_STAMP)" && scripts/artifact-cache.sh verify generic "$$digest"; then \
+		echo "mDriver: verified cached generic VM"; \
+	else \
+		$(MAKE) $(if $(filter build-offline,$@),generic-offline,generic-build); \
+		scripts/artifact-cache.sh record generic "$$digest"; \
+		touch "$(ARTIFACTS_STAMP)"; \
+	fi
+
+generic-build: $(SETUP_STAMP)
+	@$(MAKE) defconfig
+	@$(MAKE) generic-compile
+
+generic-offline: defconfig
+	@$(MAKE) generic-compile BR2_PRIMARY_SITE_ONLY=y
+
+.PHONY: generic-compile
+generic-compile:
+	@$(MDRIVER_DIR)/scripts/artifact-cache.sh prepare generic
+	@$(MDRIVER_DIR)/scripts/prepare-linux-inputs.sh
+	@$(MDRIVER_DIR)/scripts/prepare-local-inputs.sh
+	@$(BR2_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
+	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
 
 prepare-linux: $(SETUP_STAMP)
 	@$(MDRIVER_DIR)/scripts/prepare-linux-inputs.sh
 
 prepare-local: $(SETUP_STAMP)
 	@$(MDRIVER_DIR)/scripts/prepare-local-inputs.sh
-
-$(ARTIFACTS_STAMP): $(SETUP_STAMP) $(LINUX_INPUT_STATE) $(LOCAL_INPUT_STATE) $(MDRIVER_INPUTS) $(MDRIVER_DIR)/Makefile $(MDRIVER_DIR)/external.mk
-	@$(BR2_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
-	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
-	@touch "$@"
-
-build-offline: defconfig
-	@$(BR2_MAKE) BR2_PRIMARY_SITE_ONLY=y BR2_JLEVEL=$(JOBS) -j$(JOBS)
-	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh
-	@touch "$(ARTIFACTS_STAMP)"
 
 legal-info: build
 	@$(BR2_MAKE) legal-info
@@ -68,26 +77,18 @@ distclean:
 # The input VM has its own Buildroot tree. Never reuse the hardware VM's
 # kernel or initramfs: it includes storage and graphics drivers.
 MDRIVER_INPUT_OUTPUT ?= $(OUTPUT_DIR)/input-build
-INPUT_ARTIFACTS := $(OUTPUT_DIR)/artifacts/input
 INPUT_MAKE := $(BR2_MAKE) O="$(MDRIVER_INPUT_OUTPUT)"
 .PHONY: input input-build input-digest
-input-digest: SHELL := /bin/bash
 input-digest:
-	@set -eo pipefail; find board/mdriver/patches board/mdriver/input.config init package/mdriver-init \
-		configs/mdriver_input_x86_64_defconfig scripts Makefile external.mk Config.in \
-		-type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+	@scripts/artifact-cache.sh digest input
 
 input:
 	@set -eu; digest=$$($(MAKE) --no-print-directory -s input-digest); \
-	if test -s "$(INPUT_ARTIFACTS)/inputs" && \
-		test "$$digest" = "$$(cat "$(INPUT_ARTIFACTS)/inputs")" && \
-		(cd "$(INPUT_ARTIFACTS)" && sha256sum --check --status SHA256SUMS); then \
+	if scripts/artifact-cache.sh verify input "$$digest"; then \
 		echo "mDriver: verified cached input VM"; \
 	else \
 		$(MAKE) input-build; \
-		test "$$digest" = "$$($(MAKE) --no-print-directory -s input-digest)" || \
-			{ echo "mDriver inputs changed during build" >&2; exit 1; }; \
-		printf '%s\n' "$$digest" >"$(INPUT_ARTIFACTS)/inputs"; \
+		scripts/artifact-cache.sh record input "$$digest"; \
 	fi
 
 input-build: setup

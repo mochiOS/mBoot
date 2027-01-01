@@ -2,15 +2,16 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-kernel=$MDRIVER_KERNEL
+source_kernel=$MDRIVER_KERNEL
 archive=$MDRIVER_INITRAMFS
-: "${kernel:?MDRIVER_KERNEL is required}"
+: "${source_kernel:?MDRIVER_KERNEL is required}"
 : "${archive:?MDRIVER_INITRAMFS is required}"
 : "${MOCHIOS_INITFS:?MOCHIOS_INITFS is required}"
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 image=$work/driver.img
+kernel=$work/vmlinux
 payload=$work/initramfs.cpio
 build=("$1" image CONFIG="$PWD/config/qemu-isolated-nvme.toml"
        IMAGE="$image" PXE_DIR="$work/pxe" UEFI_NET_DIR=
@@ -26,8 +27,10 @@ check_image() {
     mcopy -i "$image@@$((sector * 512))" ::/EFI/MBOOT/MDRIVER.CPIO - | cmp - "$payload"
 }
 
+cp -p "$source_kernel" "$kernel"
 cp -p "$archive" "$payload"
 check_image
+python3 scripts/test-image-keys.py "$image" "$payload"
 first=$(stat -c '%i %y' "$image")
 check_image
 [[ $(stat -c '%i %y' "$image") == "$first" ]]
@@ -42,6 +45,12 @@ if cmp -s "$archive" "$payload"; then
     exit 1
 fi
 touch -r "$archive" "$payload"
+check_image
+
+# ELF のロード対象外だけを変更し、カーネル単独の変更も見落とさないことを確認する。
+printf 'mBoot image cache test\n' > "$work/marker"
+objcopy --add-section .mboot-cache-test="$work/marker" "$source_kernel" "$kernel"
+touch -r "$source_kernel" "$kernel"
 check_image
 
 # 署名必須へ切り替えた後に未署名のディスクを返してはいけない。
