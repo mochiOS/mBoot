@@ -727,6 +727,7 @@ if (defined $live_data) {
     run('dd', "if=$live_data", "of=$temporary", 'bs=512', "seek=$data_start", 'conv=notrunc,sparse', 'status=none');
 }
 run('sgdisk', '--verify', $temporary);
+verify_boot_partition($temporary, $manifest);
 move($temporary, $output_file) or die "cannot publish $output_file: $!\n";
 chmod 0644, $output_file or die "cannot chmod $output_file: $!\n";
 print "[done] bootable image: $output_file\n";
@@ -877,4 +878,44 @@ sub shell_display {
     return $value if $value =~ m{^[A-Za-z0-9_./:+,=-]+$};
     $value =~ s/'/'\\''/g;
     return "'$value'";
+}
+
+# 完成したディスクから読み戻し、起動設定の各ハッシュと照合する。
+sub verify_boot_partition {
+    my ($disk, $path) = @_;
+    my $partition = $disk . '@@' . (2048 * 512);
+    open my $file, '<:raw', $path or die "cannot read $path: $!\n";
+    local $/;
+    my $bytes = <$file>;
+    close $file or die "cannot close $path: $!\n";
+
+    verify_efi_file($partition, '/EFI/MBOOT/LAUNCH.MF', Digest::SHA::sha256($bytes));
+    my ($header, $size, $count) = unpack('x10 v v v', $bytes);
+    die "unexpected launch manifest format\n"
+        unless $header == 32 && $size == 384 && $count == @{$config->{domains}};
+
+    my %checked;
+    for my $index (0 .. $count - 1) {
+        my $entry = substr($bytes, $header + $index * $size, $size);
+        my ($image, $archive, $kernel_path, $archive_path) =
+            unpack('x40 a32 x8 a32 Z80 Z80', $entry);
+        for my $asset ([$kernel_path, $image], [$archive_path, $archive]) {
+            my ($name, $digest) = @$asset;
+            next unless length $name;
+            $name =~ tr{\\}{/};
+            next if exists $checked{$name} && $checked{$name} eq $digest;
+            verify_efi_file($partition, $name, $digest);
+            $checked{$name} = $digest;
+        }
+    }
+    print "[done] verified EFI payloads: ", scalar(keys %checked), "\n";
+}
+
+sub verify_efi_file {
+    my ($partition, $name, $expected) = @_;
+    open my $stream, '-|', 'mcopy', '-i', $partition, "::$name", '-'
+        or die "cannot read EFI file $name: $!\n";
+    my $hash = Digest::SHA->new(256)->addfile($stream)->digest;
+    close $stream or die "cannot extract EFI file $name\n";
+    die "EFI payload mismatch: $name\n" unless $hash eq $expected;
 }

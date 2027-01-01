@@ -105,6 +105,24 @@ class InputPolicy(unittest.TestCase):
             subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=artifacts, check=True)
             self.assertFalse((artifacts.parent / "vmlinux").exists())
 
+            sums = artifacts / "SHA256SUMS"
+            original = sums.read_text()
+            self.assertEqual(len(builder.verified_input(artifacts)), 3)
+            for bad in (original.splitlines()[0], original + original, original[::-1]):
+                sums.write_text(bad)
+                with self.assertRaises(ValueError):
+                    builder.verified_input(artifacts)
+
+            sums.write_text(original)
+            kernel = artifacts / "vmlinux"
+            kernel.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                builder.verified_input(artifacts)
+            kernel.unlink()
+            kernel.symlink_to(images / "vmlinux")
+            with self.assertRaises(ValueError):
+                builder.verified_input(artifacts)
+
     def test_signed_bar_list_and_single_msi(self):
         import runpy
         from struct import pack

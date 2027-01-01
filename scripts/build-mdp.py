@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Consume boot's verified System Domain, then build only mBoot-owned products."""
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -133,6 +135,27 @@ def signing_material(root):
     return key, cert
 
 
+def verified_input(artifacts):
+    """署名前に、入力用の成果物が欠けずに揃っていることを確認する。"""
+    names = ('vmlinux', 'initramfs.cpio', 'linux.config')
+    checksums = artifacts / 'SHA256SUMS'
+    if checksums.is_symlink() or not checksums.is_file():
+        raise ValueError('missing input VM checksums')
+
+    expected = []
+    for name in names:
+        path = artifacts / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'invalid input VM artifact: {name}')
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        expected.append(f'{digest}  {name}')
+
+    if checksums.read_text().splitlines() != expected:
+        raise ValueError('incomplete or stale input VM checksums')
+    return expected
+
+
 def main():
     """Keep compilation of boot's binaries outside the mBoot producer."""
     root=Path(os.environ['MDP_CONTEXT']).resolve()
@@ -153,16 +176,28 @@ def main():
                    MBOOT_SIGN_CERT=str(cert),
                    MBOOT_REQUIRE_SECURE_BOOT='1' if 'REQUIRE_UEFI_SECURE_BOOT=y' in
                    (root / '.config').read_text().splitlines() else '0')
-        if config['version'] == 10:
-            driver = project / 'mdriver'
+        if config['version'] != 10:
+            subprocess.run(command, check=True, env=env)
+            return
+
+        # 同じ Buildroot 出力を並行して更新しない。
+        driver = project / 'mdriver'
+        directory = os.open(driver, os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
             subprocess.run(['make', '-C', driver, 'input'], check=True)
             artifacts = driver / 'output/artifacts/input'
+            expected = verified_input(artifacts)
             env.update(MDRIVER_KERNEL=str(artifacts / 'vmlinux'),
                        MDRIVER_INITRAMFS=str(artifacts / 'initramfs.cpio'))
             command.extend(f'{name}={env[name]}' for name in ('MDRIVER_KERNEL', 'MDRIVER_INITRAMFS'))
             command = ['bash', project / 'scripts/development-image.sh',
                        'system-disk-images-live', *command]
-        subprocess.run(command, check=True, env=env)
+            subprocess.run(command, check=True, env=env)
+            if verified_input(artifacts) != expected:
+                raise ValueError('input VM changed during image assembly')
+        finally:
+            os.close(directory)
 
 
 if __name__ == '__main__':
