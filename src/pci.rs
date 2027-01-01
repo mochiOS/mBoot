@@ -521,16 +521,15 @@ impl AssignmentTable {
         let pending_mask = 0b11_u64 << (slot * PCI_DEVICE_INTERRUPT_COUNT);
         PENDING_DEVICE_INTERRUPTS.fetch_and(!pending_mask, Ordering::AcqRel);
         let destination = unsafe { local_apic_id()? };
+        let intel = remapper.as_ref().is_some_and(|r| r.protected_intel());
         let messages = if cfg!(feature = "ea-protected") {
             let remapper = remapper.ok_or(PciError::InterruptUnavailable)?;
             unsafe {
-                remapper.route_amd_interrupts(
-                    slot,
-                    requester,
-                    domain_id,
-                    destination,
-                    &physical_vectors[..interrupt_count],
-                )
+                if intel {
+                    remapper.route_intel_interrupts(slot, requester, domain_id, destination, &physical_vectors[..interrupt_count])
+                } else {
+                    remapper.route_amd_interrupts(slot, requester, domain_id, destination, &physical_vectors[..interrupt_count])
+                }
             }
             .map_err(|_| PciError::QuarantineLost)?;
             [0, 1]
@@ -538,7 +537,7 @@ impl AssignmentTable {
             physical_vectors
         };
         // 割り込み経路を公開した後は、一部だけ設定した機器をゲストに戻さない。
-        let result = unsafe { activate_descriptor(descriptor, destination, messages, mode, may_start_dma) };
+        let result = unsafe { activate_descriptor(descriptor, destination, messages, mode, intel, may_start_dma) };
         result.map_err(|error| if cfg!(feature = "ea-protected") { PciError::QuarantineLost } else { error })?;
         self.assignments[slot].active = true;
         self.assignments[slot].guest_vectors = guest_vectors;
@@ -1348,10 +1347,14 @@ unsafe fn activate_descriptor(
     apic_id: u8,
     messages: [u8; PCI_DEVICE_INTERRUPT_COUNT],
     mode: PciInterruptMode,
+    intel: bool,
     may_start_dma: impl FnOnce() -> bool,
 ) -> Result<(), PciError> {
     let (bus, device, function) = requester_parts(descriptor.requester)?;
-    let message_address = if cfg!(feature = "ea-protected") {
+    let message_address = if intel {
+        // Remappable format, no subhandle. The table index is in bits 19:5.
+        0xfee0_0010
+    } else if cfg!(feature = "ea-protected") {
         0xfee0_0000
     } else {
         0xfee0_0000 | (u64::from(apic_id) << 12)
@@ -1539,6 +1542,11 @@ unsafe fn program_msix(table: *mut u32, table_entries: usize, address: u64, vect
     }
     for (index, vector) in vectors.iter().copied().enumerate() {
         let entry = unsafe { table.add(index * 4) };
+        let (address, vector) = if address == 0xfee0_0010 {
+            (address | (u64::from(vector) << 5), 0)
+        } else {
+            (address, vector)
+        };
         unsafe {
             write_volatile(entry.add(3), MSIX_ENTRY_MASKED);
             write_volatile(entry, address as u32);
@@ -2266,6 +2274,13 @@ mod tests {
             descriptor.bar_count += 1;
         }
         descriptor
+    }
+
+    #[test]
+    fn intel_msix_selects_each_handle_without_subhandles() {
+        let mut table = [0u32; 12];
+        unsafe { program_msix(table.as_mut_ptr(), 3, 0xfee0_0010, &[0, 1]) };
+        assert_eq!(table, [0xfee0_0010, 0, 0, 1, 0xfee0_0030, 0, 0, 1, 0, 0, 0, 1]);
     }
 
     #[test]

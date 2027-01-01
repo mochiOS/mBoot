@@ -52,6 +52,14 @@ pub(super) unsafe fn contain_unit(
         }
         count += 1;
     }
+    if kind == IommuKind::IntelVtd && runtime.intel_irq_pages != 0 {
+        let pages = runtime.intel_irq_pages;
+        if runtime.revocation_error.is_some() {
+            let _ = unsafe { intel_irq::clear_entries(pages) };
+        } else if let Err(error) = unsafe { intel_irq::withdraw(unit, pages) } {
+            runtime.revocation_error = Some(error);
+        }
+    }
     if count == 0 {
         return (0, 0);
     }
@@ -64,7 +72,7 @@ pub(super) unsafe fn contain_unit(
         return (count, 0);
     }
     if kind == IommuKind::IntelVtd {
-        let result = unsafe { invalidate_intel_caches(unit) };
+        let result = unsafe { invalidate_intel_runtime(unit, runtime) };
         return (count, if runtime.confirm_revocation(result).is_ok() { count } else { 0 });
     }
 
@@ -83,7 +91,7 @@ unsafe fn withdraw(kind: IommuKind, base: u64, id: u16, domain: u16) -> bool {
         IommuKind::IntelVtd => {
             let root = (base + u64::from(id >> 8) * 16) as *const u64;
             let value = unsafe { read_volatile(root) };
-            if value & 1 == 0 || value & !0xfff == 0 {
+            if value & 1 == 0 || (value & !0xfff) <= base || (value & !0xfff) >= base + INTEL_TABLE_PAGES as u64 * 4096 {
                 return false;
             }
             (((value & !0xfff) + u64::from(id & 0xff) * 16) as *mut u64, 8)

@@ -1,4 +1,4 @@
-//! 機器の再認可時に、起動時の割り当てと現在の AMD-Vi の設定を照合する。
+//! 機器の再認可時に、起動時の割り当てと現在の DMA・割り込み設定を照合する。
 
 use super::*;
 use crate::effect::isolated::{Assignment, Phase};
@@ -11,7 +11,7 @@ impl DmaRemapper {
         &self, assignment: Assignment, memory: &NestedPageTable, code: &CodeRanges,
     ) -> bool {
         let requester = assignment.requester();
-        if self.topology.kind != IommuKind::AmdVi || self.topology.unit_count != 1
+        if self.topology.unit_count != 1
             || !self.unit_handles(0, 0, requester) || self.check_revocation().is_err()
         {
             return false;
@@ -19,11 +19,43 @@ impl DmaRemapper {
 
         let unit = &self.topology.units[0];
         let runtime = &self.units[0];
+        if self.topology.kind == IommuKind::IntelVtd {
+            if !self.protected_intel() || requester > 255
+                || unsafe { mmio_read_u64(unit.register_base, INTEL_ROOT_TABLE_ADDRESS) }
+                    != runtime.resources.remapping_table
+                || unsafe { ensure_intel_no_faults(unit) }.is_err()
+                || !unsafe { self.intel_interrupts_intact(requester, assignment.phase() == Phase::Active) }
+            {
+                return false;
+            }
+            if assignment.phase() == Phase::Reserved {
+                return runtime.next_domain_page == 1 && unsafe {
+                    page_matches(runtime.resources.remapping_table, None)
+                };
+            }
+            let Ok(owner) = u16::try_from(assignment.owner()) else { return false; };
+            if !matches!(assignment.phase(), Phase::Claimed | Phase::Active)
+                || !unsafe { self.intel_context_matches(requester, owner) } {
+                return false;
+            }
+            let layout = DmaLayout {
+                kind: IommuKind::IntelVtd, host_base: memory.guest_base(),
+                size: memory.guest_memory_size(), code,
+            };
+            let mapping = &runtime.domains[0];
+            let arena = TableArena {
+                base: runtime.resources.remapping_table,
+                page_count: INTEL_TABLE_PAGES, next_page: mapping.end_page,
+            };
+            return mapping.size == layout.size && mapping.host_base == layout.host_base
+                && unsafe { layout.verify(mapping.root, &arena) }.is_ok();
+        }
         if !unsafe { events::clean(unit, runtime.resources) } {
             return false;
         }
 
-        let layout = AmdLayout {
+        let layout = DmaLayout {
+            kind: IommuKind::AmdVi,
             host_base: memory.guest_base(),
             size: memory.guest_memory_size(),
             code,
@@ -31,8 +63,26 @@ impl DmaRemapper {
         unsafe { self.check_attachment(assignment.owner(), requester, assignment.phase(), layout) }
     }
 
+    // A single live guest gets the first translation tree and one context
+    // page immediately after it. Never dereference a device-supplied pointer.
+    pub(super) unsafe fn intel_context_matches(&self, requester: u16, domain: u16) -> bool {
+        let runtime = &self.units[0];
+        let mapping = &runtime.domains[0];
+        let base = runtime.resources.remapping_table;
+        if requester > 255 || domain == 0 || mapping.domain_id != domain || !mapping.restricted
+            || mapping.root != base + 4096 || mapping.end_page < 2
+            || mapping.end_page >= INTEL_TABLE_PAGES || runtime.next_domain_page != mapping.end_page + 1 {
+            return false;
+        }
+        let context = base + mapping.end_page as u64 * 4096;
+        unsafe {
+            page_matches(base, Some((0, context | 1, 0)))
+                && page_matches(context, Some((requester, mapping.root | 1, (u64::from(domain) << 8) | 2)))
+        }
+    }
+
     unsafe fn check_attachment(
-        &self, owner: u32, requester: u16, phase: Phase, layout: AmdLayout<'_>,
+        &self, owner: u32, requester: u16, phase: Phase, layout: DmaLayout<'_>,
     ) -> bool {
         let runtime = &self.units[0];
         let address = runtime.resources.remapping_table + u64::from(requester) * 32;
@@ -73,6 +123,14 @@ impl DmaRemapper {
         };
         dte == expected && unsafe { layout.verify(mapping.root, &arena) }.is_ok()
     }
+}
+
+pub(super) unsafe fn page_matches(base: u64, allowed: Option<(u16, u64, u64)>) -> bool {
+    (0..256u16).all(|index| {
+        let p = (base + u64::from(index) * 16) as *const u64;
+        let expected = allowed.filter(|a| a.0 == index).map_or((0, 0), |a| (a.1, a.2));
+        unsafe { (read_volatile(p), read_volatile(p.add(1))) == expected }
+    })
 }
 
 impl InterruptTable {
