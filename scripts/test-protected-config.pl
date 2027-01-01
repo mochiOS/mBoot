@@ -296,6 +296,19 @@ rejects($display_config =~ s/group = 3/group = 1/r, qr/invalid PCI window/);
 rejects($display_config =~ s/interrupts = 2/interrupts = 0/r, qr/invalid PCI window/);
 rejects($display_config =~ s/domain = 5/domain = 1/r, qr/invalid protected display/);
 
+my $layout = '0:32:uc:registers:0:4096,2:64:uc:buffer:4096:8192';
+my $multi = $display_config =~ s/bar = 4\nmmio_offset = 0\nmmio_bytes = 16384/bar_windows = "$layout"/r;
+my $windows = File::Temp->new();
+print {$windows} $multi;
+close $windows;
+is(read_mboot_config($windows->filename)->{devices}[1]{bar_windows}, $layout, 'mixed BAR widths');
+rejects($multi =~ s/2:64/0:64/r, qr/overlapping BAR/);
+rejects($multi =~ s/0:32/1:64/r, qr/overlapping BAR/);
+rejects($multi =~ s/:uc:/:wb:/r, qr/invalid BAR/);
+rejects($multi =~ s/4096:8192/4294963200:8192/r, qr/invalid BAR/);
+rejects($multi =~ s/8192/262144/r, qr/invalid BAR/);
+rejects($multi =~ s/bar_windows/bar = 0\nbar_windows/r, qr/ambiguous PCI/);
+
 my $input_path = "$FindBin::Bin/../config/qemu-system-input.toml";
 my $input_profile = read_mboot_config($input_path);
 is($input_profile->{devices}[2]{kind}, 'usb', 'dedicated input controller');

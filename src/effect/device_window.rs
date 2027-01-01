@@ -12,7 +12,55 @@ const PHYSICAL_GROUP: u8 = 1 | (1 << 4) | (1 << 5);
 const TAG: &[u8] = b"mBoot-PCI-Window-1";
 const RECORD: usize = TAG.len() + OFFER_BYTES + 64;
 
+pub const MAX_OBSERVATION: usize = OFFER_BYTES + 32;
+pub const BAR_BYTES: usize = 12;
+
+fn record_size(file: &[u8]) -> Option<usize> {
+    let policy = file.get(TAG.len()..TAG.len() + OFFER_BYTES)?;
+    let count = if matches!(policy[0], 7 | 8) { usize::from(policy[40]) } else { 0 };
+    Some(RECORD + count * BAR_BYTES)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Regions {
+    pub rows: [[u8; BAR_BYTES]; 6],
+    pub count: usize,
+    pub digest: [u8; 32],
+}
+
+impl Regions {
+    fn decode(bytes: &[u8], access: Access) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+
+        let count = usize::from(access.bar);
+        if !(2..=6).contains(&count) || bytes.len() != count * BAR_BYTES || access.mmio_offset != 0 {
+            return None;
+        }
+
+        let mut rows = [[0; BAR_BYTES]; 6];
+        let mut next = 0;
+        let mut total = 0u64;
+        for (row, source) in rows.iter_mut().zip(bytes.chunks_exact(BAR_BYTES)) {
+            row.copy_from_slice(source);
+            if row[0] < next || row[0] > 5 || !matches!(row[1], 32 | 64)
+                || row[2] != 1 || !matches!(row[3], 1 | 2) {
+                return None;
+            }
+            next = row[0] + row[1] / 32;
+            let offset = u32::from_le_bytes(row[4..8].try_into().ok()?);
+            let length = u32::from_le_bytes(row[8..].try_into().ok()?);
+            if next > 6 || length == 0 || (offset | length) & 4095 != 0
+                || u64::from(offset) + u64::from(length) > 1 << 32 {
+                return None;
+            }
+            total += u64::from(length);
+        }
+        (total == access.mmio_bytes).then(|| Self { rows, count, digest: Sha256::digest(bytes).into() })
+    }
+}
+
 pub struct Window {
+    pub(crate) regions: Option<Regions>,
     policy: [u8; OFFER_BYTES],
     requester: u16,
     lifetime_ms: u32,
@@ -23,7 +71,7 @@ pub struct Window {
 pub fn encode_windows(
     out: &mut [u8],
     windows: &[Window],
-    measured: &[[u8; OFFER_BYTES]],
+    measured: &[[u8; MAX_OBSERVATION]],
     plans: &[[u8; 24]],
 ) -> Option<usize> {
     if windows.len() != measured.len() || windows.len() > 2
@@ -32,29 +80,40 @@ pub fn encode_windows(
         return None;
     }
 
-    let pair = 2 * OFFER_BYTES;
-    let end = windows.len() * pair;
+    let end = windows.iter().map(|window| 2 * window.span()).sum::<usize>();
     let size = end + plans.as_flattened().len();
     let (records, mappings) = out.get_mut(..size)?.split_at_mut(end);
-    for ((record, window), observed) in records.chunks_exact_mut(pair).zip(windows).zip(measured) {
-        record[..OFFER_BYTES].copy_from_slice(window.policy());
-        record[OFFER_BYTES..].copy_from_slice(observed);
+    let mut cursor = 0;
+    for (window, observed) in windows.iter().zip(measured) {
+        let span = window.span();
+        let (policy, frame) = records[cursor..cursor + 2 * span].split_at_mut(span);
+        policy[..OFFER_BYTES].copy_from_slice(window.policy());
+        if let Some(regions) = &window.regions {
+            policy[OFFER_BYTES..].copy_from_slice(&regions.digest);
+        }
+        frame.copy_from_slice(&observed[..span]);
+        cursor += 2 * span;
     }
     mappings.copy_from_slice(plans.as_flattened());
     Some(size)
 }
 
 impl Window {
+    pub fn span(&self) -> usize {
+        if self.regions.is_some() { MAX_OBSERVATION } else { OFFER_BYTES }
+    }
+
     pub fn authenticate(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
         Self::authenticate_for(file, key, DISPLAY_PROFILE)
     }
 
     pub fn authenticate_pair(file: &[u8], key: [u8; 32]) -> Result<(Self, Self), crate::Error> {
-        if file.len() != 2 * RECORD {
+        let first = record_size(file).ok_or(crate::Error::InvalidManifest)?;
+        if first >= file.len() {
             return Err(crate::Error::InvalidManifest);
         }
 
-        let (display, input) = file.split_at(RECORD);
+        let (display, input) = file.split_at(first);
         let output = Self::authenticate(display, key)?;
         let controller = Self::authenticate_input(input, key)?;
         if output.lifetime_ms != controller.lifetime_ms
@@ -70,7 +129,7 @@ impl Window {
     // A live image may carry several independently signed placements of
     // the same input window. Never infer permissions from a PCI class.
     pub fn input_records(file: &[u8]) -> impl Iterator<Item = &[u8]> {
-        file.chunks(RECORD)
+        file.chunks(record_size(file).unwrap_or(RECORD))
     }
 
     pub fn select_input(file: &[u8], key: [u8; 32], devices: &[crate::pci::PciFunction])
@@ -79,6 +138,7 @@ impl Window {
         let mut records = Self::input_records(file);
         let first = Self::authenticate_input(records.next()?, key).ok()?;
         let template = first.policy;
+        let first_regions = first.regions;
         let mut selected = None;
         let mut slots = 0u32;
         for candidate in core::iter::once(Ok(first)).chain(records.map(|r| Self::authenticate_input(r, key))) {
@@ -86,7 +146,7 @@ impl Window {
             if window.is_physical() { return None; }
             let bit = 1u32.checked_shl(u32::from(window.requester >> 3))?;
             if slots & bit != 0 || window.policy[..4] != template[..4]
-                || window.policy[8..] != template[8..] {
+                || window.policy[8..] != template[8..] || window.regions != first_regions {
                 return None;
             }
             slots |= bit;
@@ -109,29 +169,34 @@ impl Window {
     fn authenticate_for(file: &[u8], key: [u8; 32], expected: u8) -> Result<Self, crate::Error> {
         use crate::Error::{InvalidManifest, UnsupportedDomainConfig};
 
-        if file.len() != RECORD || !file.starts_with(TAG) {
+        if record_size(file) != Some(file.len()) || !file.starts_with(TAG) {
             return Err(InvalidManifest);
         }
-        let (message, signature) = file.split_at(TAG.len() + OFFER_BYTES);
+        let (message, signature) = file.split_at(file.len() - 64);
         verify_signature(key, message, signature).map_err(|_| InvalidManifest)?;
-        let policy: [u8; OFFER_BYTES] = message[TAG.len()..].try_into().map_err(|_| InvalidManifest)?;
+        let policy: [u8; OFFER_BYTES] = message[TAG.len()..TAG.len() + OFFER_BYTES].try_into().map_err(|_| InvalidManifest)?;
 
         // 署名者は登録済みの方式を選べるが、新しい方式を追加することはできない。
         if policy[1] != expected {
             return Err(UnsupportedDomainConfig);
         }
-        Self::decode(policy).ok_or(InvalidManifest)
+        Self::decode_regions(policy, &message[TAG.len() + OFFER_BYTES..]).ok_or(InvalidManifest)
     }
 
+    #[cfg(test)]
     fn decode(policy: [u8; OFFER_BYTES]) -> Option<Self> {
+        Self::decode_regions(policy, &[])
+    }
+
+    fn decode_regions(policy: [u8; OFFER_BYTES], bytes: &[u8]) -> Option<Self> {
         let requester = u16::from_le_bytes(policy[4..6].try_into().ok()?);
         let group = u16::from_le_bytes(policy[6..8].try_into().ok()?);
         let lifetime_ms = u32::from_le_bytes(policy[8..12].try_into().ok()?);
 
         let owner = u32::from_le_bytes(policy[12..16].try_into().ok()?);
         let assignment = match policy[0] {
-            5 => Assignment::new(owner, requester)?,
-            6 => Assignment::physical(owner, requester, group)?,
+            5 | 7 => Assignment::new(owner, requester)?,
+            6 | 8 => Assignment::physical(owner, requester, group)?,
             _ => return None,
         };
         if policy[2..4] != [0, 1]
@@ -153,14 +218,24 @@ impl Window {
         if !(1..=ISOLATED_DMA_BYTES).contains(&access.dma_bytes)
             || access.mmio_bytes == 0
             || access.mmio_bytes > DEVICE_WINDOW_BYTES.checked_sub(u64::from(access.mmio_offset))?
-            || access.bar >= 6
+            || (policy[0] < 7 && access.bar >= 6)
             || !(1..=mnu_abi::hypervisor::PCI_DEVICE_INTERRUPT_COUNT)
                 .contains(&usize::from(access.interrupts))
             || (access.dma_bytes | access.mmio_bytes | u64::from(access.mmio_offset)) & 4095 != 0
         {
             return None;
         }
+        let regions = if policy[0] >= 7 {
+            let regions = Regions::decode(bytes, access)?;
+            if policy[1] == INPUT_PROFILE && regions.rows[0][0] != 0 {
+                return None;
+            }
+            Some(regions)
+        } else {
+            None
+        };
         Some(Self {
+            regions,
             policy,
             requester,
             lifetime_ms,
@@ -175,7 +250,7 @@ impl Window {
     }
 
     pub fn is_physical(&self) -> bool {
-        self.policy[0] == 6
+        matches!(self.policy[0], 6 | 8)
     }
 
     pub fn assignment(&self) -> Option<Assignment> {
@@ -245,7 +320,7 @@ impl Window {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -270,12 +345,57 @@ mod tests {
         (file, key.verifying_key().to_bytes())
     }
 
+    pub(crate) fn signed_regions() -> ([u8; RECORD + 24], [u8; 32]) {
+        let mut file = [0; RECORD + 24];
+        let (message, signature) = file.split_at_mut(RECORD + 24 - 64);
+        let (header, rows) = message.split_at_mut(RECORD - 64);
+        header.copy_from_slice(&signed(DISPLAY_PROFILE, 2).0[..RECORD - 64]);
+        header[TAG.len()] = 7;
+        header[TAG.len() + 33] = 0x30;
+        rows.copy_from_slice(&[
+            0, 32, 1, 1, 0, 0, 0, 0, 0, 16, 0, 0,
+            2, 64, 1, 2, 0, 16, 0, 0, 0, 32, 0, 0,
+        ]);
+
+        let key = SigningKey::from_bytes(&[8; 32]);
+        signature.copy_from_slice(&key.sign(message).to_bytes());
+        (file, key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn signed_windows_bind_the_entire_bar_list() {
+        let (mut file, key) = signed_regions();
+        let display = Window::authenticate(&file, key).unwrap();
+        let access = display.access();
+        let start = RECORD - 64;
+        let rows = &file[start..start + 24];
+        for (index, value) in [(1, 16), (2, 2), (12, 0), (12, 5), (21, 16)] {
+            let mut corrupt = [0; 24];
+            corrupt.copy_from_slice(rows);
+            corrupt[index] = value;
+            assert!(Regions::decode(&corrupt, access).is_none());
+        }
+
+        let (usb, _) = signed(INPUT_PROFILE, 4);
+        let input = Window::authenticate_input(&usb, key).unwrap();
+        let digest = display.regions.unwrap().digest;
+        let mut out = [0; 304];
+        let measured = [[0; MAX_OBSERVATION]; 2];
+        let windows = [display, input];
+        assert_eq!(encode_windows(&mut out, &windows, &measured, &[[0; 24]; 2]), Some(304));
+        assert_eq!(out[48..80], digest);
+        assert_eq!(out[160..208], *windows[1].policy());
+        assert!(Window::authenticate(&file[..file.len() - 1], key).is_err());
+        file[start + 17] ^= 16;
+        assert!(Window::authenticate(&file, key).is_err());
+    }
+
     #[test]
     fn window_records_preserve_plans_and_check_capacity_before_writing() {
         let (file, key) = signed(DISPLAY_PROFILE, 2);
         let (usb, _) = signed(INPUT_PROFILE, 4);
         let devices = [Window::authenticate(&file, key).unwrap(), Window::authenticate_input(&usb, key).unwrap()];
-        let measured = [[7; OFFER_BYTES], [8; OFFER_BYTES]];
+        let measured = [[7; MAX_OBSERVATION], [8; MAX_OBSERVATION]];
         let plans = [[1; 24], [2; 24]];
         let mut out = [0; 240];
         assert_eq!(encode_windows(&mut out[..239], &devices, &measured, &plans), None);
@@ -285,9 +405,9 @@ mod tests {
 
         assert_eq!(encode_windows(&mut out, &devices, &measured, &plans), Some(240));
         assert_eq!(&out[..48], devices[0].policy());
-        assert_eq!(out[48..96], measured[0]);
+        assert_eq!(out[48..96], measured[0][..48]);
         assert_eq!(&out[96..144], devices[1].policy());
-        assert_eq!(out[144..192], measured[1]);
+        assert_eq!(out[144..192], measured[1][..48]);
         assert_eq!(out[192..216], plans[0]);
         assert_eq!(out[216..], plans[1]);
 

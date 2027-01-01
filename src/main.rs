@@ -1555,7 +1555,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         firmware_display::reserve_scanout(iommu_topology.as_mut(), requester);
     }
     #[cfg(feature = "ea-protected")]
-    let mut measured = [[0u8; isolated::OFFER_BYTES]; 2];
+    let mut measured = [[0u8; mboot::effect::device_window::MAX_OBSERVATION]; 2];
     #[cfg(feature = "ea-protected")]
     for (slot, policy) in windows.iter().enumerate() {
         let groups = iommu_topology.as_ref().and_then(|topology| topology.dma_aliases())
@@ -1577,12 +1577,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
         let observed = unsafe { descriptor.restrict_window(policy, bytes) }
             .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
-        if policy.policy()[1] == INPUT_PROFILE {
+        if descriptor.region_digest().is_some() {
+            serial::print(format_args!("[mBoot] PCI {:04x} regions={} bytes={} interrupts={} MSI-X reserved\n",
+                descriptor.requester, observed.bar, observed.mmio_bytes, observed.interrupts));
+        } else if policy.policy()[1] == INPUT_PROFILE {
             serial::print(format_args!("[mBoot] xHCI {:04x} BAR{} offset={} bytes={} interrupts={} MSI-X reserved\n",
                 descriptor.requester, observed.bar, observed.mmio_offset, observed.mmio_bytes, observed.interrupts));
         }
-        measured[slot] = assignments[slot].offer_window(policy, &groups, observed)
+        let frame = assignments[slot].offer_window(policy, &groups, observed)
             .unwrap_or_else(|| halt_with_error("PCI contract", mboot::Error::DeviceQuarantineFailed));
+        measured[slot][..isolated::OFFER_BYTES].copy_from_slice(&frame);
+        if let Some(digest) = descriptor.region_digest() {
+            measured[slot][isolated::OFFER_BYTES..].copy_from_slice(&digest);
+        }
     }
     let mut devices =
         match DeviceTable::from_pci(quarantine.inventory(), deferred_display, &device_policies) {
@@ -3493,9 +3500,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
                     .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
             } else if live_input.is_some() {
-                let mut record = [0u8; 2 * isolated::OFFER_BYTES + 24];
+                let mut buffer = [0u8; 2 * mboot::effect::device_window::MAX_OBSERVATION + 24];
+                let record = &mut buffer[..2 * windows[0].span() + 24];
                 if input_offered || mboot::effect::device_window::encode_windows(
-                    &mut record, &windows, &measured[..1], plans,
+                    record, &windows, &measured[..1], plans,
                 ) != Some(record.len()) {
                     HYPERCALL_INVALID_ARGUMENT
                 } else if let Some(page) = ea_control_page(runtime, record.len() as u64) {

@@ -59,6 +59,7 @@ const MAX_INVENTORY_FUNCTIONS: usize = 256;
 mod config;
 pub mod inventory;
 mod groups;
+mod regions;
 mod topology;
 #[cfg(not(feature = "ea-protected"))]
 mod firmware;
@@ -215,6 +216,7 @@ pub struct PciDescriptor {
     #[cfg(not(feature = "ea-protected"))]
     original_vmd_config: Option<u16>,
     guest_window: Option<PciBar>,
+    mapping: Option<regions::Mapping>,
     identity: u32,
     original_bars: [u32; MAX_BARS],
     approved: Option<ApprovedWindow>,
@@ -329,6 +331,7 @@ impl AssignmentTable {
                     #[cfg(not(feature = "ea-protected"))]
                     original_vmd_config: None,
                     guest_window: None,
+                    mapping: None,
                     identity: 0,
                     original_bars: [0; MAX_BARS],
                     approved: None,
@@ -371,6 +374,7 @@ impl AssignmentTable {
         if domain_id == 0
             || descriptor.requester == 0
             || descriptor.bar_count == 0
+            || descriptor.bar_count > MAX_BARS
             || window_start & 0xfff != 0
             || window_size == 0
             || window_size & 0xfff != 0
@@ -389,40 +393,8 @@ impl AssignmentTable {
         let window_end = window_start
             .checked_add(window_size)
             .ok_or(PciError::DeviceWindowExhausted)?;
-        let mut next = window_start;
-        for bar in &mut descriptor.bars[..descriptor.bar_count] {
-            if compact {
-                // Native guests use the resource table, so high host BARs can
-                // occupy disjoint low guest pages without rewriting PCI config.
-                let (_, len) = bar.host_page_range().ok_or(PciError::InvalidBar)?;
-                bar.guest_address = next.checked_add(bar.physical_address & 0xfff)
-                    .ok_or(PciError::DeviceWindowExhausted)?;
-                next = next.checked_add(len).filter(|end| *end <= window_end)
-                    .ok_or(PciError::DeviceWindowExhausted)?;
-                continue;
-            }
-            let end = bar
-                .physical_address
-                .checked_add(bar.length)
-                .ok_or(PciError::DeviceWindowExhausted)?;
-            if bar.physical_address < window_start || end > window_end {
-                return Err(PciError::DeviceWindowExhausted);
-            }
-            // The guest sees the firmware-assigned BAR address, but nested page
-            // tables still expose only this exact range. Keeping the address
-            // avoids truncating 32-bit BARs and naturally preserves the
-            // alignment required by large GPU apertures.
-            bar.guest_address = bar.physical_address;
-        }
-        if let Some(window) = descriptor.guest_window.as_mut() {
-            let bar = descriptor.bars[..descriptor.bar_count]
-                .iter()
-                .find(|bar| bar.index == window.index)
-                .ok_or(PciError::InvalidBar)?;
-            window.guest_address = bar.guest_address
-                .checked_add(window.physical_address - bar.physical_address)
-                .ok_or(PciError::DeviceWindowExhausted)?;
-        }
+        descriptor.place_bars(window_start, window_end, compact)?;
+
         self.assignments[slot] = Assignment {
             config: None,
             valid: true,
@@ -798,7 +770,7 @@ impl AssignmentTable {
         if assignment.active != active || &approved.policy != window.policy()
             || approved.policy[12..16] != owner.to_le_bytes()
             || !assignment.matches_interrupts(approved.entries)
-            || !descriptor.matches_window(window.access(), approved)
+            || !descriptor.matches_regions(window, approved)
         {
             return false;
         }
@@ -922,10 +894,60 @@ impl PciDescriptor {
     /// The host keeps the physical BARs for MSI-X and reset. Mapping, resource
     /// queries and teardown must all use the same restricted guest view.
     pub fn guest_bars(&self) -> &[PciBar] {
+        if let Some(mapping) = &self.mapping {
+            return &mapping.bars[..mapping.count];
+        }
         match &self.guest_window {
             Some(window) => core::slice::from_ref(window),
             None => &self.bars[..self.bar_count],
         }
+    }
+
+    fn place_bars(&mut self, window_start: u64, window_end: u64, compact: bool) -> Result<(), PciError> {
+        if let Some(mapping) = &mut self.mapping {
+            if !compact || self.guest_window.is_some() {
+                return Err(PciError::InvalidState);
+            }
+            mapping.place(window_start, window_end).ok_or(PciError::DeviceWindowExhausted)?;
+            self.bars[0].guest_address = window_start;
+            return Ok(());
+        }
+
+        let mut next = window_start;
+        for bar in &mut self.bars[..self.bar_count] {
+            if compact {
+                // Native guests use the resource table, so high host BARs can
+                // occupy disjoint low guest pages without rewriting PCI config.
+                let (_, len) = bar.host_page_range().ok_or(PciError::InvalidBar)?;
+                bar.guest_address = next.checked_add(bar.physical_address & 0xfff)
+                    .ok_or(PciError::DeviceWindowExhausted)?;
+                next = next.checked_add(len).filter(|end| *end <= window_end)
+                    .ok_or(PciError::DeviceWindowExhausted)?;
+                continue;
+            }
+            let end = bar
+                .physical_address
+                .checked_add(bar.length)
+                .ok_or(PciError::DeviceWindowExhausted)?;
+            if bar.physical_address < window_start || end > window_end {
+                return Err(PciError::DeviceWindowExhausted);
+            }
+            // The guest sees the firmware-assigned BAR address, but nested page
+            // tables still expose only this exact range. Keeping the address
+            // avoids truncating 32-bit BARs and naturally preserves the
+            // alignment required by large GPU apertures.
+            bar.guest_address = bar.physical_address;
+        }
+        if let Some(window) = self.guest_window.as_mut() {
+            let bar = self.bars[..self.bar_count]
+                .iter()
+                .find(|bar| bar.index == window.index)
+                .ok_or(PciError::InvalidBar)?;
+            window.guest_address = bar.guest_address
+                .checked_add(window.physical_address - bar.physical_address)
+                .ok_or(PciError::DeviceWindowExhausted)?;
+        }
+        Ok(())
     }
 
     fn restrict_registers(&mut self, access: crate::effect::isolated::Access, limit: u64) -> Option<()> {
@@ -967,6 +989,15 @@ impl PciDescriptor {
         let table = unsafe { read_u32(bus, slot, function, cap + 4) };
         let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
         let entries = (control & 0x7ff) + 1;
+        if self.mapping.is_some() || self.guest_window.is_some() || dma_bytes != policy.access().dma_bytes {
+            return None;
+        }
+        if let Some(regions) = &policy.regions {
+            let approved = ApprovedWindow { policy: *policy.policy(), entries, table, pending };
+            self.mapping = Some(self.measure_regions(regions, policy.access(), approved)?);
+            self.approved = Some(approved);
+            return Some(policy.access());
+        }
         if policy.policy()[1] == crate::effect::device_window::INPUT_PROFILE {
             self.check_input_window(policy.access(), table, pending)?;
         }
@@ -982,6 +1013,17 @@ impl PciDescriptor {
             interrupts: select_interrupt_mode(usize::from(entries), false)?.interrupt_count() as u8,
             mmio_offset: u32::try_from(window.physical_address.checked_sub(original.physical_address)?).ok()?,
         })
+    }
+
+    fn matches_regions(&self, policy: &crate::effect::device_window::Window, approved: ApprovedWindow) -> bool {
+        let Some(regions) = &policy.regions else {
+            return self.mapping.is_none() && self.matches_window(policy.access(), approved);
+        };
+        let Some(saved) = &self.mapping else { return false };
+        let Some(mut expected) = self.measure_regions(regions, policy.access(), approved) else { return false };
+        let start = self.bars[0].guest_address;
+        let Some(end) = start.checked_add(policy.access().mmio_bytes) else { return false };
+        expected.place(start, end).is_some() && expected == *saved && self.guest_window.is_none()
     }
 
     fn matches_window(&self, access: crate::effect::isolated::Access, approved: ApprovedWindow) -> bool {
@@ -1111,6 +1153,13 @@ impl PciDescriptor {
     fn restrict_msix(
         &mut self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32,
     ) -> Option<()> {
+        self.guest_window = Some(self.checked_msix_bar(access, entries, table, pending, false)?);
+        Some(())
+    }
+
+    fn checked_msix_bar(
+        &self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32, partial: bool,
+    ) -> Option<PciBar> {
         // テーブルの長さと、VM に公開する割り込み本数は異なる。
         let mode = select_interrupt_mode(usize::from(entries), false)?;
         if mode.interrupt_count() != usize::from(access.interrupts) {
@@ -1123,7 +1172,8 @@ impl PciDescriptor {
             return None;
         }
         let mut candidate = *self;
-        candidate.restrict_registers(access, crate::manifest::DEVICE_WINDOW_BYTES)?;
+        let limit = if partial { u64::MAX } else { crate::manifest::DEVICE_WINDOW_BYTES };
+        candidate.restrict_registers(access, limit)?;
         let window = candidate.guest_window?;
         let end = window.physical_address.checked_add(window.length)?;
         // insert_native は非公開の BAR にもページ単位でアドレスを予約する。
@@ -1131,7 +1181,7 @@ impl PciDescriptor {
         let mut remaining = crate::manifest::DEVICE_WINDOW_BYTES;
         for bar in bars {
             let (base, length) = bar.host_page_range()?;
-            remaining = remaining.checked_sub(length)?;
+            if !partial { remaining = remaining.checked_sub(length)?; }
             if bar.index == window.index {
                 continue;
             }
@@ -1161,8 +1211,7 @@ impl PciDescriptor {
             table_range = Some((start, stop));
         }
 
-        self.guest_window = Some(window);
-        Some(())
+        Some(window)
     }
 }
 
@@ -2329,6 +2378,59 @@ mod tests {
             descriptor.bar_count += 1;
         }
         descriptor
+    }
+
+    #[test]
+    fn mixed_bars_expose_only_signed_pages_and_retire_together() {
+        use crate::effect::device_window::{Window, tests::signed_regions};
+
+        let (file, key) = signed_regions();
+        let window = Window::authenticate(&file, key).unwrap();
+        let approved = ApprovedWindow {
+            policy: *window.policy(),
+            entries: 4,
+            table: 0x3000,
+            pending: 0x3800,
+        };
+        let mut device = descriptor(0x38, &[0x8000, 0x100000, 0x1000]);
+        device.bars[1].index = 2;
+        device.bars[1].physical_address = 1 << 32;
+        device.bars[2].index = 4;
+        device.original_bars = [0x80000000, 0, 12, 1, 0x80200000, 0];
+
+        let measure = |d: &PciDescriptor| d.measure_regions(
+            window.regions.as_ref().unwrap(), window.access(), approved,
+        );
+        let mut bad = device;
+        bad.original_bars[2] = 4;
+        assert!(measure(&bad).is_none());
+        bad = device;
+        bad.bars[1].length = 0x2000;
+        assert!(measure(&bad).is_none());
+        bad = device;
+        bad.bars[2].physical_address = device.bars[0].physical_address;
+        assert!(measure(&bad).is_none());
+        let overlap = ApprovedWindow { table: 0x1002, ..approved };
+        assert!(device.measure_regions(window.regions.as_ref().unwrap(), window.access(), overlap).is_none());
+
+        device.mapping = Some(measure(&device).unwrap());
+        let mut table = AssignmentTable::new();
+        assert!(table.insert_native(6, device, 0x4000, 0x2000).is_err());
+        let bars = table.insert_native(6, device, 0x4000, 0x3000).unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].guest_address, 0x4000);
+        assert_eq!(bars[1].guest_address, 0x5000);
+        assert_eq!(bars[1].physical_address, 0x1_0000_1000);
+        assert_eq!(bars[1].length, 0x2000);
+        assert!(table.assigned_bar(6, 0x38, 4).is_none());
+
+        let mut assigned = table.assignment(6, 0x38).unwrap().descriptor;
+        assert!(assigned.matches_regions(&window, approved));
+        assigned.mapping.as_mut().unwrap().bars[1].guest_address += 4096;
+        assert!(!assigned.matches_regions(&window, approved));
+        table.remove(6, 0x38).unwrap();
+        assert!(table.assigned_bar(6, 0x38, 0).is_none());
+        assert!(table.assigned_bar(6, 0x38, 2).is_none());
     }
 
     #[test]

@@ -96,17 +96,42 @@ sub valid_placement {
 
 sub validate_window {
     my ($path, $adapter, $window) = @_;
-    for my $key (qw(group bar mmio_offset mmio_bytes interrupts)) {
+    for my $key (qw(group interrupts)) {
         !exists $adapter->{$key} && defined $window->{$key} && $window->{$key} =~ /^\d+$/
             or die "$path: invalid PCI window $key\n";
     }
     $window->{group} >= 2 && $window->{group} <= 256
         && (exists $window->{placement} || $window->{group} == ($window->{requester} >> 3) - 2)
-        && $window->{bar} < 6
+        && $window->{interrupts} >= 1
+        && $window->{interrupts} <= 2
+        or die "$path: invalid PCI window bounds\n";
+
+    if (exists $window->{bar_windows}) {
+        !exists $adapter->{bar_windows} && !(grep { exists $window->{$_} } qw(bar mmio_offset mmio_bytes))
+            or die "$path: ambiguous PCI window\n";
+        my @ranges = split /,/, $window->{bar_windows}, -1;
+        my ($next, $total) = (0, 0);
+        for my $range (@ranges) {
+            $range =~ /\A([0-5]):(32|64):uc:(registers|buffer):([0-9]{1,10}):([0-9]{1,10})\z/
+                or die "$path: invalid BAR window\n";
+            my ($index, $bits, $offset, $bytes) = ($1, $2, $4, $5);
+            $index >= $next or die "$path: overlapping BAR layout\n";
+            $next = $index + $bits / 32;
+            $next <= 6 && $bytes && !($offset % 4096) && !($bytes % 4096)
+                && $offset + $bytes <= 4294967296 or die "$path: invalid BAR layout\n";
+            $total += $bytes;
+        }
+        @ranges >= 2 && $total <= 262144 or die "$path: invalid BAR total\n";
+        return;
+    }
+    for my $key (qw(bar mmio_offset mmio_bytes)) {
+        !exists $adapter->{$key} && defined $window->{$key} && $window->{$key} =~ /^\d+$/
+            or die "$path: invalid PCI window $key\n";
+    }
+    $window->{bar} < 6
         && $window->{mmio_offset} <= 0xffffffff && !($window->{mmio_offset} & 4095)
         && $window->{mmio_bytes} > 0 && $window->{mmio_bytes} <= 262144 - $window->{mmio_offset}
-        && !($window->{mmio_bytes} & 4095) && $window->{interrupts} >= 1
-        && $window->{interrupts} <= 2
+        && !($window->{mmio_bytes} & 4095)
         or die "$path: invalid PCI window bounds\n";
 }
 
@@ -384,7 +409,7 @@ sub read_mboot_config {
                 or die "$path: invalid live input slots\n";
             $device_keys{input_slots} = 1;
         }
-        $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts);
+        $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts bar_windows);
     }
     for my $device (@devices) {
         for my $key (sort keys %$device) {

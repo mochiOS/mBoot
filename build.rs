@@ -92,7 +92,21 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_PCI_WINDOW");
         let record = b"mBoot-PCI-Window-1".len() + 48 + 64;
-        assert!(bytes.len().is_multiple_of(record) && (1..=27).contains(&(bytes.len() / record)));
+        let mut rest = bytes.as_slice();
+        let mut count = 0;
+        while !rest.is_empty() {
+            let header = rest.get(..record).expect("truncated PCI window");
+            let policy = &header[b"mBoot-PCI-Window-1".len()..];
+            let extra = if matches!(policy[0], 7 | 8) {
+                assert!((2..=6).contains(&policy[40]));
+                usize::from(policy[40]) * 12
+            } else {
+                0
+            };
+            rest = rest.get(record + extra..).expect("truncated PCI regions");
+            count += 1;
+        }
+        assert!((1..=27).contains(&count));
         bytes
     }).unwrap_or_default();
 

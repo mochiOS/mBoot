@@ -95,7 +95,7 @@ impl Volume {
         monitor: &RuntimeDomain,
         inventory: &[mboot::pci::PciFunction],
         windows: &[mboot::effect::device_window::Window],
-        measured: &[[u8; 48]],
+        measured: &[[u8; mboot::effect::device_window::MAX_OBSERVATION]],
         plans: &[[u8; 24]],
     ) -> Option<u64> {
         if self.offered {
@@ -106,7 +106,7 @@ impl Volume {
             return None;
         }
 
-        let mut bytes = [0u8; 288];
+        let mut bytes = [0u8; 48 + 2 * (2 * mboot::effect::device_window::MAX_OBSERVATION + 24)];
         bytes[..24].copy_from_slice(&frame);
         bytes[..2].copy_from_slice(&[4, 3]);
         bytes[32..40].copy_from_slice(&mboot::effect::data::SECTORS.to_le_bytes());

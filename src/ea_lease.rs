@@ -1,7 +1,7 @@
 //! 表示・入力の再検査。IPM の制御ページが空いている間だけ要求を渡す。
 
 use super::{ea_control_page, ea_display, ea_input, RuntimeDomain};
-use mboot::effect::{device_window::Window, isolated::{Assignment, Phase, OFFER_BYTES}};
+use mboot::effect::{device_window::{Window, MAX_OBSERVATION}, isolated::{Assignment, Phase}};
 use mboot::iommu::DmaRemapper;
 use mboot::pci::{AssignmentTable, QuarantineReport};
 
@@ -180,7 +180,7 @@ pub fn request(
     quarantine: &QuarantineReport,
     assignments: &[Assignment],
     windows: &[Window],
-    measured: &[[u8; OFFER_BYTES]; 2],
+    measured: &[[u8; MAX_OBSERVATION]; 2],
     (serial, elapsed): (u64, u64),
     boot_epoch: u64,
 ) -> Option<()> {
@@ -189,13 +189,15 @@ pub fn request(
         return None;
     }
 
-    let mut frame = [0u8; 264];
+    let mut buffer = [0u8; 264 + 4 * 32];
+    let body = 256 + windows.iter().map(|w| 2 * (w.span() - 48)).sum::<usize>();
+    let frame = buffer.get_mut(..body + 8)?;
     frame[..8].copy_from_slice(&serial.to_le_bytes());
     frame[8..16].copy_from_slice(&elapsed.to_le_bytes());
     mboot::effect::device_window::encode_windows(
-        &mut frame[16..256], windows, &measured[..windows.len()], &plans[..windows.len()],
+        &mut frame[16..body], windows, &measured[..windows.len()], &plans[..windows.len()],
     )?;
-    frame[256..].copy_from_slice(&boot_epoch.to_le_bytes());
+    frame[body..].copy_from_slice(&boot_epoch.to_le_bytes());
     let address = ea_control_page(&domains[ipm], frame.len() as u64)?;
     // IPM の停止中に専用ページの検証済み範囲だけを更新する。
     unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), address as *mut u8, frame.len()) };

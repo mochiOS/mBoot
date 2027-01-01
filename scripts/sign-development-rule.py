@@ -91,11 +91,34 @@ def window_bodies(config, unregistered, input_fault=None):
 def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     # 列挙番号は実機で決まる。所有者、資源範囲、起動からの期限を署名する。
     version = 6 if device.get("placement") == "physical" else 5
+    regions = b""
+    if "bar_windows" in device:
+        if any(key in device for key in ("bar", "mmio_offset", "mmio_bytes")):
+            raise ValueError("ambiguous PCI window")
+        entries = device["bar_windows"].split(",")
+        if not 2 <= len(entries) <= 6:
+            raise ValueError("invalid PCI region count")
+        total = next_index = 0
+        for entry in entries:
+            index, width, cache, usage, offset, length = entry.split(":")
+            index, width, offset, length = map(int, (index, width, offset, length))
+            if (width not in (32, 64) or cache != "uc" or index < next_index
+                    or offset < 0 or length <= 0 or (offset | length) & 4095
+                    or offset + length > 1 << 32):
+                raise ValueError("invalid PCI region")
+            next_index = index + width // 32
+            total += length
+            if next_index > 6 or total > 256 * 1024:
+                raise ValueError("invalid PCI region bounds")
+            purpose = {"registers": 1, "buffer": 2}[usage]
+            regions += pack("<4BII", index, width, 1, purpose, offset, length)
+        version += 2
+        device = dict(device, bar=len(entries), mmio_offset=0, mmio_bytes=total)
     return b"mBoot-PCI-Window-1" + pack(
         "<4BHHIIQQQ4BI", version, profile, 0, 1, device["requester"], device["group"], lifetime_ms,
         driver["id"], 1, dma_bytes, device["mmio_bytes"],
         device["bar"], device["interrupts"], 3, 0, device["mmio_offset"],
-    )
+    ) + regions
 
 
 def sign(directory, pages_only=False, config=None, unregistered=False, input_fault=None,
