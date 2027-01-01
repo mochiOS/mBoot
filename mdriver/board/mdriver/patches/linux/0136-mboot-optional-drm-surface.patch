@@ -1,0 +1,35 @@
+Subject: [PATCH] mboot: omit DRM scanout from guests without fbdev emulation
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -4168,6 +4168,7 @@
+ 	.notifier_call = mboot_fb_event,
+ };
+ 
++#ifdef CONFIG_DRM_FBDEV_EMULATION
+ /* 表示 VM 内で Linux が登録した画面だけを確認する。通知に権限は伴わない。 */
+ extern struct fb_info *get_fb_info(unsigned int idx);
+ extern void put_fb_info(struct fb_info *info);
+@@ -4205,6 +4206,7 @@
+ }
+ 
+ static struct kobj_attribute mboot_display_ready_attr = __ATTR_WO(mboot_display_ready);
++#endif
+ 
+ /* The host owns the MSI-X pages. Report readiness only after init has
+  * successfully used the assigned disk through the Linux block layer. */
+@@ -4284,9 +4286,14 @@
+ 			return -ENODEV;
+ 		if (mboot_control_device_kind(&mboot_pci_devices[0].info) == MBOOT_DEVICE_KIND_USB)
+ 			return sysfs_create_file(kernel_kobj, &mboot_input_ready_attr.attr);
++#ifdef CONFIG_DRM_FBDEV_EMULATION
+ 		/* 表示用 VM はストレージの試験や終了通知を行わない。 */
+ 		if (mboot_pci_devices[0].info.class == PCI_BASE_CLASS_DISPLAY)
+ 			return sysfs_create_file(kernel_kobj, &mboot_display_ready_attr.attr);
++#else
++		if (mboot_pci_devices[0].info.class == PCI_BASE_CLASS_DISPLAY)
++			return -ENODEV;
++#endif
+ 		return sysfs_create_file(kernel_kobj, &mboot_nvme_ready_attr.attr);
+ 	}
+ 	if (mboot_mmio_check) {

@@ -64,3 +64,37 @@ clean:
 
 distclean:
 	@rm -rf "$(BUILDROOT_DIR)" "$(OUTPUT_DIR)" "$(DL_DIR)" "$(MDRIVER_DIR)/.cache"
+
+# The input VM has its own Buildroot tree. Never reuse the hardware VM's
+# kernel or initramfs: it includes storage and graphics drivers.
+MDRIVER_INPUT_OUTPUT ?= $(OUTPUT_DIR)/input-build
+INPUT_ARTIFACTS := $(OUTPUT_DIR)/artifacts/input
+INPUT_MAKE := $(BR2_MAKE) O="$(MDRIVER_INPUT_OUTPUT)"
+.PHONY: input input-build input-digest
+input-digest:
+	@set -e; find board/mdriver/patches board/mdriver/input.config init package/mdriver-init \
+		configs/mdriver_input_x86_64_defconfig scripts Makefile external.mk Config.in \
+		-type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+
+input:
+	@set -eu; digest=$$($(MAKE) --no-print-directory -s input-digest); \
+	if test -s "$(INPUT_ARTIFACTS)/inputs" && \
+		test "$$digest" = "$$(cat "$(INPUT_ARTIFACTS)/inputs")" && \
+		(cd "$(INPUT_ARTIFACTS)" && sha256sum --check --status SHA256SUMS); then \
+		echo "mDriver: verified cached input VM"; \
+	else \
+		$(MAKE) input-build; \
+		test "$$digest" = "$$($(MAKE) --no-print-directory -s input-digest)"; \
+		printf '%s\n' "$$digest" >"$(INPUT_ARTIFACTS)/inputs"; \
+	fi
+
+input-build: setup
+	@$(INPUT_MAKE) mdriver_input_x86_64_defconfig
+	@set -eu; state="$(MDRIVER_INPUT_OUTPUT)/.input-sources"; \
+	digest=$$($(MAKE) --no-print-directory -s input-digest); \
+	if ! test -f "$$state" || test "$$digest" != "$$(cat "$$state")"; then \
+		$(INPUT_MAKE) linux-dirclean mdriver-init-dirclean; \
+		printf '%s\n' "$$digest" >"$$state"; \
+	fi
+	@$(INPUT_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
+	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh "$(MDRIVER_INPUT_OUTPUT)" input
