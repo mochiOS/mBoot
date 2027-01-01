@@ -42,8 +42,8 @@ impl QuarantineReport {
         if requester & 0xff07 != 0 || self.ambiguous_bus || self.inventory().len() != self.functions as usize {
             return false;
         }
-        let mut slot = self.inventory().iter().filter(|item| item.requester >> 3 == requester >> 3);
-        let Some(device) = slot.next() else { return false; };
+        let mut slot = self.inventory().iter().enumerate().filter(|(_, item)| item.requester >> 3 == requester >> 3);
+        let Some((index, device)) = slot.next() else { return false; };
         if device.requester != requester || slot.next().is_some() || matches!(device.vendor, 0 | 0xffff) {
             return false;
         }
@@ -57,8 +57,13 @@ impl QuarantineReport {
         read(requester, 0) == Some(identity)
             && read(requester, 8) == Some(class_revision)
             && read(requester, 12).is_some_and(|value| value & 0x007f_0000 == 0)
+            && self.subsystem_matches(index, read(requester, 0x2c))
             && (1..8).all(|function| read(requester | function, 0) == Some(u32::MAX))
             && read(requester, 0) == Some(identity)
+    }
+
+    pub(super) fn subsystem_matches(&self, index: usize, current: Option<u32>) -> bool {
+        current != Some(u32::MAX) && current == Some(self.subsystems[index])
     }
 
     pub fn requester_groups<'a>(&'a self, aliases: &'a [DmaAlias]) -> Option<RequesterGroups<'a>> {
@@ -233,13 +238,13 @@ mod tests {
         let read = |id, offset| match (id, offset) {
             (0x18, 0) => Some(0x1042_1af4),
             (0x18, 8) => Some(0x0100_0001),
-            (0x18, 12) => Some(0),
+            (0x18, 12 | 0x2c) => Some(0),
             (0x19..=0x1f, 0) => Some(u32::MAX),
             _ => None,
         };
         assert!(report.check_slot(REQUESTER, read));
         for (id, offset, changed) in [(0x18, 0, Some(0x1001_1af4)), (0x18, 8, Some(0x0100_0002)),
-                                      (0x1f, 0, Some(0x1042_1af4)), (0x19, 0, None)] {
+                                      (0x1f, 0, Some(0x1042_1af4)), (0x19, 0, None), (0x18, 0x2c, None)] {
             assert!(!report.check_slot(REQUESTER, |r, address| {
                 if (r, address) == (id, offset) { changed } else { read(r, address) }
             }));
@@ -260,7 +265,7 @@ mod tests {
         let read = |id, offset| match (id, offset) {
             (0x28, 0) => Some(0x5678_1234),
             (0x28, 8) => Some(0x0302_0107),
-            (0x28, 12) => Some(0),
+            (0x28, 12 | 0x2c) => Some(0),
             (0x29..=0x2f, 0) => Some(u32::MAX),
             _ => None,
         };
@@ -269,7 +274,7 @@ mod tests {
             assert!(!report.check_slot(0x28, |r, offset| if id == r { Some(0x5678_1234) } else { read(r, offset) }));
             assert!(!report.check_slot(0x28, |r, offset| if id == r { None } else { read(r, offset) }));
         }
-        for (offset, changed) in [(0, u32::MAX), (0, 0x5679_1234), (12, 1 << 16)] {
+        for (offset, changed) in [(0, u32::MAX), (0, 0x5679_1234), (12, 1 << 16), (0x2c, 1), (0x2c, u32::MAX)] {
             assert!(!report.check_slot(0x28, |r, address| {
                 if r == 0x28 && offset == address { Some(changed) } else { read(r, address) }
             }));

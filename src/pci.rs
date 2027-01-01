@@ -756,10 +756,15 @@ impl AssignmentTable {
     /// # Safety
     /// 全 VM を停止し、PCI 設定空間を排他的に保持すること。
     pub unsafe fn pending_windows_intact(&self, pending: u64, report: &QuarantineReport) -> bool {
-        self.check_pending_windows(pending, |requester| unsafe { report.isolated_slot_unchanged(requester) })
+        self.check_pending_windows(pending, |descriptor| {
+            let requester = descriptor.requester;
+            let read = |offset| unsafe { config_read(requester, offset).ok() };
+            descriptor.config.is_some_and(|config| config.ready(read))
+                && unsafe { report.isolated_slot_unchanged(requester) }
+        })
     }
 
-    fn check_pending_windows(&self, pending: u64, mut check: impl FnMut(u16) -> bool) -> bool {
+    fn check_pending_windows(&self, pending: u64, mut check: impl FnMut(&PciDescriptor) -> bool) -> bool {
         // ビットの昇順で同じ機器のベクターが連続する。複数本でも設定は一度だけ読む。
         let mut previous = None;
         for (assignment, _) in self.pending_vectors(pending) {
@@ -767,7 +772,7 @@ impl AssignmentTable {
                 continue;
             }
             let requester = assignment.descriptor.requester;
-            if !check(requester) {
+            if !check(&assignment.descriptor) {
                 return false;
             }
             previous = Some(requester);
@@ -896,6 +901,7 @@ pub struct QuarantineReport {
     active_requester_count: usize,
     inventory: [PciFunction; MAX_INVENTORY_FUNCTIONS],
     inventory_count: usize,
+    subsystems: [u32; MAX_INVENTORY_FUNCTIONS],
     upstream: [Option<u16>; 256],
     bridge_buses: [u32; 256],
     ambiguous_bus: bool,
@@ -913,6 +919,7 @@ impl Default for QuarantineReport {
             active_requester_count: 0,
             inventory: [PciFunction::default(); MAX_INVENTORY_FUNCTIONS],
             inventory_count: 0,
+            subsystems: [0; MAX_INVENTORY_FUNCTIONS],
             upstream: [None; 256],
             bridge_buses: [0; 256],
             ambiguous_bus: false,
@@ -2122,6 +2129,10 @@ unsafe fn quarantine_function(
 
     if report.inventory_count < report.inventory.len() {
         let identity = unsafe { read_u32(bus, device, function, 0) };
+        // Type 0 のサブシステム識別子はゲストへの通知とは別に保存する。
+        if unsafe { read_u8(bus, device, function, 0x0e) } & 0x7f == 0 {
+            report.subsystems[report.inventory_count] = unsafe { read_u32(bus, device, function, 0x2c) };
+        }
         report.inventory[report.inventory_count] = PciFunction {
             requester: requester_id(bus, device, function),
             vendor: identity as u16,
@@ -2811,14 +2822,14 @@ mod tests {
         let mut seen = [0; 2];
         let mut count = 0;
         assert!(table.check_pending_windows(u64::MAX, |id| {
-            seen[count] = id;
+            seen[count] = id.requester;
             count += 1;
             true
         }));
         assert_eq!(seen, [0x28, 0x38]);
-        assert!(!table.check_pending_windows(1 << 63, |id| id != 0x38));
-        assert!(!table.check_pending_windows(u64::MAX, |id| id != 0x28));
-        assert!(!table.check_pending_windows(u64::MAX, |id| id != 0x38));
+        assert!(!table.check_pending_windows(1 << 63, |id| id.requester != 0x38));
+        assert!(!table.check_pending_windows(u64::MAX, |id| id.requester != 0x28));
+        assert!(!table.check_pending_windows(u64::MAX, |id| id.requester != 0x38));
     }
 
     #[test]

@@ -78,7 +78,7 @@ impl QuarantineReport {
     fn slot_matches(&self, id: u16, read: &impl Fn(u16, u16) -> Option<u32>) -> bool {
         let base = id & !7;
         (base..=base + 7).all(|rid| {
-            let Some(device) = self.inventory().iter().find(|f| f.requester == rid) else {
+            let Some((index, device)) = self.inventory().iter().enumerate().find(|(_, f)| f.requester == rid) else {
                 return read(rid, 0) == Some(u32::MAX);
             };
             if matches!(device.vendor, 0 | 0xffff) || read(rid, 0) != Some(identity(device)) {
@@ -94,6 +94,9 @@ impl QuarantineReport {
             if read(rid, 8) != Some(class)
                 || read(rid, 12).map(|h| h >> 16 & 0x7f) != Some(u32::from(bridge))
             {
+                return false;
+            }
+            if !bridge && !self.subsystem_matches(index, read(rid, 0x2c)) {
                 return false;
             }
             if bridge && !self.bridge_matches(rid, read) {
@@ -147,7 +150,7 @@ mod tests {
             (0x20, 8) => Some(0x06040000),
             (0x20, 12) => Some(0x10000),
             (0x20, 0x18) => Some(0x010100),
-            (0x108 | 0x109, 8 | 12) => Some(0),
+            (0x108 | 0x109, 8 | 12 | 0x2c) => Some(0),
             (_, 0) => Some(u32::MAX),
             _ => None,
         }
@@ -176,6 +179,8 @@ mod tests {
             (0x20, 0x18, None),
             (0x109, 0, Some(0x2222)),
             (0x108, 8, None),
+            (0x109, 0x2c, Some(0x10001)),
+            (0x108, 0x2c, None),
             (0x10a, 0, Some(0x1234)),
             (0x1ff, 0, Some(0x1234)),
         ] {
