@@ -96,7 +96,8 @@ impl Admission {
             .iter()
             .position(|item| item.domain.role() == DomainRole::System)
             .ok_or(Error::InvalidState)?;
-        if domains[index].domain.backend() != super::BackendKind::AmdSvm
+        if (domains[index].domain.backend() == super::BackendKind::IntelVmx
+            && (domains.len() != 2 || super::LIVE_DATA.is_none()))
             || domains[index].domain.id().get() != 1
         {
             return Err(Error::InvalidState);
@@ -252,10 +253,11 @@ impl Admission {
             if !frozen {
                 return None;
             }
-            system
-                .virtualization
-                .drain_nested(scratch, system.guest)
-                .unwrap_or_else(|error| halt_with_error("init drain", error));
+            // The single System vCPU is stopped. Invalidate on its owner before IPM reads.
+            match system.domain.backend() {
+                super::BackendKind::IntelVmx => system.virtualization.flush_nested(memory.hardware_root()),
+                super::BackendKind::AmdSvm => system.virtualization.drain_nested(scratch, system.guest),
+            }.unwrap_or_else(|error| halt_with_error("init drain", error));
         }
         self.review = review;
         self.slot = slot;

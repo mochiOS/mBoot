@@ -70,6 +70,17 @@ pub struct CodeStaging {
 }
 
 impl NestedPageTable {
+    fn exec_permissions(&self) -> (u64, u64, u64, u64) {
+        // Frozen, published, cancelled, hardware access history allowed while frozen.
+        match self.backend {
+            BackendKind::AmdSvm => (NPT_PRESENT_USER_NO_EXECUTE, EXECUTABLE, WRITABLE, ACCESSED),
+            BackendKind::IntelVmx => {
+                let wb = super::EPT_LEAF_WRITE_BACK;
+                (wb & !6, wb & !2, wb & !4, 1 << 8)
+            }
+        }
+    }
+
     /// # Safety
     /// 対象は起動主体が占有する通常 RAM に限る。全 vCPU と DMA を停止して呼ぶ。
     /// 凍結後は変換を失効させ、再開前に全ページを再確認する。
@@ -78,16 +89,16 @@ impl NestedPageTable {
         if unsafe { self.check_exec_pages(pages) }.is_err() {
             return Ok(false);
         }
-        unsafe { self.set_exec_leaves(pages, NPT_PRESENT_USER_NO_EXECUTE)? };
+        unsafe { self.set_exec_leaves(pages, self.exec_permissions().0)? };
         Ok(true)
     }
 
     unsafe fn check_exec_pages(&self, pages: &[u64]) -> Result<(), Error> {
-        if self.backend != BackendKind::AmdSvm || self.code.is_none() || pages.is_empty() || pages.len() > crate::effect::MAX_EXEC_PAGES {
+        if !self.linux_code.is_empty() || self.code.is_none() || pages.is_empty() || pages.len() > crate::effect::MAX_EXEC_PAGES {
             return Err(Error::InvalidState);
         }
         for (index, &page) in pages.iter().enumerate() {
-            if pages[..index].contains(&page) {
+            if pages[..index].contains(&page) || self.code.is_some_and(|code| (code.start..code.end).contains(&page)) {
                 return Err(Error::InvalidPage);
             }
             let range = EffectGuestRange::new(page, PAGE_SIZE)?;
@@ -102,7 +113,7 @@ impl NestedPageTable {
         for &page in pages {
             unsafe { self.frozen_exec_page(page)? };
         }
-        unsafe { self.set_exec_leaves(pages, EXECUTABLE) }
+        unsafe { self.set_exec_leaves(pages, self.exec_permissions().1) }
     }
 
     /// # Safety
@@ -112,7 +123,7 @@ impl NestedPageTable {
         for &page in pages {
             unsafe { self.frozen_exec_page(page)? };
         }
-        unsafe { self.set_exec_leaves(pages, WRITABLE) }
+        unsafe { self.set_exec_leaves(pages, self.exec_permissions().2) }
     }
 
     /// # Safety
@@ -123,8 +134,9 @@ impl NestedPageTable {
         self.verify_ram_links(EffectGuestRange::new(page, PAGE_SIZE)?)?;
         let (table, index) = self.page_entry(page)?;
         let value = unsafe { read_volatile((table as *const u64).add(index)) };
-        if self.backend != BackendKind::AmdSvm || self.code.is_none()
-            || value & !ACCESSED != host | NPT_PRESENT_USER_NO_EXECUTE
+        let (frozen, _, _, accessed) = self.exec_permissions();
+        if !self.linux_code.is_empty() || self.code.is_none()
+            || value & !accessed != host | frozen
         {
             return Err(Error::InvalidState);
         }
@@ -479,6 +491,37 @@ mod tests {
     use super::*;
     #[repr(align(4096))]
     struct Page([u64; ENTRY_COUNT]);
+
+    #[test]
+    fn intel_exec_freeze_preserves_write_back_and_rejects_dirty_pages() {
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let host = 0x4000_0000;
+        let mut memory = NestedPageTable::test_new(
+            BackendKind::IntelVmx, leaves.0.as_mut_ptr() as u64, host, ENTRY_COUNT,
+        );
+        let mut memory_dirs = super::super::TestDirectories::new();
+        memory_dirs.link(&mut memory);
+        memory.code = Some(EffectGuestRange::new(0, PAGE_SIZE).unwrap());
+        let range = EffectGuestRange::new(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let pages = [PAGE_SIZE];
+        unsafe {
+            memory.restore_owned_range(0, 2).unwrap();
+            assert_eq!(memory.verified_private_range(range), Ok(host + PAGE_SIZE));
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            assert!(memory.verified_private_range(range).is_err());
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | 0x31);
+            leaves.0[1] |= 1 << 9;
+            assert!(memory.publish_exec_pages(&pages).is_err());
+            leaves.0[1] ^= 1 << 9;
+            leaves.0[1] |= 1 << 8;
+            memory.cancel_exec_pages(&pages).unwrap();
+            assert_eq!(memory.verified_private_range(range), Ok(host + PAGE_SIZE));
+            assert!(memory.freeze_exec_pages(&pages).unwrap());
+            memory.publish_exec_pages(&pages).unwrap();
+            assert_eq!(leaves.0[1], (host + PAGE_SIZE) | 0x35);
+            assert!(memory.verified_private_range(range).is_err());
+        }
+    }
 
     #[test]
     fn transfer_page_must_remain_private_and_writable() {
