@@ -385,6 +385,16 @@ impl Assignment {
         owner == self.owner && self.live()
     }
 
+    // 現行の署名済み契約は初回起動に限る。再起動で同じ ID を再利用しても継承しない。
+    pub fn permits_runtime(self, owner: u32, restarts: u32) -> bool {
+        restarts == 0 && self.permits_owner(owner)
+    }
+
+    pub fn accepts_ready(self, owner: u32, restarts: u32, ready: bool, args: [u64; 3]) -> bool {
+        self.phase == Phase::Active && self.permits_runtime(owner, restarts)
+            && !ready && args == [0; 3]
+    }
+
     pub fn permits(self, owner: u32, requester: u16) -> bool {
         self.permits_owner(owner) && requester == self.requester
     }
@@ -467,6 +477,25 @@ mod tests {
     use super::*;
 
     const REQUESTER: u16 = 0x18;
+
+    #[test]
+    fn ready_requires_the_active_owner_in_its_original_generation() {
+        let mut assignment = Assignment::new(DRIVER, REQUESTER).unwrap();
+        for phase in [Phase::Pending, Phase::Offered, Phase::Reserved, Phase::Claimed,
+                      Phase::Active, Phase::Retired, Phase::Quarantined] {
+            assignment.phase = phase;
+            assert_eq!(assignment.accepts_ready(DRIVER, 0, false, [0; 3]), phase == Phase::Active);
+            assert!(!assignment.accepts_ready(DRIVER + 1, 0, false, [0; 3]));
+            assert!(!assignment.accepts_ready(DRIVER, 1, false, [0; 3]));
+            assert!(!assignment.accepts_ready(DRIVER, 0, true, [0; 3]));
+            assert!(!assignment.permits_runtime(DRIVER, u32::MAX));
+        }
+
+        assignment.phase = Phase::Active;
+        for args in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            assert!(!assignment.accepts_ready(DRIVER, 0, false, args));
+        }
+    }
 
     #[test]
     fn loss_of_a_driver_revokes_once_even_at_the_deadline() {

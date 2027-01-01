@@ -3651,7 +3651,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let mut direct = slot.and_then(|i| assignments.get_mut(i));
         let binding = slot.and_then(|i| Some((windows.get(i)?, roles.clone().nth(i)?.0)));
         let direct_owner = runtime.domain.role() == DomainRole::Driver
-            && direct.as_ref().is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
+            && direct.as_ref().is_some_and(|state| state.permits_runtime(runtime.domain.id().get(), runtime.restart_count));
         let pci_owner = runtime.domain.role() == DomainRole::Hardware || direct_owner;
         if ipm_index.is_some() {
             // Protected guests cannot use legacy grants, device operations or
@@ -3954,18 +3954,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             };
             continue;
         }
-        // 継続利用する表示と、確認後に必ず解放する単発試験を分ける。
-        if direct_owner && vm_exit.hypercall_number == HypercallNumber::Ready as u64 {
-            let Some(access) = direct.filter(|access| access.phase() == Phase::Active) else {
+        // 機器を返却した後も、通常のドメイン向け Ready には戻さない。
+        if slot.is_some() && vm_exit.hypercall_number == HypercallNumber::Ready as u64 {
+            let args = [vm_exit.arg0, vm_exit.arg1, vm_exit.arg2];
+            let Some(access) = direct.filter(|access| {
+                runtime.domain.role() == DomainRole::Driver
+                    && access.accepts_ready(runtime.domain.id().get(), runtime.restart_count, runtime.ready, args)
+            }) else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             };
-            if runtime.ready
-                || vm_exit.arg0 != 0 || vm_exit.arg1 != 0 || vm_exit.arg2 != 0
-            {
-                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
-                continue;
-            }
 
             if window.is_some() {
                 // ゲストの自己申告。共有の認可や DMA 範囲には使用しない。

@@ -153,11 +153,11 @@ elif [[ $GPU_TEST == 1 ]]; then
 fi
 
 test -s "$IMAGE" || { echo "missing image: $IMAGE" >&2; exit 1; }
-secure_usb=0
-if [[ ${HV_USB_BOOT:-0} == 1 ]] && grep -qx REQUIRE_UEFI_SECURE_BOOT=y "$ROOT/../.config"; then
-    secure_usb=1
-    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
-    OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+secure_boot=0
+if [[ ${HV_TEST_SIGNED_DISK:-0} == 1 ]] ||
+    { [[ ${HV_USB_BOOT:-0} == 1 ]] && grep -qx REQUIRE_UEFI_SECURE_BOOT=y "$ROOT/../.config"; }; then
+    secure_boot=1
+    source "$ROOT/scripts/test-firmware.sh"
     QEMU_MACHINE+=,smm=on
     BOOT_ARGS+=(-global driver=cfi.pflash01,property=secure,value=on)
 fi
@@ -185,7 +185,7 @@ cleanup() {
 trap cleanup EXIT
 # Never attach a host TPM. Limit the socket and state to this disposable VM.
 if [[ ${HV_USB_SWTPM:-0} == 1 ]]; then
-    [[ ${HV_USB_BOOT:-0} == 1 && $secure_usb == 1 ]] || exit 2
+    [[ ${HV_USB_BOOT:-0} == 1 && $secure_boot == 1 ]] || exit 2
     mkdir -m 700 "$WORK/tpm"
     swtpm socket --tpm2 --tpmstate "dir=$WORK/tpm" \
         --ctrl "type=unixio,path=$WORK/tpm.sock,mode=0600" &
@@ -199,13 +199,11 @@ if [[ ${HV_USB_SWTPM:-0} == 1 ]]; then
     QEMU_GPU_ARGS+=(-chardev "socket,id=usbtesttpm,path=$WORK/tpm.sock"
         -tpmdev emulator,id=tpm0,chardev=usbtesttpm -device tpm-tis,tpmdev=tpm0)
 fi
-if (( secure_usb )); then
+if (( secure_boot )); then
     # Provision only the disposable guest. Keep the development signing
     # certificate in db, never use it for platform ownership or KEK.
     openssl x509 -inform DER -in "${IMAGE%/*}/mochiOS.cer" -out "$WORK/db.pem"
-    virt-fw-vars --input "$OVMF_VARS" --output "$WORK/OVMF_VARS.fd" \
-        --enroll-generate "mochiOS disposable test platform" --no-microsoft \
-        --add-db "$(cat /proc/sys/kernel/random/uuid)" "$WORK/db.pem" --secure-boot
+    enroll_test_identity
 else
     cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
 fi
@@ -263,7 +261,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     esac
 else
     cp --sparse=always "$IMAGE" "$WORK/mochiOS.img"
-    BOOT_ARGS=(-drive "if=none,id=disk,format=raw,file=$WORK/mochiOS.img"
+    BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,file=$WORK/mochiOS.img"
                -device virtio-blk-pci,drive=disk,bootindex=1)
 fi
 SERIAL_LOG=${HV_SERIAL_LOG:-"$WORK/serial.log"}
@@ -276,7 +274,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
     evidence=$(mktemp -d "$reports/usb-hid.XXXXXX")
     echo "USB HID evidence: $evidence"
     inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
-    if (( secure_usb )); then
+    if (( secure_boot )); then
         inputs+=("${IMAGE%/*}/mochiOS.cer" "$OVMF_CODE")
     fi
     if [[ -f $ROOT/../.config ]]; then
@@ -1164,7 +1162,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     else
         grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"
     fi
-    if (( secure_usb )); then
+    if (( secure_boot )); then
         grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL_LOG"
     fi
     grep -Fq '[mBoot] live console first display update' "$SERIAL_LOG"

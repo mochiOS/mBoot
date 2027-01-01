@@ -115,8 +115,9 @@ pub fn devices_match(
     }
 
     for (&assignment, window) in assignments.iter().zip(windows) {
-        let Some(vm) = domains.iter().find(|vm| vm.domain.id().get() == assignment.owner())
-        else { return false; };
+        let Some(vm) = domains.iter().find(|vm| {
+            assignment.permits_runtime(vm.domain.id().get(), vm.restart_count)
+        }) else { return false; };
         // VM は停止中。機器と同じ所有者の RAM とコード除外範囲を使う。
         let intact = unsafe {
             remapper.window_intact(assignment, vm.domain.nested_pages(), &vm.excluded)
