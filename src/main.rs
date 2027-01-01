@@ -422,6 +422,22 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         log!("UEFI helper initialization failed: {:?}", error.status());
         return error.status();
     }
+    #[cfg(feature = "require-secure-boot")]
+    {
+        use uefi::table::runtime::{VariableAttributes, VariableVendor};
+        let global = VariableVendor(uefi::guid!("8be4df61-93ca-11d2-aa0d-00e098032b8c"));
+        let required = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+        for (name, expected) in [(uefi::cstr16!("SecureBoot"), 1), (uefi::cstr16!("SetupMode"), 0)] {
+            let mut buf = [0u8; 1];
+            if !system_table.runtime_services().get_variable(name, &global, &mut buf)
+                .is_ok_and(|(value, attrs)| value == [expected] && attrs.contains(required))
+            {
+                serial::print(format_args!("[mBoot] invalid UEFI Secure Boot state\n"));
+                return Status::SECURITY_VIOLATION;
+            }
+        }
+        serial::print(format_args!("[mBoot] UEFI SecureBoot=1 SetupMode=0\n"));
+    }
     // 画面などのプロトコルを排他取得する前に、起動時の所有者を記録する。
     let mut inventory = SERIAL_DIAGNOSTICS.then(|| pci_inventory::collect(system_table.boot_services(), image_handle));
 

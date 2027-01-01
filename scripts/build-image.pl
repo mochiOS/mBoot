@@ -590,6 +590,7 @@ for my $domain (@{$config->{domains}}) {
         };
     }
 }
+$features .= ',require-secure-boot' if $ENV{MBOOT_REQUIRE_SECURE_BOOT};
 my $uefi_rustflags = '-C panic=abort --cfg curve25519_dalek_backend="serial"';
 my $network_bundle = "$output_dir/mboot.bundle";
 write_network_bundle($network_bundle, \@network_files) if defined $uefi_net_stage;
@@ -607,6 +608,16 @@ run_env(
 );
 my $efi = "$target/x86_64-unknown-uefi/release/mboot.efi";
 -s $efi or die "mBoot UEFI binary was not produced: $efi\n";
+
+if ($ENV{MBOOT_UEFI_SIGNING_DIR}) {
+    my $signed = "$ENV{MBOOT_UEFI_SIGNING_DIR}/BOOTX64.EFI";
+    run('sbsign', '--key', $ENV{MBOOT_SIGN_KEY}, '--cert', $ENV{MBOOT_SIGN_CERT},
+        '--output', $signed, $efi);
+    run('sbverify', '--cert', $ENV{MBOOT_SIGN_CERT}, $signed);
+    $efi = $signed;
+} elsif ($ENV{MBOOT_REQUIRE_SECURE_BOOT}) {
+    die "Secure Boot requires a signed EFI application\n";
+}
 
 if (defined $uefi_net_stage) {
     run_env(
@@ -638,6 +649,11 @@ run('mmd', '-i', $esp, '::/EFI');
 run('mmd', '-i', $esp, '::/EFI/BOOT');
 run('mmd', '-i', $esp, '::/EFI/MBOOT');
 run('mcopy', '-i', $esp, $efi, '::/EFI/BOOT/BOOTX64.EFI');
+if ($ENV{MBOOT_UEFI_SIGNING_DIR}) {
+    my $public = "$ENV{MBOOT_UEFI_SIGNING_DIR}/mochiOS.cer";
+    run('openssl', 'x509', '-in', $ENV{MBOOT_SIGN_CERT}, '-outform', 'DER', '-out', $public);
+    run('mcopy', '-i', $esp, $public, '::/MOCHIOS.CER');
+}
 run('mcopy', '-i', $esp, $manifest, '::/EFI/MBOOT/LAUNCH.MF');
 publish_pxe_file($pxe_stage, $efi, '/EFI/BOOT/BOOTX64.EFI') if defined $pxe_stage;
 publish_pxe_file($pxe_stage, $manifest, '/EFI/MBOOT/LAUNCH.MF') if defined $pxe_stage;

@@ -97,6 +97,42 @@ def live_media(root, project, domain, work, profile, config):
     return env
 
 
+def signing_material(root):
+    settings = (root / '.config').read_text().splitlines()
+    if 'DEVELOPMENT_UEFI_SIGNING=y' not in settings:
+        key = os.environ.get('MOCHIOS_UEFI_SIGNING_KEY')
+        cert = os.environ.get('MOCHIOS_UEFI_SIGNING_CERT')
+        if not key or not cert:
+            raise ValueError('Set MOCHIOS_UEFI_SIGNING_KEY and MOCHIOS_UEFI_SIGNING_CERT')
+        return Path(key).resolve(strict=True), Path(cert).resolve(strict=True)
+
+    # Never enroll the public OVMF test key on hardware. Keep this machine's
+    # development identity outside the workspace, stable across clean builds.
+    home = Path.home() / '.local/share/mochiOS'
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    identity = home / 'uefi-development'
+    if not identity.exists():
+        with tempfile.TemporaryDirectory(dir=home) as temp:
+            stage = Path(temp)
+            subprocess.run(['openssl', 'req', '-new', '-x509', '-newkey', 'rsa:3072',
+                            '-sha256', '-nodes', '-days', '1825',
+                            '-subj', '/CN=mochiOS Local USB Development/',
+                            '-addext', 'basicConstraints=critical,CA:FALSE',
+                            '-addext', 'keyUsage=critical,digitalSignature',
+                            '-addext', 'extendedKeyUsage=codeSigning',
+                            '-keyout', stage / 'key.pem', '-out', stage / 'cert.pem'],
+                           check=True, stderr=subprocess.PIPE)
+            (stage / 'key.pem').chmod(0o600)
+            stage.rename(identity)
+    key, cert = identity / 'key.pem', identity / 'cert.pem'
+    for path in (identity, key, cert):
+        if path.is_symlink() or path.stat().st_uid != os.getuid():
+            raise ValueError('Unexpected UEFI identity owner or symbolic link')
+    if (identity.stat().st_mode | key.stat().st_mode) & 0o077:
+        raise ValueError('UEFI development identity must be private')
+    return key, cert
+
+
 def main():
     """Keep compilation of boot's binaries outside the mBoot producer."""
     root=Path(os.environ['MDP_CONTEXT']).resolve()
@@ -112,6 +148,11 @@ def main():
         f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img']
     with tempfile.TemporaryDirectory() as work:
         env = live_media(root, project, domain, Path(work), profile, config)
+        key, cert = signing_material(root)
+        env.update(MBOOT_UEFI_SIGNING_DIR=work, MBOOT_SIGN_KEY=str(key),
+                   MBOOT_SIGN_CERT=str(cert),
+                   MBOOT_REQUIRE_SECURE_BOOT='1' if 'REQUIRE_UEFI_SECURE_BOOT=y' in
+                   (root / '.config').read_text().splitlines() else '0')
         if config['version'] == 10:
             driver = project / 'mdriver'
             subprocess.run(['make', '-C', driver, 'input'], check=True)

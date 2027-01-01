@@ -153,6 +153,14 @@ elif [[ $GPU_TEST == 1 ]]; then
 fi
 
 test -s "$IMAGE" || { echo "missing image: $IMAGE" >&2; exit 1; }
+secure_usb=0
+if [[ ${HV_USB_BOOT:-0} == 1 ]] && grep -qx REQUIRE_UEFI_SECURE_BOOT=y "$ROOT/../.config"; then
+    secure_usb=1
+    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+    OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+    QEMU_MACHINE+=,smm=on
+    BOOT_ARGS+=(-global driver=cfi.pflash01,property=secure,value=on)
+fi
 for file in "$OVMF_CODE" "$OVMF_VARS"; do
     test -s "$file" || { echo "missing firmware: $file" >&2; exit 1; }
 done
@@ -170,7 +178,16 @@ cleanup() {
     rm -rf -- "$WORK"
 }
 trap cleanup EXIT
-cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+if (( secure_usb )); then
+    # Provision only the disposable guest. Keep the development signing
+    # certificate in db, never use it for platform ownership or KEK.
+    openssl x509 -inform DER -in "${IMAGE%/*}/mochiOS.cer" -out "$WORK/db.pem"
+    virt-fw-vars --input "$OVMF_VARS" --output "$WORK/OVMF_VARS.fd" \
+        --enroll-generate "mochiOS disposable test platform" --no-microsoft \
+        --add-db "$(cat /proc/sys/kernel/random/uuid)" "$WORK/db.pem" --secure-boot
+else
+    cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+fi
 if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     # Do not equate kernel initialization with usable input or display.
     DESKTOP_MARKER=${DESKTOP_MARKER:-'IPM approved executable slot 17 count='}
@@ -186,7 +203,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         fi
         controller+=,addr=$input_slot
     fi
-    BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
+    BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
                -device "$controller" -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
         [[ $VERSION == 10 ]] || exit 2
@@ -225,6 +242,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
     evidence=$(mktemp -d "$reports/usb-hid.XXXXXX")
     echo "USB HID evidence: $evidence"
     inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
+    if (( secure_usb )); then
+        inputs+=("${IMAGE%/*}/mochiOS.cer" "$OVMF_CODE")
+    fi
     if [[ -f $ROOT/../.config ]]; then
         inputs+=("$ROOT/../.config")
     fi
@@ -1068,6 +1088,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         fi
     else
         grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"
+    fi
+    if (( secure_usb )); then
+        grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL_LOG"
     fi
     grep -Fq '[mBoot] live console first display update' "$SERIAL_LOG"
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
