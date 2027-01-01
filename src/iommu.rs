@@ -3660,6 +3660,27 @@ mod tests {
     }
 
     #[test]
+    fn dma_width_constrains_device_addresses_independently_of_host_ram() {
+        let limits = |bits: u64| {
+            let capability = 1 | (1 << 10) | ((bits - 1) << 16);
+            IntelVtdCapabilities::decode(0x15, capability, 1, 48).unwrap()
+        };
+        let narrow = limits(32);
+        let wide = limits(64);
+        let boundary = 1_u64 << 32;
+
+        assert!(narrow.accepts_host_range(boundary, 4096));
+        assert!(narrow.accepts_guest_range(boundary - 4096, 4096));
+        assert!(!narrow.accepts_guest_range(boundary - 4096, 4097));
+        assert!(!narrow.accepts_guest_range(boundary, 4096));
+        assert!(wide.accepts_guest_range(boundary, 4096));
+        assert!(wide.accepts_guest_range(u64::MAX - 4095, 4096));
+        assert!(!wide.accepts_guest_range(u64::MAX - 4095, 4097));
+        assert!(!wide.accepts_guest_range(0, 0));
+        assert!(!wide.accepts_host_range(1_u64 << 48, 4096));
+    }
+
+    #[test]
     fn intel_invalidation_requires_reported_global_completion() {
         assert!(intel_context_global_invalidation_completed(
             INTEL_CONTEXT_ACTUAL_GLOBAL
@@ -3840,6 +3861,35 @@ mod tests {
             assert_eq!(third.add(1).read(), (host + DMA_LARGE_PAGE * 2 + 4096) | flags);
             assert_eq!(directory.add(3).read(), (host + DMA_LARGE_PAGE * 3) | flags);
         }
+    }
+
+    #[test]
+    fn failed_second_dma_allocation_keeps_the_first_mapping_intact() {
+        let mut tables = domain_test_tables();
+        let mut runtime = EMPTY_UNIT_RUNTIME;
+        runtime.resources.domain_tables = tables.0.as_mut_ptr() as u64;
+        runtime.resources.domain_table_pages = DOMAIN_TABLE_PAGES;
+        let mut code = CodeRanges::default();
+        code.insert(4096, 4096).unwrap();
+
+        // どちらも機器側は 0 番地から、ホスト側は 4 GiB を超える別々の領域を使う。
+        let kind = IommuKind::AmdVi;
+        let first = ensure_domain_mapping(kind, &mut runtime, 5, 1 << 33, 512 << 20, &code).unwrap();
+        let used = runtime.next_domain_page;
+        let original = tables.0[..used * 4096].to_vec();
+        runtime.resources.domain_table_pages = used + 2;
+        let before = runtime;
+        assert_eq!(
+            ensure_domain_mapping(kind, &mut runtime, 6, 1 << 34, 480 << 20, &code),
+            Err(Error::TableExhausted)
+        );
+        assert_eq!(runtime, before);
+        assert_eq!(&tables.0[..used * 4096], original.as_slice());
+
+        runtime.resources.domain_table_pages = DOMAIN_TABLE_PAGES;
+        let second = ensure_domain_mapping(kind, &mut runtime, 6, 1 << 34, 480 << 20, &code).unwrap();
+        assert_eq!(second, first + used as u64 * 4096);
+        assert_eq!(&tables.0[..used * 4096], original.as_slice());
     }
 
     #[test]
