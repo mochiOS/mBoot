@@ -1,7 +1,7 @@
 format = 1
 
 [build]
-inputs = ["out/images/system/initfs.img", "out/build/os/image/rootfs.img", "resources/system/icons/mochimochi-kun.png"]
+inputs = ["out/build/os/image/data.img", "out/images/system/initfs.img", "out/build/os/image/rootfs.img", "resources/system/icons/mochimochi-kun.png"]
 command = ["mdp", "pipeline", "--recipe", "mdp.recipe.json"]
 requires = ["boot-hardware"]
 sources = ["kernel", "bootui-source", "ipm-source"]

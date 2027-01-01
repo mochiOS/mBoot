@@ -157,6 +157,15 @@ fn main() {
         assert!(transfer_key.starts_with(&[0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0]),
             "expected Ed25519 SubjectPublicKeyInfo");
     }
+    println!("cargo:rerun-if-env-changed=MBOOT_LIVE_DATA");
+    let live: Option<(u64, [u8; 32])> = env::var_os("MBOOT_LIVE_DATA").map(|path| {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
+        let mut source = File::open(path).expect("missing Data image");
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut source, &mut hash).expect("read Data image");
+        assert!(size > 0 && size % 512 == 0 && !pages.is_empty() && data.is_empty());
+        (size / 512, hash.finalize().into())
+    });
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     // 大きな一覧も整数リテラルへ展開せず、照合済みのバイト列をそのまま埋め込む。
@@ -171,6 +180,7 @@ fn main() {
              pub const CODE_RULE_KEY: Option<[u8; 32]> = {key:?};\n\
              pub const BOOT_PCI_WINDOW: &[u8] = &{window:?};\n\
              pub const BOOT_DATA_POLICY: &[u8] = &{data:?};\n\
+             pub const LIVE_DATA: Option<(u64, [u8; 32])> = {live:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
              pub const BOOT_LINUX_EXEC: &[u8] = &{linux_exec:?};\n\
              static BOOT_CODE_BYTES: [u8; {}] = *include_bytes!(\"boot-code-rule.bin\");\n\

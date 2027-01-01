@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import tomllib
 
 
 def domain_input(root, destination):
@@ -33,18 +35,57 @@ def domain_input(root, destination):
     return destination
 
 
+def live_media(root, project, domain, work):
+    """Use the existing IPM execution catalog and a private boot-time Data copy."""
+    env = os.environ.copy()
+    for name in ('MBOOT_EXEC_PAGES', 'MBOOT_CODE_RULE_KEY', 'MBOOT_CODE_RULE',
+                 'MBOOT_DATA_POLICY', 'MBOOT_PCI_WINDOW', 'MBOOT_LINUX_EXEC', 'MBOOT_LIVE_DATA'):
+        if name in env:
+            raise ValueError(f'unexpected signing input: {name}')
+    image = root / 'out/build/os/image'
+    config = tomllib.loads((project / 'config/x86_64-hardware.toml').read_text())
+    system = image / 'rootfs.img'
+    data = image / 'data.img'
+    if not data.stat().st_size or data.stat().st_size % 512:
+        raise ValueError('unaligned Data partition')
+    env['MBOOT_LIVE_DATA'] = str(data)
+    if 'DEVELOPMENT_SYSTEM_SIGNATURES=y' not in (root / '.config').read_text().splitlines():
+        raise ValueError('live media requires a signed boot catalog; development keys are disabled')
+    env['MBOOT_SYSTEM_LBA'] = str((1 + config['esp_size_mib']) * 2048)
+    env['MBOOT_SYSTEM_DISK'] = str(system)
+    env['MBOOT_SYSTEM_SECTORS'] = str(system.stat().st_size // 512)
+    base = image / 'rootfs/system'
+    paths = (project / 'config/live-executables.txt').read_text().splitlines()
+    images = [base / name for name in paths if name and not name.startswith('#')]
+    if any(not p.resolve().is_relative_to(base.resolve()) or not p.is_file() for p in images):
+        raise ValueError('missing or escaping live executable')
+    env['MBOOT_EXEC_IMAGES'] = os.pathsep.join(map(str, images))
+    scripts = project / 'scripts'
+    subprocess.run([sys.executable, scripts / 'exec-pages.py', domain,
+                    root / 'out/images/system/initfs.img', work / 'pages.body',
+                    'system-disk-images-live'], check=True, env=env)
+    subprocess.run([sys.executable, scripts / 'sign-development-rule.py', work,
+                    '--pages-only'], check=True, env=env)
+    env['MBOOT_EXEC_PAGES'] = str(work / 'pages')
+    env['MBOOT_CODE_RULE_KEY'] = str(work / 'rule.der')
+    return env
+
+
 def main():
     """Keep compilation of boot's binaries outside the mBoot producer."""
     root=Path(os.environ['MDP_CONTEXT']).resolve()
     project=Path(__file__).resolve().parents[1]
     domain=domain_input(root,project/'out/mdp/inputs/mochios-system')
-    subprocess.run(['make','-C',str(project),'image',
+    command = ['make','-C',str(project),'image',
         f'CONFIG={project}/config/x86_64-hardware.toml',f'MNU_DIR={root}/core',
         f'MOCHIOS_SYSTEM_DIR={root}/boot',f'MOCHIOS_SYSTEM_ELF={domain}',
         f'IMAGE={project}/out/mdp/hardware/mochiOS.img',f'PXE_DIR={project}/out/mdp/pxe',
         f'UEFI_NET_DIR={project}/out/mdp/uefi-net',
         f'MOCHIOS_INITFS={root}/out/images/system/initfs.img',
-        f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img'],check=True)
+        f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img']
+    with tempfile.TemporaryDirectory() as work:
+        env = live_media(root, project, domain, Path(work))
+        subprocess.run(command, check=True, env=env)
 
 
 if __name__=='__main__':main()

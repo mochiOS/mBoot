@@ -33,13 +33,16 @@ def executable_pages(image, limit=512):
     return b"".join(pack("<Q32s", addr, digest) for addr, digest in sorted(entries.items()))
 
 
-def system_disk(path, start, count, reject, adapter):
+def system_disk(path, start, count, reject, adapter, *, partition=False):
     # 指定された System だけを公開する。元の GPT や他のパーティションは渡さない。
-    if start < 34 or not 1 <= count <= 4194304 or (start + count) * 512 > path.stat().st_size:
+    source = 0 if partition else start
+    if partition and path.stat().st_size != count * 512:
+        raise ValueError("unaligned System partition")
+    if start < 34 or not 1 <= count <= 4194304 or (source + count) * 512 > path.stat().st_size:
         raise ValueError("invalid System extent")
     digest = sha256()
     with path.open("rb") as stream:
-        stream.seek(start * 512)
+        stream.seek(source * 512)
         remaining = count * 512
         while remaining:
             chunk = stream.read(min(remaining, 1024 * 1024))
@@ -105,7 +108,7 @@ def manifest(system, module, mode):
     if mode.startswith("system-disk"):
         disk = system_disk(Path(os.environ["MBOOT_SYSTEM_DISK"]),
                            int(os.environ["MBOOT_SYSTEM_LBA"]), int(os.environ["MBOOT_SYSTEM_SECTORS"]),
-                           mode == "system-disk-reject", adapter)
+                           mode == "system-disk-reject", adapter, partition=mode == "system-disk-images-live")
     tag = b"mBoot-ExecPage-2" if disk else b"mBoot-ExecPage-1"
     extra = b""
     if adapter or mode.startswith("system-disk-images"):

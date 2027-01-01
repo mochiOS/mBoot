@@ -1174,7 +1174,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     #[cfg(feature = "ea-protected")]
-    let mut system_disk = match ea_disk::load(boot_services) {
+    let mut system_disk = match ea_disk::load(boot_services, image_handle) {
         Ok(Some(_)) if ipm_index.is_none() => return Status::SECURITY_VIOLATION,
         Ok(image) => image,
         Err(status) => {
@@ -2800,7 +2800,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_disk::EXCHANGE
-            && !ea_data::is_request(vm_exit)
+            && (LIVE_DATA.is_some() || !ea_data::is_request(vm_exit))
         {
             runtime.pending_result = match &mut system_disk {
                 Some(image) if exec.published_for(index) => {

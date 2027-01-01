@@ -663,24 +663,38 @@ undef $inputs;
 
 my $temporary = "$output_file.new";
 unlink $temporary if -e $temporary;
-run('truncate', '-s', "$config->{disk_size_mib}M", $temporary);
+my $live_data = $ENV{MBOOT_LIVE_DATA};
+my $image_mib = $config->{disk_size_mib};
+if (defined $live_data) {
+    die "invalid live media inputs" unless exists $config->{payload_guid}
+        && -s $live_data && (-s $live_data) % 512 == 0 && (-s $mochios_rootfs) % 512 == 0;
+    my $minimum = $config->{esp_size_mib} + 2 + int(((-s $mochios_rootfs) + (-s $live_data) + 1048575) / 1048576);
+    $image_mib = $minimum if $minimum > $image_mib;
+}
+run('truncate', '-s', "${image_mib}M", $temporary);
 my @partition_arguments = (
     '--new=1:2048:+' . $config->{esp_size_mib} . 'M', '--typecode=1:ef00',
     "--partition-guid=1:$config->{esp_guid}", '--change-name=1:mochiOS EFI',
     '--attributes=1:set:2',
 );
-my $payload_start;
+my ($payload_start, $data_start);
 if (exists $config->{payload_guid}) {
     my $rootfs_bytes = -s $mochios_rootfs;
     defined $rootfs_bytes && $rootfs_bytes > 0
         or die "mochiOS installer rootfs is empty: $mochios_rootfs\n";
     my $rootfs_sectors = int(($rootfs_bytes + 511) / 512);
     $payload_start = 2048 + $config->{esp_size_mib} * 2048;
-    my $payload_type = '6d6f6368-694f-5300-8000-6d5061727402';
+    my $payload_type = '6d6f6368-694f-5300-8000-6d5061727401';
     push @partition_arguments,
         "--new=2:$payload_start:+${rootfs_sectors}s", "--typecode=2:$payload_type",
         "--partition-guid=2:$config->{payload_guid}",
-        '--change-name=2:mochiOS installer payload';
+        '--change-name=2:mochiOS System';
+    if (defined $live_data) {
+        $data_start = $payload_start + $rootfs_sectors;
+        my $count = (-s $live_data) / 512;
+        push @partition_arguments, "--new=3:$data_start:+${count}s",
+            '--typecode=3:6d6f6368-694f-5300-8000-6d5061727402', '--change-name=3:mochiOS Live Data';
+    }
 }
 run(
     'sgdisk', '--clear', "--disk-guid=$config->{disk_guid}",
@@ -691,6 +705,9 @@ run('dd', "if=$esp", "of=$temporary", 'bs=512', 'seek=2048', 'conv=notrunc', 'st
 unlink $esp or die "cannot remove temporary EFI partition: $!\n";
 if (exists $config->{payload_guid}) {
     run('dd', "if=$mochios_rootfs", "of=$temporary", 'bs=512', "seek=$payload_start", 'conv=notrunc,sparse', 'status=none');
+}
+if (defined $live_data) {
+    run('dd', "if=$live_data", "of=$temporary", 'bs=512', "seek=$data_start", 'conv=notrunc,sparse', 'status=none');
 }
 run('sgdisk', '--verify', $temporary);
 move($temporary, $output_file) or die "cannot publish $output_file: $!\n";

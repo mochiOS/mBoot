@@ -6,6 +6,8 @@ use mboot::effect::{system_disk, SystemDisk};
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 use sha2::{Digest, Sha256};
+use uefi::proto::device_path::{DevicePath, DeviceType, DeviceSubType};
+use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
 use uefi::table::boot::{AllocateType, BootServices, MemoryType};
@@ -23,6 +25,63 @@ pub struct Image {
     pub(super) layout: SystemDisk<'static>,
     chunks: Vec<u64>,
     observed: bool,
+    live: Option<Snapshot>,
+}
+
+// Only the USB parent of the running EFI partition is eligible. Reject
+// multiple paths, nested partitions and network or internal boot devices.
+fn usb_parent(path: &DevicePath) -> Option<&[u8]> {
+    if path.instance_iter().count() != 1 { return None; }
+    let mut nodes = path.node_iter();
+    let mut length = 0;
+    let mut usb = false;
+    while let Some(node) = nodes.next() {
+        match node.full_type() {
+            (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB) => usb = true,
+            (DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) if usb && nodes.next().is_none() => {
+                return path.as_bytes().get(..length);
+            }
+            (DeviceType::MEDIA, _) => return None,
+            _ => {}
+        }
+        length += usize::from(node.length());
+    }
+    None
+}
+
+fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u64)
+    -> Result<(Handle, Handle), Status>
+{
+    const DATA: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727402"));
+    let esp = bt.open_protocol_exclusive::<LoadedImage>(image)
+        .map_err(|e| e.status())?.device().ok_or(Status::NOT_FOUND)?;
+    let origin = bt.open_protocol_exclusive::<DevicePath>(esp).map_err(|e| e.status())?;
+    let parent = usb_parent(&origin).ok_or(Status::UNSUPPORTED)?;
+    let data_start = layout.first.checked_add(layout.sectors).ok_or(Status::INVALID_PARAMETER)?;
+    let mut system = None;
+    let mut data = None;
+    for h in bt.find_handles::<PartitionInfo>().map_err(|e| e.status())? {
+        if h == esp { continue; }
+        let Ok(path) = bt.open_protocol_exclusive::<DevicePath>(h) else { continue };
+        if usb_parent(&path) != Some(parent) { continue; }
+        let info = bt.open_protocol_exclusive::<PartitionInfo>(h).map_err(|e| e.status())?;
+        let Some(entry) = info.gpt_partition_entry() else { continue };
+        let kind = entry.partition_type_guid;
+        let slot = if kind == SYSTEM && entry.starting_lba == layout.first
+            && entry.num_blocks() == Some(layout.sectors) {
+            &mut system
+        } else if kind == DATA && entry.starting_lba == data_start && entry.num_blocks() == Some(count) {
+            &mut data
+        } else { continue };
+        if slot.replace(h).is_some() { return Err(Status::SECURITY_VIOLATION); }
+    }
+    Ok((system.ok_or(Status::NOT_FOUND)?, data.ok_or(Status::NOT_FOUND)?))
+}
+
+struct Snapshot {
+    chunks: Vec<u64>,
+    sectors: u64,
+    digest: [u8; 32],
 }
 
 fn select(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Status> {
@@ -48,7 +107,7 @@ fn select(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Status> {
     selected.ok_or(Status::NOT_FOUND)
 }
 
-pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
+pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
     if BOOT_EXEC_PAGES.is_empty() {
         return Ok(None);
     }
@@ -57,7 +116,19 @@ pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
     else {
         return Ok(None);
     };
-    let handle = match select(bt, &layout) {
+    let (handle, live) = if let Some((sectors, digest)) = super::LIVE_DATA {
+        if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
+        let (system, data) = live_handles(bt, image, &layout, sectors)?;
+        (system, Some(Snapshot { chunks: snapshot(bt, data, sectors)?, sectors, digest }))
+    } else {
+        (select_external(bt, &layout)?, None)
+    };
+    let chunks = snapshot(bt, handle, layout.sectors)?;
+    Ok(Some(Image { layout, chunks, observed: false, live }))
+}
+
+fn select_external(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Status> {
+    match select(bt, layout) {
         Err(Status::NOT_FOUND) => {
             // UEFI が起動媒体しか接続していない場合に PCI の子デバイスを列挙する。
             let pci = guid!("4cf5b200-68b8-4ca5-9eec-b23e3f50029a");
@@ -66,10 +137,13 @@ pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
             for &device in handles.iter() {
                 let _ = bt.connect_controller(device, None, None, true);
             }
-            select(bt, &layout)?
+            select(bt, layout)
         }
-        other => other?,
-    };
+        other => other,
+    }
+}
+
+fn snapshot(bt: &BootServices, handle: Handle, sectors: u64) -> Result<Vec<u64>, Status> {
     let io = bt
         .open_protocol_exclusive::<BlockIO>(handle)
         .map_err(|e| e.status())?;
@@ -78,12 +152,12 @@ pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
         || !media.is_logical_partition()
         || media.block_size() != 512
         || media.io_align() > 4096
-        || media.last_block() != layout.sectors - 1
+        || media.last_block() != sectors - 1
     {
         return Err(Status::UNSUPPORTED);
     }
 
-    let size = layout.sectors as usize * 512;
+    let size = sectors as usize * 512;
     let mut chunks = super::reserve_vec(size.div_ceil(CHUNK))?;
     for offset in (0..size).step_by(CHUNK) {
         let len = (size - offset).min(CHUNK);
@@ -103,11 +177,37 @@ pub fn load(bt: &BootServices) -> Result<Option<Image>, Status> {
             .map_err(|e| e.status())?;
         chunks.push(address);
     }
-    Ok(Some(Image {
-        layout,
-        chunks,
-        observed: false,
-    }))
+    Ok(chunks)
+}
+
+impl Snapshot {
+    fn verify(&self) -> bool {
+        let mut hash = Sha256::new();
+        for (index, &ptr) in self.chunks.iter().enumerate() {
+            let size = (self.sectors as usize * 512 - index * CHUNK).min(CHUNK);
+            // Firmware has exited and DMA is stopped. Verify before first use.
+            hash.update(unsafe { core::slice::from_raw_parts(ptr as *const u8, size) });
+        }
+        <[u8; 32]>::from(hash.finalize()) == self.digest
+    }
+
+    fn transfer(&mut self, lba: u64, bytes: &mut [u8], write: bool) -> Option<()> {
+        if lba.checked_add((bytes.len() / 512) as u64)? > self.sectors { return None; }
+        let mut pos = usize::try_from(lba.checked_mul(512)?).ok()?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let size = rest.len().min(CHUNK - pos % CHUNK);
+            let ptr = self.chunks.get(pos / CHUNK)?.checked_add((pos % CHUNK) as u64)?;
+            // This snapshot owns dedicated host pages. No guest, device or
+            // firmware mapping is retained and no transfer writes back to USB.
+            let data = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, size) };
+            let (part, tail) = rest.split_at_mut(size);
+            if write { data.copy_from_slice(part); } else { part.copy_from_slice(data); }
+            pos += size;
+            rest = tail;
+        }
+        Some(())
+    }
 }
 
 impl Image {
@@ -118,7 +218,7 @@ impl Image {
             hash.update(self.chunk(index));
         }
         let digest: [u8; 32] = hash.finalize().into();
-        digest == self.layout.digest
+        digest == self.layout.digest && self.live.as_ref().is_none_or(Snapshot::verify)
     }
 
     fn chunk(&self, index: usize) -> &[u8] {
@@ -145,16 +245,20 @@ impl Image {
 
     pub fn dispatch(&mut self, caller: &RuntimeDomain, exit: VmExit, data_sectors: u64) -> Option<u64> {
         let len = exit.arg2 >> 32;
-        match u64::from(exit.arg2 as u32) {
+        let command = u64::from(exit.arg2 as u32);
+        let data = self.layout.adapter.is_some() || self.live.is_some();
+        match command {
             0 if exit.arg0 | exit.arg1 | len == 0 => return Some(1),
             wire::IDENTIFY if exit.arg0 | exit.arg1 | len == 0 => {
-                return wire::volumes(self.layout.sectors, self.layout.adapter.is_some());
+                return wire::volumes(self.layout.sectors, data);
             }
-            wire::DATA_SECTORS if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(data_sectors),
+            wire::DATA_SECTORS if data && exit.arg0 | exit.arg1 | len == 0 => return Some(self.live.as_ref().map_or(data_sectors, |volume| volume.sectors)),
             wire::SYSTEM_ORIGIN if exit.arg0 | exit.arg1 | len == 0 => return Some(self.layout.first),
-            wire::DATA_ORIGIN if self.layout.adapter.is_some() && exit.arg0 | exit.arg1 | len == 0 => {
+            wire::DATA_ORIGIN if data && exit.arg0 | exit.arg1 | len == 0 => {
                 return self.layout.first.checked_add(self.layout.sectors);
             }
+            wire::DATA_FLUSH if self.live.is_some() && exit.arg0 | exit.arg1 | len == 0 => return Some(0),
+            wire::DATA_READ | wire::DATA_WRITE if self.live.is_some() && len != 0 && len % 512 == 0 => {}
             wire::SYSTEM_READ if len != 0 && len % 512 == 0 => {}
             _ => return None,
         }
@@ -173,6 +277,10 @@ impl Image {
         let output = unsafe {
             core::slice::from_raw_parts_mut((address + within) as *mut u8, len as usize)
         };
+        if command != wire::SYSTEM_READ {
+            self.live.as_mut()?.transfer(exit.arg0, output, command == wire::DATA_WRITE)?;
+            return Some(0);
+        }
         self.read(offset, output)?;
         if !self.observed {
             self.observed = true;
