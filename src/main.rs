@@ -1565,7 +1565,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             topology.kind(),
             if deferred_display.is_some() {
                 "non-display protected; firmware display deferred"
-            } else if topology.reserved_mappings().is_empty() {
+            } else if intel_input || topology.reserved_mappings().is_empty() {
                 "deny-all"
             } else {
                 "firmware-reserved-only"
