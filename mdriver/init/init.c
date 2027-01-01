@@ -121,6 +121,33 @@ static int isolated_completion(const unsigned char *command)
     return 1;
 }
 
+/* 機器の準備完了を通知する前に、VM 内だけで起動ログを採取する。 */
+static int collect_boot_log(void)
+{
+#ifdef MDRIVER_SIGNED_LOG
+    static char *const argv[] = { "/usr/libexec/mdriver-log", "--snapshot", 0 };
+    static char *const envp[] = { 0 };
+    long child = fork_process();
+    int status = -1;
+    long result;
+
+    if (child < 0)
+        return -1;
+    if (!child) {
+        syscall5(SYS_EXECVE, (long)argv[0], (long)argv, (long)envp, 0, 0);
+        syscall5(SYS_EXIT, 127, 0, 0, 0, 0);
+        for (;;)
+            ;
+    }
+    do {
+        result = syscall5(SYS_WAIT4, child, (long)&status, 0, 0, 0);
+    } while (result == -4);
+    return result == child && status == 0 ? 0 : -1;
+#else
+    return 0;
+#endif
+}
+
 /* The isolated QEMU namespace is disposable and contains a known first sector. */
 static int prepare_isolated_nvme(void)
 {
@@ -134,6 +161,11 @@ static int prepare_isolated_nvme(void)
         return 0;
     if (ready < 0)
         return -1;
+
+    if (collect_boot_log() < 0) {
+        syscall5(SYS_CLOSE, ready, 0, 0, 0, 0);
+        return -1;
+    }
 
     /* Namespace discovery runs asynchronously after the controller binds. */
     for (unsigned int attempt = 0; attempt < 1000; attempt++) {
@@ -176,7 +208,7 @@ static int prepare_isolated_nvme(void)
 }
 
 /* 非同期のドライバー登録を待つ。失敗時に通常の機器サービスへ移行しない。 */
-static int prepare_isolated_device(const char *path)
+static int prepare_isolated_device(const char *path, int collect)
 {
     static const struct kernel_timespec delay = { .nanoseconds = 10000000 };
     long ready = open_output(path);
@@ -186,6 +218,11 @@ static int prepare_isolated_device(const char *path)
         return 0;
     if (ready < 0)
         return -1;
+
+    if (collect && collect_boot_log() < 0) {
+        syscall5(SYS_CLOSE, ready, 0, 0, 0, 0);
+        return -1;
+    }
 
     for (unsigned int attempt = 0; attempt < 500; attempt++) {
         result = syscall5(SYS_WRITE, ready, (long)"1", 1, 0, 0);
@@ -286,9 +323,9 @@ __attribute__((noreturn)) void _start(void)
         write_message(log, error, sizeof(error) - 1);
     }
 
-    isolated = prepare_isolated_device("/sys/kernel/mboot_display_ready");
+    isolated = prepare_isolated_device("/sys/kernel/mboot_display_ready", 1);
     if (!isolated)
-        isolated = prepare_isolated_device("/sys/kernel/mboot_input_ready");
+        isolated = prepare_isolated_device("/sys/kernel/mboot_input_ready", 0);
     if (!isolated)
         isolated = prepare_protected_block();
     if (!isolated)

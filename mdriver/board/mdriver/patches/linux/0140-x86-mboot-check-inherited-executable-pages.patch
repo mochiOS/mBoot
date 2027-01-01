@@ -1,0 +1,105 @@
+Subject: [PATCH] x86/mboot: distinguish inherited instruction faults from new programs
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -527,7 +527,38 @@
+ #define MBOOT_EXEC_INFO 0x4541015f
+ #define MBOOT_EXEC_SUBMIT 0x45410160
+ static unsigned long mboot_exec_info;
+-static bool mboot_init_published;
++/* 起動済みの2本だけを記録する。実行の強制は引き続き mBoot が行う。 */
++static struct {
++	unsigned long start;
++	unsigned long pages[512];
++	unsigned int count;
++} mboot_programs[2];
++static unsigned int mboot_published;
++
++bool mboot_user_exec_fault(unsigned long address)
++{
++	unsigned int total = smp_load_acquire(&mboot_published);
++	struct page *page;
++	bool found = false;
++
++	if (!mboot_arch_present() || READ_ONCE(mboot_exec_info) == ~0UL)
++		return true;
++	if (get_user_pages_fast(address & PAGE_MASK, 1, 0, &page) != 1)
++		return false;
++
++	/* fork 後の再フォルトは新規申請ではない。同じ仮想位置と物理ページを照合する。 */
++	for (unsigned int i = 0; i < total; i++) {
++		unsigned long n = (address - mboot_programs[i].start) >> PAGE_SHIFT;
++
++		if (n < mboot_programs[i].count &&
++		    mboot_programs[i].pages[n] == (page_to_pfn(page) << PAGE_SHIFT)) {
++			found = true;
++			break;
++		}
++	}
++	put_page(page);
++	return found;
++}
+ 
+ bool mboot_user_exec_page(unsigned long address)
+ {
+@@ -537,11 +568,14 @@
+ 	long pinned = 0;
+ 	bool approved = false;
+ 	unsigned long proposed;
++	unsigned int slot = smp_load_acquire(&mboot_published);
+ 
+ 	if (!mboot_arch_present())
+ 		return true;
+ 	/* init の審査結果を後続プログラムに流用しない。 */
+-	if (READ_ONCE(mboot_init_published)) {
++	if (slot >= ARRAY_SIZE(mboot_programs))
++		return false;
++	if (slot) {
+ 		info = mboot_hypercall(MBOOT_EXEC_INFO, 1, 0, 0);
+ 		if (!info || info == ~0UL)
+ 			return false;
+@@ -580,8 +614,12 @@
+ 		list[i] = page_to_pfn(pages[i]) << PAGE_SHIFT;
+ 
+ 	approved = !mboot_hypercall(MBOOT_EXEC_SUBMIT, virt_to_phys(list), start, count);
+-	if (approved)
+-		WRITE_ONCE(mboot_init_published, true);
++	if (approved) {
++		mboot_programs[slot].start = start;
++		mboot_programs[slot].count = count;
++		memcpy(mboot_programs[slot].pages, list, count * sizeof(*list));
++		smp_store_release(&mboot_published, slot + 1);
++	}
+ out:
+ 	for (long i = 0; i < pinned; i++)
+ 		put_page(pages[i]);
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -1413,7 +1413,7 @@
+ 	/* The fault is fully completed (including releasing mmap lock) */
+ 	if (fault & VM_FAULT_COMPLETED) {
+ #ifdef CONFIG_X86_MBOOT_GUEST
+-		if (mboot_exec && !mboot_user_exec_page(address))
++		if (mboot_exec && !mboot_user_exec_fault(address))
+ 			force_sig_fault(SIGSEGV, SEGV_ACCERR, (void __user *)address);
+ #endif
+ 		return;
+@@ -1433,7 +1433,7 @@
+ done:
+ 	if (likely(!(fault & VM_FAULT_ERROR))) {
+ #ifdef CONFIG_X86_MBOOT_GUEST
+-		if (mboot_exec && !mboot_user_exec_page(address))
++		if (mboot_exec && !mboot_user_exec_fault(address))
+ 			force_sig_fault(SIGSEGV, SEGV_ACCERR, (void __user *)address);
+ #endif
+ 		return;
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -13,6 +13,7 @@
+ int mboot_arch_irq_vector(unsigned int irq);
+ bool mboot_arch_present(void);
+ bool mboot_user_exec_page(unsigned long address);
++bool mboot_user_exec_fault(unsigned long address);
+ int __init mboot_arch_code_status(void);
+ void __init mboot_defer_static_calls(void);
+ bool mboot_keep_static_call(void *site);

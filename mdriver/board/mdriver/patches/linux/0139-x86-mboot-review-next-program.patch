@@ -1,0 +1,46 @@
+Subject: [PATCH] x86/mboot: obtain a fresh signed range for the second program
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -548,6 +548,7 @@
+ #define MBOOT_EXEC_SUBMIT 0x45410160
+ static unsigned long mboot_exec_info;
++static bool mboot_init_published;
+ 
+ bool mboot_user_exec_page(unsigned long address)
+ {
+ 	unsigned long info = READ_ONCE(mboot_exec_info);
+@@ -559,8 +560,14 @@
+ 
+ 	if (!mboot_arch_present())
+ 		return true;
++	/* init の審査結果を後続プログラムに流用しない。 */
++	if (READ_ONCE(mboot_init_published)) {
++		info = mboot_hypercall(MBOOT_EXEC_INFO, 1, 0, 0);
++		if (!info || info == ~0UL)
++			return false;
++	}
+ 	if (!info) {
+ 		proposed = mboot_hypercall(MBOOT_EXEC_INFO, 0, 0, 0);
+ 		count = proposed & (PAGE_SIZE - 1);
+ 		start = proposed & PAGE_MASK;
+ 		if (!count || count > 512 || start < 0x400000 ||
+@@ -574,6 +581,9 @@
+ 
+ 	count = info & (PAGE_SIZE - 1);
+ 	start = info & PAGE_MASK;
++	if (!count || count > 512 || start < 0x400000 ||
++	    start >= (1UL << 47) - count * PAGE_SIZE)
++		return false;
+ 	if ((address & PAGE_MASK) < start ||
+ 	    (address & PAGE_MASK) >= start + count * PAGE_SIZE)
+ 		return false;
+@@ -589,6 +599,8 @@
+ 		list[i] = page_to_pfn(pages[i]) << PAGE_SHIFT;
+ 
+ 	approved = !mboot_hypercall(MBOOT_EXEC_SUBMIT, virt_to_phys(list), start, count);
++	if (approved)
++		WRITE_ONCE(mboot_init_published, true);
+ out:
+ 	for (long i = 0; i < pinned; i++)
+ 		put_page(pages[i]);

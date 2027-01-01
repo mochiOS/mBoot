@@ -214,7 +214,8 @@ impl Admission {
         let sorted = &mut self.sorted[..page_count];
         sorted.copy_from_slice(&self.pages[..page_count]);
         sorted.sort_unstable();
-        if unsafe { memory.validate_linux_runtime_code(sorted, limit) }.is_err() {
+        if let Err(error) = unsafe { memory.validate_linux_runtime_code(sorted, limit) } {
+            serial::print(format_args!("[mBoot] Linux page validation failed: {error:?}\n"));
             return None;
         }
 
@@ -362,6 +363,10 @@ impl Admission {
                 let Some(logger) = self.loggers[caller].take() else {
                     return Some(HYPERCALL_UNSUPPORTED);
                 };
+                serial::print(format_args!(
+                    "[mBoot] Linux logger requested count={} Driver {}\n",
+                    logger.rows.len() / ROW, domains[caller].domain.id().get()
+                ));
                 self.rows[caller] = Some(logger.rows);
                 self.private[caller] = Some(logger.memory);
                 self.states[caller] = ExecState::Idle;
@@ -369,7 +374,13 @@ impl Admission {
             }
             SUBMIT => {
                 dma?;
-                self.freeze(&mut domains[caller], caller, scratch, pci, assignments, mediated, exit)?;
+                if self.freeze(&mut domains[caller], caller, scratch, pci, assignments, mediated, exit).is_none() {
+                    serial::print(format_args!(
+                        "[mBoot] Linux executable freeze refused count={} Driver {}\n",
+                        exit.arg2, domains[caller].domain.id().get()
+                    ));
+                    return None;
+                }
                 domains[ipm].waiting = mboot::scheduler::WaitState::Running;
                 domains[ipm].pending_result = SUBMIT;
                 runnable[caller] = false;

@@ -1098,17 +1098,38 @@ if [[ $PROTECTED == 1 ]]; then
             fi
             grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
             grep -Fq '[mBoot] IPM reserved display device' "$SERIAL_LOG"
-            # 機器ごとに署名一覧の検査、コード変更、初期プロセスの許可を順に確認する。
+            # 署名した全ページの公開後に限って機器の準備完了を認める。
             awk '
-                /Linux executable list verified: .* pages for Driver [56]/ { check(0) }
-                /IPM approved code page .* for Driver [56] count=/ { check(1) }
-                /Linux executable pages frozen count=.* Driver [56]/ { check(2) }
-                /IPM approved Linux executable pages count=.* Driver [56]/ { check(3) }
-                function check(step, id) {
-                    id = substr($0, index($0, "Driver ") + 7, 1)
-                    if (seen[id]++ != step) bad=1
+                /Driver [56]/ { id = substr($0, index($0, "Driver ") + 7, 1) }
+                /Linux executable list verified: .* pages for Driver [56]/ {
+                    if (state[id] || $6 <= 0) bad=1
+                    remaining[id]=$6
+                    state[id]=1
                 }
-                END { exit (bad || seen[5] != 4 || seen[6] != expected) }
+                /IPM approved code page .* for Driver [56] count=/ {
+                    if (state[id] != 1) bad=1
+                    state[id]=2
+                }
+                /Linux executable pages frozen count=.* Driver [56]/ {
+                    if (state[id] != 2 || ++programs[id] > (id == 5 ? 2 : 1)) bad=1
+                    pending[id]=pages()
+                    if (!pending[id] || pending[id] > remaining[id]) bad=1
+                    state[id]=3
+                }
+                /IPM approved Linux executable pages count=.* Driver [56]/ {
+                    if (state[id] != 3 || pending[id] != pages()) bad=1
+                    remaining[id]-=pending[id]
+                    state[id]=2
+                }
+                /Driver 5 reported framebuffer ready|Driver 6 reported input ready/ {
+                    if (state[id] != 2 || remaining[id]) bad=1
+                    state[id]=4
+                }
+                function pages() {
+                    if (!match($0, /count=[0-9]+/)) return 0
+                    return substr($0, RSTART+6, RLENGTH-6)+0
+                }
+                END { exit (bad || state[5] != 4 || state[6] != expected) }
             ' expected=$(( (VERSION - 8) * 4 )) "$SERIAL_LOG"
             grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"

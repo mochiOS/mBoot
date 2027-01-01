@@ -152,7 +152,10 @@ if __name__ == "__main__":
     if sys.argv[4] == "linux-init":
         body = linux_init_manifest(Path(sys.argv[1]), Path(sys.argv[2]),
                                    Path(os.environ["MBOOT_LINUX_INIT"]),
-                                   Path(sys.argv[5]) if len(sys.argv) == 6 else None)
+                                   Path(sys.argv[5]) if len(sys.argv) >= 6 else None)
+        if sys.argv[6:] == ["--reject-logger"]:
+            # 最後のページだけを不一致にし、先行バッチが公開されないことを確認する。
+            body = body[:-1] + bytes([body[-1] ^ 1])
     else:
         body = manifest(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4])
     if sys.argv[4] in ("system-code-page-reject", "nvme-pages-reject", "system-disk-pages-reject"):

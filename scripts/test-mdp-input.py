@@ -204,6 +204,34 @@ class InputPolicy(unittest.TestCase):
         for vmx, expected in ((True, b"\x66\x90"), (False, b"\xeb\x12")):
             self.assertEqual(linux["entry_branch"](linux["PTI"], 32, b"\xeb\x12", 0, b"", entry, vmx), expected)
 
+    def test_program_review_rejects_early_publication_and_missing_denial(self):
+        import runpy
+        inspect = runpy.run_path(str(Path(__file__).with_name("check-linux-programs.py")))["inspect"]
+        start = [
+            "Linux executable list verified: 52 pages for Driver 5",
+            "IPM approved code page 0x1000 for Driver 5 count=2",
+            "code mappings verified before claim count=2",
+            "Linux executable pages frozen count=1 Driver 5",
+            "IPM approved Linux executable pages count=1 Driver 5",
+            "Linux executable pages frozen count=51 Driver 5",
+        ]
+        accepted = [
+            "IPM approved Linux executable pages count=51 Driver 5",
+            "isolated NVMe driver ready; DMA revoked",
+            "IPM confirmed device quarantine",
+        ]
+        denied = [
+            "Linux executable pages denied; NX retained",
+            "isolated NVMe driver crashed; DMA revoked",
+            "IPM confirmed device quarantine",
+        ]
+        inspect(start + accepted, {5: [1, 51]}, 2, False)
+        inspect(start + denied, {5: [1, 51]}, 2, True)
+        for invalid in (start + accepted, start + denied[1:], start[:-1] + denied,
+                        start + [accepted[0]] + denied, start + [accepted[1]] + denied):
+            with self.assertRaises(SystemExit):
+                inspect(invalid, {5: [1, 51]}, 2, True)
+
     def test_logger_is_signed_only_for_generic_driver(self):
         import runpy
         from struct import pack, pack_into

@@ -72,6 +72,34 @@ EFI 内の規則を元の ELF と照合し、指定した1件だけが異なる�
 
 この試験で確認する回収の終点は隔離です。同じ機器の再割り当て、実機でのリセット、Linux の動的モジュールは対象外です。
 
+### Linux の追加実行ファイル
+
+汎用版の NVMe と表示 VM は、機器の準備完了を通知する前に
+`/usr/libexec/mdriver-log --snapshot` を1回実行します。
+ログは VM 内の `/run/mdriver.log` に最大256件保存します。入力専用版は収集しません。
+通信先への転送、GPU の操作、永続ディスクへの保存はこの経路では行いません。
+
+`mBoot-LinuxExec3` の署名には所有者、カーネル、アーカイブと2本分の実行一覧が含まれます。
+オフセット20、22の各16ビット値は順に init とログ収集用のページ数です。
+ページ数の合計は512以下です。それぞれ別のプロセスで同じ仮想アドレスを利用できます。
+mBoot は DMA 対象外の保存領域を分割し、初回の公開後だけ次の申請を受け付けます。
+IPM は各申請の最終ページまで検査します。
+
+ワークスペースのルートから汎用版をビルドし、以下を実行します。
+
+```sh
+make -C mboot/mdriver build
+export MOCHIOS_INITFS="$PWD/out/images/system/initfs.img"
+mboot/scripts/test-device-io.sh nvme-code-alt-linux
+MBOOT_TEST_REJECT_LOGGER=1 mboot/scripts/test-device-io.sh nvme-code-alt-linux
+mboot/scripts/test-device-io.sh nvme-code-alt-linux-pair
+```
+
+拒否試験では、署名するログ収集プログラムの最終ページのハッシュだけを変更します。
+実行一覧と起動ログを照合し、init の承認後、追加候補が実行不可のまま残り、
+機器の準備完了を経ずに DMA が停止して隔離されたことを確認します。
+ログ収集プログラムを含まない旧版ではこの拒否試験は実行できません。
+
 ### USB から起動してキーボードとマウスを確認する
 
 署名設定済みの mochiOS ワークスペースでは、ルートで `mmake image` を実行します。xHCI が有効なら専用の USB 入力 VM を標準で組み込みます。古い設定に USB 入力の項目がなくても同じです。PS/2 専用にする場合だけ `DEVELOPMENT_ISOLATED_USB_INPUT=n` を指定します。署名鍵や UEFI の信頼設定は自動変更しません。検証を含めた手順は次の通りです。

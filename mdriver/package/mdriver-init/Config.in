@@ -2,3 +2,9 @@ config BR2_PACKAGE_MDRIVER_INIT
 	bool "mDriver init"
 	help
 	  Install the minimal PID 1 used by the mDriver Hardware Domain.
+
+config BR2_PACKAGE_MDRIVER_SIGNED_LOG
+	bool "Signed boot log collector"
+	depends on BR2_PACKAGE_MDRIVER_INIT
+	help
+	  Collect a bounded boot log inside an isolated driver VM.

@@ -148,7 +148,7 @@ signature='mochiOS virtio-blk DMA test'
 if ((ISOLATED)); then
     signature='mochiOS isolated NVMe test'
     expected='driver ready'
-    if [[ $1 == nvme-code-alt-linux-reject ]]; then
+    if [[ $1 == nvme-code-alt-linux-reject || ${MBOOT_TEST_REJECT_LOGGER:-0} == 1 ]]; then
         expected='driver crashed'
     fi
     if [[ $1 == nvme-pair-timeout* ]]; then
@@ -376,46 +376,19 @@ if [[ ${1:-} == nvme-code-alt-linux* ]]; then
         "$WORK" "$kernel" "$expected_page" "$1" "${MBOOT_TEST_REJECT_MEMBER-}")
 fi
 
-if [[ ${1:-} == nvme-code-alt-linux-pair ]]; then
-    # 二つの VM の署名済み一覧をそれぞれ提示し、IPM が別番号で承認する。
-    if ! awk '
-        /Linux executable list verified: 1 pages for Driver 5/ { verified5++ }
-        /Linux executable list verified: 1 pages for Driver 6/ { verified6++ }
-        /IPM approved code page .* for Driver 5 count=247/ { code5++ }
-        /IPM approved code page .* for Driver 6 count=247/ { code6++ }
-        /code mappings verified before claim count=247/ { mappings++ }
-        /Linux executable pages frozen count=1 Driver [56]/ {
-            driver = $NF
-            sub(/\r$/, "", driver)
-            if (pending || frozen[driver]++) bad = 1
-            pending = driver
-        }
-        /IPM approved Linux executable pages count=1 Driver [56]/ {
-            driver = $NF
-            sub(/\r$/, "", driver)
-            if (pending != driver || approved[driver]++) bad = 1
-            pending = 0
-        }
-        END { exit (bad || pending || verified5 != 1 || verified6 != 1 ||
-                    code5 != 1 || code6 != 1 || mappings != 2 ||
-                    frozen[5] != 1 || frozen[6] != 1 || approved[5] != 1 || approved[6] != 1) }
-    ' "$SERIAL"; then
-        tail -n 45 "$SERIAL" >&2
+if [[ ${1:-} == nvme-code-alt-linux || ${1:-} == nvme-code-alt-linux-pair* ]]; then
+    if ! python3 "$ROOT/scripts/check-linux-programs.py" "$WORK" "$kernel" \
+        "${MDRIVER_INITRAMFS:-$ROOT/mdriver/output/artifacts/initramfs.cpio}" "$expected_count" "$1"; then
+        tail -45 "$SERIAL" >&2
         exit 1
     fi
-fi
-
-if [[ ${1:-} == nvme-code-alt-linux ]]; then
-    # 機器の正常終了だけでは実行候補の承認を証明できない。順序も確認する。
-    if ! awk '
-        /Linux executable list verified: 1 pages/ { if (++order != 1) bad = 1 }
-        /Linux executable pages frozen count=1/ { if (++order != 2) bad = 1 }
-        /IPM approved Linux executable pages count=1/ { if (++order != 3) bad = 1 }
-        /isolated NVMe driver ready; DMA revoked/ { if (++order != 4) bad = 1 }
-        END { exit (bad || order != 4) }
-    ' "$SERIAL"; then
-        tail -n 40 "$SERIAL" >&2
-        exit 1
+    if [[ ${MBOOT_TEST_REJECT_LOGGER:-0} == 1 ]]; then
+        [[ $verified == 1 ]]
+        grep -Fq 'DMA code exclusions verified' "$SERIAL"
+        grep -Fq 'PCI requester 0018 retired until reboot' "$SERIAL"
+        grep -E 'Linux executable|DMA revoked|confirmed device quarantine' "$SERIAL"
+        echo 'test-device-io: PASS'
+        exit 0
     fi
 fi
 

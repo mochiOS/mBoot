@@ -127,6 +127,35 @@ static int cmdline_server(char *server, size_t size)
     return -1;
 }
 
+/* 隔離起動ではネットワークも GPU の制御口も開かない。 */
+static int snapshot(void)
+{
+    char record[8192];
+    int input = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (input < 0)
+        return 1;
+    int output = open("/run/mdriver.log", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (output < 0) {
+        close(input);
+        return 1;
+    }
+
+    int result = 0;
+    for (unsigned int i = 0; i < 256; ++i) {
+        ssize_t count = read(input, record, sizeof(record));
+        if (!count || (count < 0 && errno == EAGAIN))
+            break;
+        if (count < 0 && (errno == EPIPE || errno == EINTR))
+            continue;
+        if (count < 0 || write(output, record, count) != count) {
+            result = 1;
+            break;
+        }
+    }
+    close(input);
+    return close(output) == 0 ? result : 1;
+}
+
 int main(int argc, char **argv)
 {
     char server[INET_ADDRSTRLEN] = {0};
@@ -135,6 +164,9 @@ int main(int argc, char **argv)
     const char *reports = "/sys/bus/pci/devices/*/gpu_probe";
     unsigned long port = 6666;
     int once = 0, released = 0;
+    if (argc == 2 && !strcmp(argv[1], "--snapshot"))
+        return snapshot();
+
     cmdline_server(server, sizeof(server));
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--once")) {

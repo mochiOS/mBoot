@@ -32,6 +32,10 @@ linux_programs() {
         "${unpack[@]}" "$archive" | cpio -i --quiet --to-stdout usr/libexec/mdriver-log > "$WORK/driver-log"
         if [[ -s $WORK/driver-log ]]; then extra+=("$WORK/driver-log"); fi
     fi
+    if [[ ${MBOOT_TEST_REJECT_LOGGER:-0} == 1 ]]; then
+        [[ $mode == nvme-code-alt-linux && ${#extra[@]} == 1 ]] || exit 2
+        extra+=(--reject-logger)
+    fi
     MBOOT_LINUX_INIT="$WORK/driver-init" python3 "$ROOT/scripts/exec-pages.py" \
         "$kernel" "$archive" "$output" linux-init "${extra[@]}"
 }
