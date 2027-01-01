@@ -18,6 +18,22 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/x86_64-hardware.toml`はAMD SVM / Intel VMX実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
+### USB から起動してキーボードとマウスを確認する
+
+mochiOS ワークスペースの開発用設定で `DEVELOPMENT_ISOLATED_USB_INPUT=y` を選び、ルートで実行します。
+
+```sh
+mmake mboot-host-test
+mmake image
+mmake mboot-usb-hid-test-kvm
+```
+
+対象は `out/images/hardware/mochiOS.img` です。KVM 試験では USB ストレージから起動し、PS/2 を無効にして USB マウスとキーボードでデスクトップを操作します。ホストのディスクは接続しません。AMD の試験では Intel の動作を確認できません。Intel 機ではログに `IntelVmx`、`VT-d interrupt remapping ready`、入力用 Driver 6 の準備完了と IPM の利用許可更新が出ることを確認します。
+
+`config/x86_64-hardware-input.toml` が指定するルートバス上の単独の xHCI と、管理側に分離できる MSI-X 表が必要です。起動時に署名済みの配置と照合し、該当機器が複数ある場合やストレージとの分離を確認できない場合は拒否します。入力用 VM に内蔵ストレージコントローラーを割り当てません。
+
+Intel では VMX・EPT・FSGSBASE・RDTSCP に加え、セグメント 0 全体を担当する単一の VT-d ユニット、4 段変換、コヒーレントな表参照、キューによる無効化、xAPIC 形式の割り込み再マッピングを使います。複数ユニット、予約 DMA 領域（RMRR）、未対応の DMAR 構成は対象外です。AMD と Intel の実行ページ許可は個別に署名し、別の CPU 用の許可で代用しません。
+
 ### IPMの起動モジュール
 
 保護構成のIPMに `initramfs = "eam"` と `initramfs_path = '\EFI\MBOOT\IPM.EAM'` を指定し、

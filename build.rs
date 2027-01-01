@@ -50,7 +50,9 @@ fn main() {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_CODE_RULE");
-        let valid = if bytes.starts_with(b"mBoot-CodeSet-1") {
+        let valid = if bytes.starts_with(b"mBoot-CpuPair-1\0") {
+            (24 + 2 * 4097..=24 + 2 * 448 * 4096).contains(&bytes.len())
+        } else if bytes.starts_with(b"mBoot-CodeSet-1") {
             (20 + 2 * (8 + 166)..=8 * (8 + 448 * 4096) + 20).contains(&bytes.len())
         } else if bytes.starts_with(b"mBoot-CodeList-2") || bytes.starts_with(b"mBoot-CodeList-3") {
             (4097..=448 * 4096).contains(&bytes.len())
@@ -67,6 +69,19 @@ fn main() {
         };
         assert_eq!(actual, expected, "code rule changed");
     }
+
+    // Verify the whole pair's build digest before separating the signed lists.
+    let (rule, vmx_rule) = if rule.starts_with(b"mBoot-CpuPair-1\0") {
+        let svm = u32::from_le_bytes(rule[16..20].try_into().unwrap()) as usize;
+        let vmx = u32::from_le_bytes(rule[20..24].try_into().unwrap()) as usize;
+        assert!([svm, vmx].iter().all(|n| (4097..=448 * 4096).contains(n)));
+        assert_eq!(rule.len(), 24 + svm + vmx, "invalid CPU pair length");
+        let (amd, intel) = rule[24..].split_at(svm);
+        assert!(amd.starts_with(b"mBoot-CodeList-3") && intel.starts_with(b"mBoot-CodeList-3"));
+        (amd, intel)
+    } else {
+        (rule.as_slice(), &[][..])
+    };
 
     println!("cargo:rerun-if-env-changed=MBOOT_PCI_WINDOW");
     println!("cargo:rerun-if-env-changed=MBOOT_WINDOW_DIGEST");
@@ -169,8 +184,10 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     // 大きな一覧も整数リテラルへ展開せず、照合済みのバイト列をそのまま埋め込む。
-    fs::write(output.with_file_name("boot-code-rule.bin"), &rule)
+    fs::write(output.with_file_name("boot-code-rule.bin"), rule)
         .expect("failed to write the embedded code rule");
+    fs::write(output.with_file_name("boot-code-vmx.bin"), vmx_rule)
+        .expect("failed to write the embedded VMX code rule");
     fs::write(
         output,
         format!(
@@ -184,7 +201,8 @@ fn main() {
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
              pub const BOOT_LINUX_EXEC: &[u8] = &{linux_exec:?};\n\
              static BOOT_CODE_BYTES: [u8; {}] = *include_bytes!(\"boot-code-rule.bin\");\n\
-             pub const BOOT_CODE_RULE: &[u8] = &BOOT_CODE_BYTES;\n",
+             pub const BOOT_CODE_RULE: &[u8] = &BOOT_CODE_BYTES;\n\
+             pub const BOOT_VMX_CODE_RULE: &[u8] = include_bytes!(\"boot-code-vmx.bin\");\n",
             rule.len(),
         ),
     )

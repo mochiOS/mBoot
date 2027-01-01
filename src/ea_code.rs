@@ -11,7 +11,7 @@ use super::{
     Assignment, BootImages, BOOT_CODE_RULE, CODE_RULE_KEY, DomainRole, HYPERCALL_SUCCESS, NestedPageTable,
     Phase, PreparedDomain, RuntimeDomain, STAGING_START, ea_control_page, halt_with_error, serial,
 };
-use mboot::{Error, VmExit, effect::verify_code_rule, image, memory::CodeTarget};
+use mboot::{BackendKind, Error, VmExit, effect::verify_code_rule, image, memory::CodeTarget};
 
 const OFFER: u64 = 0x4541_0111;
 const FREEZE: u64 = 0x4541_0112;
@@ -85,16 +85,21 @@ impl Reservation {
 
 const SET_MAGIC: &[u8; 16] = b"mBoot-CodeSet-1\0";
 
-pub fn signed_rule(id: u32) -> Result<Option<&'static [u8]>, Status> {
+fn signed_rule(id: u32, backend: BackendKind) -> Result<Option<&'static [u8]>, Status> {
     if BOOT_CODE_RULE.is_empty() {
         return Ok(None);
     }
-    if !BOOT_CODE_RULE.starts_with(SET_MAGIC) {
-        return Ok(Some(BOOT_CODE_RULE));
+    let rule = match backend {
+        BackendKind::AmdSvm => BOOT_CODE_RULE,
+        BackendKind::IntelVmx if !super::BOOT_VMX_CODE_RULE.is_empty() => super::BOOT_VMX_CODE_RULE,
+        BackendKind::IntelVmx => return Err(Status::SECURITY_VIOLATION),
+    };
+    if !rule.starts_with(SET_MAGIC) {
+        return Ok(Some(rule));
     }
 
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
-    let (header, mut rest) = BOOT_CODE_RULE.split_at_checked(20)
+    let (header, mut rest) = rule.split_at_checked(20)
         .ok_or(Status::SECURITY_VIOLATION)?;
     let count = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
     if !(2..=mboot::manifest::MAX_DOMAIN_COUNT).contains(&count) {
@@ -135,8 +140,8 @@ pub fn signed_rule(id: u32) -> Result<Option<&'static [u8]>, Status> {
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
-pub fn reserve(id: u32, images: &Arc<BootImages>) -> Result<Option<Reservation>, Status> {
-    let Some(file) = signed_rule(id)? else {
+pub fn reserve(id: u32, images: &Arc<BootImages>, backend: BackendKind) -> Result<Option<Reservation>, Status> {
+    let Some(file) = signed_rule(id, backend)? else {
         return Ok(None);
     };
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;

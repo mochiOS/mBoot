@@ -117,6 +117,21 @@ class InputPolicy(unittest.TestCase):
         self.assertEqual(observed, {slot << 3 for slot in range(4, 31)})
         self.assertEqual(len(observed), len(records))
 
+    def test_linux_vmx_keeps_apic_fences_and_vmcall(self):
+        import runpy
+        linux = runpy.run_path(str(Path(__file__).with_name("linux-code-list.py")))
+        for feature, old, amd in (("VMMCALL", "0f01c1", "0f01d9"),
+                                  ("NOT_APIC_MSRS_FENCE", "0faef00faee8", "660f1f440000"),
+                                  ("PREFETCHW", "0f1808", "0f0d08")):
+            before, after = bytes.fromhex(old), bytes.fromhex(amd)
+            args = linux[feature], before, after if feature != "NOT_APIC_MSRS_FENCE" else b"", 0, 0, {}
+            self.assertEqual(linux["replacement"](*args, vmx=False), after)
+            self.assertEqual(linux["replacement"](*args, vmx=True), before)
+        entry = {"__entry_text_start": 0, "__entry_text_end": 4096,
+                 "mboot_saved_rules": 8192, "__x86_return_thunk": 12288}
+        for vmx, expected in ((True, b"\x66\x90"), (False, b"\xeb\x12")):
+            self.assertEqual(linux["entry_branch"](linux["PTI"], 32, b"\xeb\x12", 0, b"", entry, vmx), expected)
+
     def test_input_signatures_have_one_owner_and_no_storage(self):
         import runpy
         sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]
@@ -141,12 +156,29 @@ mmio_offset=0
 mmio_bytes=12288
 interrupts=2
 """)
-            rule = b"mBoot-CodeRule-1" + bytes(72) + (5).to_bytes(4, "little") + bytes(12)
-            (work / "body").write_bytes(rule)
+            import struct
+            linux = runpy.run_path(str(Path(__file__).with_name("linux-code-list.py")))
+            profiles = [linux["code_profile"](vmx) for vmx in (False, True)]
+            self.assertNotEqual(*profiles)
+            for name, profile in zip(("body", "vmx.body"), profiles):
+                rule = b"mBoot-CodeRule-1" + bytes(32) + profile + bytes(8) + struct.pack("<I", 5) + bytes(12)
+                (work / name).write_bytes(rule)
             (work / "pages.body").write_bytes(b"test pages")
             (work / "driver.body").write_bytes(b"mBoot-LinuxExec1" + bytes(112))
             sign(work, config=config)
-            self.assertEqual((work / "rule").read_bytes()[88:92], (6).to_bytes(4, "little"))
+            pair = (work / "rule").read_bytes()
+            self.assertEqual(pair[:16], b"mBoot-CpuPair-1\0")
+            cursor = 24
+            for size, profile in zip(struct.unpack_from("<II", pair, 16), profiles):
+                file = pair[cursor:cursor + size]
+                cursor += size
+                self.assertEqual(file[48:80], profile)
+                self.assertEqual(file[88:92], struct.pack("<I", 6))
+                (work / "check.body").write_bytes(file[:-64])
+                subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                                "-inkey", work / "rule.der", "-in", work / "check.body", "-sigfile", "/dev/stdin"],
+                               input=file[-64:], check=True, capture_output=True)
+            self.assertEqual(cursor, len(pair))
             driver = (work / "driver").read_bytes()
             self.assertEqual(driver[:16], b"mBoot-LinuxExec2")
             self.assertEqual(driver[24:28], (6).to_bytes(4, "little"))

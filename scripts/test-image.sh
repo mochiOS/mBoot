@@ -204,7 +204,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
              fi
              BOOT_ARGS+=(-device "$iommu"); backend=AmdSvm; remapper=AmdVi ;;
         intel) QEMU_MACHINE+=,kernel-irqchip=split
-               BOOT_ARGS+=(-device intel-iommu,intremap=on); backend=IntelVmx; remapper=IntelVtd ;;
+               iommu=intel-iommu,intremap=on
+               if [[ $VERSION == 10 ]]; then iommu+=,aw-bits=48; fi
+               BOOT_ARGS+=(-device "$iommu"); backend=IntelVmx; remapper=IntelVtd ;;
         *) exit 2 ;;
     esac
 else
@@ -1003,6 +1005,9 @@ if [[ $PROTECTED == 1 ]]; then
             grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"
         elif [[ $VERSION == 10 && ${HV_USB_BOOT:-0} == 1 ]]; then
             readiness='[mBoot] IPM ready; protected dispatch enabled'
+            if [[ $IOMMU_TEST == intel ]]; then
+                grep -Fq '[mBoot] VT-d interrupt remapping ready' "$SERIAL_LOG"
+            fi
             printf -v selected '%04x' "$((input_slot << 3))"
             grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"

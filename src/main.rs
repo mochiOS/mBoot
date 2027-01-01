@@ -851,7 +851,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         };
         let private_driver =
-            direct_pci && role == DomainRole::Driver && backend == BackendKind::AmdSvm;
+            direct_pci && role == DomainRole::Driver && (backend == BackendKind::AmdSvm || live_input.is_some());
         let aperture = DEVICE_WINDOW_BYTES;
         #[cfg(feature = "ea-protected")]
         let aperture = if window.is_some() && private_driver { ea_display::APERTURE } else { aperture };
@@ -880,7 +880,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
         let mut code_reservation = if protected_linux || system_code {
-            match ea_code::reserve(config.id, &images) {
+            match ea_code::reserve(config.id, &images, backend) {
                 Ok(value) => value,
                 Err(status) => return status,
             }
@@ -1114,6 +1114,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         None
     };
     let isolated_table_pages = direct_pci.then_some(nested_pages);
+    let intel_input = live_input.is_some() && backend == BackendKind::IntelVmx;
+    let irq_pages = if intel_input {
+        let Some(topology) = iommu_topology.as_ref() else { return Status::SECURITY_VIOLATION; };
+        if topology.kind() != IommuKind::IntelVtd || topology.dma_aliases().is_none()
+            || !topology.reserved_mappings().is_empty() {
+            return Status::UNSUPPORTED;
+        }
+        match allocate_zeroed_pages(boot_services, 3) {
+            Ok(pages) => pages,
+            Err(status) => return status,
+        }
+    } else { 0 };
     let iommu_resources = match iommu_topology {
         Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_pages) {
             Ok(tables) => tables,
@@ -1191,6 +1203,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     if ipm_index.is_some() {
         let shared = [
             (clock_page, 1),
+            (irq_pages, if intel_input { 3 } else { 0 }),
             (flush_pages, if flush_pages == 0 { 0 } else { 2 }),
             surface.as_ref().map_or((0, 0), |s| (s.region.host, ea_display::PAGES as usize)),
             input.as_ref().map_or((0, 0), |i| (i.region.host, 1)),
@@ -1315,7 +1328,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     let window = windows.first();
     if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
-        topology.kind() == IommuKind::AmdVi && topology.unit_count() == 1
+        topology.unit_count() == 1 && (topology.kind() == IommuKind::AmdVi || intel_input)
     }) {
         halt_with_error("Unsupported isolated PCI topology", mboot::Error::DeviceQuarantineFailed)
     }
@@ -1329,18 +1342,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     if let Some(topology) = iommu_topology
         .as_ref()
-        .filter(|t| ipm_index.is_some() && t.kind() == IommuKind::AmdVi)
+        .filter(|t| ipm_index.is_some() && (t.kind() == IommuKind::AmdVi || intel_input))
     {
         let groups = topology
             .dma_aliases()
             .and_then(|aliases| quarantine.requester_groups(aliases));
         if let Some(groups) = groups.as_ref() {
             serial::print(format_args!(
-                "[mBoot] AMD PCI requester groups: {}\n",
+                "[mBoot] {} PCI requester groups: {}\n", if intel_input { "Intel" } else { "AMD" },
                 groups.count()
             ));
         } else {
-            log!("AMD PCI requester groups unavailable");
+            log!("PCI requester groups unavailable");
         }
 
         for policy in &device_policies {
@@ -1507,7 +1520,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut dma_remapper = if let Some(topology) = iommu_topology {
         // SAFETY: Tables were allocated and zeroed before ExitBootServices, PCI
         // bus mastering is disabled, and mBoot now exclusively owns IOMMU MMIO.
-        let remapper = match unsafe {
+        let mut remapper = match unsafe {
             iommu::DmaRemapper::initialize(topology, &iommu_resources, deferred_display)
         } {
             Ok(remapper) => remapper,
@@ -1517,6 +1530,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 halt()
             }
         };
+        if intel_input {
+            // All bus masters are stopped and the three pages were checked
+            // against the domain allocations before exiting firmware.
+            if unsafe { remapper.prepare_intel_interrupts(irq_pages) }.is_err() {
+                halt_with_error("VT-d interrupt isolation", mboot::Error::DeviceQuarantineFailed);
+            }
+            serial::print(format_args!("[mBoot] VT-d interrupt remapping ready\n"));
+        }
         if let Some(requester) = deferred_display {
             // The remapper now limits the firmware GPU to its GOP and stolen
             // memory identity ranges. Resume scanout only after that boundary

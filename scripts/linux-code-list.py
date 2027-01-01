@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""開発用の AMD SVM 構成で Linux の起動時変更表から規則を作る。"""
+"""開発用の AMD SVM / Intel VMX 構成で Linux の起動時変更表から規則を作る。"""
 
 from collections import defaultdict
 from hashlib import sha256
@@ -429,11 +429,16 @@ def relocation_selftest(site, before, source, alternative, names):
     return alternative[:3] + struct.pack("<i", data - site - 7) + bytes([0xe8]) + struct.pack("<i", call - site - 12)
 
 
-def cpu_branch(elf, table, names, site, before, source, alternative, feature):
+def cpu_branch(elf, table, names, site, before, source, alternative, feature, vmx=False):
     # static_cpu_has は同じ位置に既定の分岐と、機能が有効な場合の空命令を重ねる。
     saved = isolated_return(names)
     enabled = feature in PRESENT or (saved and feature in (BUG_SYSRET_SS_ATTRS, BUG_FXSAVE_LEAK, RETPOLINE))
     disabled = feature in ABSENT or (saved and feature in SAVED_ABSENT)
+    if vmx and saved:
+        if feature == PTI:
+            enabled, disabled = True, False
+        elif feature in (BUG_SYSRET_SS_ATTRS, BUG_FXSAVE_LEAK):
+            enabled, disabled = False, True
     if not (enabled or disabled) or "boot_cpu_data" not in names:
         return None
     if len(before) != 5 or before[0] != 0xe9 or len(alternative) != 5 or alternative[0] != 0xe9:
@@ -501,13 +506,13 @@ def calls_symbol(code, address, target):
     return address + 5 + struct.unpack_from("<i", code, 1)[0] == target
 
 
-def copy_branch(feature, code, alternative, site, names):
-    # REP_GOOD と ERMS のどちらも使わない構成。元の分岐先を確認する。
+def copy_branch(feature, code, alternative, site, names, vmx=False):
+    # Intel family 6 は REP_GOOD を使う。ERMS はどちらも未提供。
     if feature == REP_GOOD and not alternative and code[:1] == b"\xeb":
         if len(code) < 2 or names.get("copy_page") != site - len(ENDBR):
             return None
         target = site + 2 + struct.unpack_from("<b", code, 1)[0]
-        return code[:2] if target == names.get("copy_page_regs") else None
+        return (b"\x66\x90" if vmx else code[:2]) if target == names.get("copy_page_regs") else None
 
     if (feature == ERMS and site == names.get("rep_movs_alternative", 0) + 0x4a
             and alternative == bytes.fromhex("f3a4") and code[:2] == bytes.fromhex("eb01")):
@@ -541,7 +546,7 @@ SAVED_ALTERNATIVES = {
 }
 
 
-def replacement(feature, before, alternative, site, source, names):
+def replacement(feature, before, alternative, site, source, names, vmx=False):
     if isolated_return(names):
         expected = SAVED_ALTERNATIVES.get((feature, before.hex()))
         if expected is not None:
@@ -577,13 +582,17 @@ def replacement(feature, before, alternative, site, source, names):
         name = "clear_page_rep" if feature == REP_GOOD else "clear_page_erms"
         if not calls_symbol(before, site, names.get("clear_page_orig")):
             return None
-        return before if calls_symbol(alternative, source, names.get(name)) else None
+        if not calls_symbol(alternative, source, names.get(name)):
+            return None
+        if vmx and feature == REP_GOOD:
+            return struct.pack("<Bi", 0xe8, names[name] - site - 5)
+        return before
 
     # init_amd は VMMCALL を選び、APIC_MSRS_FENCE を解除する。
     if feature == VMMCALL and before == b"\x0f\x01\xc1" and alternative == b"\x0f\x01\xd9":
-        return alternative
+        return before if vmx else alternative
     if feature == NOT_APIC_MSRS_FENCE and before == b"\x0f\xae\xf0\x0f\xae\xe8" and not alternative:
-        return b"\x66\x0f\x1f\x44\x00\x00"
+        return before if vmx else b"\x66\x0f\x1f\x44\x00\x00"
 
     # 11AP の回避を必要としない仮想 CPU。書き込み先とレジスタが同じ場合に限る。
     if feature == BUG_11AP and len(before) == 7 and before[0] == 0x89:
@@ -626,7 +635,8 @@ def replacement(feature, before, alternative, site, source, names):
             return alternative
         return None
     if feature == PREFETCHW:
-        return prefetch_write(before, alternative)
+        checked = prefetch_write(before, alternative)
+        return before if vmx and checked is not None else checked
 
     if feature == LA57 and before[:2] in (b"\x48\xb8", b"\x48\xb9", b"\x48\xba",
                                              b"\x48\xbe", b"\x48\xbf", b"\x48\xbd"):
@@ -694,12 +704,18 @@ def entry_pair(feature, site, before, source, first, second, fallback, names):
     return bytes([0xeb, size - 2]) + b"\xcc" * (size - 2)
 
 
-def entry_branch(feature, site, before, source, alt, names):
+def entry_branch(feature, site, before, source, alt, names, vmx=False):
     if not entry_site(site, len(before), names):
         return None
     if feature == PTI and before == bytes([0x90]) * 5 and len(alt) == 5 and alt[0] == 0xe9:
         target = source + 5 + struct.unpack_from("<i", alt, 1)[0]
-        return bytes.fromhex("0f1f440000") if site < target < (site & ~(PAGE - 1)) + PAGE else None
+        if not site < target < (site & ~(PAGE - 1)) + PAGE:
+            return None
+        if vmx:
+            if 0 <= target - site - 2 < 128:
+                return struct.pack("<Bb", 0xeb, target - site - 2) + b"\xcc" * 3
+            return struct.pack("<Bi", 0xe9, target - site - 5)
+        return bytes.fromhex("0f1f440000")
     if feature == FSGSBASE and len(before) == 2 and before[0] == 0xeb and not alt:
         target = site + 2 + struct.unpack_from("<b", before, 1)[0]
         return bytes.fromhex("6690") if site < target < (site & ~(PAGE - 1)) + PAGE else None
@@ -713,9 +729,13 @@ def entry_branch(feature, site, before, source, alt, names):
             return bytes.fromhex("0f1f00") if feature == FENCE_SWAPGS_USER else alt
     if feature in (PTI, KERNEL_IBRS, PCID):
         if len(before) == 2 and before[0] == 0xeb and not alt and 0 < before[1] < 128:
-            return before if entry_site(site + 2 + before[1], 1, names) else None
+            if not entry_site(site + 2 + before[1], 1, names):
+                return None
+            return bytes.fromhex("6690") if vmx and feature == PTI else before
     if feature == CLEAR_CPU_BUF and before == b"\x90" * 7 and len(alt) == 7:
         if alt[:3] == b"\x0f\x00\x2d" and source + 7 + struct.unpack_from("<i", alt, 3)[0] == names.get("x86_verw_sel"):
+            if vmx:
+                return alt[:3] + struct.pack("<i", names["x86_verw_sel"] - site - 7)
             return bytes.fromhex("0f1f8000000000")
     if feature == CLEAR_BHB_LOOP and before == b"\x90" * 5 and entry_call(alt, source, names.get("clear_bhb_loop")):
         return bytes.fromhex("0f1f440000")
@@ -839,7 +859,7 @@ def return_buffer_padding(before, first, second, source, names, switch_site=None
     return loop + struct.pack("<I", distance & 0xffffffff) + first[-4:]
 
 
-def alternatives(elf, table, names, changes, excluded, targets, links):
+def alternatives(elf, table, names, changes, excluded, targets, links, vmx=False):
     size, base, _, offset = table[".altinstructions"]
     text_size, text, _, code = table[".text"]
     length, start, _, data = table[".altinstr_replacement"]
@@ -883,7 +903,7 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
         elif feature in (REP_GOOD, ERMS) and n == 2:
             offset_in_text = code + site - text
             window = elf[offset_in_text:min(offset_in_text + 13, code + text_size)]
-            after = copy_branch(feature, window, alternative, site, names)
+            after = copy_branch(feature, window, alternative, site, names, vmx)
         elif feature == SRSO:
             after = untrain_branch(site, before, source, alternative, names)
         elif feature in (UNRET, ENTRY_IBPB) and entry_site(site, n, names):
@@ -934,12 +954,12 @@ def alternatives(elf, table, names, changes, excluded, targets, links):
             if not start <= base + i + 18 + repl <= start + length:
                 excluded.add(index)
                 continue
-            after = cpu_branch(elf, table, names, site, before, source, alternative, condition)
+            after = cpu_branch(elf, table, names, site, before, source, alternative, condition, vmx)
             next(entries)
         else:
-            after = replacement(feature, before, alternative, site, source, names)
+            after = replacement(feature, before, alternative, site, source, names, vmx)
             if after is None:
-                after = entry_branch(feature, site, before, source, alternative, names)
+                after = entry_branch(feature, site, before, source, alternative, names, vmx)
         if after is None:
             excluded.add(index)
             continue
@@ -1038,7 +1058,7 @@ def complete_group(group, excluded, encoded, changes, address, size, split_reads
     return True
 
 
-def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".text"):
+def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".text", vmx=False):
     if section != ".text":
         table = {**table, ".main.text": table[".text"], ".text": table[section]}
     size, address, physical, offset = table[".text"]
@@ -1048,7 +1068,7 @@ def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".t
     excluded = excluded_pages(elf, table)
     changes = defaultdict(list)
     links = set()
-    alternatives(elf, table, names, changes, excluded, targets, links)
+    alternatives(elf, table, names, changes, excluded, targets, links, vmx)
     limits = address_limits(elf, table, changes, excluded, links)
 
     tables = [(".return_sites", RETURN)]
@@ -1162,24 +1182,40 @@ def require_user_bounds(elf, table, selected):
             raise ValueError("missing signed Linux user address limit page")
 
 
-def build(elf, table, names, dispatch, reject, member=None):
+def code_profile(vmx):
+    # CPUID leaf 0 は EBX, ECX, EDX 順で保存する。src/cpuid.rs に対応する。
+    backend, vendor = (1, b"GenuntelineI") if vmx else (2, b"AuthcAMDenti")
+    edx = sum(1 << bit for bit in (0, 4, 5, 6, 8, 9, 15, 23, 24, 25, 26))
+    cpu = struct.pack("<II12s16I", backend, 11, vendor, 0x6a0, 1 << 16, 0x80200000, edx,
+                      0, 1, 0, 0, 0, 0, 0, 0x20100800, 0x3024, 0, 0, 0)
+    return sha256(b"mBoot-x86-code-v1" + cpu).digest()
+
+
+def build(elf, table, names, dispatch, reject, member=None, vmx=False):
     if dispatch[:16] != b"mBoot-CodeRule-1" or dispatch[16:48] != sha256(elf).digest():
         raise ValueError("wrong dispatch image")
     dispatch_page, domain, count = struct.unpack_from("<QII", dispatch, 80)
     if dispatch_page % PAGE or domain != 5 or count != 1:
         raise ValueError("wrong dispatch target")
 
+    if dispatch[48:80] != code_profile(False):
+        raise ValueError("unexpected source CPU profile")
+    if vmx:
+        if not isolated_return(names):
+            raise ValueError("Intel requires isolated Linux return and saved rules")
+        dispatch = dispatch[:48] + code_profile(True) + dispatch[80:]
+
     # CPU 別の変更対象を優先し、同条件なら小さな規則を選ぶ。
     targets = set()
     unchanged = set()
     main_targets = set()
-    choices = list(edits(elf, table, names, dispatch_page, main_targets, unchanged))
+    choices = list(edits(elf, table, names, dispatch_page, main_targets, unchanged, vmx=vmx))
     target_pages = {table[".text"][2] + index * PAGE - table[".text"][1] for index in main_targets}
     for section in (".init.text",):
         if section not in table:
             continue
         section_targets = set()
-        choices.extend(edits(elf, table, names, dispatch_page, section_targets, unchanged, section))
+        choices.extend(edits(elf, table, names, dispatch_page, section_targets, unchanged, section, vmx))
         _, virtual, physical, _ = table[section]
         target_pages.update(physical + index * PAGE - virtual for index in section_targets)
     choices.sort(key=lambda entry: (not entry[4], not entry[3], len(entry[2]), entry[0]))
@@ -1203,7 +1239,11 @@ def build(elf, table, names, dispatch, reject, member=None):
         require_user_bounds(elf, table, selected)
 
     # 呼び出し方式の切替も一つの規則として、全体を物理ページ順に並べる。
-    selected.append((dispatch_page, count, dispatch[96:], False, False))
+    if vmx:
+        # 専用ページの mboot_call_slow はそのまま VMCALL を選ぶ。書換えを許可しない。
+        target_pages.discard(dispatch_page)
+    else:
+        selected.append((dispatch_page, count, dispatch[96:], False, False))
     selected.sort(key=lambda entry: entry[0])
     page_count = len(selected)
     # 拒否試験の位置は署名する一覧の先頭を1とする。既定は従来どおり末尾。
@@ -1240,7 +1280,13 @@ def build(elf, table, names, dispatch, reject, member=None):
 if __name__ == "__main__":
     work = Path(sys.argv[1])
     body = work / "body"
-    result = build(Path(sys.argv[2]).read_bytes(), sections(work / "sections"),
-                   symbols(work / "symbols"), body.read_bytes(), sys.argv[3].endswith("-reject"),
+    elf = Path(sys.argv[2]).read_bytes()
+    table = sections(work / "sections")
+    names = symbols(work / "symbols")
+    dispatch = body.read_bytes()
+    result = build(elf, table, names, dispatch, sys.argv[3].endswith("-reject"),
                    int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None)
+    if sys.argv[3] == "system-disk-images-live":
+        intel = build(elf, table, names, dispatch, False, vmx=True)
+        (work / "vmx.body").write_bytes(intel)
     body.write_bytes(result)

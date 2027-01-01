@@ -177,6 +177,20 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         (directory / "rule").write_bytes(first)
         return
 
+    second = sign_input_code(directory, body, public, key)
+    if input_only:
+        intel = sign_input_code(directory, directory / "vmx.body", public, key)
+        # 同じ公開鍵で署名した独立の一覧。IPM は稼働中の CPUID と各規則を照合する。
+        pair = b"mBoot-CpuPair-1\0" + pack("<II", len(second), len(intel))
+        (directory / "rule").write_bytes(pair + second + intel)
+        return
+    bundle = b"mBoot-CodeSet-1\0" + pack("<I", 2)
+    bundle += pack("<II", 5, len(first)) + first
+    bundle += pack("<II", 6, len(second)) + second
+    (directory / "rule").write_bytes(bundle)
+
+
+def sign_input_code(directory, body, public, key):
     original = body.read_bytes()
     updated = bytearray(original)
     if original.startswith(b"mBoot-CodeRule-1"):
@@ -211,13 +225,7 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
             "-inkey", public, "-in", second_body, "-sigfile", "/dev/stdin",
             data=second_signature)
     second = second_body.read_bytes() + second_signature
-    if input_only:
-        (directory / "rule").write_bytes(second)
-        return
-    bundle = b"mBoot-CodeSet-1\0" + pack("<I", 2)
-    bundle += pack("<II", 5, len(first)) + first
-    bundle += pack("<II", 6, len(second)) + second
-    (directory / "rule").write_bytes(bundle)
+    return second
 
 
 if __name__ == "__main__":
