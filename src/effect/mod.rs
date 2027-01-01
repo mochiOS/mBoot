@@ -9,6 +9,7 @@ pub mod data;
 pub mod lease;
 pub mod surface;
 mod mapping;
+pub mod media;
 mod resume;
 mod logical;
 #[cfg(target_arch = "x86_64")]

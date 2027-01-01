@@ -7,7 +7,34 @@ use std::path::PathBuf;
 #[path = "src/effect/data_format.rs"]
 mod data_format;
 
+#[path = "src/effect/media.rs"]
+mod media;
+
+fn index_partition(name: &str, expected: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    println!("cargo:rerun-if-env-changed={name}");
+    let path = PathBuf::from(env::var_os(name).expect("missing boot partition"));
+    println!("cargo:rerun-if-changed={}", path.display());
+    let mut file = File::open(path).expect("open boot partition");
+    let size = usize::try_from(file.metadata().unwrap().len()).unwrap();
+    let mut hashes = Vec::new();
+    let mut hash = Sha256::new();
+    let mut block = [0; media::UNIT];
+    for pos in (0..size).step_by(media::UNIT) {
+        let bytes = &mut block[..(size - pos).min(media::UNIT)];
+        file.read_exact(bytes).expect("short boot partition");
+        hash.update(&*bytes);
+        hashes.extend_from_slice(&Sha256::digest(&*bytes));
+    }
+    assert_eq!(&hash.finalize()[..], expected, "partition changed before indexing");
+    let index = media::Index::open(&hashes, size).expect("invalid partition size");
+    let last = (size - 1) / media::UNIT * media::UNIT;
+    assert!(index.matches(last, &block[..size - last]));
+    hashes
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/effect/media.rs");
     println!("cargo:rerun-if-changed=src/effect/data_format.rs");
     build_boot_logo();
 
@@ -198,6 +225,15 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is unavailable"))
         .join("launch_manifest_digest.rs");
     // 大きな一覧も整数リテラルへ展開せず、照合済みのバイト列をそのまま埋め込む。
+    let (system_index, data_index) = match live {
+        Some((_, digest)) => (
+            index_partition("MBOOT_SYSTEM_DISK", &pages[104..136]),
+            index_partition("MBOOT_LIVE_DATA", &digest),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    fs::write(output.with_file_name("system.index"), system_index).unwrap();
+    fs::write(output.with_file_name("data.index"), data_index).unwrap();
     fs::write(output.with_file_name("boot-code-rule.bin"), rule)
         .expect("failed to write the embedded code rule");
     fs::write(output.with_file_name("boot-code-vmx.bin"), vmx_rule)

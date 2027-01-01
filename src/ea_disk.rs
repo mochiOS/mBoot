@@ -4,6 +4,10 @@ use super::pci_inventory::{usb_media, UsbMedia};
 use super::{RuntimeDomain, BOOT_EXEC_PAGES, CODE_RULE_KEY};
 use alloc::vec::Vec;
 use mboot::effect::{system_disk, SystemDisk};
+use mboot::effect::media::{Index, UNIT};
+
+const SYSTEM_INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/system.index"));
+const DATA_INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/data.index"));
 use mboot::memory::EffectGuestRange;
 use mboot::VmExit;
 use sha2::{Digest, Sha256};
@@ -91,7 +95,6 @@ struct Snapshot {
     media: UsbMedia,
     chunks: Vec<u64>,
     sectors: u64,
-    digest: [u8; 32],
 }
 
 fn select(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Status> {
@@ -128,10 +131,10 @@ pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
         if super::LIVE_DATA.is_some() { return Err(Status::SECURITY_VIOLATION); }
         return Ok(None);
     };
-    let (handle, live) = if let Some((sectors, digest)) = super::LIVE_DATA {
+    let (handle, live) = if let Some((sectors, _)) = super::LIVE_DATA {
         if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
         let (system, data, media) = live_handles(bt, image, &layout, sectors)?;
-        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors)?, sectors, digest }))
+        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors)?, sectors }))
     } else {
         (select_external(bt, &layout)?, None)
     };
@@ -194,13 +197,16 @@ fn snapshot(bt: &BootServices, handle: Handle, sectors: u64) -> Result<Vec<u64>,
 
 impl Snapshot {
     fn verify(&self) -> bool {
-        let mut hash = Sha256::new();
+        let Some(table) = Index::open(DATA_INDEX, self.sectors as usize * 512) else { return false };
         for (index, &ptr) in self.chunks.iter().enumerate() {
             let size = (self.sectors as usize * 512 - index * CHUNK).min(CHUNK);
             // Firmware has exited and DMA is stopped. Verify before first use.
-            hash.update(unsafe { core::slice::from_raw_parts(ptr as *const u8, size) });
+            let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, size) };
+            if !bytes.chunks(UNIT).enumerate().all(|(n, b)| table.matches(index * CHUNK + n * UNIT, b)) {
+                return false;
+            }
         }
-        <[u8; 32]>::from(hash.finalize()) == self.digest
+        true
     }
 
     fn transfer(&mut self, lba: u64, bytes: &mut [u8], write: bool) -> Option<()> {
@@ -230,12 +236,18 @@ impl Image {
 
     // DMA 停止後の内容を検証する。読み込み中の一時的な値は認可に使わない。
     pub fn verify(&self) -> bool {
+        if let Some(live) = &self.live {
+            let Some(table) = Index::open(SYSTEM_INDEX, self.layout.sectors as usize * 512) else { return false };
+            return (0..self.chunks.len()).all(|index| {
+                self.chunk(index).chunks(UNIT).enumerate().all(|(n, b)| table.matches(index * CHUNK + n * UNIT, b))
+            }) && live.verify();
+        }
         let mut hash = Sha256::new();
         for index in 0..self.chunks.len() {
             hash.update(self.chunk(index));
         }
         let digest: [u8; 32] = hash.finalize().into();
-        digest == self.layout.digest && self.live.as_ref().is_none_or(Snapshot::verify)
+        digest == self.layout.digest
     }
 
     fn chunk(&self, index: usize) -> &[u8] {
