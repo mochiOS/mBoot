@@ -298,6 +298,20 @@ wait_for_quarantine() {
 }
 
 # 全機器の IOMMU 遮断が、最初のリセットより先に完了することを確認する。
+check_shutdown_time() {
+    awk '
+        /PCI shutdown ticks/ {
+            sub(/\r$/, "")
+            if (++samples != 1 || $0 !~ /^\[mBoot\] PCI shutdown ticks\/ms=[1-9][0-9]* start=[1-9][0-9]* irq=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
+            sub(/^irq=/, "", $6)
+            sub(/^dma=/, "", $7)
+            sub(/^shared=/, "", $8)
+            if ($6 + 0 > $7 + 0 || $7 + 0 > $8 + 0) bad=1
+        }
+        END { if (bad || samples != 1) exit 1 }
+    ' "$SERIAL_LOG" || { echo 'Missing or invalid PCI shutdown timing' >&2; exit 1; }
+}
+
 check_group_stop() {
     local display input
     printf -v display '%04x' "$((slot << 3))"
@@ -513,6 +527,7 @@ if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
         END { if (bad || order != 7 || display != 1 || input != 1 || limit != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
     check_group_stop
+    check_shutdown_time
     echo 'signed device renewal and expiry: PASS'
     exit 0
 fi
@@ -802,6 +817,7 @@ fi
 
 if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
     wait_for_quarantine
+    check_shutdown_time
     awk -v mode="$1" '
         function step(n) { if (++order != n) bad=1 }
         /IPM accepted dedicated Data volume/ { step(1) }
@@ -814,7 +830,13 @@ if [[ ${1:-} == --peer-failure || ${1:-} == --write-failure ]]; then
         /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
         /IPM confirmed device quarantine/ { step(7) }
-        /IPM confirmed Data operation/ { if (mode != "--write-failure" || $NF + 0 != 1) bad=1; read_ok=1 }
+        # 最初の書き込みより先に読み取り済みの Data をフラッシュする場合がある。
+        /IPM confirmed Data operation/ {
+            if (mode != "--write-failure" || order != 1) bad=1
+            if ($NF ~ /^1\r?$/ && !read_ok) read_ok=1
+            else if ($NF ~ /^4\r?$/ && read_ok && !flushed) flushed=1
+            else bad=1
+        }
         /Data delivery withheld/ {
             if (order != 5 || $(NF-1) !~ /^serial=[1-9][0-9]*$/) bad=1
             if (mode == "--peer-failure" && ($(NF-1) != "serial=1" || $NF !~ /^operation=1\r?$/)) bad=1

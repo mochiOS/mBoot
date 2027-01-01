@@ -82,7 +82,15 @@ pub(super) fn release_pci_device(
     Some(finish(index, descriptor, runtime_domains, devices, assignments))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Cutoff {
+    pub start: u64,
+    pub masked: u64,
+    pub detached: u64,
+}
+
 pub(super) struct Shutdown {
+    pending_cutoff: Option<Cutoff>,
     plan: Option<revocation::Plan>,
     slots: Vec<Request>,
 }
@@ -113,7 +121,7 @@ impl Shutdown {
                 }),
             )
         };
-        Self { plan, slots }
+        Self { plan, slots, pending_cutoff: None }
     }
 
     pub fn stop(
@@ -123,20 +131,23 @@ impl Shutdown {
         assignments: &mut pci::AssignmentTable,
         remapper: &mut Option<iommu::DmaRemapper>,
     ) {
-        self.stop_with(domains, devices, assignments, remapper, |_| ());
+        // 障害時は共有を解除する前の退出処理で、機器だけを先に止める。
+        let (sample, ()) = self.stop_with(super::timer::now(), domains, devices, assignments, remapper, |_| ());
+        self.pending_cutoff = sample;
     }
 
     // 全 vCPU が停止中。機器が未使用でも、公開した共有領域は必ず解除する。
     pub fn stop_with<T>(
         &mut self,
+        start: u64,
         domains: &mut [RuntimeDomain],
         devices: &mut DeviceTable,
         assignments: &mut pci::AssignmentTable,
         remapper: &mut Option<iommu::DmaRemapper>,
         before_reset: impl FnOnce(&mut [RuntimeDomain]) -> T,
-    ) -> (Option<u64>, T) {
+    ) -> (Option<Cutoff>, T) {
         let Some(plan) = &self.plan else {
-            return (None, before_reset(domains));
+            return (self.pending_cutoff.take(), before_reset(domains));
         };
         let pending = plan
             .pending(devices, &mut self.slots, |index| {
@@ -144,13 +155,14 @@ impl Shutdown {
             })
             .unwrap_or_else(|_| failed(Failure::Inventory, devices, assignments, remapper.as_mut()));
         if pending.is_empty() {
-            return (None, before_reset(domains));
+            return (self.pending_cutoff.take(), before_reset(domains));
         }
         let count = pending.len();
         // 専用 VM の実行はすべて停止済み。失敗時はリセットにも隔離完了通知にも進まない。
         let stopped =
             unsafe { revocation::revoke(pending, devices, assignments, remapper.as_mut()) }
                 .unwrap_or_else(|error| failed(error, devices, assignments, remapper.as_mut()));
+        let masked = stopped.masked;
         let detached = super::timer::now();
         let result = before_reset(domains);
         serial::print(format_args!(
@@ -160,6 +172,11 @@ impl Shutdown {
         for (index, descriptor) in stopped {
             finish(index, descriptor, domains, devices, assignments);
         }
-        (Some(detached), result)
+        let start = self.pending_cutoff.take().map_or(start, |prior| prior.start);
+        let sample = Cutoff { start, masked, detached };
+        if sample.start > sample.masked || sample.masked > sample.detached {
+            serial::print(format_args!("[mBoot] PCI shutdown clock moved backwards\n"));
+        }
+        (Some(sample), result)
     }
 }

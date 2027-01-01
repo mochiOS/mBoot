@@ -2381,6 +2381,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             template.stop_invalid_share(&mut runtime_domains, flush_pages, interrupted || !monitor_running);
         }
         #[cfg(feature = "ea-protected")]
+        let issue_stop = interrupted.then(timer::now);
+        #[cfg(feature = "ea-protected")]
         if interrupted || !monitor_running {
             ea_publication.close();
         }
@@ -2411,7 +2413,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if interrupted {
             // DMA を止めたら、機器のリセットやログ出力より先に両端の共有を外す。
             let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
-            let (detached, revoked) = pci_shutdown.stop_with(
+            let (cutoff, revoked) = pci_shutdown.stop_with(
+                issue_stop.unwrap_or_else(timer::now),
                 &mut runtime_domains,
                 &mut devices,
                 &mut pci_assignments,
@@ -2419,6 +2422,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 |domains| ea_shared::revoke(regions, domains, flush_pages)
                     .unwrap_or_else(|error| halt_with_error("shared mapping revocation", error)),
             );
+
+            let detached = cutoff.map(|sample| sample.detached);
+            if let Some(sample) = cutoff {
+                ea_lease::report_cutoff(device_ticks_per_ms, sample, revoked);
+            }
 
             // 通信相手の診断は共有解除後、後続の後片付けで状態が変わる前に出力する。
             #[cfg(feature = "ea-pci-start-test")]

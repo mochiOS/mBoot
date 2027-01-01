@@ -138,6 +138,8 @@ fn apply(
             .ok();
     }
 
+    let masked = crate::arch::x86_64::timer::now();
+
     // バスマスター停止を確認した機器に限る。変換キャッシュの失効に失敗した
     // IOMMU は detach 自身が以後の操作を拒否する。最初の失敗は消さない。
     for request in requests.iter().filter(|request| request.stopped.is_some()) {
@@ -148,16 +150,19 @@ fn apply(
     if let Some(error) = failure {
         return Err(error);
     }
-    Ok(Stopped(requests.iter_mut()))
+    Ok(Stopped { requests: requests.iter_mut(), masked })
 }
 
-pub struct Stopped<'a>(core::slice::IterMut<'a, Request>);
+pub struct Stopped<'a> {
+    requests: core::slice::IterMut<'a, Request>,
+    pub masked: u64,
+}
 
 impl Iterator for Stopped<'_> {
     type Item = (usize, PciDescriptor);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let request = self.0.next()?;
+        let request = self.requests.next()?;
         Some((
             request.index,
             request.stopped.take().expect("PCI shutdown invariant"),

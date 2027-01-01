@@ -38,6 +38,20 @@ impl ReviewTime {
     }
 }
 
+// 期限切れと VM 障害で同じ起点を使い、診断出力の時間を含めない。
+pub fn report_cutoff(rate: u64, sample: super::pci_shutdown::Cutoff, shared: u64) {
+    let super::pci_shutdown::Cutoff { start, masked, detached: dma } = sample;
+    if rate == 0 || start > masked || masked > dma || dma > shared {
+        super::serial::print(format_args!("[mBoot] PCI cutoff clock unavailable\n"));
+        return;
+    }
+
+    super::serial::print(format_args!(
+        "[mBoot] PCI shutdown ticks/ms={} start={} irq={} dma={} shared={}\n",
+        rate, start, masked - start, dma - start, shared - start
+    ));
+}
+
 pub fn report_stop(lease: mboot::effect::lease::Lease, detached: Option<u64>, revoked: u64) {
     if let Some(cause) = lease.failure() {
         report_failure(cause);
