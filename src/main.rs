@@ -1573,7 +1573,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         // DMA 停止後に実機の BAR と割り込み配置を測定する。申請時にも再検査する。
         let mut descriptor = unsafe { pci::probe_descriptor(policy.requester()) }
-            .unwrap_or_else(|_| halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed));
+            .unwrap_or_else(|error| {
+                serial::print(format_args!("[mBoot] PCI {:04x} probe rejected: {:?}\n", policy.requester(), error));
+                halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed)
+            });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
         let observed = unsafe { descriptor.restrict_window(policy, bytes) }
             .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
@@ -5486,6 +5489,7 @@ fn claim_pci_device(
             let stage = match error {
                 pci::PciError::InvalidRequester => b"BDF ERROR" as &[u8],
                 pci::PciError::InvalidState => b"STATE ERROR",
+                pci::PciError::DeviceNotReady => b"POWER STATE ERROR",
                 pci::PciError::UnsupportedHeader => b"HEADER ERROR",
                 pci::PciError::UnsupportedBar => b"BAR TYPE ERROR",
                 pci::PciError::InvalidBar => b"BAR VALUE ERROR",

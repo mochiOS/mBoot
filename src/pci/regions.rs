@@ -1,4 +1,4 @@
-//! 署名済みの BAR 部分範囲だけを連続するゲストページに配置する。
+//! 署名済みの BAR 部分範囲だけを重ならないゲストページに配置する。
 
 use super::{ApprovedWindow, MAX_BARS, PciBar, PciDescriptor};
 use crate::effect::device_window::{BAR_BYTES, INPUT_PROFILE, Regions};
@@ -14,10 +14,19 @@ pub(super) struct Mapping {
 
 impl Mapping {
     pub fn place(&mut self, start: u64, end: u64) -> Option<()> {
+        // Linux のサイズ照会は 2 の累乗に切り上げる。大きな窓から場所を
+        // 確保し、端数は未マップのまま残す。公開順は署名の BAR 番号順。
+        let mut order = core::array::from_fn::<_, MAX_BARS, _>(|i| i);
+        let order = &mut order[..self.count];
+        order.sort_unstable_by_key(|&i| (core::cmp::Reverse(self.bars[i].length), i));
+
         let mut next = start;
-        for bar in &mut self.bars[..self.count] {
-            bar.guest_address = next;
-            next = next.checked_add(bar.length).filter(|&limit| limit <= end)?;
+        for &index in order.iter() {
+            let bar = &mut self.bars[index];
+            let size = bar.length.checked_next_power_of_two()?;
+            let base = next.checked_add(size - 1)? & !(size - 1);
+            next = base.checked_add(size).filter(|&limit| limit <= end)?;
+            bar.guest_address = base;
         }
         Some(())
     }
@@ -80,5 +89,23 @@ impl PciDescriptor {
         digest.update(offset.to_le_bytes());
         digest.update(u32::try_from(bar.length).ok()?.to_le_bytes());
         Some(bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_size_reserves_padding_without_exposing_it() {
+        let mut layout = Mapping { count: 2, ..Mapping::default() };
+        layout.bars[0].length = 0x1000;
+        layout.bars[1].length = 0x3000;
+        assert!(layout.place(0x8000, 0xc000).is_none());
+        layout.place(0x8000, 0xd000).unwrap();
+        assert_eq!(layout.bars[1].guest_address, 0x8000);
+        assert_eq!(layout.bars[1].length, 0x3000);
+        assert_eq!(layout.bars[0].guest_address, 0xc000);
+        assert!(layout.place(u64::MAX - 4095, u64::MAX).is_none());
     }
 }

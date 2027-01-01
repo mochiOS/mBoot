@@ -221,6 +221,7 @@ pub struct PciDescriptor {
     identity: u32,
     original_bars: [u32; MAX_BARS],
     approved: Option<ApprovedWindow>,
+    config: Option<config::Config>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,7 +234,6 @@ struct ApprovedWindow {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Assignment {
-    config: Option<config::Config>,
     valid: bool,
     active: bool,
     domain_id: u32,
@@ -271,6 +271,7 @@ pub enum PciError {
     InvalidRequester,
     InvalidState,
     UnsupportedHeader,
+    DeviceNotReady,
     UnsupportedBar,
     InvalidBar,
     DeviceWindowExhausted,
@@ -310,7 +311,6 @@ impl AssignmentTable {
     pub const fn new() -> Self {
         Self {
             assignments: [Assignment {
-                config: None,
                 valid: false,
                 active: false,
                 domain_id: 0,
@@ -338,6 +338,7 @@ impl AssignmentTable {
                     identity: 0,
                     original_bars: [0; MAX_BARS],
                     approved: None,
+                    config: None,
                 },
             }; MAX_ASSIGNMENTS],
         }
@@ -399,7 +400,6 @@ impl AssignmentTable {
         descriptor.place_bars(window_start, window_end, compact)?;
 
         self.assignments[slot] = Assignment {
-            config: None,
             valid: true,
             active: false,
             domain_id,
@@ -454,12 +454,17 @@ impl AssignmentTable {
         }).ok_or(PciError::InvalidState)?;
 
         let read = |address| unsafe { config_read(requester, address) };
-        let config = match assignment.config {
+        let config = match assignment.descriptor.config {
             Some(config) => config,
-            None => *assignment.config.insert(config::Config::inspect(read)?),
+            None => *assignment.descriptor.config.insert(config::Config::inspect(read)?),
         };
         if !config.permits(offset) {
             return Ok(0);
+        }
+        if assignment.descriptor.approved.is_some() {
+            if let Some(value) = assignment.descriptor.guest_register(config, offset) {
+                return Ok(value);
+            }
         }
         read(offset)
     }
@@ -1067,7 +1072,7 @@ impl PciDescriptor {
         let Some(saved) = &self.mapping else { return false };
         let Some(mut expected) = self.measure_regions(regions, policy.access(), approved) else { return false };
         let start = self.bars[0].guest_address;
-        let Some(end) = start.checked_add(policy.access().mmio_bytes) else { return false };
+        let Some(end) = start.checked_add(crate::manifest::DEVICE_WINDOW_BYTES) else { return false };
         expected.place(start, end).is_some() && expected == *saved && self.guest_window.is_none()
     }
 
@@ -1110,6 +1115,9 @@ impl PciDescriptor {
         let (bus, device, function) = requester_parts(self.requester)?;
         let identity = unsafe { read_u32(bus, device, function, 0) };
         let capability = unsafe { find_capability(self.requester, CAPABILITY_PCIE) };
+        if self.config.is_some_and(|config| !config.ready(|offset| unsafe { config_read(self.requester, offset).ok() })) {
+            return Err(PciError::QuarantineLost);
+        }
         if identity != self.identity || capability != Ok(self.pcie_capability) {
             return Err(PciError::QuarantineLost);
         }
@@ -1143,6 +1151,9 @@ impl PciDescriptor {
         active: bool,
         read: impl Fn(u16) -> Option<u32>,
     ) -> Option<()> {
+        if self.config.is_some_and(|config| !config.ready(&read)) {
+            return None;
+        }
         if read(0)? != self.identity || read(0x0c)? >> 16 & 0x7f != 0 {
             return None;
         }
@@ -1285,6 +1296,16 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
     if unsafe { read_u8(bus, device, function, 0x0e) } & 0x7f != 0 {
         return Err(PciError::UnsupportedHeader);
     }
+    let config = if cfg!(feature = "ea-protected") {
+        let read = |offset| unsafe { config_read(requester, offset) };
+        let config = config::Config::inspect(read)?;
+        if !config.ready(|offset| read(offset).ok()) {
+            return Err(PciError::DeviceNotReady);
+        }
+        Some(config)
+    } else {
+        None
+    };
     let original_command = unsafe { read_u16(bus, device, function, 4) };
     unsafe {
         write_u16(
@@ -1299,6 +1320,7 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
         let mut descriptor = PciDescriptor {
             requester,
             identity,
+            config,
             original_command,
             ..PciDescriptor::default()
         };
@@ -2477,8 +2499,8 @@ mod tests {
         assert!(table.insert_native(6, device, 0x4000, 0x2000).is_err());
         let bars = table.insert_native(6, device, 0x4000, 0x3000).unwrap();
         assert_eq!(bars.len(), 2);
-        assert_eq!(bars[0].guest_address, 0x4000);
-        assert_eq!(bars[1].guest_address, 0x5000);
+        assert_eq!(bars[0].guest_address, 0x6000);
+        assert_eq!(bars[1].guest_address, 0x4000);
         assert_eq!(bars[1].physical_address, 0x1_0000_1000);
         assert_eq!(bars[1].length, 0x2000);
         assert!(table.assigned_bar(6, 0x38, 4).is_none());
