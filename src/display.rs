@@ -562,10 +562,14 @@ pub fn input_choice(index: usize, count: usize, rid: u16, id: u32) {
     let label = alloc::format!("Controller {} of {}", index + 1, count);
     let pci = alloc::format!("PCI {:02x}:{:02x}.{}    {:04x}:{:04x}",
         rid >> 8, (rid >> 3) & 31, rid & 7, id as u16, id >> 16);
-    show(b"mBoot", b"Select USB input controller");
-    draw_detail(label.as_bytes(), 1);
-    draw_detail(pci.as_bytes(), 2);
-    draw_detail(b"Up / Down to select    Enter to start    Esc to cancel", 4);
+    DISPLAY_MODE.store(2, Ordering::Release);
+    with_surface(|s| {
+        s.clear(bootui::Color::BLACK);
+        Diagnostic::detail(s, 0, "", "Select USB input controller");
+        Diagnostic::detail(s, 2, "", &label);
+        Diagnostic::detail(s, 3, "", &pci);
+        Diagnostic::detail(s, 4, "", "Up / Down to select    Enter to start    Esc to cancel");
+    });
 }
 
 pub fn usb_candidates(first: u16, second: u16) {
