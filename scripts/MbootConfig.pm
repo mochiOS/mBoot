@@ -106,6 +106,10 @@ sub validate_window {
         && $window->{interrupts} <= 2
         or die "$path: invalid PCI window bounds\n";
 
+    my $mode = $window->{interrupt_mode} // 'msix';
+    !exists $adapter->{interrupt_mode} && ($mode eq 'msix' || ($mode eq 'msi' && $window->{interrupts} == 1))
+        or die "$path: invalid PCI interrupt mode\n";
+
     if (exists $window->{bar_windows}) {
         !exists $adapter->{bar_windows} && !(grep { exists $window->{$_} } qw(bar mmio_offset mmio_bytes))
             or die "$path: ambiguous PCI window\n";
@@ -409,7 +413,7 @@ sub read_mboot_config {
                 or die "$path: invalid live input slots\n";
             $device_keys{input_slots} = 1;
         }
-        $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts bar_windows);
+        $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts bar_windows interrupt_mode);
     }
     for my $device (@devices) {
         for my $key (sort keys %$device) {

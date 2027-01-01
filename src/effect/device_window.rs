@@ -9,6 +9,7 @@ pub const DISPLAY_PROFILE: u8 = 4;
 pub const INPUT_PROFILE: u8 = 5;
 // 下位 4 ビットは構成員数。上位は DMA 別名なし、機能単位リセットの確認。
 const PHYSICAL_GROUP: u8 = 1 | (1 << 4) | (1 << 5);
+const SINGLE_MSI: u8 = 1 << 6;
 const TAG: &[u8] = b"mBoot-PCI-Window-1";
 const RECORD: usize = TAG.len() + OFFER_BYTES + 64;
 
@@ -199,7 +200,8 @@ impl Window {
             6 | 8 => Assignment::physical(owner, requester, group)?,
             _ => return None,
         };
-        if policy[2..4] != [0, 1]
+        if policy[2] != 0 || policy[3] & !SINGLE_MSI != 1
+            || (policy[3] & SINGLE_MSI != 0 && policy[41] != 1)
             || assignment.group() != u64::from(group)
             || !(1..=86_400_000).contains(&lifetime_ms)
             || policy[16..24] != 1u64.to_le_bytes()
@@ -247,6 +249,10 @@ impl Window {
     pub fn matches_owner(&self, profile: u8, owner: u32, requester: u16) -> bool {
         self.policy[1] == profile && self.requester == requester
             && self.policy[12..16] == owner.to_le_bytes()
+    }
+
+    pub fn single_msi(&self) -> bool {
+        self.policy[3] & SINGLE_MSI != 0
     }
 
     pub fn is_physical(&self) -> bool {
@@ -307,7 +313,7 @@ impl Window {
         }
 
         let mut frame = [0; OFFER_BYTES];
-        let scope = if self.is_physical() { PHYSICAL_GROUP } else { 1 };
+        let scope = self.policy[3] | if self.is_physical() { PHYSICAL_GROUP } else { 0 };
         frame[..4].copy_from_slice(&[self.policy[0], self.policy[1], index, scope]);
         frame[4..6].copy_from_slice(&self.requester.to_le_bytes());
         frame[6..8].copy_from_slice(&group.to_le_bytes());
@@ -360,6 +366,27 @@ pub(crate) mod tests {
         let key = SigningKey::from_bytes(&[8; 32]);
         signature.copy_from_slice(&key.sign(message).to_bytes());
         (file, key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn msi_requires_a_signed_single_vector() {
+        let (mut file, key) = signed(DISPLAY_PROFILE, 2);
+        assert!(!Window::authenticate(&file, key).unwrap().single_msi());
+        file[TAG.len() + 3] |= SINGLE_MSI;
+        assert!(Window::authenticate(&file, key).is_err());
+
+        let signer = SigningKey::from_bytes(&[8; 32]);
+        let sign = |file: &mut [u8]| {
+            let (message, signature) = file.split_at_mut(RECORD - 64);
+            signature.copy_from_slice(&signer.sign(message).to_bytes());
+        };
+        sign(&mut file);
+        assert!(Window::authenticate(&file, key).is_err());
+        file[TAG.len() + 41] = 1;
+        sign(&mut file);
+        let window = Window::authenticate(&file, key).unwrap();
+        assert!(window.single_msi());
+        assert_eq!(window.frame(1, 5, 6, window.access()).unwrap()[3], 0x41);
     }
 
     #[test]

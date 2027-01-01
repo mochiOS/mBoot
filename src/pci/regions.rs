@@ -69,7 +69,7 @@ impl PciDescriptor {
         if approved.policy[1] == INPUT_PROFILE && index == 0 {
             self.check_input_window(access, approved.table, approved.pending)?;
         }
-        let bar = self.checked_msix_bar(access, approved.entries, approved.table, approved.pending, true)?;
+        let bar = self.checked_interrupt_bar(access, approved.entries, approved.table, approved.pending, true)?;
         let original = self.bars[..self.bar_count].iter().find(|b| b.index == index)?;
         let offset = u32::try_from(bar.physical_address.checked_sub(original.physical_address)?).ok()?;
         if width == 32 && original.physical_address.checked_add(original.length)? > 1 << 32 {

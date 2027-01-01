@@ -1577,7 +1577,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
         let observed = unsafe { descriptor.restrict_window(policy, bytes) }
             .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
-        if descriptor.region_digest().is_some() {
+        if policy.single_msi() {
+            serial::print(format_args!("[mBoot] PCI {:04x} bytes={} single MSI reserved\n",
+                descriptor.requester, observed.mmio_bytes));
+        } else if descriptor.region_digest().is_some() {
             serial::print(format_args!("[mBoot] PCI {:04x} regions={} bytes={} interrupts={} MSI-X reserved\n",
                 descriptor.requester, observed.bar, observed.mmio_bytes, observed.interrupts));
         } else if policy.policy()[1] == INPUT_PROFILE {

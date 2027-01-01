@@ -35,6 +35,9 @@ fn finish(
 ) -> u64 {
     let domain_id = runtime_domains[index].domain.id().get();
     let requester = descriptor.requester;
+    if assignments.cancel_stopped_interrupts(domain_id, requester, &mut runtime_domains[index].interrupts).is_err() {
+        halt_with_error("PCI pending interrupts", mboot::Error::InvalidState)
+    }
     if !restore_pci_mapping(index, runtime_domains, descriptor.guest_bars()) {
         halt_with_error("PCI mapping restore", mboot::Error::InvalidState)
     }

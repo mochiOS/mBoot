@@ -105,6 +105,29 @@ class InputPolicy(unittest.TestCase):
             subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=artifacts, check=True)
             self.assertFalse((artifacts.parent / "vmlinux").exists())
 
+    def test_signed_bar_list_and_single_msi(self):
+        import runpy
+        from struct import pack
+
+        encode = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["window_body"]
+        device = dict(requester=0x38, group=5, interrupts=1,
+                      bar_windows="0:32:uc:registers:0:4096,2:64:uc:buffer:4096:8192")
+
+        def policy(**changes):
+            body = encode({"id": 6}, dict(device, **changes), 5, 1000, 256 << 20)
+            return body[len(b"mBoot-PCI-Window-1"):]
+
+        default = policy()
+        self.assertEqual(default, policy(interrupt_mode="msix"))
+        self.assertEqual(default[0:4], bytes([7, 5, 0, 1]))
+        self.assertEqual(default[32:40], pack("<Q", 12288))
+        self.assertEqual(default[48:], pack("<4BII4BII", 0, 32, 1, 1, 0, 4096, 2, 64, 1, 2, 4096, 8192))
+        self.assertEqual(policy(interrupt_mode="msi")[3], 0x41)
+        with self.assertRaises(ValueError):
+            policy(interrupt_mode="msi", interrupts=2)
+        with self.assertRaises(ValueError):
+            policy(interrupt_mode="auto")
+
     def test_live_input_slots_only_change_requester_and_group(self):
         import runpy
         bodies = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["window_bodies"]

@@ -60,6 +60,7 @@ mod config;
 pub mod inventory;
 mod groups;
 mod regions;
+mod msi;
 mod topology;
 #[cfg(not(feature = "ea-protected"))]
 mod firmware;
@@ -239,6 +240,7 @@ struct Assignment {
     guest_vectors: [u8; PCI_DEVICE_INTERRUPT_COUNT],
     interrupt_count: u8,
     interrupt_mode: Option<PciInterruptMode>,
+    msi_route: Option<msi::Route>,
     descriptor: PciDescriptor,
 }
 
@@ -315,6 +317,7 @@ impl AssignmentTable {
                 guest_vectors: [0; PCI_DEVICE_INTERRUPT_COUNT],
                 interrupt_count: 0,
                 interrupt_mode: None,
+                msi_route: None,
                 descriptor: PciDescriptor {
                     requester: 0,
                     original_command: 0,
@@ -403,6 +406,7 @@ impl AssignmentTable {
             guest_vectors: [0; PCI_DEVICE_INTERRUPT_COUNT],
             interrupt_count: 0,
             interrupt_mode: None,
+            msi_route: None,
             descriptor,
         };
         Ok(self.assignments[slot].descriptor.guest_bars())
@@ -484,8 +488,12 @@ impl AssignmentTable {
             unsafe { descriptor.check_activation(false)? };
         }
         let mode = unsafe { interrupt_mode(descriptor)? };
+        if descriptor.approved.is_some_and(|w| w.mode() != Some(mode)) {
+            return Err(PciError::QuarantineLost);
+        }
         let interrupt_count = mode.interrupt_count();
-        if !valid_guest_vectors(&guest_vectors, interrupt_count) {
+        if !valid_guest_vectors(&guest_vectors, interrupt_count)
+            || !self.vectors_available(domain_id, &guest_vectors[..interrupt_count]) {
             return Err(PciError::InvalidState);
         }
         let physical_vectors = [
@@ -513,6 +521,9 @@ impl AssignmentTable {
         // 割り込み経路を公開した後は、一部だけ設定した機器をゲストに戻さない。
         let result = unsafe { activate_descriptor(descriptor, destination, messages, mode, intel, may_start_dma) };
         result.map_err(|error| if cfg!(feature = "ea-protected") { PciError::QuarantineLost } else { error })?;
+        if mode == PciInterruptMode::Msi && cfg!(feature = "ea-protected") {
+            self.assignments[slot].msi_route = Some(msi::Route::protected(intel));
+        }
         self.assignments[slot].active = true;
         self.assignments[slot].guest_vectors = guest_vectors;
         self.assignments[slot].interrupt_count = interrupt_count as u8;
@@ -632,10 +643,32 @@ impl AssignmentTable {
         let pending_mask = 0b11_u64 << (slot * PCI_DEVICE_INTERRUPT_COUNT);
         PENDING_DEVICE_INTERRUPTS.fetch_and(!pending_mask, Ordering::AcqRel);
         self.assignments[slot].active = false;
-        self.assignments[slot].guest_vectors = [0; PCI_DEVICE_INTERRUPT_COUNT];
-        self.assignments[slot].interrupt_count = 0;
+        // 停止したベクターは仮想 APIC の保留を取り消すまで保持する。
         self.assignments[slot].interrupt_mode = None;
+        self.assignments[slot].msi_route = None;
         Ok(assignment.descriptor)
+    }
+
+    fn vectors_available(&self, owner: u32, vectors: &[u8]) -> bool {
+        self.assignments.iter().filter(|a| a.valid && a.domain_id == owner).all(|a| {
+            a.guest_vectors[..usize::from(a.interrupt_count)].iter().all(|v| !vectors.contains(v))
+        })
+    }
+
+    /// 全 CPU が停止し、配送元を遮断した後に旧所有者の未配信分だけを回収する。
+    pub fn cancel_stopped_interrupts(
+        &mut self, owner: u32, requester: u16, apic: &mut crate::interrupt::VirtualLocalApic,
+    ) -> Result<(), PciError> {
+        let assignment = self.assignments.iter_mut().find(|a| {
+            a.valid && !a.active && a.domain_id == owner && a.descriptor.requester == requester
+        }).ok_or(PciError::InvalidState)?;
+
+        for &vector in &assignment.guest_vectors[..usize::from(assignment.interrupt_count)] {
+            apic.cancel_pending(vector).map_err(|_| PciError::InvalidState)?;
+        }
+        assignment.guest_vectors.fill(0);
+        assignment.interrupt_count = 0;
+        Ok(())
     }
 
     /// Keeps the physical MSI source in the same masked state as the guest
@@ -681,7 +714,7 @@ impl AssignmentTable {
             .iter()
             .position(|assignment| {
                 assignment.valid
-                    && !assignment.active
+                    && !assignment.active && assignment.interrupt_count == 0
                     && assignment.domain_id == domain_id
                     && assignment.descriptor.requester == requester
             })
@@ -785,6 +818,12 @@ impl AssignmentTable {
                 return false;
             }
         }
+        let read = |offset| unsafe { config_read(requester, offset).ok() };
+        if active && approved.entries == 0 && !assignment.msi_route.is_some_and(|route| {
+            route.matches(descriptor.msi_capability, read)
+        }) {
+            return false;
+        }
         descriptor.matches_registers(approved, active, |offset| {
             // 割り当て時の PCI 設定レジスタに限り、機器の MMIO には触れない。
             unsafe { config_read(requester, offset).ok() }
@@ -807,7 +846,7 @@ impl Assignment {
                 && self.guest_vectors == [0; PCI_DEVICE_INTERRUPT_COUNT];
         }
 
-        let Some(mode) = select_interrupt_mode(usize::from(entries), false) else {
+        let Some(mode) = select_interrupt_mode(usize::from(entries), entries == 0) else {
             return false;
         };
         self.interrupt_mode == Some(mode)
@@ -974,7 +1013,7 @@ impl PciDescriptor {
     pub unsafe fn restrict_window(&mut self, policy: &crate::effect::device_window::Window, dma_bytes: u64)
         -> Option<crate::effect::isolated::Access> {
         let cap = self.msix_capability;
-        if self.requester != policy.requester() || !(0x40..=0xf4).contains(&cap) {
+        if self.requester != policy.requester() || !self.supports_window(policy.single_msi()) {
             return None;
         }
 
@@ -985,10 +1024,16 @@ impl PciDescriptor {
             let flags = unsafe { read_u32(bus, slot, function, pcie + 4) };
             if flags == u32::MAX || flags & PCIE_DEVICE_CAP_FLR == 0 { return None; }
         }
-        let control = unsafe { read_u16(bus, slot, function, cap + 2) };
-        let table = unsafe { read_u32(bus, slot, function, cap + 4) };
-        let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
-        let entries = (control & 0x7ff) + 1;
+        let (entries, table, pending) = if policy.single_msi() {
+            let control = unsafe { read_u16(bus, slot, function, self.msi_capability + 2) };
+            if control & MSI_ENABLE != 0 { return None; }
+            (0, 0, 0)
+        } else {
+            let control = unsafe { read_u16(bus, slot, function, cap + 2) };
+            let table = unsafe { read_u32(bus, slot, function, cap + 4) };
+            let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
+            ((control & 0x7ff) + 1, table, pending)
+        };
         if self.mapping.is_some() || self.guest_window.is_some() || dma_bytes != policy.access().dma_bytes {
             return None;
         }
@@ -1001,7 +1046,7 @@ impl PciDescriptor {
         if policy.policy()[1] == crate::effect::device_window::INPUT_PROFILE {
             self.check_input_window(policy.access(), table, pending)?;
         }
-        self.restrict_msix(policy.access(), entries, table, pending)?;
+        self.restrict_interrupt_window(policy.access(), entries, table, pending)?;
         self.approved = Some(ApprovedWindow { policy: *policy.policy(), entries, table, pending });
 
         let window = self.guest_window?;
@@ -1010,7 +1055,7 @@ impl PciDescriptor {
             dma_bytes,
             mmio_bytes: window.length,
             bar: window.index,
-            interrupts: select_interrupt_mode(usize::from(entries), false)?.interrupt_count() as u8,
+            interrupts: select_interrupt_mode(usize::from(entries), entries == 0)?.interrupt_count() as u8,
             mmio_offset: u32::try_from(window.physical_address.checked_sub(original.physical_address)?).ok()?,
         })
     }
@@ -1029,7 +1074,7 @@ impl PciDescriptor {
     fn matches_window(&self, access: crate::effect::isolated::Access, approved: ApprovedWindow) -> bool {
         let mut candidate = *self;
         candidate.guest_window = None;
-        if candidate.restrict_msix(access, approved.entries, approved.table, approved.pending).is_none() {
+        if candidate.restrict_interrupt_window(access, approved.entries, approved.table, approved.pending).is_none() {
             return false;
         }
 
@@ -1115,6 +1160,11 @@ impl PciDescriptor {
             return None;
         }
         let msi = u16::from(self.msi_capability);
+        if approved.entries == 0 {
+            if !self.supports_window(true) { return None; }
+            let control = (read(msi)? >> 16) as u16;
+            return (control & MSI_ENABLE == 0 || active).then_some(());
+        }
         if msi != 0 && (read(msi)? >> 16) as u16 & MSI_ENABLE != 0 {
             return None;
         }
@@ -1139,7 +1189,7 @@ impl PciDescriptor {
     ) -> Option<()> {
         let bar = self.bars.get(..self.bar_count)?.iter().find(|bar| bar.index == 0)?;
         let mut limit = bar.length;
-        for location in [table, pending] {
+        for location in [table, pending].into_iter().filter(|_| !self.supports_window(true)) {
             if location & MSIX_TABLE_BIR == 0 {
                 limit = limit.min(u64::from(location & MSIX_TABLE_OFFSET));
             }
@@ -1150,18 +1200,18 @@ impl PciDescriptor {
             .then_some(())
     }
 
-    fn restrict_msix(
+    fn restrict_interrupt_window(
         &mut self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32,
     ) -> Option<()> {
-        self.guest_window = Some(self.checked_msix_bar(access, entries, table, pending, false)?);
+        self.guest_window = Some(self.checked_interrupt_bar(access, entries, table, pending, false)?);
         Some(())
     }
 
-    fn checked_msix_bar(
+    fn checked_interrupt_bar(
         &self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32, partial: bool,
     ) -> Option<PciBar> {
         // テーブルの長さと、VM に公開する割り込み本数は異なる。
-        let mode = select_interrupt_mode(usize::from(entries), false)?;
+        let mode = select_interrupt_mode(usize::from(entries), entries == 0)?;
         if mode.interrupt_count() != usize::from(access.interrupts) {
             return None;
         }
@@ -1188,6 +1238,10 @@ impl PciDescriptor {
             if base < end && window.physical_address < base.checked_add(length)? {
                 return None;
             }
+        }
+
+        if entries == 0 {
+            return self.supports_window(true).then_some(window);
         }
 
         let count = u64::from(entries);
@@ -1461,7 +1515,12 @@ unsafe fn activate_descriptor(
                 descriptor,
                 message_address,
                 messages[PCI_DEVICE_INTERRUPT_CONFIG],
-            )?
+            )?;
+            if cfg!(feature = "ea-protected") && !msi::Route::protected(intel).matches(
+                descriptor.msi_capability, |offset| config_read(descriptor.requester, offset).ok(),
+            ) {
+                return Err(PciError::QuarantineLost);
+            }
         },
         PciInterruptMode::MsixShared | PciInterruptMode::MsixSplit => unsafe {
             enable_msix(
@@ -2522,7 +2581,7 @@ mod tests {
             table: 0,
             pending: 0x800,
         };
-        device.restrict_msix(access, approved.entries, approved.table, approved.pending).unwrap();
+        device.restrict_interrupt_window(access, approved.entries, approved.table, approved.pending).unwrap();
         let mut table = AssignmentTable::new();
         table.insert_native(5, device, 0x2000_0000, 0x9000).unwrap();
         let mut assigned = *table.assignment(5, 0x30).unwrap();
@@ -2569,16 +2628,16 @@ mod tests {
         };
         let mut alias = device;
         alias.bars[0].physical_address = device.bars[1].physical_address + 4096;
-        assert!(alias.restrict_msix(access, 4, 0, 0x800).is_none());
-        assert!(device.restrict_msix(access, 4, 0x1001, 0x800).is_none());
-        assert!(device.restrict_msix(access, 4, 0, 0x2001).is_none());
-        assert!(device.restrict_msix(access, 4, 0xff8, 0x800).is_none());
-        assert!(device.restrict_msix(access, 4, 0, 0x802).is_none());
-        assert!(device.restrict_msix(access, 4, 0, 0x38).is_none());
-        assert!(device.restrict_msix(access, 4, 0x800, 0x800).is_none());
-        assert!(device.restrict_msix(access, 1, 0, 0x800).is_none());
+        assert!(alias.restrict_interrupt_window(access, 4, 0, 0x800).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0x1001, 0x800).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0, 0x2001).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0xff8, 0x800).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0, 0x802).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0, 0x38).is_none());
+        assert!(device.restrict_interrupt_window(access, 4, 0x800, 0x800).is_none());
+        assert!(device.restrict_interrupt_window(access, 1, 0, 0x800).is_none());
         assert_eq!(device.guest_bars().len(), 2);
-        device.restrict_msix(access, 4, 0, 0x3001).unwrap();
+        device.restrict_interrupt_window(access, 4, 0, 0x3001).unwrap();
         assert_eq!(device.guest_bars().len(), 1);
         assert_eq!(device.guest_bars()[0].index, 1);
         assert_eq!(device.guest_bars()[0].length, 0x2000);
@@ -2591,11 +2650,11 @@ mod tests {
             dma_bytes: 0x200000, mmio_bytes: 0x1000, bar: 1, interrupts: 2, mmio_offset: 0,
         };
         let mut full = descriptor(0x30, &[half, half]);
-        full.restrict_msix(access, 4, 0, 0x800).unwrap();
+        full.restrict_interrupt_window(access, 4, 0, 0x800).unwrap();
         assert_eq!(full.guest_bars().len(), 1);
 
         let mut excess = descriptor(0x30, &[half, half, 0x1000]);
-        assert!(excess.restrict_msix(access, 4, 0, 0x800).is_none());
+        assert!(excess.restrict_interrupt_window(access, 4, 0, 0x800).is_none());
         assert!(excess.guest_window.is_none());
     }
 
@@ -2772,6 +2831,38 @@ mod tests {
         assert_eq!(routed.next(), Some((2, 0x43)));
         assert_eq!(routed.next(), None);
         assert!(assignments.route_pending(0b100).next().is_none());
+    }
+
+    #[test]
+    fn retiring_a_device_cancels_only_its_queued_interrupts() {
+        let mut table = AssignmentTable::new();
+        let mut apic = crate::interrupt::VirtualLocalApic::new();
+        let vectors = [0x51, 0x61];
+        table.insert_native(5, descriptor(0x38, &[4096]), 0x4000, 4096).unwrap();
+        let source = &mut table.assignments[0];
+        source.active = true;
+        source.guest_vectors = vectors;
+        source.interrupt_count = 2;
+        assert!(!table.vectors_available(5, &[0x51]));
+        assert!(table.vectors_available(6, &vectors));
+        assert!(table.cancel_stopped_interrupts(5, 0x38, &mut apic).is_err());
+
+        apic.raise(0x40).unwrap();
+        apic.set_masked(0x61, true).unwrap();
+        for (owner, vector) in table.route_pending(3) {
+            assert_eq!(owner, 5);
+            apic.raise(vector).unwrap();
+        }
+        assert_eq!(apic.next_pending(), Some(0x51));
+        table.assignments[0].active = false;
+        assert!(table.route_pending(3).next().is_none());
+        assert!(table.cancel_stopped_interrupts(6, 0x38, &mut apic).is_err());
+        assert!(table.remove(5, 0x38).is_err());
+        table.cancel_stopped_interrupts(5, 0x38, &mut apic).unwrap();
+        table.remove(5, 0x38).unwrap();
+        apic.set_masked(0x61, false).unwrap();
+        assert_eq!(apic.next_pending(), Some(0x40));
+        assert!(table.vectors_available(5, &vectors));
     }
 
     #[test]

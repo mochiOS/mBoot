@@ -296,6 +296,14 @@ rejects($display_config =~ s/group = 3/group = 1/r, qr/invalid PCI window/);
 rejects($display_config =~ s/interrupts = 2/interrupts = 0/r, qr/invalid PCI window/);
 rejects($display_config =~ s/domain = 5/domain = 1/r, qr/invalid protected display/);
 
+my $msi = $display_config =~ s/interrupts = 2/interrupt_mode = "msi"\ninterrupts = 1/r;
+my $single = File::Temp->new();
+print {$single} $msi;
+close $single;
+is(read_mboot_config($single->filename)->{devices}[1]{interrupt_mode}, 'msi', 'single MSI');
+rejects($msi =~ s/interrupts = 1/interrupts = 2/r, qr/invalid PCI interrupt mode/);
+rejects($msi =~ s/"msi"/"auto"/r, qr/invalid PCI interrupt mode/);
+
 my $layout = '0:32:uc:registers:0:4096,2:64:uc:buffer:4096:8192';
 my $multi = $display_config =~ s/bar = 4\nmmio_offset = 0\nmmio_bytes = 16384/bar_windows = "$layout"/r;
 my $windows = File::Temp->new();
