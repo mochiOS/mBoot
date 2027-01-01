@@ -13,15 +13,25 @@ need_command() {
     }
 }
 
-for command_name in bash curl make perl sha256sum tar rustup cargo; do
+if (( $# > 1 )) || [[ $# == 1 && $1 != --image ]]; then
+    echo "usage: setup.sh [--image]" >&2
+    exit 2
+fi
+
+for command_name in bash make perl sha256sum rustup cargo; do
     need_command "$command_name"
 done
 
 toolchain=$(perl "$root_dir/scripts/config-value.pl" "$config_file" toolchain)
 
-"$mdriver_dir/scripts/setup-buildroot.sh"
-make -C "$mdriver_dir" defconfig
-make -C "$mdriver_dir" source
+# イメージ組み立てには指定済みのカーネルと initramfs を使う。
+if [[ $# == 0 ]]; then
+    need_command curl
+    need_command tar
+    "$mdriver_dir/scripts/setup-buildroot.sh"
+    make -C "$mdriver_dir" defconfig
+    make -C "$mdriver_dir" source
+fi
 
 if ! rustup run "$toolchain" rustc --version >/dev/null 2>&1; then
     rustup toolchain install "$toolchain" --profile minimal --component rust-src
@@ -32,6 +42,10 @@ fi
 cargo "+$toolchain" fetch --manifest-path "$root_dir/Cargo.toml"
 if [[ -f "$mnu_dir/Cargo.toml" ]]; then
     cargo "+$toolchain" fetch --manifest-path "$mnu_dir/Cargo.toml"
+fi
+
+if [[ $# != 0 ]]; then
+    exit 0
 fi
 
 mkdir -p "$mdriver_dir/.cache"

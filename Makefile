@@ -45,9 +45,12 @@ all: image
 
 SETUP_STAMP := $(CURDIR)/mdriver/.cache/setup-complete
 
-$(SETUP_STAMP): setup.sh mdriver/configs/mdriver_x86_64_defconfig \
-		mdriver/board/mdriver/linux.config
-	@MAKEFLAGS= MNU_DIR="$(MNU_DIR)" MBOOT_CONFIG="$(CONFIG)" ./setup.sh
+IMAGE_SETUP := $(CURDIR)/mdriver/.cache/image-setup-complete
+
+$(IMAGE_SETUP): setup.sh $(CONFIG) Cargo.toml
+	@MAKEFLAGS= MNU_DIR="$(MNU_DIR)" MBOOT_CONFIG="$(CONFIG)" ./setup.sh --image
+	@mkdir -p "$(@D)"
+	@touch "$@"
 
 setup:
 	@MAKEFLAGS= MNU_DIR="$(MNU_DIR)" MBOOT_CONFIG="$(CONFIG)" ./setup.sh
@@ -157,7 +160,7 @@ nvme_stall := $(if $(and $(findstring command line,$(origin TEST_NVME_STALL)),$(
 window_stall := $(if $(and $(findstring command line,$(origin TEST_WINDOW_STALL)),$(filter 1,$(TEST_WINDOW_STALL))),1,0)
 window_moved := $(if $(and $(findstring command line,$(origin TEST_WINDOW_MOVED)),$(filter 1,$(TEST_WINDOW_MOVED))),1,0)
 
-$(IMAGE): $(SETUP_STAMP) $(IMAGE_INPUTS) check-rule-key
+$(IMAGE): $(IMAGE_SETUP) $(IMAGE_INPUTS) check-rule-key
 	@mkdir -p "$(@D)"
 	@set -eu; digest=none; \
 	if test -n "$${MBOOT_CODE_RULE_KEY:-}"; then \
@@ -265,7 +268,7 @@ qemu-test:
 
 clean:
 	rm -rf "$(OUTPUT_DIR)"
-	rm -f "$(SETUP_STAMP)"
+	rm -f "$(SETUP_STAMP)" "$(IMAGE_SETUP)"
 
 # Compatibility aliases for callers that used the temporary hv-* target names.
 hv-build: build
