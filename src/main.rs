@@ -1037,18 +1037,23 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Ok(Some(file)) => file,
                 _ => return Status::SECURITY_VIOLATION,
             };
-            let rows = match mboot::effect::verify_linux_exec_pages(
+            let catalog = match mboot::effect::verify_linux_exec_catalog(
                 file, key, driver.id, driver.images.image_digest, archive,
             ) {
-                Ok(rows) => rows,
+                Ok(catalog) => catalog,
                 Err(error) => {
                     serial::print(format_args!("[mBoot] Linux executable list rejected: {:?}\n", error));
                     return Status::SECURITY_VIOLATION;
                 }
             };
+            let input = [input_device, second_input].into_iter().flatten()
+                .any(|device| device.domain_id == driver.id);
+            if catalog.logger.is_some() && (input || !direct_pci) {
+                return Status::SECURITY_VIOLATION;
+            }
+            let pages = catalog.pages();
             if direct_pci {
                 // 各 VM の RAM と DMA マップには含めず、公開前に全バイトを上書きする。
-                let pages = rows.len() / 40;
                 let base = match boot_services.allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
                     Ok(base) => base,
                     Err(error) => return error.status(),
@@ -1067,7 +1072,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             count += 1;
             serial::print(format_args!(
                 "[mBoot] Linux executable list verified: {} pages for Driver {}\n",
-                rows.len() / 40, driver.id,
+                pages, driver.id,
             ));
         }
         if count == 0 || (count > 1 && ea_linux_exec::catalog_count() != Some(count))

@@ -47,7 +47,8 @@ pub fn signed_catalog(id: u32) -> Result<Option<&'static [u8]>, Error> {
         let (file, tail) = tail.split_at_checked(size).ok_or(Error::InvalidImage)?;
         rest = tail;
         if owner == 0 || seen[..slot].contains(&owner)
-            || !(196..=20636).contains(&size) || !file.starts_with(b"mBoot-LinuxExec2")
+            || !(196..=20636).contains(&size)
+            || !(file.starts_with(b"mBoot-LinuxExec2") || file.starts_with(b"mBoot-LinuxExec3"))
         {
             return Err(Error::InvalidImage);
         }
@@ -72,7 +73,14 @@ pub fn handles(number: u64) -> bool {
     (INFO..=DECIDE).contains(&number)
 }
 
+#[derive(Clone, Copy)]
+struct PendingLogger {
+    rows: &'static [u8],
+    memory: LinuxExecMemory,
+}
+
 pub struct Admission {
+    loggers: [Option<PendingLogger>; mboot::manifest::MAX_DOMAIN_COUNT],
     private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
     drivers: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
     states: [ExecState; mboot::manifest::MAX_DOMAIN_COUNT],
@@ -89,7 +97,7 @@ impl Admission {
         domains: &[RuntimeDomain],
         mut pages: Vec<u64>,
         mut sorted: Vec<u64>,
-        private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
+        mut private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
         epoch: NonZeroU64,
     ) -> Result<Option<Self>, Error> {
         if BOOT_LINUX_EXEC.is_empty() {
@@ -97,6 +105,7 @@ impl Admission {
         }
         let mut drivers = [false; mboot::manifest::MAX_DOMAIN_COUNT];
         let mut rows = [None; mboot::manifest::MAX_DOMAIN_COUNT];
+        let mut loggers = [None; mboot::manifest::MAX_DOMAIN_COUNT];
         let mut maximum = 0;
         let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
         for (index, domain) in domains.iter().enumerate() {
@@ -107,13 +116,21 @@ impl Admission {
             }
             let archive = domain.images.initramfs.as_deref().ok_or(Error::InvalidImage)?;
             let file = signed_catalog(domain.domain.id().get())?.ok_or(Error::InvalidImage)?;
-            let verified = mboot::effect::verify_linux_exec_pages(
+            let verified = mboot::effect::verify_linux_exec_catalog(
                 file, key, domain.domain.id().get(), domain.images.image_digest, archive,
             )
             .map_err(|_| Error::InvalidImage)?;
             *drivers.get_mut(index).ok_or(Error::InvalidState)? = true;
-            maximum = maximum.max(verified.len() / ROW);
-            rows[index] = Some(verified);
+            maximum = maximum.max(verified.initial.len() / ROW);
+            rows[index] = Some(verified.initial);
+
+            if let Some(extra) = verified.logger {
+                let memory = private[index].ok_or(Error::InvalidState)?;
+                let (initial, logger) = memory.split_at(verified.initial.len() / ROW)?;
+                private[index] = Some(initial);
+                loggers[index] = Some(PendingLogger { rows: extra, memory: logger });
+                maximum = maximum.max(extra.len() / ROW);
+            }
         }
         if maximum == 0 || pages.capacity() < maximum || sorted.capacity() < maximum {
             return Err(Error::InvalidState);
@@ -121,6 +138,7 @@ impl Admission {
         pages.resize(maximum, 0);
         sorted.resize(maximum, 0);
         Ok(Some(Self {
+            loggers,
             private,
             drivers,
             states: [ExecState::Idle; mboot::manifest::MAX_DOMAIN_COUNT],
@@ -336,6 +354,17 @@ impl Admission {
         }
         match exit.hypercall_number {
             INFO if self.states[caller] == ExecState::Idle && exit.arg0 | exit.arg1 | exit.arg2 == 0 => {
+                Some(self.start(caller)? | self.count(caller) as u64)
+            }
+            // init の公開後に限り、署名された次の候補に一度だけ切り替える。
+            INFO if self.states[caller] == ExecState::Published && exit.arg0 == 1
+                && exit.arg1 | exit.arg2 == 0 && domains[caller].restart_count == 0 => {
+                let Some(logger) = self.loggers[caller].take() else {
+                    return Some(HYPERCALL_UNSUPPORTED);
+                };
+                self.rows[caller] = Some(logger.rows);
+                self.private[caller] = Some(logger.memory);
+                self.states[caller] = ExecState::Idle;
                 Some(self.start(caller)? | self.count(caller) as u64)
             }
             SUBMIT => {

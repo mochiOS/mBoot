@@ -204,6 +204,48 @@ class InputPolicy(unittest.TestCase):
         for vmx, expected in ((True, b"\x66\x90"), (False, b"\xeb\x12")):
             self.assertEqual(linux["entry_branch"](linux["PTI"], 32, b"\xeb\x12", 0, b"", entry, vmx), expected)
 
+    def test_logger_is_signed_only_for_generic_driver(self):
+        import runpy
+        from struct import pack, pack_into
+
+        scripts = Path(__file__).parent
+        pages = runpy.run_path(str(scripts / "exec-pages.py"))
+        signing = runpy.run_path(str(scripts / "sign-development-rule.py"))
+
+        def program(value):
+            image = bytearray(8192)
+            image[:6] = bytes.fromhex("7f454c460201")
+            pack_into("<HHIQQ", image, 16, 2, 62, 1, 0x401000, 64)
+            pack_into("<HH", image, 54, 56, 1)
+            pack_into("<II6Q", image, 64, 1, 5, 4096, 0x401000, 0, 4096, 4096, 4096)
+            image[4096] = value
+            return image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            initial, logger = work / "init", work / "mdriver-log"
+            initial.write_bytes(program(1))
+            logger.write_bytes(program(2))
+            body = pages["linux_init_manifest"](initial, logger, initial, logger)
+            (work / "driver.body").write_bytes(body)
+            (work / "body").write_bytes(b"rule")
+            signing["sign"](work)
+            signed = (work / "driver").read_bytes()
+            self.assertEqual(signed[:28], pack("<16sIHHI", b"mBoot-LinuxExec3", 1, 1, 1, 5))
+            self.assertEqual(signed[92:-64], body[88:])
+            self.assertNotEqual(signed[100:132], signed[140:172])
+
+            for owner in (5, 6):
+                member = signing["executable_member"](work, owner, body, input_driver=True)
+                self.assertEqual(member.read_bytes()[:28], pack("<16sIII", b"mBoot-LinuxExec2", 1, 1, owner))
+                self.assertEqual(member.read_bytes()[92:], body[88:128])
+
+            dynamic = program(3)
+            pack_into("<H", dynamic, 56, 2)
+            pack_into("<I", dynamic, 120, 3)
+            with self.assertRaisesRegex(ValueError, "static"):
+                pages["linux_program"](dynamic)
+
     def test_single_driver_signs_owner_without_rewriting_source(self):
         import runpy
         sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]

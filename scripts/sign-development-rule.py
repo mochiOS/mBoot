@@ -133,11 +133,19 @@ def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     ) + regions
 
 
-def executable_member(directory, owner, candidate):
-    if not candidate.startswith(b"mBoot-LinuxExec1"):
+def executable_member(directory, owner, candidate, *, input_driver=False):
+    tag = b"mBoot-LinuxExec2"
+    if candidate.startswith(b"mBoot-LinuxExec3"):
+        if input_driver:
+            # 同じアーカイブでも入力専用 VM には init のページだけを許可する。
+            count = int.from_bytes(candidate[20:22], "little")
+            candidate = candidate[:22] + bytes(2) + candidate[24:88 + count * 40]
+        else:
+            tag = b"mBoot-LinuxExec3"
+    elif not candidate.startswith(b"mBoot-LinuxExec1"):
         raise ValueError("expected a Linux executable list")
     member = directory / f"driver-{owner}.unsigned"
-    member.write_bytes(b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", owner) + candidate[24:])
+    member.write_bytes(tag + candidate[16:24] + pack("<I", owner) + candidate[24:])
     return member
 
 
@@ -173,7 +181,8 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         if name == "driver":
             if driver_pair:
                 continue
-            source = executable_member(directory, 6 if input_only else 5, source.read_bytes())
+            source = executable_member(directory, 6 if input_only else 5, source.read_bytes(),
+                                       input_driver=input_only)
         signed = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
                          "-in", source, data=key)
         openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
@@ -191,7 +200,8 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         alternate = directory / "driver-6.body"
         second = alternate.read_bytes() if alternate.exists() else original
         for owner, candidate in ((5, original), (6, second)):
-            member = executable_member(directory, owner, candidate)
+            member = executable_member(directory, owner, candidate,
+                                       input_driver=input_only or (owner == 6 and "input" in names))
             signature = openssl(
                 "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", member,
                 data=key,

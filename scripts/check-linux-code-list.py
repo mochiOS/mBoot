@@ -171,13 +171,17 @@ if pair:
         if domain != owner or not 196 <= length <= 20636:
             raise SystemExit("invalid Linux executable member")
         member = image[cursor:cursor + length]
-        version, pages, signed_owner = struct.unpack_from("<III", member, 16)
-        if (len(member) != length or not member.startswith(b"mBoot-LinuxExec2")
-                or version != 1 or not 1 <= pages <= 512
+        version, initial, logger, signed_owner = struct.unpack_from("<IHHI", member, 16)
+        pages = initial + logger
+        tag = b"mBoot-LinuxExec3" if logger else b"mBoot-LinuxExec2"
+        if (len(member) != length or not member.startswith(tag)
+                or version != 1 or not initial or pages > 512
                 or length != 92 + pages * 40 + 64 or signed_owner != owner):
             raise SystemExit("Linux executable owner is not signed")
         catalogs.append(member)
         cursor += length
+    if catalogs[0][:24] != catalogs[1][:24]:
+        raise SystemExit("Linux executable member layouts differ")
     alternate_archive = os.environ.get("MBOOT_MDRIVER_INITRAMFS_ALT")
     if alternate_archive:
         first_archive = os.environ["MDRIVER_INITRAMFS"]

@@ -18,6 +18,24 @@ WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
+linux_programs() {
+    local archive=$1 output=$2
+    local -a extra=()
+    local -a unpack=(cat)
+    if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \n') == 1f8b ]]; then
+        unpack=(gzip -dc)
+    fi
+
+    "${unpack[@]}" "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init"
+    test -s "$WORK/driver-init"
+    if [[ $mode != system-disk-images-live && $mode != protected-block* ]]; then
+        "${unpack[@]}" "$archive" | cpio -i --quiet --to-stdout usr/libexec/mdriver-log > "$WORK/driver-log"
+        if [[ -s $WORK/driver-log ]]; then extra+=("$WORK/driver-log"); fi
+    fi
+    MBOOT_LINUX_INIT="$WORK/driver-init" python3 "$ROOT/scripts/exec-pages.py" \
+        "$kernel" "$archive" "$output" linux-init "${extra[@]}"
+}
+
 prepare_rule() {
     # 通常の試験は整列領域を使い、alt だけは Linux の命令切り替えを検査する。
     local sign_options=()
@@ -167,26 +185,10 @@ prepare_rule() {
     if $linux_rules; then
         python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
         if [[ -n ${MDRIVER_INITRAMFS:-} ]]; then
-            archive=$MDRIVER_INITRAMFS
-            if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \\n') == 1f8b ]]; then
-                gzip -dc "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init"
-            else
-                cpio -i --quiet --to-stdout init < "$archive" > "$WORK/driver-init"
-            fi
-            test -s "$WORK/driver-init"
-            MBOOT_LINUX_INIT="$WORK/driver-init" python3 "$ROOT/scripts/exec-pages.py" \
-                "$kernel" "$archive" "$WORK/driver.body" linux-init
+            linux_programs "$MDRIVER_INITRAMFS" "$WORK/driver.body"
             export MBOOT_LINUX_EXEC="$WORK/driver"
             if [[ -n ${MBOOT_MDRIVER_INITRAMFS_ALT:-} ]]; then
-                archive=$MBOOT_MDRIVER_INITRAMFS_ALT
-                if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \\n') == 1f8b ]]; then
-                    gzip -dc "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init-alt"
-                else
-                    cpio -i --quiet --to-stdout init < "$archive" > "$WORK/driver-init-alt"
-                fi
-                test -s "$WORK/driver-init-alt"
-                MBOOT_LINUX_INIT="$WORK/driver-init-alt" python3 "$ROOT/scripts/exec-pages.py" \
-                    "$kernel" "$archive" "$WORK/driver-6.body" linux-init
+                linux_programs "$MBOOT_MDRIVER_INITRAMFS_ALT" "$WORK/driver-6.body"
             fi
         fi
     fi

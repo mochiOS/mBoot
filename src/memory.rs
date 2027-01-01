@@ -50,7 +50,7 @@ impl EffectGuestRange {
     }
 }
 
-/// Linux の初期プロセス用。機器を直接所有する VM には DMA 範囲外の領域を使う。
+/// Linux の実行候補用。機器を直接所有する VM には DMA 範囲外の領域を使う。
 #[derive(Clone, Copy)]
 pub struct LinuxExecMemory {
     base: u64,
@@ -67,6 +67,15 @@ impl LinuxExecMemory {
             return Err(Error::InvalidPage);
         }
         Ok(Self { base, pages })
+    }
+
+    /// 先に公開したコードを上書きしないよう、プログラムごとに領域を分ける。
+    pub fn split_at(self, pages: usize) -> Result<(Self, Self), Error> {
+        if pages == 0 || pages >= self.pages {
+            return Err(Error::InvalidPage);
+        }
+        let next = self.address(pages).ok_or(Error::InvalidPage)?;
+        Ok((Self { base: self.base, pages }, Self { base: next, pages: self.pages - pages }))
     }
 
     fn check(self, table: &NestedPageTable, count: usize) -> Result<(), Error> {
@@ -1990,6 +1999,18 @@ mod tests {
         assert_eq!(source.0, target.0);
         samples.sort_unstable_by(f64::total_cmp);
         std::println!("4 KiB, {COPIES} copies/sample, ns/copy: {samples:?}");
+    }
+
+    #[test]
+    fn linux_programs_use_disjoint_private_pages() {
+        let memory = unsafe { LinuxExecMemory::new(0x800000, 5).unwrap() };
+        assert!(memory.split_at(0).is_err());
+        assert!(memory.split_at(5).is_err());
+        let (init, logger) = memory.split_at(2).unwrap();
+        assert_eq!(init.allocation(), (0x800000, 2));
+        assert_eq!(logger.allocation(), (0x802000, 3));
+        assert_eq!(init.address(2), None);
+        assert_eq!(logger.address(3), None);
     }
 
     #[test]

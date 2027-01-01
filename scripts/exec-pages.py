@@ -122,19 +122,37 @@ def manifest(system, module, mode):
                 sha256(system.read_bytes()).digest(), sha256(image).digest()) + disk + entries + extra
 
 
-def linux_init_manifest(kernel, archive, initial):
-    rows = executable_pages(initial.read_bytes())
+def linux_program(image):
+    rows = executable_pages(image)
+    offset, = unpack_from("<Q", image, 32)
+    stride, count = unpack_from("<HH", image, 54)
+    if unpack_from("<HH", image, 16) != (2, 62) or any(
+            unpack_from("<I", image, offset + i * stride)[0] == 3 for i in range(count)):
+        raise ValueError("expected a static x86-64 executable")
     addresses = [unpack_from("<Q", rows, i)[0] for i in range(0, len(rows), 40)]
+    entry, = unpack_from("<Q", image, 24)
+    if entry // 4096 * 4096 not in addresses:
+        raise ValueError("Linux entry outside executable pages")
     if any(address != addresses[0] + i * 4096 for i, address in enumerate(addresses)):
-        raise ValueError("Linux init executable pages are not contiguous")
-    return pack("<16sII32s32s", b"mBoot-LinuxExec1", 1, len(addresses),
-                sha256(kernel.read_bytes()).digest(), sha256(archive.read_bytes()).digest()) + rows
+        raise ValueError("Linux executable pages are not contiguous")
+    return rows
+
+
+def linux_init_manifest(kernel, archive, initial, logger=None):
+    rows = linux_program(initial.read_bytes())
+    extra = linux_program(logger.read_bytes()) if logger else b""
+    if len(rows) + len(extra) > 512 * 40:
+        raise ValueError("too many Linux executable pages")
+    tag = b"mBoot-LinuxExec3" if extra else b"mBoot-LinuxExec1"
+    return pack("<16sIHH32s32s", tag, 1, len(rows) // 40, len(extra) // 40,
+                sha256(kernel.read_bytes()).digest(), sha256(archive.read_bytes()).digest()) + rows + extra
 
 
 if __name__ == "__main__":
     if sys.argv[4] == "linux-init":
         body = linux_init_manifest(Path(sys.argv[1]), Path(sys.argv[2]),
-                                   Path(os.environ["MBOOT_LINUX_INIT"]))
+                                   Path(os.environ["MBOOT_LINUX_INIT"]),
+                                   Path(sys.argv[5]) if len(sys.argv) == 6 else None)
     else:
         body = manifest(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4])
     if sys.argv[4] in ("system-code-page-reject", "nvme-pages-reject", "system-disk-pages-reject"):

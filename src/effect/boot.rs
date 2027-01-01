@@ -538,13 +538,25 @@ pub fn verify_exec_catalog<'a>(
     Ok(catalog)
 }
 
+pub struct LinuxExecCatalog<'a> {
+    pub initial: &'a [u8],
+    pub logger: Option<&'a [u8]>,
+}
+
+impl LinuxExecCatalog<'_> {
+    pub fn pages(&self) -> usize {
+        (self.initial.len() + self.logger.map_or(0, |rows| rows.len())) / 40
+    }
+}
+
 /// Linux の起動アーカイブと実行ページを、専用の署名用途に固定する。
-pub fn verify_linux_exec_pages<'a>(
+pub fn verify_linux_exec_catalog<'a>(
     file: &'a [u8], key: [u8; 32], owner: u32, kernel: [u8; 32], initramfs: &[u8],
-) -> Result<&'a [u8]> {
+) -> Result<LinuxExecCatalog<'a>> {
+    let with_logger = file.starts_with(b"mBoot-LinuxExec3");
     let header = if file.starts_with(b"mBoot-LinuxExec1") {
         88
-    } else if file.starts_with(b"mBoot-LinuxExec2") {
+    } else if file.starts_with(b"mBoot-LinuxExec2") || with_logger {
         92
     } else {
         return Err(BootAuthorizationError::Format);
@@ -552,7 +564,13 @@ pub fn verify_linux_exec_pages<'a>(
     if file.len() < header + 40 + SIGNATURE_LEN {
         return Err(BootAuthorizationError::Format);
     }
-    let count = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
+    // 形式 3 は同じ 4 バイトに init とログ収集用のページ数を順に記録する。
+    let initial = u16::from_le_bytes(file[20..22].try_into().unwrap()) as usize;
+    let logger = u16::from_le_bytes(file[22..24].try_into().unwrap()) as usize;
+    if initial == 0 || with_logger != (logger != 0) {
+        return Err(BootAuthorizationError::Format);
+    }
+    let count = initial + logger;
     if file[16..20] != 1u32.to_le_bytes() || !(1..=512).contains(&count)
         || file.len() != header + count * 40 + SIGNATURE_LEN
     {
@@ -577,9 +595,22 @@ pub fn verify_linux_exec_pages<'a>(
     {
         return Err(BootAuthorizationError::ModuleIdentity);
     }
-    let rows = &body[header..];
-    check_rows(rows)?;
-    Ok(rows)
+    let (initial, extra) = body[header..].split_at(initial * 40);
+    check_rows(initial)?;
+    if with_logger {
+        check_rows(extra)?;
+    }
+    Ok(LinuxExecCatalog { initial, logger: with_logger.then_some(extra) })
+}
+
+pub fn verify_linux_exec_pages<'a>(
+    file: &'a [u8], key: [u8; 32], owner: u32, kernel: [u8; 32], initramfs: &[u8],
+) -> Result<&'a [u8]> {
+    let catalog = verify_linux_exec_catalog(file, key, owner, kernel, initramfs)?;
+    if catalog.logger.is_some() {
+        return Err(BootAuthorizationError::Format);
+    }
+    Ok(catalog.initial)
 }
 
 pub fn verify_exec_pages<'a>(
@@ -812,6 +843,38 @@ mod tests {
         assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
         owner_file[24..28].copy_from_slice(&6u32.to_le_bytes());
         assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
+    }
+
+    #[test]
+    fn signed_linux_programs_have_separate_page_lists() {
+        let signer = SigningKey::from_bytes(&[4; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let mut file = Vec::from(*b"mBoot-LinuxExec3");
+        file.extend(1u32.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(2u16.to_le_bytes());
+        file.extend(5u32.to_le_bytes());
+        file.extend([7; 32]);
+        file.extend(sha256(b"archive"));
+        for (page, value) in [(0x401000u64, 1), (0x401000, 2), (0x402000, 3)] {
+            file.extend(page.to_le_bytes());
+            file.extend([value; 32]);
+        }
+        file.extend(signer.sign(&file).to_bytes());
+
+        let catalog = verify_linux_exec_catalog(&file, key, 5, [7; 32], b"archive").unwrap();
+        assert_eq!(catalog.pages(), 3);
+        assert_eq!(catalog.initial[8], 1);
+        assert_eq!(catalog.logger.unwrap()[8], 2);
+        assert!(verify_linux_exec_catalog(&file, key, 6, [7; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&file, key, 5, [7; 32], b"archive").is_err());
+
+        file[92 + 40 + 8] ^= 1;
+        assert!(verify_linux_exec_catalog(&file, key, 5, [7; 32], b"archive").is_err());
+        file.truncate(file.len() - SIGNATURE_LEN);
+        file[92 + 80..92 + 88].copy_from_slice(&0x404000u64.to_le_bytes());
+        file.extend(signer.sign(&file).to_bytes());
+        assert!(verify_linux_exec_catalog(&file, key, 5, [7; 32], b"archive").is_err());
     }
 
     #[test]
