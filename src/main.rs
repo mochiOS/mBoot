@@ -613,8 +613,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         if has_physical {
             let (Some(devices), Some(topology)) = (inventory.as_ref(), iommu_topology.as_ref()) else {
+                serial::print(format_args!("[mBoot] PCI inventory or IOMMU unavailable\n"));
                 return Status::SECURITY_VIOLATION;
             };
+            if let Some(reason) = topology.physical_rejection() {
+                serial::print(format_args!("[mBoot] PCI assignment denied: {}\n", reason));
+                return Status::SECURITY_VIOLATION;
+            }
             for target in physical {
                 if !devices.matches(target, topology) {
                     serial::print(format_args!(

@@ -305,16 +305,35 @@ impl IommuTopology {
         matches.next().is_none().then_some(first)
     }
 
+    /// 個別の機器を照合する前に、割り当て全体を拒否する理由を返す。
+    pub fn physical_rejection(&self) -> Option<&'static str> {
+        if self.units().iter().any(|unit| unit.segment != 0) {
+            return Some("only PCI segment 0 is supported");
+        }
+        if self.kind == IommuKind::AmdVi && self.unit_count != 1 {
+            return Some("AMD-Vi requires exactly one remapping unit");
+        }
+        if self.unparsed_reservations {
+            return Some("unresolved firmware DMA reservations");
+        }
+        if !self.aliases_complete {
+            return Some(match self.kind {
+                IommuKind::AmdVi => "incomplete AMD-Vi requester or alias information",
+                IommuKind::IntelVtd => "unsupported or ambiguous VT-d scopes",
+            });
+        }
+        None
+    }
+
     /// 既知の領域だけで物理機能を隔離できる場合に限る。
     pub fn physical_scope(&self, requester: u16, ivhd: Option<u16>) -> bool {
-        if self.unparsed_reservations || !self.aliases_complete
+        if self.physical_rejection().is_some()
             || self.reserved_mappings().iter().any(|r| r.segment == 0 && r.requester == requester)
         {
             return false;
         }
         match self.kind {
-            IommuKind::AmdVi => self.unit_count == 1 && self.units[0].segment == 0
-                && ivhd == self.amd_unit_id
+            IommuKind::AmdVi => ivhd == self.amd_unit_id
                 && ivhd.is_some_and(|id| id != u16::MAX && id != requester)
                 && !self.aliases[..self.alias_count].iter().any(|alias| {
                     (alias.first..=alias.last).contains(&requester) || requester == alias.target
@@ -3256,6 +3275,27 @@ mod tests {
             count += 1;
         }).unwrap();
         assert_eq!(ranges, [(0x18, 8, 8), (0x18, 0x120, 0x127)]);
+    }
+
+    #[test]
+    fn physical_assignment_distinguishes_multiple_units_from_multiple_segments() {
+        let mut table = [0_u8; 96];
+        for (start, base) in [(48, 0xfeb8_0000_u64), (72, 0xfeb9_0000)] {
+            table[start] = 0x10;
+            table[start + 2] = 24;
+            table[start + 4] = 0x18;
+            table[start + 8..start + 16].copy_from_slice(&base.to_le_bytes());
+        }
+        finish_table(&mut table, b"IVRS");
+        let units = parse_ivrs(&table).unwrap();
+        assert_eq!(units.physical_rejection(), Some("AMD-Vi requires exactly one remapping unit"));
+        assert!(!units.physical_scope(0x38, Some(0x18)));
+
+        table[88] = 1;
+        finish_table(&mut table, b"IVRS");
+        let segments = parse_ivrs(&table).unwrap();
+        assert_eq!(segments.physical_rejection(), Some("only PCI segment 0 is supported"));
+        assert!(!segments.physical_scope(0x38, Some(0x18)));
     }
 
     #[test]

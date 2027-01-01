@@ -13,10 +13,10 @@ IOMMU_PROBE_ONLY=${HV_IOMMU_PROBE_ONLY:-0}
 EFI="$ROOT/output/target/x86_64-unknown-uefi/release/mboot.efi"
 RING_BOOTSTRAP_DOMAIN_ELF=${RING_BOOTSTRAP_DOMAIN_ELF:-"$ROOT/../boot/target/x86_64-unknown-none/release/ring-bootstrap"}
 MBOOT_LAUNCH_MANIFEST=${MBOOT_LAUNCH_MANIFEST:-${HV_LAUNCH_MANIFEST:-"$ROOT/output/launch.manifest"}}
-OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
-OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
+OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
 
-for command in "$QEMU" mkfs.vfat mcopy mmd truncate; do
+for command in "$QEMU" mkfs.vfat mcopy mmd truncate openssl sbsign virt-fw-vars; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "test-qemu: missing command: $command" >&2
         exit 1
@@ -49,15 +49,22 @@ ESP="$WORK/esp.img"
 VARS="$WORK/OVMF_VARS.fd"
 SERIAL="$WORK/serial.log"
 
+# 試験ごとに EFI の署名鍵を作り、使い捨ての変数ストアだけに登録する。
+openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj "/CN=mBoot QEMU test/" -keyout "$WORK/db.key" -out "$WORK/db.pem"
+sbsign --key "$WORK/db.key" --cert "$WORK/db.pem" --output "$WORK/boot.efi" "$EFI"
+virt-fw-vars --input "$OVMF_VARS" --output "$VARS" \
+    --enroll-generate "mochiOS disposable test platform" --no-microsoft \
+    --add-db "$(cat /proc/sys/kernel/random/uuid)" "$WORK/db.pem" --secure-boot
+
 truncate -s 64M "$ESP"
 mkfs.vfat -n MBOOTTEST "$ESP" >/dev/null
 mmd -i "$ESP" ::/EFI
 mmd -i "$ESP" ::/EFI/BOOT
 mmd -i "$ESP" ::/EFI/MBOOT
-mcopy -i "$ESP" "$EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$ESP" "$WORK/boot.efi" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP" "$RING_BOOTSTRAP_DOMAIN_ELF" ::/EFI/MBOOT/RINGBOOT.ELF
 mcopy -i "$ESP" "$MBOOT_LAUNCH_MANIFEST" ::/EFI/MBOOT/LAUNCH.MF
-cp "$OVMF_VARS" "$VARS"
 
 IOMMU_ARGS=()
 if [[ -n $IOMMU_DEVICE ]]; then
@@ -67,7 +74,8 @@ fi
 "$QEMU" \
     -accel "$ACCEL" \
     -cpu "$CPU" \
-    -machine q35 \
+    -machine q35,smm=on,kernel-irqchip=split \
+    -global driver=cfi.pflash01,property=secure,value=on \
     -boot menu=off,strict=on \
     -smp 1 \
     -m 512 \
@@ -86,6 +94,10 @@ QEMU_PID=$!
 
 # UEFI の観測結果は、バスマスターを停止する前の状態に限る。
 check_pci_inventory() {
+    grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL" || {
+        echo 'test-qemu: missing Secure Boot confirmation' >&2
+        exit 1
+    }
     awk -v expected="$EXPECT_IOMMU" '
         /boot services exited|PCI DMA quarantine:/ { stopped=1 }
         /^\[mBoot\] PCI [[:xdigit:]]+:/ {

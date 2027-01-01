@@ -8,6 +8,25 @@
 make test
 ```
 
+## IOMMU と機器の割り当て
+
+`make qemu-test` は Ubuntu の ovmf、openssl、sbsigntool、python3-virt-firmware を使います。試験用の EFI を一時鍵で署名し、試験専用の変数ストアに証明書を登録します。実機の鍵と起動設定には触れません。
+
+| 構成 | 割り当て条件 | 確認した範囲 |
+| --- | --- | --- |
+| AMD-Vi 1基 | セグメント 0、IVHD と要求元の一致、予約と別名の検査 | KVM で初期遮断。仮想 USB 2台の入力、表示・入力の期限切れ時の割り込み停止と DMA 回収。実機は未検証 |
+| AMD-Vi 複数 | 異なるレジスタ範囲が複数あれば拒否 | 合成 IVRS で拒否を確認。実機は未検証 |
+| Intel VT-d | 入力1台。直接指定を優先し、残りを担当する DRHD は1基。予約対象や曖昧な担当範囲は拒否 | 合成 DMAR と割り込み表の単体試験。AMD SVM 上では CPU 不一致で拒否。Intel VMX 上の DMA と割り込みの回収は未検証 |
+| PCI 複数セグメント | セグメント 0 以外の変換器があれば物理割り当てを拒否 | 合成 IVRS で複数基との理由の違いを確認。実機は未検証 |
+| ARM64 SMMU | x86_64 の割り当て経路の対象外 | 対象機がなく未検証 |
+
+AMD SVM 上での初期遮断は次の手順で確認します。PCI 一覧と DMA 遮断までを検査します。機器の使用後の回収は別途、期限切れ試験で確認します。
+
+```sh
+make qemu-test
+HV_IOMMU_DEVICE=amd-iommu,intremap=on HV_EXPECT_IOMMU=AmdVi HV_IOMMU_PROBE_ONLY=1 scripts/test-qemu.sh
+```
+
 QEMUで起動まで確認する場合は、CPU仮想化を使える環境で実行します。
 
 ```sh
