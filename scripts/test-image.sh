@@ -189,6 +189,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
                -device "$controller" -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
+        [[ $VERSION == 10 ]] || exit 2
         # No emulated PS/2 device may satisfy the USB interaction test.
         QEMU_MACHINE+=,i8042=off
         BOOT_ARGS+=(-device usb-kbd,bus=stick.0 -device usb-mouse,bus=stick.0)
@@ -217,6 +218,24 @@ fi
 SERIAL_LOG=${HV_SERIAL_LOG:-"$WORK/serial.log"}
 mkdir -p "$(dirname "$SERIAL_LOG")"
 : > "$SERIAL_LOG"
+
+if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
+    reports=$(dirname "${HV_SERIAL_LOG:-$ROOT/out/serial.log}")
+    mkdir -p "$reports"
+    evidence=$(mktemp -d "$reports/usb-hid.XXXXXX")
+    echo "USB HID evidence: $evidence"
+    inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
+    if [[ -f $ROOT/../.config ]]; then
+        inputs+=("$ROOT/../.config")
+    fi
+    sha256sum -- "${inputs[@]}" > "$evidence/inputs.sha256"
+    {
+        date -u +%FT%TZ
+        "$QEMU" --version
+        echo "$ACCEL cpu=$CPU smp=${HV_CPUS:-1} memory=$MEMORY_MIB machine=$QEMU_MACHINE"
+        echo "$controller $iommu usb-kbd usb-mouse"
+    } > "$evidence/environment.txt"
+fi
 
 if [[ -n ${HV_SYSTEM_EVIDENCE:-} && $DATA_PROFILE == 1 ]]; then
     source "$ROOT/scripts/system-evidence.sh"
@@ -1051,7 +1070,11 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"
     fi
     grep -Fq '[mBoot] live console first display update' "$SERIAL_LOG"
-    python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live
+    if [[ ${HV_USB_HID:-0} == 1 ]]; then
+        python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live-hid | tee "$evidence/input.log"
+    else
+        python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live
+    fi
 fi
 if [[ -n $DESKTOP_MARKER ]]; then
     grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" || {
@@ -1104,5 +1127,10 @@ if [[ $VERSION == 8 || $VERSION == 9 ]]; then
         }
     fi
     ! grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" || exit 1
+fi
+if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
+    sha256sum --check "$evidence/inputs.sha256"
+    cp "$SERIAL_LOG" "$evidence/serial.log"
+    (cd "$evidence" && sha256sum inputs.sha256 environment.txt input.log serial.log > SHA256SUMS)
 fi
 echo 'test-disk-image: PASS'

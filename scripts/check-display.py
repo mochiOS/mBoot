@@ -101,9 +101,13 @@ def verify_account(stream, path, desktop):
     raise RuntimeError("no desktop observed" if desktop else "no login screen observed")
 
 
-def verify_input(stream, path):
+def verify_input(stream, path, live=False):
     # 起動直後の描画と時計を避け、検索欄の位置だけを比較する。
     def capture():
+        if live:
+            execute(stream, "screendump", filename=str(path))
+            frame = scanout(path)
+            return frame(frame.size[0] // 2, 154, 96)
         execute(stream, "screendump", filename=str(path), device="scanout", head=0)
         return scanout(path)(512, 154, 96)
 
@@ -141,6 +145,20 @@ def verify_input(stream, path):
     send(key("alt", False))
     opened = wait_for_panel(True)
     print(f"input: Alt+Space opened desktop search ({opened - pressed:.3f} s)", flush=True)
+
+    if live:
+        # Alt が押されたままなら、次の Space で検索パネルが閉じる。
+        send(key("spc", True))
+        time.sleep(0.15)
+        send(key("spc", False))
+        time.sleep(0.5)
+        wait_for_panel(True)
+        send(key("esc", True))
+        time.sleep(0.15)
+        send(key("esc", False))
+        wait_for_panel(False)
+        print("input: Space after Alt release kept search open, Esc closed it")
+        return
 
     # USB マウスでパネル左外へ移動。押下前に表示を再確認する。
     for _ in range(10):
@@ -215,8 +233,10 @@ if __name__ == "__main__":
             path = endpoint.with_suffix(".ppm")
             if len(sys.argv) == 2:
                 verify(stream, path)
-            elif sys.argv[2:] == ["--live"]:
+            elif sys.argv[2:] in (["--live"], ["--live-hid"]):
                 verify_live(stream, path)
+                if sys.argv[2] == "--live-hid":
+                    verify_input(stream, path, live=True)
             elif sys.argv[2:] == ["--input"]:
                 verify_account(stream, path, True)
                 verify_input(stream, path)
