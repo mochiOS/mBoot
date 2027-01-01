@@ -57,6 +57,7 @@ const MAX_ACTIVE_REQUESTERS: usize = 32;
 const MAX_INVENTORY_FUNCTIONS: usize = 256;
 
 mod config;
+pub mod inventory;
 mod groups;
 #[cfg(not(feature = "ea-protected"))]
 mod firmware;

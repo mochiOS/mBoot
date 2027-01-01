@@ -187,6 +187,7 @@ dependencies = [
  "png",
  "sha2",
  "uefi",
+ "uefi-raw",
 ]
 
 [[package]]

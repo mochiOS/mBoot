@@ -24,7 +24,7 @@ required-features = ["arm-diagnostics"]
 
 [features]
 default = []
-uefi-app = ["dep:uefi"]
+uefi-app = ["dep:uefi", "dep:uefi-raw"]
 qemu-bootstrap-test = ["uefi-app"]
 uefi-net = ["uefi-app"]
 ea-protected = ["uefi-app"]
@@ -73,6 +73,8 @@ mnu-time-core = { git = "https://github.com/mochiOS/mnu" }
 sha2 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false }
 uefi = { version = "0.30", default-features = false, features = ["alloc", "global_allocator"], optional = true }
+
+uefi-raw = { version = "0.6", optional = true }
 
 [build-dependencies]
 png = "0.17.16"

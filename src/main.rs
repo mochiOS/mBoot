@@ -50,7 +50,9 @@ use mboot::arch::x86_64::{cpu, descriptor, timer};
 use mboot::bundle::NetworkBundle;
 use mboot::device::{DeviceError, DeviceTable};
 use mboot::domain::{Domain, DomainId, DomainRole, DomainState};
-use mboot::effect::isolated::{self, Assignment, Phase};
+#[cfg(feature = "ea-protected")]
+use mboot::effect::isolated;
+use mboot::effect::isolated::{Assignment, Phase};
 use mboot::event::EventChannelTable;
 use mboot::grant::{GrantRef, GrantTable};
 use mboot::interrupt::VirtualLocalApic;
@@ -131,6 +133,7 @@ macro_rules! log {
 
 #[cfg(not(feature = "ea-protected"))]
 mod firmware_display;
+mod pci_inventory;
 mod pci_shutdown;
 use pci_shutdown::release_pci_device;
 
@@ -419,6 +422,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         log!("UEFI helper initialization failed: {:?}", error.status());
         return error.status();
     }
+    // 画面などのプロトコルを排他取得する前に、起動時の所有者を記録する。
+    let mut inventory = SERIAL_DIAGNOSTICS.then(|| pci_inventory::collect(system_table.boot_services(), image_handle));
+
     let has_display = display::initialize(system_table.boot_services());
     if has_display {
         display::show_loading();
@@ -464,7 +470,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut iommu_topology = match rsdp_address {
         // SAFETY: UEFI supplied this ACPI 2.0 RSDP pointer and Boot Services are
         // still active, so the firmware tables remain identity-mapped here.
-        Some(address) => match unsafe { iommu::discover(address) } {
+        Some(address) => match unsafe {
+            iommu::discover_with_ivhd(address, |unit, first, last| {
+                if let Some(devices) = inventory.as_mut() {
+                    devices.record_ivhd(unit, first, last);
+                }
+            })
+        } {
             Ok(topology) => topology,
             Err(error) => {
                 serial::print(format_args!(
@@ -477,6 +489,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         },
         None => None,
     };
+    if let Some(devices) = inventory {
+        devices.report(iommu_topology.as_ref());
+    }
     if let Some(topology) = iommu_topology {
         let expected = match backend {
             BackendKind::IntelVmx => IommuKind::IntelVtd,
@@ -690,6 +705,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     } else if !BOOT_PCI_WINDOW.is_empty() || input_device.is_some() {
         return Status::SECURITY_VIOLATION;
     }
+    #[cfg(feature = "ea-protected")]
     let window = windows.first();
     let mut system_domains = 0;
     let Ok(mut assignments) = reserve_vec(manifest.device_count()) else {
@@ -733,6 +749,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         };
         policy
     };
+    #[cfg(not(feature = "ea-protected"))]
+    let block_adapter = false;
     #[cfg(feature = "ea-protected")]
     let block_adapter = match manifest.device_count() {
         _ if data_disk => false,

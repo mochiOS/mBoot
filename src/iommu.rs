@@ -2355,10 +2355,21 @@ unsafe fn dma_table_fence() {
 /// `rsdp_address` and every ACPI pointer reachable from it must remain
 /// identity-mapped and readable for the duration of this call.
 pub unsafe fn discover(rsdp_address: u64) -> Result<Option<IommuTopology>, Error> {
+    unsafe { discover_with_ivhd(rsdp_address, |_, _, _| {}) }
+}
+
+/// IVHD の対象範囲を診断用に通知する。認可判定には使わない。
+///
+/// # Safety
+/// discover と同じく、呼び出し中は ACPI テーブルを読み取り可能に保つ。
+pub unsafe fn discover_with_ivhd(
+    rsdp_address: u64,
+    visit: impl FnMut(u16, u16, u16),
+) -> Result<Option<IommuTopology>, Error> {
     let Some(table) = (unsafe { find_acpi_table(rsdp_address, &[b"DMAR", b"IVRS"])? }) else {
         return Ok(None);
     };
-    if &table[..4] == b"DMAR" { parse_dmar(table).map(Some) } else { parse_ivrs(table).map(Some) }
+    if &table[..4] == b"DMAR" { parse_dmar(table).map(Some) } else { parse_ivrs_with(table, visit).map(Some) }
 }
 
 /// # Safety
@@ -2580,7 +2591,16 @@ fn parse_rmrr(structure: &[u8], topology: &mut IommuTopology) -> Result<(), Erro
 
 // An IVHD range uses one start entry followed by an inclusive end entry.
 // Keep ranges compressed even when firmware describes an entire PCI bus.
-fn read_ivhd_aliases(mut entries: &[u8], topology: &mut IommuTopology) -> Result<(), Error> {
+#[cfg(test)]
+fn read_ivhd_aliases(entries: &[u8], topology: &mut IommuTopology) -> Result<(), Error> {
+    walk_ivhd(entries, topology, |_, _| {})
+}
+
+fn walk_ivhd(
+    mut entries: &[u8],
+    topology: &mut IommuTopology,
+    mut visit: impl FnMut(u16, u16),
+) -> Result<(), Error> {
     while let Some(&kind) = entries.first() {
         let size = match kind {
             0..=3 => 4,
@@ -2607,6 +2627,11 @@ fn read_ivhd_aliases(mut entries: &[u8], topology: &mut IommuTopology) -> Result
             first
         };
 
+        match kind {
+            1 => visit(0, u16::MAX),
+            2 | 3 | 0x42 | 0x43 | 0x46 | 0x47 => visit(first, last),
+            _ => {}
+        }
         if matches!(kind, 0x42 | 0x43) {
             topology.record_alias(DmaAlias {
                 first,
@@ -2619,6 +2644,13 @@ fn read_ivhd_aliases(mut entries: &[u8], topology: &mut IommuTopology) -> Result
 }
 
 pub fn parse_ivrs(table: &[u8]) -> Result<IommuTopology, Error> {
+    parse_ivrs_with(table, |_, _, _| {})
+}
+
+fn parse_ivrs_with(
+    table: &[u8],
+    mut visit: impl FnMut(u16, u16, u16),
+) -> Result<IommuTopology, Error> {
     validate_acpi_table(table, b"IVRS", IOMMU_TABLE_HEADER_SIZE)?;
     let mut topology = IommuTopology::new(IommuKind::AmdVi);
     walk_structures(&table[IOMMU_TABLE_HEADER_SIZE..], |kind, structure| {
@@ -2629,7 +2661,8 @@ pub fn parse_ivrs(table: &[u8]) -> Result<IommuTopology, Error> {
         let entries = structure.get(header..).ok_or(Error::InvalidTable)?;
         let segment = read_u16(structure, 16)?;
         if segment == 0 {
-            read_ivhd_aliases(entries, &mut topology)?;
+            let unit = read_u16(structure, 4)?;
+            walk_ivhd(entries, &mut topology, |first, last| visit(unit, first, last))?;
         }
         topology.push(IommuUnit {
             segment,
@@ -3175,6 +3208,25 @@ mod tests {
                 limit: 0x7bff_ffff,
             }]
         );
+    }
+
+    #[test]
+    fn ivhd_report_preserves_unit_and_inclusive_ranges() {
+        let mut table = [0_u8; 84];
+        table[48] = 0x10;
+        table[50] = 36;
+        table[52] = 0x18;
+        table[56..64].copy_from_slice(&0xfeb8_0000_u64.to_le_bytes());
+        table[72..].copy_from_slice(&[2, 8, 0, 0, 3, 0x20, 1, 0, 4, 0x27, 1, 0]);
+        finish_table(&mut table, b"IVRS");
+
+        let mut ranges = [(0, 0, 0); 2];
+        let mut count = 0;
+        parse_ivrs_with(&table, |unit, first, last| {
+            ranges[count] = (unit, first, last);
+            count += 1;
+        }).unwrap();
+        assert_eq!(ranges, [(0x18, 8, 8), (0x18, 0x120, 0x127)]);
     }
 
     #[test]

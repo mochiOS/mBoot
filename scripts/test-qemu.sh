@@ -84,6 +84,25 @@ fi
     -no-shutdown &
 QEMU_PID=$!
 
+# UEFI の観測結果は、バスマスターを停止する前の状態に限る。
+check_pci_inventory() {
+    awk -v expected="$EXPECT_IOMMU" '
+        /boot services exited|PCI DMA quarantine:/ { stopped=1 }
+        /^\[mBoot\] PCI [[:xdigit:]]+:/ {
+            if (stopped || seen[$3]++ || !/ path=.* owner=.* dma=.* (defer|reject)=/) bad=1
+            if (/ class=010000 .* BAR=.* irq=.* defer=/) {
+                if (expected == "AmdVi" && !/ dma=IVRS-[^ ]+ IVHD=[[:xdigit:]]+ /) bad=1
+                disk++
+            }
+        }
+        END { exit (bad || !disk || !stopped) }
+    ' "$SERIAL" || {
+        grep -F '[mBoot] PCI ' "$SERIAL" >&2 || true
+        echo 'test-qemu: missing or inconsistent pre-claim PCI inventory' >&2
+        exit 1
+    }
+}
+
 if [[ $IOMMU_PROBE_ONLY == 1 ]]; then
     [[ -n $EXPECT_IOMMU ]] || {
         echo 'test-qemu: HV_EXPECT_IOMMU is required for an IOMMU probe' >&2
@@ -105,7 +124,8 @@ if [[ $IOMMU_PROBE_ONLY == 1 ]]; then
         echo "test-qemu: IOMMU probe failed: $EXPECT_IOMMU" >&2
         exit 1
     fi
-    grep -E 'IOMMU description|IOMMU unit|PCI DMA quarantine|IOMMU DMA protection' "$SERIAL"
+    check_pci_inventory
+    grep -E 'IOMMU description|IOMMU unit|PCI |IOMMU DMA protection' "$SERIAL"
     echo 'test-qemu: IOMMU probe PASS'
     exit 0
 fi
@@ -152,6 +172,7 @@ grep -Fq 'PCI DMA quarantine:' "$SERIAL" || {
     echo 'test-qemu: PCI DMA quarantine did not run' >&2
     exit 1
 }
+check_pci_inventory
 if [[ -n $EXPECT_IOMMU ]]; then
     grep -Fq "IOMMU description $EXPECT_IOMMU:" "$SERIAL" || {
         sed -n '1,200p' "$SERIAL" >&2
