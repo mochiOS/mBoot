@@ -648,18 +648,26 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let system_channel = query_only || window_only || process || private_application;
     let display_device = manifest.device(1).ok().filter(|device| device.is_isolated_display());
-    let input_device = manifest.device(2).ok().filter(|device| device.is_isolated_input());
+    let live_input = manifest.device(0).ok().filter(|device| device.is_isolated_input());
+    if live_input.is_some() && (!cfg!(feature = "ea-protected") || LIVE_DATA.is_none()
+        || BOOT_LINUX_EXEC.is_empty() || BOOT_CODE_RULE.is_empty() || BOOT_EXEC_PAGES.is_empty())
+    {
+        return Status::SECURITY_VIOLATION;
+    }
+    let input_device = live_input.or_else(|| manifest.device(2).ok().filter(|device| device.is_isolated_input()));
     use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
     let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device)];
     let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
     let Ok(mut windows) = reserve_vec(window_count) else {
         return Status::OUT_OF_RESOURCES;
     };
-    if display_device.is_some() {
+    if window_count != 0 {
         let Some(key) = CODE_RULE_KEY else {
             return Status::SECURITY_VIOLATION;
         };
-        let verified = if input_device.is_some() {
+        let verified = if live_input.is_some() {
+            Window::authenticate_input(BOOT_PCI_WINDOW, key).map(|input| windows.push(input))
+        } else if input_device.is_some() {
             Window::authenticate_pair(BOOT_PCI_WINDOW, key).map(|(output, input)| windows.extend([output, input]))
         } else {
             Window::authenticate(BOOT_PCI_WINDOW, key).map(|output| windows.push(output))
