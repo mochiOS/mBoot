@@ -19,6 +19,8 @@ mod ea_display;
 #[cfg(feature = "ea-protected")]
 mod ea_input;
 #[cfg(feature = "ea-protected")]
+mod live_input;
+#[cfg(feature = "ea-protected")]
 mod ea_shared;
 #[cfg(feature = "ea-protected")]
 mod ea_exec;
@@ -455,6 +457,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         features.address_space_ids
     );
 
+    #[cfg(feature = "ea-protected")]
+    let mut live_keyboard = (LIVE_DATA.is_some() && rsdp_address.is_some_and(|rsdp| unsafe {
+        iommu::has_i8042(rsdp)
+    })).then(live_input::Controller::default);
     let mut iommu_topology = match rsdp_address {
         // SAFETY: UEFI supplied this ACPI 2.0 RSDP pointer and Boot Services are
         // still active, so the firmware tables remain identity-mapped here.
@@ -2877,6 +2883,15 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             serial::print(format_args!("[mBoot] IPM approved input: System RO, Driver RW, DMA excluded\n"));
             runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == 0x4541_0172 && LIVE_DATA.is_some() {
+            runtime.pending_result = match live_keyboard.as_mut() {
+                Some(controller) if exec.console_for(index) && runtime.ready
+                    && vm_exit.arg0 | vm_exit.arg1 | vm_exit.arg2 == 0 => controller.poll(),
+                _ => HYPERCALL_UNSUPPORTED,
+            };
             continue;
         }
         #[cfg(feature = "ea-protected")]

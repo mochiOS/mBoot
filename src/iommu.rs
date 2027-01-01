@@ -2256,6 +2256,20 @@ unsafe fn dma_table_fence() {
 /// `rsdp_address` and every ACPI pointer reachable from it must remain
 /// identity-mapped and readable for the duration of this call.
 pub unsafe fn discover(rsdp_address: u64) -> Result<Option<IommuTopology>, Error> {
+    let Some(table) = (unsafe { find_acpi_table(rsdp_address, &[b"DMAR", b"IVRS"])? }) else {
+        return Ok(None);
+    };
+    if &table[..4] == b"DMAR" { parse_dmar(table).map(Some) } else { parse_ivrs(table).map(Some) }
+}
+
+/// # Safety
+/// Same identity-mapped ACPI tables as discover. No blind port probing.
+pub unsafe fn has_i8042(rsdp_address: u64) -> bool {
+    let Ok(Some(table)) = (unsafe { find_acpi_table(rsdp_address, &[b"FACP"]) }) else { return false };
+    table[8] >= 2 && read_u16(table, 109).is_ok_and(|flags| flags & 2 != 0)
+}
+
+unsafe fn find_acpi_table(rsdp_address: u64, signatures: &[&[u8; 4]]) -> Result<Option<&'static [u8]>, Error> {
     // ACPI 1.0 defines a 20-byte RSDP. Read no further until its revision says
     // the extended ACPI 2.0 fields are present.
     let rsdp = unsafe { table_bytes(rsdp_address, 20)? };
@@ -2302,14 +2316,10 @@ pub unsafe fn discover(rsdp_address: u64) -> Result<Option<IommuTopology>, Error
         // SAFETY: XSDT entries are firmware-provided physical pointers covered by
         // the discover contract.
         let header = unsafe { table_bytes(address, ACPI_HEADER_SIZE)? };
-        if &header[..4] == b"DMAR" || &header[..4] == b"IVRS" {
+        if signatures.iter().any(|sig| &header[..4] == *sig) {
             // SAFETY: The fixed header above validated that this pointer is readable.
             let table = unsafe { acpi_table(address)? };
-            return if &table[..4] == b"DMAR" {
-                parse_dmar(table).map(Some)
-            } else {
-                parse_ivrs(table).map(Some)
-            };
+            return Ok(Some(table));
         }
     }
     Ok(None)
