@@ -8,6 +8,8 @@ use mboot::effect::{read_exec_list, ExecCatalog, ExecReview, ExecState as State}
 use mboot::{effect::verify_exec_catalog, memory::EffectGuestRange, Error, VmExit};
 use sha2::{Digest, Sha256};
 
+const LIVE_SUBMIT: u64 = 0x4541_0170;
+const LIVE_DECIDE: u64 = 0x4541_0171;
 const INFO: u64 = 0x4541_0118;
 const SUBMIT: u64 = 0x4541_0119;
 const READ: u64 = 0x4541_011a;
@@ -18,7 +20,7 @@ const BATCH: usize = 50;
 const _: () = assert!(ExecReview::HEADER + BATCH * 80 <= 4096);
 
 pub fn handles(number: u64) -> bool {
-    number == LOOKUP || (INFO..=DECIDE).contains(&number)
+    number == LIVE_DECIDE || number == LOOKUP || (INFO..=DECIDE).contains(&number)
 }
 
 pub struct Admission {
@@ -28,6 +30,7 @@ pub struct Admission {
     catalog: ExecCatalog<'static>,
     slot: usize,
     issued: u64,
+    console: bool,
     review: ExecReview,
     entries: &'static [u8],
     pages: &'static mut [u64],
@@ -55,6 +58,7 @@ impl Admission {
             catalog: ExecCatalog::default(),
             slot: 0,
             issued: 0,
+            console: false,
             review: ExecReview::new(epoch),
             entries: &[],
             pages,
@@ -96,6 +100,9 @@ impl Admission {
             .iter()
             .position(|item| item.domain.role() == DomainRole::System)
             .ok_or(Error::InvalidState)?;
+        if super::LIVE_DATA.is_some() && (domains.len() != 2 || system_channel || system_change || !drivers.is_empty()) {
+            return Err(Error::InvalidState);
+        }
         if (domains[index].domain.backend() == super::BackendKind::IntelVmx
             && (domains.len() != 2 || super::LIVE_DATA.is_none()))
             || domains[index].domain.id().get() != 1
@@ -149,6 +156,10 @@ impl Admission {
 
     pub fn supports_applications(&self) -> bool {
         !self.entries.is_empty() && self.catalog.additional()
+    }
+
+    pub fn console_for(&self, index: usize) -> bool {
+        self.console && self.published_for(index)
     }
 
     pub fn published_for(&self, index: usize) -> bool {
@@ -410,14 +421,17 @@ impl Admission {
                 READ if self.review.matches(exit.arg1, exit.arg2) => {
                     self.read(&domains[self.system], &domains[ipm], exit.arg0 as usize)
                 }
-                DECIDE if matches!(self.state, State::Checking(_)) => {
+                DECIDE | LIVE_DECIDE if matches!(self.state, State::Checking(_)) => {
                     let first = self.slot == 0;
+                    let live = first && super::LIVE_DATA.is_some();
+                    if live != (exit.hypercall_number == LIVE_DECIDE) { return None; }
                     let result = self.decide(&mut domains[self.system], exit);
                     self.entries = self.catalog.initial;
                     self.slot = 0;
                     domains[self.system].pending_result = result;
                     runnable[self.system] = true;
                     if first && result == HYPERCALL_SUCCESS {
+                        self.console = live;
                         for &driver in drivers.iter().chain(self.mediated_driver.iter()) {
                             runnable[driver] = true;
                         }
@@ -446,7 +460,9 @@ impl Admission {
                 self.submit(&mut domains[self.system], scratch, exit)?;
                 domains[ipm].waiting = super::WaitState::Running;
                 runnable[self.system] = false;
-                domains[ipm].pending_result = SUBMIT;
+                domains[ipm].pending_result = if self.slot == 0 && super::LIVE_DATA.is_some() {
+                    LIVE_SUBMIT
+                } else { SUBMIT };
                 runnable[ipm] = true;
                 Some(0)
             }

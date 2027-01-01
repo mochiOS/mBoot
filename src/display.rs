@@ -238,6 +238,28 @@ pub fn framebuffer_info() -> Option<FramebufferInfo> {
     })
 }
 
+#[cfg(feature = "ea-protected")]
+pub fn present_private(info: FramebufferInfo, memory: &mboot::memory::NestedPageTable, exit: mboot::VmExit) -> bool {
+    use mboot::memory::EffectGuestRange;
+    let (width, height) = (exit.arg1 as u32, (exit.arg1 >> 32) as u32);
+    let Some(len) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if len == 0 || len > mnu_abi::hypervisor::FIRMWARE_FRAMEBUFFER_MAX_TRANSFER { return false; }
+    let offset = exit.arg2 & 4095;
+    let span = (offset + len as u64 + 4095) & !4095;
+    let Ok(range) = EffectGuestRange::new(exit.arg2 - offset, span) else { return false };
+    // The sole System vCPU is stopped; no shared, executable or device pages.
+    let Ok(host) = (unsafe { memory.verified_private_range(range) }) else { return false };
+    let bytes = unsafe { core::slice::from_raw_parts((host + offset) as *const u8, len) };
+    let shown = present_firmware_frame(info, exit.arg0 as u32, (exit.arg0 >> 32) as u32, width, height, bytes);
+    static PRESENTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if shown && !PRESENTED.swap(true, Ordering::Relaxed) {
+        super::serial::print(format_args!("[mBoot] live console first display update\n"));
+    }
+    shown
+}
+
 /// Copies a bounded, tightly packed pixel rectangle into the firmware scanout.
 /// The caller validates that `pixels` belongs to the stopped System Domain.
 pub fn present_firmware_frame(

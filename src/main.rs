@@ -1818,6 +1818,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 Some((external_device_window_start, pixels.info(external_device_window_start))),
             _ => domain_framebuffer,
         };
+        // Only advertise geometry. This address is an unmapped device-window
+        // offset, never the host scanout. The native kernel uses Present.
+        #[cfg(feature = "ea-protected")]
+        let domain_framebuffer = if LIVE_DATA.is_some() && domain.role() == DomainRole::System {
+            firmware_framebuffer.map(|info| (external_device_window_start, info))
+        } else { domain_framebuffer };
         if let Some((guest_address, framebuffer)) = domain_framebuffer {
             boot_info = boot_info.with_framebuffer(
                 guest_address,
@@ -2893,6 +2899,18 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
             serial::print(format_args!("[mBoot] IPM approved display surface: System RW, Driver RO, DMA excluded\n"));
             runtime_domains[index].pending_result = HYPERCALL_SUCCESS;
+            continue;
+        }
+        #[cfg(feature = "ea-protected")]
+        if vm_exit.hypercall_number == HypercallNumber::FirmwareFramebufferPresent as u64 && LIVE_DATA.is_some() {
+            runtime.pending_result = match firmware_framebuffer {
+                Some(info) if exec.console_for(index) && runtime.ready
+                    && display::present_private(info, runtime.domain.nested_pages(), vm_exit) => {
+                    scheduler.resume_after_emulation(index);
+                    HYPERCALL_SUCCESS
+                }
+                _ => HYPERCALL_INVALID_ARGUMENT,
+            };
             continue;
         }
         #[cfg(feature = "ea-protected")]
