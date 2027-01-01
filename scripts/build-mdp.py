@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -170,7 +171,54 @@ def main():
     build_image(root, project, domain, profile, config, project / 'out/mdp')
 
 
-def input_pair_test():
+def input_msi_profile(source, destination):
+    # ポインター側だけを MSI 1 本にする。起動用の xHCI は MSI-X のまま。
+    text = source.read_text()
+    parts = text.split('[[devices]]')
+    if len(parts) != 3 or parts[1].count('interrupts = 2') != 1:
+        raise ValueError('unexpected input pair layout')
+    parts[1] = parts[1].replace('interrupts = 2', 'interrupt_mode = "msi"\ninterrupts = 1')
+    # MSI-X テーブルのない仮想機器では BAR 0 の 16 KiB 全体がレジスター領域。
+    parts[1] = parts[1].replace('mmio_bytes = 12288', 'mmio_bytes = 16384')
+    config = tomllib.loads('[[devices]]'.join(parts))
+    if [(d['domain'], d['requester']) for d in config['devices']] != [(5, 0x30), (6, 0x38)]:
+        raise ValueError('unexpected input pair owners')
+    destination.write_text('[[devices]]'.join(parts))
+    return config
+
+
+def check_input_interrupts(lines, msi):
+    # この試験では 0030 と 0038 の順に物理ベクターを2本ずつ予約する。
+    routes = {0x30: [0x50] if msi else [0x50, 0x51], 0x38: [0x52, 0x53]}
+    delivered = set()
+    pending = None
+    for line in lines:
+        if line.startswith('amdvi_ir_remap_msi_req '):
+            if pending is not None:
+                raise ValueError('unresolved interrupt request')
+            request = re.fullmatch(r'amdvi_ir_remap_msi_req addr 0xfee00000 data (0x[01]) devid (0x30|0x38)', line.strip())
+            if not request:
+                raise ValueError('unexpected interrupt source')
+            index, owner = (int(value, 16) for value in request.groups())
+            if index >= len(routes[owner]):
+                raise ValueError('unsigned interrupt index')
+            pending = owner, index
+        elif line.startswith('amdvi_ir_remap_msi '):
+            if pending is None:
+                raise ValueError('interrupt result without a source')
+            owner, index = pending
+            target = routes[owner][index]
+            pattern = (rf'amdvi_ir_remap_msi \(addr 0xfee00000, data {index:#x}\) -> '
+                       rf'\(addr 0xfee00000, data 0x(?:40)?{target:x}\)')
+            if not re.fullmatch(pattern, line.strip()):
+                raise ValueError('wrong interrupt destination')
+            delivered.add(owner)
+            pending = None
+    if pending or delivered != routes.keys():
+        raise ValueError('missing interrupt delivery')
+
+
+def input_pair_test(msi=False):
     project = Path(__file__).resolve().parents[1]
     root = project.parent
     sys.path.insert(0, str(root / 'tools/mdp/src'))
@@ -185,14 +233,27 @@ def input_pair_test():
     print(f'Input pair evidence: {report}', flush=True)
     with tempfile.TemporaryDirectory() as work:
         output = Path(work)
+        if msi:
+            target = output / 'input-msi.toml'
+            config = input_msi_profile(profile, target)
+            profile = target
         domain = verified_domain(root, output / 'mochios-system')
         build_image(root, project, domain, profile, config, output)
         env = dict(os.environ, HV_USB_BOOT='1', HV_USB_HID='1', HV_ACCEL='kvm',
                    HV_TIMEOUT_SECONDS='150', HV_MEMORY_MIB='4096', HV_CONFIG=str(profile),
                    HV_DISK_IMAGE=str(output / 'hardware/mochiOS.img'),
                    HV_SERIAL_LOG=str(report / 'serial.log'))
+        env['HV_USB_PEER_MSI'] = '1' if msi else '0'
         env.setdefault('HV_CPUS', '2')
         subprocess.run(['bash', project / 'scripts/test-image.sh'], env=env, check=True)
+
+    # QEMU の終了後に末尾まで検査し、入力操作と同じ記録先に残す。
+    trace, = report.glob('usb-hid.*/interrupts.log')
+    with trace.open() as stream:
+        check_input_interrupts(stream, msi)
+    with (trace.parent / 'SHA256SUMS').open('a') as sums:
+        sums.write(f'{hashlib.sha256(trace.read_bytes()).hexdigest()}  {trace.name}\n')
+    print('input interrupt routing: PASS')
 
 
 def build_image(root, project, domain, profile, config, output):
@@ -244,7 +305,9 @@ if __name__ == '__main__':
         print(hardware_profile(project.parent, project)[0])
     elif sys.argv[1:] == ['--input-pair-test']:
         input_pair_test()
+    elif sys.argv[1:] == ['--input-msi-test']:
+        input_pair_test(msi=True)
     elif len(sys.argv) == 1:
         main()
     else:
-        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test]')
+        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test | --input-msi-test]')

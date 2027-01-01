@@ -278,6 +278,10 @@ mdriver-test:
 input-pair-test:
 	python3 scripts/build-mdp.py --input-pair-test
 
+.PHONY: input-msi-test
+input-msi-test:
+	python3 scripts/build-mdp.py --input-msi-test
+
 qemu-test:
 	$(MAKE) image TEST_QEMU_BOOTSTRAP=1 CONFIG="$(CURDIR)/config/qemu.toml" IMAGE="$(OUTPUT_DIR)/qemu.img"
 	RING_BOOTSTRAP_DOMAIN_ELF="$(MOCHIOS_SYSTEM_DIR)/target/x86_64-unknown-none/release/ring-bootstrap" \

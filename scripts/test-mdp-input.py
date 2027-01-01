@@ -171,6 +171,39 @@ class InputPolicy(unittest.TestCase):
                                         capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_interrupt_remapping_is_specific_to_each_controller(self):
+        def delivery(owner, index, vector):
+            return [
+                f"amdvi_ir_remap_msi_req addr 0xfee00000 data {index:#x} devid {owner:#x}",
+                f"amdvi_ir_remap_msi (addr 0xfee00000, data {index:#x}) -> (addr 0xfee00000, data {vector:#x})",
+            ]
+
+        pointer = delivery(0x30, 0, 0x4050)
+        keyboard = delivery(0x38, 0, 0x4052) + delivery(0x38, 1, 0x4053)
+        second = delivery(0x30, 1, 0x4051)
+        builder.check_input_interrupts(pointer + keyboard, True)
+        builder.check_input_interrupts(pointer + second + keyboard, False)
+        for invalid in (pointer, keyboard, pointer + second + keyboard,
+                        delivery(0x30, 0, 0x4052) + keyboard, pointer + keyboard[:-1],
+                        pointer[:1] + keyboard + pointer[1:], pointer[1:] + keyboard):
+            with self.assertRaises(ValueError):
+                builder.check_input_interrupts(invalid, True)
+
+    def test_msi_pair_changes_only_the_pointer_contract(self):
+        import runpy
+        scripts = Path(__file__).parent
+        bodies = runpy.run_path(str(scripts / "sign-development-rule.py"))["window_bodies"]
+        source = scripts.parent / "config/qemu-input-pair.toml"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mixed.toml"
+            builder.input_msi_profile(source, target)
+            mixed = bodies(target, False)
+            self.assertEqual(mixed["input-peer"], bodies(source, False)["input-peer"])
+            policy = mixed["input"][len(b"mBoot-PCI-Window-1"):]
+            self.assertEqual(policy[3], 0x41)
+            self.assertEqual(int.from_bytes(policy[32:40], "little"), 16384)
+            self.assertEqual(policy[41], 1)
+
     def test_live_input_slots_only_change_requester_and_group(self):
         import runpy
         bodies = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["window_bodies"]

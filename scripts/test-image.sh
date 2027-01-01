@@ -242,7 +242,11 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         pointer_bus=stick
         if [[ $VERSION == 11 ]]; then
             [[ $IOMMU_TEST == amd && -z ${HV_USB_SLOT:-} ]] || exit 2
-            BOOT_ARGS+=(-device qemu-xhci,id=peer,addr=0x6)
+            if [[ ${HV_USB_PEER_MSI:-0} == 1 ]]; then
+                BOOT_ARGS+=(-device nec-usb-xhci,id=peer,addr=0x6,msi=on,msix=off,intrs=1)
+            else
+                BOOT_ARGS+=(-device qemu-xhci,id=peer,addr=0x6)
+            fi
             pointer_bus=peer
         fi
         BOOT_ARGS+=(-device usb-kbd,id=keyboard,bus=stick.0 -device "usb-mouse,id=pointer,bus=$pointer_bus.0")
@@ -277,6 +281,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
     mkdir -p "$reports"
     evidence=$(mktemp -d "$reports/usb-hid.XXXXXX")
     echo "USB HID evidence: $evidence"
+    if [[ $VERSION == 11 ]]; then
+        QEMU_GPU_ARGS+=(-trace "enable=amdvi_ir*,file=$evidence/interrupts.log")
+    fi
     inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
     if (( secure_boot )); then
         inputs+=("$certificate" "$OVMF_CODE")
@@ -289,6 +296,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
         date -u +%FT%TZ
         "$QEMU" --version
         echo "$ACCEL cpu=$CPU smp=${HV_CPUS:-1} memory=$MEMORY_MIB machine=$QEMU_MACHINE"
+        if [[ $VERSION == 11 ]]; then
+            echo "input peer=0030 single_msi=${HV_USB_PEER_MSI:-0}"
+        fi
         echo "$controller $iommu usb-kbd usb-mouse storage=$media_bus.0 port=1 disconnect=${HV_USB_DISCONNECT:-0}"
     } > "$evidence/environment.txt"
 fi
@@ -1141,7 +1151,11 @@ if [[ $PROTECTED == 1 ]]; then
             fi
             printf -v selected '%04x' "$((input_slot << 3))"
             if [[ $VERSION == 11 ]]; then
-                grep -Fq '[mBoot] xHCI 0030 BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved' "$SERIAL_LOG"
+                if [[ ${HV_USB_PEER_MSI:-0} == 1 ]]; then
+                    grep -Fq '[mBoot] PCI 0030 bytes=16384 single MSI reserved' "$SERIAL_LOG"
+                else
+                    grep -Fq '[mBoot] xHCI 0030 BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved' "$SERIAL_LOG"
+                fi
                 grep -Fq '[mBoot] input device active for Driver 5' "$SERIAL_LOG"
                 grep -Fq '[mBoot] Driver 5 reported input ready' "$SERIAL_LOG"
                 grep -Fq '[mBoot] input page queried by Domain 5' "$SERIAL_LOG"

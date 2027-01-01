@@ -2946,6 +2946,48 @@ mod tests {
     }
 
     #[test]
+    fn mixed_routes_keep_masked_interrupts_out_of_the_next_owner() {
+        let mut table = AssignmentTable::new();
+        let mut old = crate::interrupt::VirtualLocalApic::new();
+        let mut peer = crate::interrupt::VirtualLocalApic::new();
+
+        table.insert_native(5, descriptor(0x30, &[4096]), 0x4000, 4096).unwrap();
+        table.insert_native(6, descriptor(0x38, &[4096]), 0x4000, 4096).unwrap();
+        for (slot, count) in [(0, 1), (1, 2)] {
+            let route = &mut table.assignments[slot];
+            route.guest_vectors = [0x51, 0x61];
+            route.interrupt_count = count;
+            route.active = true;
+        }
+
+        // 同じゲストベクターでも配送先は独立する。MSI の未使用ビットは転送しない。
+        old.set_masked(0x51, true).unwrap();
+        assert!(table.route_pending(0b1111).eq([(5, 0x51), (6, 0x51), (6, 0x61)]));
+        for (owner, vector) in table.route_pending(0b1111) {
+            let target = if owner == 5 { &mut old } else { &mut peer };
+            target.raise(vector).unwrap();
+        }
+        assert_eq!(old.next_pending(), None);
+
+        table.assignments[0].active = false;
+        table.cancel_stopped_interrupts(5, 0x30, &mut old).unwrap();
+        table.remove(5, 0x30).unwrap();
+        table.insert_native(7, descriptor(0x30, &[4096]), 0x4000, 4096).unwrap();
+        assert!(table.route_pending(0b11).next().is_none());
+
+        old.set_masked(0x51, false).unwrap();
+        assert_eq!(old.next_pending(), None);
+        assert_eq!(peer.next_pending(), Some(0x61));
+        peer.cancel_pending(0x61).unwrap();
+        assert_eq!(peer.next_pending(), Some(0x51));
+
+        table.assignments[0].active = true;
+        table.assignments[0].interrupt_count = 1;
+        table.assignments[0].guest_vectors = [0x71, 0];
+        assert!(table.route_pending(0b1111).eq([(7, 0x71), (6, 0x51), (6, 0x61)]));
+    }
+
+    #[test]
     fn shared_interrupt_routes_only_the_registered_guest_vector() {
         let mut assignments = AssignmentTable::new();
         assignments
