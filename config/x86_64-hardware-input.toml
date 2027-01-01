@@ -40,7 +40,7 @@ max_restarts = 0
 [[domains]]
 id = 6
 role = "driver"
-memory_mib = 512
+memory_mib = 128
 vcpus = 1
 capabilities = 0
 format = "linux-pvh"
