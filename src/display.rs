@@ -1,6 +1,5 @@
-use bootui::{Color, Image, LoadingScreen, PixelFormat as BootPixelFormat, Point, Rect, Surface};
+use bootui::{Diagnostic, Image, LoadingScreen, PixelFormat as BootPixelFormat, Surface};
 use core::ffi::c_void;
-use core::ptr::write_volatile;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
@@ -19,7 +18,6 @@ static LOADING_PHASE: AtomicU8 = AtomicU8::new(0);
 static START_TICKS: AtomicU64 = AtomicU64::new(0);
 static TICKS_PER_MILLISECOND: AtomicU64 = AtomicU64::new(0);
 static RENDERING: AtomicBool = AtomicBool::new(false);
-static TEXT_COLOR: AtomicUsize = AtomicUsize::new(0x00F4_F6FA);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FramebufferInfo {
@@ -215,10 +213,6 @@ fn with_surface(draw: impl FnOnce(&mut Surface<'_>)) -> bool {
     rendered
 }
 
-fn u32_to_i32(value: u32) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
 pub fn framebuffer_info() -> Option<FramebufferInfo> {
     let address = ADDRESS.load(Ordering::Acquire) as u64;
     let width = u32::try_from(WIDTH.load(Ordering::Relaxed)).ok()?;
@@ -332,14 +326,14 @@ pub fn present_firmware_frame(
 pub fn gpu_dma_transition(_requester: u16, _stage: &[u8]) {}
 
 pub fn iommu_register_failure(requester: u16, status: u32, fault: u32, root: u64) {
-    iommu_register_report(requester, b"ENABLE ERROR", status, fault, root, 0x006B_2028);
+    iommu_register_report(requester, b"ENABLE ERROR", status, fault, root);
 }
 
 pub fn iommu_register_state(_requester: u16, _status: u32, _fault: u32, _root: u64) {}
 
 pub fn iommu_initialization_failure(detail: &[u8]) {
-    show(0x006B_2028, b"MBOOT", b"IOMMU ERROR");
-    draw_centered(detail, line_y(2));
+    show(b"MBOOT", b"IOMMU ERROR");
+    draw_detail(detail, 2);
 }
 
 fn iommu_register_report(
@@ -348,41 +342,40 @@ fn iommu_register_report(
     status: u32,
     fault: u32,
     root: u64,
-    color: u32,
 ) {
-    show(color, b"IOMMU", title);
-    draw_hex(u64::from(requester), line_y(2));
+    show(b"IOMMU", title);
+    draw_hex(u64::from(requester), 2);
     let mut status_line = *b"GSTS 00000000";
     write_hex_u32(&mut status_line[5..13], status);
-    draw_centered(&status_line, line_y(3));
+    draw_detail(&status_line, 3);
     let mut fault_line = *b"FSTS 00000000";
     write_hex_u32(&mut fault_line[5..13], fault);
-    draw_centered(&fault_line, line_y(4));
+    draw_detail(&fault_line, 4);
     let mut root_line = *b"RTLO 00000000";
     write_hex_u32(&mut root_line[5..13], root as u32);
-    draw_centered(&root_line, line_y(5));
+    draw_detail(&root_line, 5);
 }
 
 pub fn domain_crash(domain_id: u32, raw_reason: u64, address: u64, info: u64) {
-    show(0x006B_2028, b"DOMAIN", b"CRASH");
+    show(b"DOMAIN", b"CRASH");
     let mut detail = *b"00 0000";
     write_hex_u8(&mut detail[0..2], domain_id as u8);
     write_hex_u16(&mut detail[3..7], raw_reason as u16);
-    draw_centered(&detail, line_y(2));
+    draw_detail(&detail, 2);
     let mut location = *b"ADDR 00000000";
     write_hex_u32(&mut location[5..13], address as u32);
-    draw_centered(&location, line_y(3));
+    draw_detail(&location, 3);
     if raw_reason == 2 {
         let mut cr0 = *b"CR0  00000000";
         write_hex_u32(&mut cr0[5..13], (info >> 32) as u32);
-        draw_centered(&cr0, line_y(4));
+        draw_detail(&cr0, 4);
         let mut cr3 = *b"CR3  00000000";
         write_hex_u32(&mut cr3[5..13], info as u32);
-        draw_centered(&cr3, line_y(5));
+        draw_detail(&cr3, 5);
     } else {
         let mut context = *b"INFO 00000000";
         write_hex_u32(&mut context[5..13], info as u32);
-        draw_centered(&context, line_y(4));
+        draw_detail(&context, 4);
     }
 }
 
@@ -401,66 +394,118 @@ pub fn mdriver_query(_index: u16, _requester: Option<u16>) {}
 pub fn mdriver_claim(_requester: u16) {}
 
 pub fn mdriver_claim_failure(requester: u16, stage: &[u8]) {
-    show(0x006B_2028, b"MDRIVER", stage);
-    draw_hex(u64::from(requester), line_y(2));
+    show(b"MDRIVER", stage);
+    draw_hex(u64::from(requester), 2);
 }
 
 pub fn mdriver_bar_value_failure(requester: u16, failure: crate::pci::BarProbeFailure) {
-    show(0x006B_2028, b"MDRIVER", b"BAR VALUE ERROR");
-    draw_hex(u64::from(requester), line_y(2));
+    show(b"MDRIVER", b"BAR VALUE ERROR");
+    draw_hex(u64::from(requester), 2);
     let mut bar = *b"BAR 00 REASON 00";
     write_hex_u8(&mut bar[4..6], failure.index);
     write_hex_u8(&mut bar[14..16], failure.reason);
-    draw_centered(&bar, line_y(3));
+    draw_detail(&bar, 3);
     let mut value = *b"VALUE 00000000 00000000";
     write_hex_u32(&mut value[6..14], failure.high);
     write_hex_u32(&mut value[15..23], failure.low);
-    draw_centered(&value, line_y(4));
+    draw_detail(&value, 4);
     let mut mask = *b"MASK  00000000 00000000";
     write_hex_u32(&mut mask[6..14], failure.mask_high);
     write_hex_u32(&mut mask[15..23], failure.mask_low);
-    draw_centered(&mask, line_y(5));
+    draw_detail(&mask, 5);
 }
 
 pub fn mdriver_dma_map_failure(requester: u16, detail: &[u8]) {
-    show(0x006B_2028, b"MDRIVER", b"DMA MAP ERROR");
-    draw_hex(u64::from(requester), line_y(2));
-    draw_centered(detail, line_y(3));
+    show(b"MDRIVER", b"DMA MAP ERROR");
+    draw_hex(u64::from(requester), 2);
+    draw_detail(detail, 3);
+}
+
+/// Firmware services and the allocator may no longer be available here.
+pub fn halt_failure(code: u8, stage: &str, error: mboot::Error) {
+    use core::fmt::Write;
+
+    DISPLAY_MODE.store(2, Ordering::Release);
+    let mut label = *b"Error 00";
+    label[6] += (code / 10) % 10;
+    label[7] += code % 10;
+    let mut reason = mboot::boot_log::ProbeReport::new();
+    let _ = write!(reason, "{error:?}");
+    let hint = match error {
+        mboot::Error::DeviceQuarantineFailed if stage.contains("USB") || stage.contains("xHCI") =>
+            "外付け機器を減らし、別の USB 端子で試してください。",
+        mboot::Error::VirtualizationDisabled =>
+            "UEFI 設定で CPU の仮想化が有効か確認してください。",
+        mboot::Error::UnsupportedIommu | mboot::Error::IommuInitializationFailed =>
+            "UEFI 設定で VT-d または AMD-Vi が有効か確認してください。",
+        mboot::Error::InvalidImage | mboot::Error::ImageDigestMismatch =>
+            "起動メディアの内容を確認してください。",
+        _ => "安全のため、起動を停止しました。",
+    };
+    let _ = with_surface(|s| Diagnostic::failure(
+        s, core::str::from_utf8(&label).unwrap_or("Error"), stage, reason.text(), hint,
+    ));
 }
 
 pub fn failure(code: u8) {
-    show(0x006B_2028, b"MBOOT", b"ERROR");
-    let digits = [b'0' + (code / 10) % 10, b'0' + code % 10];
-    draw_centered(&digits, line_y(2));
+    let reason = match code {
+        1 => "CPU does not expose VMX or SVM",
+        2 => "Cannot read launch manifest",
+        3 => "Launch manifest verification failed",
+        4 => "Not enough address space IDs",
+        5 => "Invalid domain or device policy",
+        6 => "Unsupported domain configuration",
+        7 => "Cannot read domain image or initramfs",
+        8 => "Domain image or initramfs verification failed",
+        9 => "Expected one system domain",
+        11 => "Host control page allocation failed",
+        12 => "vCPU control page allocation failed",
+        13 => "Domain memory allocation failed",
+        14 => "MSR allocation failed",
+        15 => "Invalid ACPI IOMMU description",
+        16 => "IOMMU and CPU backend mismatch",
+        17 => "Missing ACPI IOMMU description",
+        18 => "IOMMU table allocation failed",
+        53 => "Domain hypercall failed",
+        60 => "Network boot download failed",
+        61 => "No secure entropy source",
+        99 => "System domain reported a boot failure",
+        _ => "Unknown boot failure",
+    };
+    let mut label = *b"Error 00";
+    label[6] += (code / 10) % 10;
+    label[7] += code % 10;
+    show(b"mBoot", &label);
+    draw_detail(reason.as_bytes(), 1);
 }
 
 pub fn pci_dma_failure(requester: u16) {
-    show(0x006B_2028, b"MBOOT", b"PCI DMA");
-    draw_hex(u64::from(requester), line_y(2));
+    show(b"MBOOT", b"PCI DMA");
+    draw_hex(u64::from(requester), 2);
 }
 
 pub fn nvme_candidates(first: (u16, u16, u16), second: (u16, u16, u16)) {
-    show(0x006B_2028, b"NVME", b"");
-    draw_pci_identity(first, line_y(1));
-    draw_pci_identity(second, line_y(2));
+    show(b"NVME", b"");
+    draw_pci_identity(first, 1);
+    draw_pci_identity(second, 2);
 }
 
 pub fn storage_candidates(
     first: Option<(u16, u16, u16, u8)>,
     second: Option<(u16, u16, u16, u8)>,
 ) {
-    show(0x006B_2028, b"STORAGE", b"");
+    show(b"STORAGE", b"");
     let Some((requester, vendor, device, subclass)) = first else {
-        draw_centered(b"NONE", line_y(1));
+        draw_detail(b"NONE", 1);
         return;
     };
-    draw_pci_identity((requester, vendor, device), line_y(1));
+    draw_pci_identity((requester, vendor, device), 1);
     if let Some((requester, vendor, device, _)) = second {
-        draw_pci_identity((requester, vendor, device), line_y(2));
+        draw_pci_identity((requester, vendor, device), 2);
     } else {
         let mut text = *b"CLASS 0100";
         write_hex_u8(&mut text[8..10], subclass);
-        draw_centered(&text, line_y(2));
+        draw_detail(&text, 2);
     }
 }
 
@@ -469,7 +514,7 @@ fn draw_pci_identity((requester, vendor, device): (u16, u16, u16), y: usize) {
     write_hex_u16(&mut text[0..4], requester);
     write_hex_u16(&mut text[5..9], vendor);
     write_hex_u16(&mut text[10..14], device);
-    draw_centered(&text, y);
+    draw_detail(&text, y);
 }
 
 fn write_hex_u16(output: &mut [u8], value: u16) {
@@ -506,13 +551,13 @@ fn write_hex_u32(output: &mut [u8], value: u32) {
 }
 
 pub fn vmcs_failure(field: u64) {
-    show(0x006B_2028, b"MBOOT", b"VMCS");
-    draw_hex(field, line_y(2));
+    show(b"MBOOT", b"VMCS");
+    draw_hex(field, 2);
 }
 
 pub fn vm_entry_failure(instruction_error: u64) {
-    show(0x006B_2028, b"MBOOT", b"VMX");
-    draw_hex(instruction_error, line_y(2));
+    show(b"MBOOT", b"VMX");
+    draw_hex(instruction_error, 2);
 }
 
 fn draw_hex(value: u64, y: usize) {
@@ -526,189 +571,18 @@ fn draw_hex(value: u64, y: usize) {
             b'A' + nibble - 10
         };
     }
-    draw_centered(&digits, y);
+    draw_detail(&digits, y);
 }
 
-fn show(background: u32, title: &[u8], status: &[u8]) {
+fn show(title: &[u8], status: &[u8]) {
     DISPLAY_MODE.store(2, Ordering::Release);
-    if ADDRESS.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let card_drawn = with_surface(|surface| {
-        surface.clear(Color::BLACK);
-        let card_width = surface.width().saturating_sub(32).min(640);
-        let card_height = surface.height().saturating_sub(32).min(280);
-        let card_x = (surface.width().saturating_sub(card_width)) / 2;
-        let card_y = (surface.height().saturating_sub(card_height)) / 2;
-        surface.fill_rounded_rect(
-            Rect::new(
-                u32_to_i32(card_x),
-                u32_to_i32(card_y),
-                card_width,
-                card_height,
-            ),
-            18,
-            Color::rgb(246, 247, 249),
-        );
-
-        let icon_center = Point::new(
-            u32_to_i32(card_x.saturating_add(48)),
-            u32_to_i32(card_y.saturating_add(48)),
-        );
-        let icon = Color::rgb(
-            u8::try_from((background >> 16) & 0xff).unwrap_or(228),
-            u8::try_from((background >> 8) & 0xff).unwrap_or(59),
-            u8::try_from(background & 0xff).unwrap_or(50),
-        );
-        surface.fill_circle(icon_center, 19, icon);
-        surface.fill_rounded_rect(
-            Rect::new(icon_center.x - 2, icon_center.y - 11, 4, 15),
-            2,
-            Color::WHITE,
-        );
-        surface.fill_circle(Point::new(icon_center.x, icon_center.y + 10), 2, Color::WHITE);
-    });
-    if card_drawn {
-        TEXT_COLOR.store(0x0020_2124, Ordering::Relaxed);
-    } else {
-        TEXT_COLOR.store(0x00F4_F6FA, Ordering::Relaxed);
-        fill(background);
-    }
-    draw_centered(title, line_y(0));
-    draw_centered(status, line_y(1));
+    let _ = with_surface(|s| Diagnostic::paint(
+        s, core::str::from_utf8(title).unwrap_or("mBoot"),
+        core::str::from_utf8(status).unwrap_or("Error"),
+    ));
 }
 
-fn fill(color: u32) {
-    let address = ADDRESS.load(Ordering::Acquire);
-    let width = WIDTH.load(Ordering::Relaxed);
-    let height = HEIGHT.load(Ordering::Relaxed);
-    let stride = STRIDE.load(Ordering::Relaxed);
-    let pixel = native_color(color);
-    for y in 0..height {
-        for x in 0..width {
-            // SAFETY: `initialize` checked the framebuffer extent. The GOP
-            // framebuffer remains mapped after ExitBootServices.
-            unsafe { write_volatile((address as *mut u32).add(y * stride + x), pixel) };
-        }
-    }
-}
-
-fn draw_centered(text: &[u8], y: usize) {
-    let width = WIDTH.load(Ordering::Relaxed);
-    let scale = if width >= 800 { 8 } else { 4 };
-    let text_width = text.len().saturating_mul(6 * scale).saturating_sub(scale);
-    let x = width.saturating_sub(text_width) / 2;
-    draw_text(text, x, y, scale);
-}
-
-fn draw_text(text: &[u8], mut x: usize, y: usize, scale: usize) {
-    let color = TEXT_COLOR.load(Ordering::Relaxed) as u32;
-    for &character in text {
-        let glyph = glyph(character);
-        for (row, bits) in glyph.iter().copied().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                rectangle(
-                    x + column * scale,
-                    y + row * scale,
-                    scale,
-                    scale,
-                    color,
-                );
-            }
-        }
-        x += 6 * scale;
-    }
-}
-
-fn rectangle(x: usize, y: usize, width: usize, height: usize, color: u32) {
-    let address = ADDRESS.load(Ordering::Acquire);
-    let screen_width = WIDTH.load(Ordering::Relaxed);
-    let screen_height = HEIGHT.load(Ordering::Relaxed);
-    let stride = STRIDE.load(Ordering::Relaxed);
-    let pixel = native_color(color);
-    for py in y..y.saturating_add(height).min(screen_height) {
-        for px in x..x.saturating_add(width).min(screen_width) {
-            // SAFETY: Both axes are clipped to the framebuffer dimensions.
-            unsafe { write_volatile((address as *mut u32).add(py * stride + px), pixel) };
-        }
-    }
-}
-
-fn native_color(rgb: u32) -> u32 {
-    if ORDER.load(Ordering::Relaxed) == 1 {
-        let red = (rgb >> 16) & 0xff;
-        let green = rgb & 0x00ff00;
-        let blue = rgb & 0xff;
-        red | green | (blue << 16)
-    } else {
-        rgb
-    }
-}
-
-fn line_y(line: usize) -> usize {
-    let height = HEIGHT.load(Ordering::Relaxed);
-    let scale = if WIDTH.load(Ordering::Relaxed) >= 800 {
-        8
-    } else {
-        4
-    };
-    let total_height = 3 * 7 * scale + 2 * 3 * scale;
-    height.saturating_sub(total_height) / 2 + line * 10 * scale
-}
-
-#[rustfmt::skip]
-fn glyph(character: u8) -> [u8; 7] {
-    // Reports retain their original case in the log. The boot font uses
-    // capitals so lowercase PCI aliases and errno labels remain readable.
-    match character.to_ascii_uppercase() {
-        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        b'5' => [0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110],
-        b'6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        b'7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        b'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
-        b'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'I' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
-        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        b'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
-        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
-        b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
-        b'.' => [0, 0, 0, 0, 0, 0b00100, 0b00100],
-        b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
-        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        b'>' => [0, 0b10000, 0b01000, 0b00100, 0b01000, 0b10000, 0],
-        b'-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        _ => [0; 7],
-    }
+fn draw_detail(text: &[u8], row: usize) {
+    let value = core::str::from_utf8(text).unwrap_or("?");
+    let _ = with_surface(|s| Diagnostic::detail(s, row.saturating_sub(1), "", value));
 }

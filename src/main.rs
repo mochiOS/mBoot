@@ -7331,7 +7331,7 @@ fn halt_with_error(stage: &str, error: mboot::Error) -> ! {
         mboot::Error::GuestEntryFailed(instruction_error) => {
             display::vm_entry_failure(instruction_error)
         }
-        _ => display::failure(halt_error_code(stage, error)),
+        _ => display::halt_failure(halt_error_code(stage, error), stage, error),
     }
     halt()
 }
