@@ -656,8 +656,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     let input_device = live_input.or_else(|| manifest.device(2).ok().filter(|device| device.is_isolated_input()));
     use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
-    let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device)];
-    let window_count = usize::from(display_device.is_some()) + usize::from(input_device.is_some());
+    // Keep the same dense slot order for admission and subsequent PCI claims.
+    let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device)]
+        .into_iter().filter_map(|(profile, device)| device.map(|d| (profile, d)));
+    let window_count = roles.clone().count();
     let Ok(mut windows) = reserve_vec(window_count) else {
         return Status::OUT_OF_RESOURCES;
     };
@@ -677,8 +679,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
 
-        for (policy, (profile, owner)) in windows.iter().zip(roles.into_iter().filter(|(_, d)| d.is_some())) {
-            if !owner.is_some_and(|d| policy.matches_owner(profile, d.domain_id, d.requester))
+        for (policy, (profile, owner)) in windows.iter().zip(roles.clone()) {
+            if !policy.matches_owner(profile, owner.domain_id, owner.requester)
                 || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
             {
                 return Status::SECURITY_VIOLATION;
@@ -3449,7 +3451,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             continue;
         }
         let mut direct = slot.and_then(|i| assignments.get_mut(i));
-        let binding = slot.and_then(|i| Some((windows.get(i)?, roles.get(i)?.0)));
+        let binding = slot.and_then(|i| Some((windows.get(i)?, roles.clone().nth(i)?.0)));
         let direct_owner = runtime.domain.role() == DomainRole::Driver
             && direct.as_ref().is_some_and(|state| state.permits_owner(runtime.domain.id().get()));
         let pci_owner = runtime.domain.role() == DomainRole::Hardware || direct_owner;
