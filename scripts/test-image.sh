@@ -172,6 +172,8 @@ cleanup() {
 trap cleanup EXIT
 cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
 if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
+    # Do not equate kernel initialization with usable input or display.
+    DESKTOP_MARKER=${DESKTOP_MARKER:-'IPM approved executable slot 11 count='}
     # Boot the exported GPT, with no second system drive and no host writes.
     [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
     BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
@@ -986,6 +988,13 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     grep -Fq "[mBoot] virtualization: $backend" "$SERIAL_LOG"
     grep -Fq "[mBoot] DMA remapping: $remapper" "$SERIAL_LOG"
     grep -Fq '[Domain 1] [BOOT] init registered' "$SERIAL_LOG"
+    grep -Fq '[mBoot] System snapshot verified at LBA ' "$SERIAL_LOG"
+    grep -Fq '[mBoot] System snapshot payload read' "$SERIAL_LOG"
+    awk '
+        /IPM approved executable slot/ && $6 <= 11 { if ($6 != ++slot) bad=1 }
+        /IPM denied executable slot/ { bad=1 }
+        END { if (bad || slot != 11) exit 1 }
+    ' "$SERIAL_LOG" || { echo 'USB boot failed before IPM admitted the display driver' >&2; exit 1; }
 fi
 if [[ -n $DESKTOP_MARKER ]]; then
     grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" || {
