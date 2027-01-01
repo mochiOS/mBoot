@@ -9,7 +9,7 @@ use mboot::memory::{CodeStaging, PublishedCode};
 
 use super::{
     Assignment, BootImages, BOOT_CODE_RULE, CODE_RULE_KEY, DomainRole, HYPERCALL_SUCCESS, NestedPageTable,
-    Phase, PreparedDomain, RuntimeDomain, STAGING_START, ea_control_page, halt_with_error, serial,
+    Phase, PreparedDomain, RuntimeDomain, driver_stage_start, ea_control_page, halt_with_error, serial,
 };
 use mboot::{BackendKind, Error, VmExit, effect::verify_code_rule, image, memory::CodeTarget};
 
@@ -140,7 +140,7 @@ fn signed_rule(id: u32, backend: BackendKind) -> Result<Option<&'static [u8]>, S
 }
 
 // 起動サービスの終了前に署名と全対象を確認し、必要な変換表だけを確保する。
-pub fn reserve(id: u32, images: &Arc<BootImages>, backend: BackendKind) -> Result<Option<Reservation>, Status> {
+pub fn reserve(id: u32, images: &Arc<BootImages>, backend: BackendKind, bytes: u64) -> Result<Option<Reservation>, Status> {
     let Some(file) = signed_rule(id, backend)? else {
         return Ok(None);
     };
@@ -175,7 +175,7 @@ pub fn reserve(id: u32, images: &Arc<BootImages>, backend: BackendKind) -> Resul
             return Ok(None);
         }
         let page = u64::from_le_bytes(rule[80..88].try_into().unwrap());
-        if page >> 21 >= STAGING_START >> 21 || rule[16..48] != images.image_digest
+        if page >> 21 >= driver_stage_start(bytes) >> 21 || rule[16..48] != images.image_digest
             || pages.last().is_some_and(|last| page <= *last)
         {
             return Err(Status::SECURITY_VIOLATION);
@@ -240,7 +240,7 @@ pub unsafe fn bind(
             }
             (start, unsafe { CodeStaging::install(memory, start, 0)? })
         }
-        DomainRole::Driver => (STAGING_START, staging.ok_or(Error::InvalidState)?),
+        DomainRole::Driver => (driver_stage_start(memory.guest_memory_size()), staging.ok_or(Error::InvalidState)?),
         _ => return Err(Error::InvalidState),
     };
 

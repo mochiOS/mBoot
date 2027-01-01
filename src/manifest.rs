@@ -179,6 +179,11 @@ impl ManifestDevice {
     }
 }
 
+// 変更案のページ群と機器窓を同じ 2 MiB 境界に配置する。
+pub fn valid_driver_memory(bytes: u64) -> bool {
+    (40 * 1024 * 1024..=ISOLATED_DMA_BYTES).contains(&bytes) && bytes % (2 * 1024 * 1024) == 0
+}
+
 impl ManifestDomain<'_> {
     pub fn same_driver_images(&self, other: &Self) -> bool {
         self.role == ManifestDomainRole::Driver
@@ -382,7 +387,7 @@ impl<'a> LaunchManifest<'a> {
                 .domain_by_id(device.domain_id)
                 .ok_or(Error::InvalidManifest)?;
             if hid {
-                if !device.is_isolated_input() || owner.memory_size != ISOLATED_DMA_BYTES {
+                if !device.is_isolated_input() || !valid_driver_memory(owner.memory_size) {
                     return Err(Error::InvalidManifest);
                 }
             } else if display {
@@ -390,9 +395,9 @@ impl<'a> LaunchManifest<'a> {
                     && device.requester == 0x18 && device.kind == ManifestDeviceKind::Block
                     && device.is_writable() && device.is_required();
                 let output = index == 1 && device.is_isolated_display()
-                    && owner.memory_size == ISOLATED_DMA_BYTES;
+                    && valid_driver_memory(owner.memory_size);
                 let controller = input && index == 2 && device.is_isolated_input()
-                    && owner.memory_size == ISOLATED_DMA_BYTES;
+                    && valid_driver_memory(owner.memory_size);
                 if !data && !output && !controller {
                     return Err(Error::InvalidManifest);
                 }
@@ -913,7 +918,7 @@ impl<'a> LaunchManifest<'a> {
         (0..self.domain_count).any(|index| self.domain(index).is_ok_and(|domain| domain.id == id))
     }
 
-    fn domain_by_id(self, id: u32) -> Option<ManifestDomain<'a>> {
+    pub fn domain_by_id(self, id: u32) -> Option<ManifestDomain<'a>> {
         (0..self.domain_count)
             .find_map(|index| self.domain(index).ok().filter(|domain| domain.id == id))
     }
@@ -1621,6 +1626,16 @@ mod tests {
             domain.verify_image(b"changed image"),
             Err(Error::ImageDigestMismatch)
         );
+    }
+
+    #[test]
+    fn driver_memory_keeps_the_staging_boundary_aligned() {
+        for mib in [40, 256, 384, 512] {
+            assert!(valid_driver_memory(mib << 20));
+        }
+        for bytes in [0, 38 << 20, 383 << 20, (384 << 20) + 4096, 514 << 20, u64::MAX] {
+            assert!(!valid_driver_memory(bytes));
+        }
     }
 
     #[test]

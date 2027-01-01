@@ -736,7 +736,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         for (policy, (profile, owner)) in windows.iter().zip(roles.clone()) {
             if policy.is_physical() != owner.physical_id.is_some()
                 || !policy.matches_owner(profile, owner.domain_id, owner.requester)
-                || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
+                || manifest.domain_by_id(owner.domain_id).map(|d| d.memory_size) != Some(policy.access().dma_bytes)
             {
                 return Status::SECURITY_VIOLATION;
             }
@@ -943,7 +943,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             && ipm_index.is_some() && !block_adapter && (!direct_pci || data_disk) && backend == BackendKind::AmdSvm;
         #[cfg(feature = "ea-protected")]
         let mut code_reservation = if protected_linux || system_code {
-            match ea_code::reserve(config.id, &images, backend) {
+            match ea_code::reserve(config.id, &images, backend, config.memory_size) {
                 Ok(value) => value,
                 Err(status) => return status,
             }
@@ -1112,7 +1112,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         };
         let memory = &prepared_domains[index].nested_pages;
-        if memory.guest_pages as u64 * 4096 != mboot::manifest::ISOLATED_DMA_BYTES {
+        let bytes = memory.guest_pages as u64 * 4096;
+        if !mboot::manifest::valid_driver_memory(bytes)
+            || manifest.domain(index).map(|domain| domain.memory_size) != Ok(bytes)
+        {
             return Status::SECURITY_VIOLATION;
         }
 
@@ -1120,10 +1123,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
         direct_indices.push(index);
-        let Ok(code) = isolated_dma_exclusions(&prepared_domains[index].images.image) else {
+        let Ok(code) = isolated_dma_exclusions(&prepared_domains[index].images.image, bytes) else {
             return Status::SECURITY_VIOLATION;
         };
-        if !code.fits(mboot::manifest::ISOLATED_DMA_BYTES) {
+        if !code.fits(bytes) {
             return Status::SECURITY_VIOLATION;
         }
         #[cfg(feature = "ea-protected")]
@@ -1132,11 +1135,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         let table_pages = iommu::IommuResources::isolated_amd_dynamic_pages(
-            memory.guest_base, mboot::manifest::ISOLATED_DMA_BYTES, &code,
+            memory.guest_base, bytes, &code,
         );
         #[cfg(not(feature = "ea-protected"))]
         let table_pages = iommu::IommuResources::isolated_amd_pages(
-            memory.guest_base, mboot::manifest::ISOLATED_DMA_BYTES, &code,
+            memory.guest_base, bytes, &code,
         );
         isolated_pages += table_pages;
         nested_pages += 2 + usize::from(prepared_domains[index].stage_table != 0)
@@ -1773,7 +1776,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(not(feature = "ea-protected"))]
         let mediated_code = false;
         let staging = if direct_indices.contains(&index) || mediated_code {
-            if device_window_start(&nested) != STAGING_START + DRIVER_STAGE_SIZE {
+            let stage_start = driver_stage_start(nested.guest_memory_size());
+            if device_window_start(&nested) != stage_start + DRIVER_STAGE_SIZE {
                 halt_with_error("driver staging layout", mboot::Error::InvalidPage);
             }
             let window = if DRIVER_STAGE_SIZE == CodeStaging::LIST_SIZE {
@@ -1786,11 +1790,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 let saved = file.starts_with(b"mBoot-CodeList-3");
                 unsafe {
                     CodeStaging::install_list(
-                        &mut nested, STAGING_START, prepared.stage_table, file.len() - 64, saved,
+                        &mut nested, stage_start, prepared.stage_table, file.len() - 64, saved,
                     )
                 }
             } else {
-                unsafe { CodeStaging::install(&mut nested, STAGING_START, prepared.stage_table) }
+                unsafe { CodeStaging::install(&mut nested, stage_start, prepared.stage_table) }
             };
             match window {
                 Ok(stage) => Some(stage),
@@ -1858,7 +1862,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     prepared.images.initramfs.as_deref(),
                     &prepared.command_line,
                     0,
-                    if staging.is_some() { STAGING_START } else { device_window_start(&nested) },
+                    if staging.is_some() { driver_stage_start(nested.guest_memory_size()) } else { device_window_start(&nested) },
                     &nested,
                 ),
             }
@@ -2034,7 +2038,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             domain.nested_pages().guest_memory_size() / 1024
         );
         let excluded = if direct_indices.contains(&index) {
-            isolated_dma_exclusions(&prepared.images.image)
+            isolated_dma_exclusions(&prepared.images.image, domain.nested_pages().guest_memory_size())
                 .unwrap_or_else(|error| halt_with_error("driver exclusions", error))
         } else {
             mboot::memory::CodeRanges::default()
@@ -5090,7 +5094,9 @@ fn restart_domain(index: usize, runtime_domains: &mut [RuntimeDomain], runnable:
                 runtime.images.initramfs.as_deref(),
                 &runtime.command_line,
                 0,
-                if runtime.staging.is_some() { STAGING_START } else {
+                if runtime.staging.is_some() {
+                    driver_stage_start(runtime.domain.nested_pages().guest_memory_size())
+                } else {
                     device_window_start(runtime.domain.nested_pages())
                 },
                 runtime.domain.nested_pages(),
@@ -5513,16 +5519,16 @@ fn claim_pci_device(
             #[cfg(not(feature = "qemu-nvme-test"))]
             None => false,
         };
-        if !valid || runtime_domains[index].domain.nested_pages().guest_memory_size()
-            != mboot::manifest::ISOLATED_DMA_BYTES
-        {
+        let bytes = runtime_domains[index].domain.nested_pages().guest_memory_size();
+        if !valid || bytes != window.map_or(mboot::manifest::ISOLATED_DMA_BYTES, |(w, _)| w.access().dma_bytes) {
             return false;
         }
     }
     // Linux rebuilds its virtual BARs from the resource table. Keep the
     // isolated controller inside the guest address width even with high MMIO.
     let code = runtime_domains[index].excluded;
-    if isolated_driver && !code.covers(STAGING_START, mboot::manifest::ISOLATED_DMA_BYTES) {
+    let bytes = runtime_domains[index].domain.nested_pages().guest_memory_size();
+    if isolated_driver && !code.covers(driver_stage_start(bytes), bytes) {
         return false;
     }
     let resources = if native || isolated_driver {
@@ -5721,6 +5727,7 @@ fn claim_pci_device(
     }
     let firmware_display = devices.is_firmware_deferred(requester);
     if isolated_driver {
+        serial::print(format_args!("[mBoot] Driver {} private RAM={} MiB\n", domain_id, bytes >> 20));
         serial::print(format_args!(
             "[mBoot] DMA code exclusions verified for {:04x} Driver {} including staging, device and grant windows\n",
             requester, domain_id
@@ -6704,15 +6711,19 @@ const DRIVER_STAGE_SIZE: u64 = if BOOT_CODE_RULE.len() > 4096 {
 } else {
     CodeStaging::SIZE
 };
-const STAGING_START: u64 = mboot::manifest::ISOLATED_DMA_BYTES
-    - (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 - DRIVER_STAGE_SIZE;
 
-fn isolated_dma_exclusions(kernel: &[u8]) -> Result<mboot::memory::CodeRanges, mboot::Error> {
+fn driver_stage_start(bytes: u64) -> u64 {
+    let reserved = (MAX_GRANT_WINDOW_PAGES + DEVICE_WINDOW_PAGES) as u64 * 4096 + DRIVER_STAGE_SIZE;
+    bytes.saturating_sub(reserved)
+}
+
+fn isolated_dma_exclusions(kernel: &[u8], bytes: u64) -> Result<mboot::memory::CodeRanges, mboot::Error> {
     // 実行ページと可変データが重なる旧 Linux イメージは、ページ単位で保護できない。
     image::linux_executable_ranges(kernel)?;
     let mut ranges = image::linux_code_ranges(kernel)?;
     // Linux に渡した通常 RAM の上端から、変更案・機器・共有窓をまとめて除外する。
-    ranges.insert(STAGING_START, mboot::manifest::ISOLATED_DMA_BYTES - STAGING_START)?;
+    let start = driver_stage_start(bytes);
+    ranges.insert(start, bytes - start)?;
     Ok(ranges)
 }
 

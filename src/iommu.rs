@@ -3889,6 +3889,34 @@ mod tests {
     }
 
     #[test]
+    fn independent_driver_windows_keep_high_host_pages_out_of_device_addresses() {
+        let mut tables = domain_test_tables();
+        let base = tables.0.as_mut_ptr() as u64;
+        let mut code = CodeRanges::default();
+        code.insert(0, 4096).unwrap();
+        let mut first = TableArena { base, next_page: 0, page_count: 4 };
+        let mut second = TableArena { base: base + 4 * 4096, next_page: 0, page_count: 4 };
+
+        // 4 GiB 以上の物理 RAM でも機器側はゼロ始まりの独立したアドレス空間を使う。
+        let kind = IommuKind::AmdVi;
+        let low = DmaLayout { kind, host_base: 1 << 32, size: 480 << 20, code: &code };
+        let high = DmaLayout { kind, host_base: 1 << 33, size: 512 << 20, code: &code };
+        for (layout, arena, mask) in [(&low, &mut first, u32::MAX as u64), (&high, &mut second, u64::MAX)] {
+            let root = unsafe { arena.allocate().unwrap() };
+            unsafe { map_domain_memory(kind, root, layout.host_base, layout.size, arena, &code).unwrap() };
+            unsafe { layout.verify(root, arena).unwrap() };
+            assert!(layout.size - 1 <= mask);
+            assert_eq!(layout.leaf(0, 4096), Some(0));
+            assert_eq!(layout.leaf(layout.size, 4096), Some(0));
+            assert_eq!(layout.leaf(mask & !4095, 4096), Some(0));
+            assert_eq!(layout.leaf(4096, 4096), Some((layout.host_base + 4096) | AMD_PTE_PRESENT | AMD_PTE_READ_WRITE));
+        }
+
+        assert_eq!(unsafe { second.allocate() }, Err(Error::TableExhausted));
+        unsafe { low.verify(first.base, &first).unwrap() };
+    }
+
+    #[test]
     fn amd_full_driver_ram_needs_three_translation_tables_and_one_irq_page() {
         let mut tables = domain_test_tables();
         let base = tables.0.as_mut_ptr() as u64;

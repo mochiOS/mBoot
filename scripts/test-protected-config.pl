@@ -304,6 +304,15 @@ open my $input_file, '<', $input_path or die "$input_path: $!\n";
 my $input_config = do { local $/; <$input_file> };
 close $input_file;
 
+my $mixed = $input_config =~ s/(id = 6\nrole = "driver"\nmemory_mib = )512/${1}384/r;
+my $mixed_file = File::Temp->new();
+print {$mixed_file} $mixed;
+close $mixed_file;
+my $sizes = read_mboot_config($mixed_file->filename)->{domains};
+is_deeply([map { $_->{memory_mib} } @$sizes[3, 4]], [512, 384], 'independent driver memory');
+rejects($mixed =~ s/memory_mib = 384/memory_mib = 383/r, qr/invalid protected usb/);
+rejects($mixed =~ s/memory_mib = 384/memory_mib = 38/r, qr/invalid protected usb/);
+
 # The live profile cannot inherit the display or storage VM.
 my $hid_path = "$FindBin::Bin/../config/x86_64-hardware-input.toml";
 my $live = read_mboot_config($hid_path);

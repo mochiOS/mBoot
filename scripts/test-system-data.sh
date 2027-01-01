@@ -266,6 +266,19 @@ export HV_MEMORY_MIB=${HV_MEMORY_MIB:-$memory} HV_TIMEOUT_SECONDS=${HV_TIMEOUT_S
 export HV_CONFIG="config/qemu-system-$profile.toml" HV_DISK_IMAGE="$work/mochiOS.img"
 export HV_DESKTOP_MARKER='IPM approved executable slot 11 count='
 
+# 既存の起動設定から入力 VM の容量だけを変え、署名と実測の両方を検査する。
+if [[ -n ${HV_INPUT_MEMORY_MIB:-} ]]; then
+    [[ $suite == window-timeout && $HV_INPUT_MEMORY_MIB =~ ^[1-9][0-9]{1,2}$ ]] || exit 2
+    awk -v mib="$HV_INPUT_MEMORY_MIB" '
+        /^\[\[/ { input=0 }
+        /^id = 6$/ { input=1 }
+        input && /^memory_mib = / { $0="memory_mib = " mib; changed++ }
+        { print }
+        END { if (changed != 1) exit 1 }
+    ' "$HV_CONFIG" > "$work/input-memory.toml"
+    HV_CONFIG="$work/input-memory.toml"
+fi
+
 # Data 単体の構成はネイティブのストレージ VM だけを使う。
 case "$profile" in
     display|input)
@@ -460,6 +473,10 @@ if [[ $suite == window-timeout || $suite == window-idle ]]; then
     if [[ $suite == window-idle ]]; then build+=(TEST_WINDOW_IDLE=1); fi
     MBOOT_DEVELOPMENT_WINDOW_MS=30000 bash scripts/development-image.sh system-disk-input "${build[@]}"
     run_boot "$suite" "--$suite"
+    if [[ -n ${HV_INPUT_MEMORY_MIB:-} ]]; then
+        grep -Fq "Driver 5 private RAM=512 MiB" "$HV_SERIAL_LOG"
+        grep -Fq "Driver 6 private RAM=$HV_INPUT_MEMORY_MIB MiB" "$HV_SERIAL_LOG"
+    fi
     finish_boot PASS
     exit 0
 fi

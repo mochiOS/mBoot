@@ -371,7 +371,8 @@ sub read_mboot_config {
                 && ($window->{kind} // '') eq $kind && $window->{required}
                 && $window->{domain} == $owner && valid_placement($window)
                 && $window->{requester} ne 'auto' && !$assigned{$window->{requester}}++
-                && (grep { $_->{id} == $owner && $_->{role} eq 'driver' && $_->{memory_mib} == 512 } @domains)
+                && (grep { $_->{id} == $owner && $_->{role} eq 'driver'
+                    && $_->{memory_mib} >= 40 && $_->{memory_mib} % 2 == 0 } @domains)
                 or die "$path: invalid protected $kind topology\n";
 
             validate_window($path, $adapter, $window);
