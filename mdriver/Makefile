@@ -93,6 +93,7 @@ input:
 
 input-build: setup
 	@$(INPUT_MAKE) mdriver_input_x86_64_defconfig
+	@scripts/artifact-cache.sh prepare input "$(MDRIVER_INPUT_OUTPUT)"
 	@set -eu; state="$(MDRIVER_INPUT_OUTPUT)/.input-sources"; \
 	digest=$$($(MAKE) --no-print-directory -s input-digest); \
 	if ! test -f "$$state" || test "$$digest" != "$$(cat "$$state")"; then \

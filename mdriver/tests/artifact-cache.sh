@@ -54,6 +54,13 @@ touch output/.artifacts-ready
 make --no-print-directory build build-offline input
 "$cache" prepare generic
 test "$(wc -l <output/.generic-config)" = 1
+mkdir output/input-build
+"$cache" prepare input output/input-build
+cp output/input-build/.input-config before
+echo '# toolchain change' >>scripts/buildroot-make.sh
+"$cache" prepare input output/input-build
+reject cmp before output/input-build/.input-config
+sed -i '$d' scripts/buildroot-make.sh
 touch gpu/test.c
 reject "$cache" verify generic "$("$cache" digest generic)"
 "$cache" verify input "$("$cache" digest input)"

@@ -27,15 +27,21 @@ case "$1" in
     digest) digest ;;
     prepare)
         # Buildroot は構成から外れたパッケージを自動で取り除かない。
-        [[ $2 == generic ]]
-        state=output/.generic-config
-        sources=(configs/mdriver_x86_64_defconfig Config.in external.mk external.desc
-            scripts/setup-buildroot.sh board/mdriver/patches/linux-headers
-            package/mdriver-init/Config.in package/mdriver-gpu/Config.in)
+        tree=output
+        sources=(Config.in external.mk external.desc scripts/setup-buildroot.sh
+            scripts/buildroot-make.sh board/mdriver/patches/linux-headers
+            package/mdriver-init/Config.in)
+        if [[ $2 == input ]]; then
+            tree=${3:?input output directory required}
+            sources+=(configs/mdriver_input_x86_64_defconfig)
+        else
+            sources+=(configs/mdriver_x86_64_defconfig package/mdriver-gpu/Config.in)
+        fi
+        state="$tree/.$2-config"
         config=$(digest)
         if [[ ! -f $state || "$config" != "$(cat "$state")" ]]; then
-            if [[ -d output/build ]]; then
-                scripts/buildroot-make.sh clean
+            if [[ -d "$tree/build" ]]; then
+                scripts/buildroot-make.sh O="$(realpath "$tree")" clean
             fi
             printf '%s\n' "$config" >"$state"
         fi

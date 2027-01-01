@@ -14,7 +14,9 @@ for path_entry in "${path_entries[@]}"; do
 done
 export PATH="$clean_path"
 
+# 配布版の Buildroot に親リポジトリのコミット番号を混ぜない。
 exec make -C "$mdriver_dir/buildroot" \
+    BR2_LOCALVERSION= \
     O="$mdriver_dir/output" \
     BR2_EXTERNAL="$mdriver_dir" \
     BR2_DL_DIR="$mdriver_dir/dl" \
