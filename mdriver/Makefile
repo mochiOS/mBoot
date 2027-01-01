@@ -71,8 +71,9 @@ MDRIVER_INPUT_OUTPUT ?= $(OUTPUT_DIR)/input-build
 INPUT_ARTIFACTS := $(OUTPUT_DIR)/artifacts/input
 INPUT_MAKE := $(BR2_MAKE) O="$(MDRIVER_INPUT_OUTPUT)"
 .PHONY: input input-build input-digest
+input-digest: SHELL := /bin/bash
 input-digest:
-	@set -e; find board/mdriver/patches board/mdriver/input.config init package/mdriver-init \
+	@set -eo pipefail; find board/mdriver/patches board/mdriver/input.config init package/mdriver-init \
 		configs/mdriver_input_x86_64_defconfig scripts Makefile external.mk Config.in \
 		-type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
 
@@ -84,7 +85,8 @@ input:
 		echo "mDriver: verified cached input VM"; \
 	else \
 		$(MAKE) input-build; \
-		test "$$digest" = "$$($(MAKE) --no-print-directory -s input-digest)"; \
+		test "$$digest" = "$$($(MAKE) --no-print-directory -s input-digest)" || \
+			{ echo "mDriver inputs changed during build" >&2; exit 1; }; \
 		printf '%s\n' "$$digest" >"$(INPUT_ARTIFACTS)/inputs"; \
 	fi
 
@@ -96,5 +98,5 @@ input-build: setup
 		$(INPUT_MAKE) linux-dirclean mdriver-init-dirclean; \
 		printf '%s\n' "$$digest" >"$$state"; \
 	fi
-	@$(INPUT_MAKE) BR2_JLEVEL=$(JOBS) -j$(JOBS)
+	@$(INPUT_MAKE) BR2_JLEVEL=$(or $(MDP_JOBS),$(JOBS)) -j$(or $(MDP_JOBS),$(JOBS))
 	@$(MDRIVER_DIR)/scripts/publish-artifacts.sh "$(MDRIVER_INPUT_OUTPUT)" input

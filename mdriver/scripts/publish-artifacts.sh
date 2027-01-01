@@ -31,7 +31,7 @@ if [[ ${2:-} == input ]]; then
         echo "mDriver input: unexpected drivers or modules" >&2
         exit 1
     fi
-    rm -f "$artifacts_dir/SHA256SUMS"
+    rm -f "$artifacts_dir/SHA256SUMS" "$artifacts_dir/inputs"
 fi
 
 mkdir -p "$artifacts_dir"
