@@ -39,7 +39,7 @@ def main():
     project=Path(__file__).resolve().parents[1]
     domain=domain_input(root,project/'out/mdp/inputs/mochios-system')
     subprocess.run(['make','-C',str(project),'image',
-        f'CONFIG={project}/config/intel-hardware.toml',f'MNU_DIR={root}/core',
+        f'CONFIG={project}/config/x86_64-hardware.toml',f'MNU_DIR={root}/core',
         f'MOCHIOS_SYSTEM_DIR={root}/boot',f'MOCHIOS_SYSTEM_ELF={domain}',
         f'IMAGE={project}/out/mdp/hardware/mochiOS.img',f'PXE_DIR={project}/out/mdp/pxe',
         f'UEFI_NET_DIR={project}/out/mdp/uefi-net',

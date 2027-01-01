@@ -438,7 +438,7 @@ for my $name (qw(intel-storage-probe qemu-mdriver qemu-mdriver-inspection)) {
     like($@, qr/unprivileged driver role/, "$name cannot assign hardware to Linux");
 }
 
-for my $name (qw(intel-hardware qemu-system)) {
+for my $name (qw(x86_64-hardware qemu-system)) {
     my $profile = read_mboot_config("$FindBin::Bin/../config/$name.toml");
     ok($profile->{protected}, "$name requires IPM");
     is_deeply([map { $_->{role} } @{$profile->{domains}}], [qw(system ipm)], "$name domains");

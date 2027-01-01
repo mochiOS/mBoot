@@ -16,7 +16,7 @@ make qemu-test MNU_DIR=/path/to/mnu
 make device-io-test MNU_DIR=/path/to/mnu
 ```
 
-`config/intel-hardware.toml`はIntel実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
+`config/x86_64-hardware.toml`はAMD SVM / Intel VMX実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
 ### IPMの起動モジュール
 

@@ -15,12 +15,12 @@ make image
 mnuが別の場所にある場合は明示します。
 
 ```sh
-make image MNU_DIR=/path/to/mnu CONFIG=config/intel-hardware.toml
+make image MNU_DIR=/path/to/mnu CONFIG=config/x86_64-hardware.toml
 ```
 
 `mochiOS.img`は、USBメモリへそのまま書き込めるraw GPTディスクイメージです。EFI System PartitionにはmBoot、Launch Manifest、設定で選んだDomainイメージが入ります。
 
-mochiOSワークスペースからは、ルートで`make mboot`を実行します。通常の出力先は`out/mochiOS.img`です。
+mochiOSワークスペースではルートで`mmake image`を実行します。実機用は`out/images/hardware/mochiOS.img`です。AMD SVMとIntel VMXの選択は起動時に行います。
 
 - [mBoot の構成と mDriver の開発](docs/development.md)
 - [起動と Domain の検証](docs/verification.md)
