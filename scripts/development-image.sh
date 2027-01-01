@@ -9,7 +9,7 @@ fi
 mode=$1
 shift
 case $mode in
-    protected-block|protected-block-reject|system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
+    system-disk-images-live|protected-block|protected-block-reject|system-disk-profile-reject|system-disk-input-profile-reject|system-disk-input-dma-reject|system-disk-input-mmio-reject|system-disk-input-offset-reject|system-disk-input-group-reject|system-disk-display|system-disk-input|system-disk-data|system-disk-images|system-disk-images-reject|system-disk-images-last-reject|system-disk|system-disk-reject|system-disk-pages-reject|nvme-pages-reject|nvme-code-batch-pages|system-pages|system-code|system-code-reject|system-code-page-reject|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-batch|nvme-code-reject|nvme-code-batch-reject) ;;
     *) exit 2 ;;
 esac
 
@@ -36,7 +36,10 @@ prepare_rule() {
                 system-disk-input-offset-reject) options+=(--oversized-window offset) ;;
                 system-disk-input-mmio-reject) options+=(--oversized-window mmio) ;;
             esac
-            if [[ $mode == system-disk-input || $mode == system-disk-input-*-reject ]]; then
+            if [[ $mode == system-disk-images-live ]]; then
+                options+=(--window "${HV_CONFIG:?live input configuration required}")
+                export MBOOT_PCI_WINDOW="$WORK/input"
+            elif [[ $mode == system-disk-input || $mode == system-disk-input-*-reject ]]; then
                 options+=(--window "${HV_CONFIG:-$ROOT/config/qemu-system-input.toml}")
                 export MBOOT_PCI_WINDOW="$WORK/windows"
             elif [[ $mode == system-disk-display || $mode == system-disk-profile-reject ]]; then
@@ -51,7 +54,7 @@ prepare_rule() {
                     if [[ -s "$WORK/data.body" ]]; then export MBOOT_DATA_POLICY="$WORK/data"; fi
                     ;;
             esac
-            if [[ $mode != system-disk-display && $mode != system-disk-input ]]; then
+            if [[ $mode != system-disk-display && $mode != system-disk-input && $mode != system-disk-images-live ]]; then
                 python3 "$ROOT/scripts/sign-development-rule.py" "$WORK" --pages-only "${options[@]}"
                 return
             fi
@@ -64,7 +67,7 @@ prepare_rule() {
     read -r length base offset virtual < <(objdump -h "$kernel" | awk '$2 == ".text" {print $3,$5,$6,$4}')
     local linux_rules=false
     case "$mode" in
-        nvme-code-alt-linux*|protected-block*|system-disk-display|system-disk-input) linux_rules=true ;;
+        nvme-code-alt-linux*|protected-block*|system-disk-display|system-disk-input|system-disk-images-live) linux_rules=true ;;
     esac
     if [[ $mode == nvme-code-alt* || $linux_rules == true ]]; then
         nm --defined-only "$kernel" > "$WORK/symbols"

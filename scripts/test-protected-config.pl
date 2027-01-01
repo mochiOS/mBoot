@@ -304,6 +304,22 @@ open my $input_file, '<', $input_path or die "$input_path: $!\n";
 my $input_config = do { local $/; <$input_file> };
 close $input_file;
 
+# The live profile cannot inherit the display or storage VM.
+my $hid = $input_config =~ s/version = 9/version = 10/r;
+$hid =~ s/\[\[domains\]\]\s+id = (?:2|5)\n.*?(?=\[\[domains\]\])//sg;
+$hid =~ s/\[\[devices\]\].*?(?=\[\[devices\]\])//sg;
+my $hid_file = File::Temp->new();
+print {$hid_file} $hid;
+close $hid_file;
+my $live = read_mboot_config($hid_file->filename);
+is_deeply([map { $_->{id} } @{$live->{domains}}], [1, 4, 6], 'live input owners');
+is_deeply([map { $_->{kind} } @{$live->{devices}}], ['usb'], 'no storage or GPU');
+rejects($hid =~ s/kind = "usb"/kind = "block"/r, qr/invalid protected usb/);
+rejects($hid =~ s/domain = 6/domain = 1/r, qr/invalid protected usb/);
+rejects($hid =~ s/group = 5/group = 3/r, qr/invalid PCI window/);
+rejects($hid =~ s/isolated-passthrough/raw/r, qr/invalid protected usb/);
+rejects($hid =~ s/mboot.isolated_pci=1/mboot.isolated_pci=0/r, qr/invalid protected mDriver/);
+
 # 外部型の初期化だけでは機器構成と通信経路を増やさない。
 my $with_modules = $input_config =~ s/image = "ipm"/image = "ipm"\ninitramfs = "eam"\ninitramfs_path = '\\EFI\\MBOOT\\IPM.EAM'/r;
 rejects($objects . $input_config, qr/require protected IPM modules/);

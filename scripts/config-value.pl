@@ -23,8 +23,8 @@ if ($key eq 'display_slot') {
     exit 0;
 }
 if ($key eq 'input_slot') {
-    $config->{version} == 9 or die "isolated input profile required\n";
-    printf "0x%x\n", $config->{devices}[2]{requester} >> 3;
+    ($config->{version} == 9 || $config->{version} == 10) or die "isolated input profile required\n";
+    printf "0x%x\n", $config->{devices}[-1]{requester} >> 3;
     exit 0;
 }
 if ($key eq 'isolated_requester') {

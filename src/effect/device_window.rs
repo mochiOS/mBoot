@@ -65,7 +65,7 @@ impl Window {
         Ok((output, controller))
     }
 
-    fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
+    pub fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
         Self::authenticate_for(file, key, INPUT_PROFILE)
     }
 

@@ -31,26 +31,29 @@ def window_bodies(config, unregistered, input_fault=None):
     with config.open("rb") as stream:
         manifest = tomllib.load(stream)
     version = manifest["version"]
-    if input_fault and version != 9:
+    if input_fault and version not in (9, 10):
         raise ValueError("input window test requires the input profile")
-    if version not in (8, 9) or manifest["protected"] is not True:
+    if version not in (8, 9, 10) or manifest["protected"] is not True:
         raise ValueError("expected protected device configuration")
 
     # 署名の用途は機器の列挙順に依存させない。
     # 拒否試験では最後の契約だけを未登録にし、先行する表示の署名と用途を保つ。
-    expected = {"display": ("window", 255 if unregistered and version == 8 else 4)}
-    if version == 9:
+    expected = {} if version == 10 else {"display": ("window", 255 if unregistered and version == 8 else 4)}
+    if version in (9, 10):
         expected["usb"] = ("input", 255 if unregistered else 5)
 
     devices = [d for d in manifest["devices"] if d["profile"] == "isolated-passthrough"]
     if len(devices) != len(expected) or {d["kind"] for d in devices} != expected.keys():
         raise ValueError("unexpected device roles")
-    adapter, = [d for d in manifest["devices"] if d["profile"] == "mediated"]
-    if len(manifest["devices"]) != len(devices) + 1 or adapter["kind"] != "block":
+    adapters = [d for d in manifest["devices"] if d["profile"] == "mediated"]
+    if version == 10:
+        if len(manifest["devices"]) != 1 or devices[0]["domain"] != 6:
+            raise ValueError("expected only an isolated input controller")
+    elif len(adapters) != 1 or len(manifest["devices"]) != len(devices) + 1 or adapters[0]["kind"] != "block":
         raise ValueError("expected one storage adapter")
     for field in ("domain", "group", "requester"):
         values = [device[field] for device in devices]
-        if len(set(values)) != len(values) or adapter.get(field) in values:
+        if len(set(values)) != len(values) or any(a.get(field) in values for a in adapters):
             raise ValueError(f"shared PCI {field}")
 
     lifetime_ms = development_window_ms()
@@ -101,6 +104,15 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         for name, contents in window_bodies(config, unregistered, input_fault).items():
             (directory / (name + ".body")).write_bytes(contents)
             names.append(name)
+    input_only = "input" in names and "window" not in names
+    if input_only:
+        if driver_pair or pages_only or "data" in names or "driver" not in names or not pages.exists():
+            raise ValueError("live input requires System and one Linux driver without Data")
+        driver = directory / "driver.body"
+        candidate = driver.read_bytes()
+        if not candidate.startswith(b"mBoot-LinuxExec1"):
+            raise ValueError("expected a Linux executable list")
+        driver.write_bytes(b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", 6) + candidate[24:])
     for name in names:
         source = directory / (name + ".body")
         signed = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
@@ -108,7 +120,7 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
                 "-inkey", public, "-in", source, "-sigfile", "/dev/stdin", data=signed)
         (directory / name).write_bytes(source.read_bytes() + signed)
-    if "input" in names:
+    if "input" in names and "window" in names:
         windows = (directory / "window").read_bytes() + (directory / "input").read_bytes()
         (directory / "windows").write_bytes(windows)
     if driver_pair:
@@ -148,7 +160,7 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
             "-inkey", public, "-in", body, "-sigfile", "/dev/stdin", data=signature)
     first = body.read_bytes() + signature
-    if not driver_pair:
+    if not driver_pair and not input_only:
         (directory / "rule").write_bytes(first)
         return
 
@@ -186,6 +198,9 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
             "-inkey", public, "-in", second_body, "-sigfile", "/dev/stdin",
             data=second_signature)
     second = second_body.read_bytes() + second_signature
+    if input_only:
+        (directory / "rule").write_bytes(second)
+        return
     bundle = b"mBoot-CodeSet-1\0" + pack("<I", 2)
     bundle += pack("<II", 5, len(first)) + first
     bundle += pack("<II", 6, len(second)) + second
