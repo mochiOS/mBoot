@@ -46,6 +46,7 @@ impl Admission {
         process: bool,
         private_application: bool,
         drivers: &[usize],
+        input_count: usize,
         data: bool,
         mediated: bool,
         pages: &'static mut [u64],
@@ -100,9 +101,10 @@ impl Admission {
             .iter()
             .position(|item| item.domain.role() == DomainRole::System)
             .ok_or(Error::InvalidState)?;
-        let live_input = super::LIVE_DATA.is_some() && matches!(drivers, [i]
-            if domains[*i].domain.id().get() == 6 && !super::BOOT_LINUX_EXEC.is_empty());
-        if super::LIVE_DATA.is_some() && (domains.len() != 2 + usize::from(live_input)
+        // 署名を確認した入力端点と同数の専用 VM だけを受け入れる。
+        let live_input = super::LIVE_DATA.is_some() && !super::BOOT_LINUX_EXEC.is_empty()
+            && drivers.len() == input_count && matches!(input_count, 1 | 2);
+        if super::LIVE_DATA.is_some() && (domains.len() != 2 + if live_input { input_count } else { 0 }
             || system_channel || system_change || data || mediated || process || private_application)
         {
             return Err(Error::InvalidState);

@@ -228,7 +228,8 @@ sub read_mboot_config {
         exists $root{$key} or die "$path: missing $key\n";
     }
     my $isolated = $root{version} == 7;
-    my $hid = $root{version} == 10;
+    my $pair = $root{version} == 11;
+    my $hid = $root{version} == 10 || $pair;
     my $input = $root{version} == 9;
     my $display = $root{version} == 8 || $input;
     my $windows = $display + $input;
@@ -379,7 +380,7 @@ sub read_mboot_config {
         my @direct = @devices;
         my $adapter = $hid ? {} : shift @direct;
         if ($hid) {
-            $root{protected} && @direct == 1 && @domains == 3 && !@channels
+            $root{protected} && @direct == 1 + $pair && @domains == 3 + $pair && !@channels
                 && (grep { $_->{role} eq 'system' && $_->{id} == 1 && exists $_->{initramfs} } @domains)
                 && (grep { $_->{role} eq 'ipm' && $_->{id} == 4 } @domains)
                 && !(grep { !$_->{required} || !$_->{autostart} || $_->{capabilities} ||
@@ -394,7 +395,7 @@ sub read_mboot_config {
         my %assigned = $hid ? () : ($adapter->{requester} => 1);
         for my $index (0 .. $#direct) {
             my $window = $direct[$index];
-            my $owner = $hid ? 6 : 5 + $index;
+            my $owner = $hid && !$pair ? 6 : 5 + $index;
             my $kind = ($hid || $index) ? 'usb' : 'display';
             ($window->{profile} // '') eq 'isolated-passthrough'
                 && ($window->{kind} // '') eq $kind && $window->{required}
@@ -405,6 +406,10 @@ sub read_mboot_config {
                 or die "$path: invalid protected $kind topology\n";
 
             validate_window($path, $adapter, $window);
+        }
+        if ($pair) {
+            $direct[0]{group} != $direct[1]{group} && !grep { exists $_->{input_slots} } @direct
+                or die "$path: expected two independent input controllers\n";
         }
         if ($hid && exists $direct[0]{input_slots}) {
             my $slots = $direct[0]{input_slots};

@@ -146,6 +146,31 @@ class InputPolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy(interrupt_mode="auto")
 
+    def test_input_pair_requires_independent_signed_endpoints(self):
+        import runpy
+
+        scripts = Path(__file__).resolve().parent
+        bodies = runpy.run_path(str(scripts / "sign-development-rule.py"))["window_bodies"]
+        config = scripts.parent / "config/qemu-input-pair.toml"
+        records = bodies(config, False)
+        self.assertEqual(list(records), ["input", "input-peer"])
+        for index, body in enumerate(records.values()):
+            policy = body[len(b"mBoot-PCI-Window-1"):]
+            self.assertEqual(policy[1], 5)
+            self.assertEqual(int.from_bytes(policy[12:16], "little"), 5 + index)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            altered = Path(tmp) / "config.toml"
+            for old, new in (("domain = 6", "domain = 5"), ("group = 5", "group = 4"),
+                             ("0x38", "0x30"), ("version = 11", "version = 10"),
+                             ("group = 5", "group = 5\ninput_slots = 240")):
+                altered.write_text(config.read_text().replace(old, new))
+                with self.assertRaises(ValueError):
+                    bodies(altered, False)
+                result = subprocess.run([scripts / "config-value.pl", altered, "input_slot"],
+                                        capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+
     def test_live_input_slots_only_change_requester_and_group(self):
         import runpy
         bodies = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["window_bodies"]

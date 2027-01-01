@@ -254,6 +254,10 @@ mdriver-test:
 		MDRIVER_KERNEL="$(MDRIVER_KERNEL)" MDRIVER_INITRAMFS="$(MDRIVER_INITRAMFS)" \
 		scripts/test-device-io.sh protected
 
+.PHONY: input-pair-test
+input-pair-test:
+	python3 scripts/build-mdp.py --input-pair-test
+
 qemu-test:
 	$(MAKE) image TEST_QEMU_BOOTSTRAP=1 CONFIG="$(CURDIR)/config/qemu.toml" IMAGE="$(OUTPUT_DIR)/qemu.img"
 	RING_BOOTSTRAP_DOMAIN_ELF="$(MOCHIOS_SYSTEM_DIR)/target/x86_64-unknown-none/release/ring-bootstrap" \
@@ -291,6 +295,7 @@ help:
 	@echo '  make system-data-flush-failure-test  Verify quarantine when the Data flush fails'
 	@echo '  make system-login-test    Verify the secure login screen on a temporary Data copy'
 	@echo '  make system-desktop-test  Check signed startup through Binder.app'
+	@echo '  make input-pair-test      Verify two isolated USB input VMs on AMD-V with KVM'
 	@echo '  make system-input-test    Check the dedicated USB VM and both shared page endpoints'
 	@echo '  make system-input-failure-test  Verify both device groups are quarantined'
 	@echo '  make system-window-replay-test Reject a previous boot display and input renewal'

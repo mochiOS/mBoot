@@ -9,6 +9,7 @@ const ISOLATED_VERSION: u16 = 7;
 const DISPLAY_VERSION: u16 = 8;
 const INPUT_VERSION: u16 = 9;
 const LIVE_INPUT_VERSION: u16 = 10;
+const INPUT_PAIR_VERSION: u16 = 11;
 pub const ISOLATED_DMA_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEVICE_WINDOW_BYTES: u64 = 256 * 1024;
 const ISOLATED_COMMAND: &str =
@@ -146,7 +147,7 @@ impl ManifestDevice {
 
     pub const fn is_isolated_input(self) -> bool {
         self.valid_placement()
-            && self.domain_id == crate::effect::isolated::DRIVER + 1
+            && (self.domain_id == crate::effect::isolated::DRIVER || self.domain_id == crate::effect::isolated::DRIVER + 1)
             && matches!(self.kind, ManifestDeviceKind::Usb)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
     }
@@ -253,7 +254,7 @@ impl<'a> LaunchManifest<'a> {
             return Err(Error::ManifestDigestMismatch);
         }
         if bytes.get(..8) != Some(MANIFEST_MAGIC.as_slice())
-            || !matches!(read_u16(bytes, 8)?, MANIFEST_VERSION | ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION | LIVE_INPUT_VERSION)
+            || !matches!(read_u16(bytes, 8)?, MANIFEST_VERSION | ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION | LIVE_INPUT_VERSION | INPUT_PAIR_VERSION)
             || usize::from(read_u16(bytes, 10)?) != MANIFEST_HEADER_SIZE
             || usize::from(read_u16(bytes, 12)?) != DOMAIN_ENTRY_SIZE
         {
@@ -264,8 +265,9 @@ impl<'a> LaunchManifest<'a> {
         let device_count = usize::from(read_u16(bytes, 24)?);
         let isolated = read_u16(bytes, 8)? == ISOLATED_VERSION;
         let input = read_u16(bytes, 8)? == INPUT_VERSION;
-        let hid = read_u16(bytes, 8)? == LIVE_INPUT_VERSION;
-        if hid && (domain_count != 3 || device_count != 1 || event_channel_count != 0) {
+        let pair = read_u16(bytes, 8)? == INPUT_PAIR_VERSION;
+        let hid = pair || read_u16(bytes, 8)? == LIVE_INPUT_VERSION;
+        if hid && (domain_count != 2 + device_count || device_count != 1 + usize::from(pair) || event_channel_count != 0) {
             return Err(Error::InvalidManifest);
         }
         let display = input || read_u16(bytes, 8)? == DISPLAY_VERSION;
@@ -321,7 +323,8 @@ impl<'a> LaunchManifest<'a> {
             let domain = manifest.domain(index)?;
             if hid && (!domain.is_required() || !domain.auto_starts() || domain.capabilities != 0
                 || domain.vcpu_count != 1 || domain.restart_policy != ManifestRestartPolicy::Never
-                || !matches!((domain.id, domain.role), (1, ManifestDomainRole::System)
+                || !(pair && (domain.id, domain.role) == (5, ManifestDomainRole::Driver))
+                    && !matches!((domain.id, domain.role), (1, ManifestDomainRole::System)
                     | (4, ManifestDomainRole::Ipm) | (6, ManifestDomainRole::Driver))
                 || domain.id == 1 && domain.initramfs_path.is_none())
             {
@@ -387,7 +390,8 @@ impl<'a> LaunchManifest<'a> {
                 .domain_by_id(device.domain_id)
                 .ok_or(Error::InvalidManifest)?;
             if hid {
-                if !device.is_isolated_input() || !valid_driver_memory(owner.memory_size) {
+                let expected = if pair { 5 + index as u32 } else { 6 };
+                if !device.is_isolated_input() || device.domain_id != expected || !valid_driver_memory(owner.memory_size) {
                     return Err(Error::InvalidManifest);
                 }
             } else if display {
@@ -396,7 +400,7 @@ impl<'a> LaunchManifest<'a> {
                     && device.is_writable() && device.is_required();
                 let output = index == 1 && device.is_isolated_display()
                     && valid_driver_memory(owner.memory_size);
-                let controller = input && index == 2 && device.is_isolated_input()
+                let controller = input && index == 2 && device.domain_id == 6 && device.is_isolated_input()
                     && valid_driver_memory(owner.memory_size);
                 if !data && !output && !controller {
                     return Err(Error::InvalidManifest);
@@ -743,7 +747,7 @@ impl<'a> LaunchManifest<'a> {
             || role == ManifestDomainRole::Driver
                 && (image_format != ManifestImageFormat::LinuxPvh
                     || initramfs_path.is_none()
-                    || if matches!(read_u16(self.bytes, 8)?, ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION | LIVE_INPUT_VERSION) {
+                    || if matches!(read_u16(self.bytes, 8)?, ISOLATED_VERSION | DISPLAY_VERSION | INPUT_VERSION | LIVE_INPUT_VERSION | INPUT_PAIR_VERSION) {
                         command_line != ISOLATED_COMMAND
                     } else {
                         !valid_driver_command_line(command_line)
@@ -877,7 +881,11 @@ impl<'a> LaunchManifest<'a> {
                 && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme())
                 && !(matches!(read_u16(self.bytes, 8)?, DISPLAY_VERSION | INPUT_VERSION)
                     && device.is_isolated_display())
-                && !(matches!(read_u16(self.bytes, 8)?, INPUT_VERSION | LIVE_INPUT_VERSION) && device.is_isolated_input()))
+                && !(device.is_isolated_input() && match read_u16(self.bytes, 8)? {
+                    INPUT_VERSION | LIVE_INPUT_VERSION => device.domain_id == 6,
+                    INPUT_PAIR_VERSION => device.domain_id == 5 + index as u32,
+                    _ => false,
+                }))
             || device.domain_id == 0
             || (device.requester == AUTO_REQUESTER
                 && (device.segment != 0

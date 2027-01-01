@@ -706,9 +706,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         return Status::SECURITY_VIOLATION;
     }
     let input_device = live_input.or_else(|| manifest.device(2).ok().filter(|device| device.is_isolated_input()));
+    let second_input = live_input.and_then(|_| manifest.device(1).ok()).filter(|d| d.is_isolated_input());
+    if second_input.is_some() && backend != BackendKind::AmdSvm {
+        return Status::UNSUPPORTED;
+    }
     use mboot::effect::device_window::{Window, DISPLAY_PROFILE, INPUT_PROFILE};
     // Keep the same dense slot order for admission and subsequent PCI claims.
-    let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device)]
+    let roles = [(DISPLAY_PROFILE, display_device), (INPUT_PROFILE, input_device), (INPUT_PROFILE, second_input)]
         .into_iter().filter_map(|(profile, device)| device.map(|d| (profile, d)));
     let window_count = roles.clone().count();
     let Ok(mut windows) = reserve_vec(window_count) else {
@@ -718,7 +722,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let Some(key) = CODE_RULE_KEY else {
             return Status::SECURITY_VIOLATION;
         };
-        let verified = if live_input.is_some() && has_physical {
+        let verified = if second_input.is_some() {
+            Window::authenticate_inputs(BOOT_PCI_WINDOW, key).map(|(a, b)| windows.extend([a, b]))
+        } else if live_input.is_some() && has_physical {
             Window::authenticate_input(BOOT_PCI_WINDOW, key).map(|input| windows.push(input))
         } else if live_input.is_some() {
             Window::authenticate_input(Window::input_records(BOOT_PCI_WINDOW).next().unwrap_or_default(), key)
@@ -1162,7 +1168,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         None
     };
     #[cfg(feature = "ea-protected")]
-    let mut input = if input_device.is_some() {
+    let mut inputs = [None, None];
+    #[cfg(feature = "ea-protected")]
+    for (slot, device) in [input_device, second_input].into_iter().flatten().enumerate() {
         let Some(topology) = iommu_topology.as_mut() else { return Status::SECURITY_VIOLATION };
         let host = match allocate_zeroed_pages(boot_services, 1) {
             Ok(base) => base,
@@ -1172,13 +1180,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
         let reader = prepared_domains.iter().position(|vm| vm.role == DomainRole::System).unwrap();
-        let Some(&driver) = direct_indices.iter().find(|&&i| prepared_domains[i].id == 6) else {
+        let Some(&driver) = direct_indices.iter().find(|&&i| prepared_domains[i].id == device.domain_id) else {
             return Status::SECURITY_VIOLATION;
         };
-        Some(ea_input::Channel::new(host, ipm_index.unwrap(), driver, reader))
-    } else {
-        None
-    };
+        inputs[slot] = Some(ea_input::Channel::new(host, ipm_index.unwrap(), driver, reader, slot));
+    }
     let isolated_table_pages = direct_pci.then_some(nested_pages);
     let intel_input = live_input.is_some() && backend == BackendKind::IntelVmx;
     let irq_region = if intel_input {
@@ -1220,11 +1226,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let firmware_framebuffer = display::framebuffer_info();
     #[cfg(feature = "ea-protected")]
     if live_input.is_some() {
-        let (Some(events), Some(info)) = (input.as_mut(), firmware_framebuffer) else {
-            return Status::SECURITY_VIOLATION;
-        };
-        if events.region.place_after_framebuffer(info.size).is_err() {
-            return Status::SECURITY_VIOLATION;
+        let Some(info) = firmware_framebuffer else { return Status::SECURITY_VIOLATION };
+        for events in inputs.iter_mut().flatten() {
+            if events.place_after_framebuffer(info.size).is_err() {
+                return Status::SECURITY_VIOLATION;
+            }
         }
     }
     let display_assignment_requested = device_policies
@@ -1272,7 +1278,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             irq_region,
             (flush_pages, if flush_pages == 0 { 0 } else { 2 }),
             surface.as_ref().map_or((0, 0), |s| (s.region.host, ea_display::PAGES as usize)),
-            input.as_ref().map_or((0, 0), |i| (i.region.host, 1)),
+            inputs[0].as_ref().map_or((0, 0), |i| (i.region.host, 1)),
+            inputs[1].as_ref().map_or((0, 0), |i| (i.region.host, 1)),
         ];
         if let Err(status) = check_boot_pages(
             &prepared_domains, &shared, &linux_private, iommu_topology.as_ref(), &iommu_resources,
@@ -1381,7 +1388,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     // Select once after firmware exit. The chosen signed record passes
     // through the same isolation, ownership, BAR and renewal checks.
-    if let Some(owner) = live_input.filter(|d| d.physical_id.is_none()) {
+    if let Some(owner) = live_input.filter(|d| second_input.is_none() && d.physical_id.is_none()) {
         let selected = CODE_RULE_KEY.and_then(|key|
             Window::select_input(BOOT_PCI_WINDOW, key, quarantine.inventory()))
             .unwrap_or_else(|| halt_with_error("No unique signed USB controller", mboot::Error::DeviceQuarantineFailed));
@@ -1489,7 +1496,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             // 全 BlockIO 参照の解放、UEFI 終了、DMA 停止、両領域の検証後に限る。
             let media = system_disk.as_ref().and_then(ea_disk::Image::media)
                 .unwrap_or_else(|| halt_with_error("USB media still in use", mboot::Error::DeviceQuarantineFailed));
-            let input = windows[0].requester();
+            let input = windows.iter().find(|w| w.requester() == media.controller).unwrap_or(&windows[0]).requester();
             if !quarantine.inventory().iter().any(|f| {
                 f.requester == media.controller && (f.class, f.subclass) == (0x0c, 3)
                     && (u32::from(f.vendor) | (u32::from(f.device) << 16)) == media.identity
@@ -2121,7 +2128,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     #[cfg(feature = "ea-protected")]
-    if let Some(channel) = &input {
+    for channel in inputs.iter().flatten() {
         if let Err(error) = channel.region.prepare(&mut runtime_domains) {
             halt_with_error("Input inspection window", error);
         }
@@ -2129,14 +2136,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     let mut input_offered = false;
     #[cfg(feature = "ea-protected")]
-    let plans: &[[u8; 24]] = match (&surface, &input) {
-        (Some(pixels), Some(events)) => &[
-            pixels.region.plan(&runtime_domains),
-            events.region.plan(&runtime_domains),
-        ],
-        (Some(pixels), None) => &[pixels.region.plan(&runtime_domains)],
-        (None, None) => &[],
-        (None, Some(events)) => &[events.region.plan(&runtime_domains)],
+    let mut plan_buffer = [[0u8; 24]; 2];
+    #[cfg(feature = "ea-protected")]
+    let plans = {
+        let regions = surface.iter().map(|s| &s.region).chain(inputs.iter().flatten().map(|c| &c.region));
+        for (plan, region) in plan_buffer.iter_mut().zip(regions) {
+            *plan = region.plan(&runtime_domains);
+        }
+        &plan_buffer[..windows.len()]
     };
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
@@ -2281,7 +2288,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     #[cfg(feature = "ea-protected")]
     // Admission must not invoke the firmware allocator after ExitBootServices.
     let mut exec = ea_exec::Admission::new(
-        &runtime_domains, system_change, system_channel, process, private_application, &direct_indices, data_disk,
+        &runtime_domains, system_change, system_channel, process, private_application, &direct_indices,
+        inputs.iter().flatten().count(), data_disk,
         block_adapter && system_disk.is_some(), exec_pages.leak(), control_epoch,
     )
         .unwrap_or_else(|error| halt_with_error("System executable list", error));
@@ -2429,7 +2437,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if interrupted {
             // DMA を止めたら、機器のリセットやログ出力より先に両端の共有を外す。
-            let regions = [input.take().map(|c| c.region), surface.take().map(|s| s.region)];
+            let regions = [
+                inputs[0].take().map(|c| c.region),
+                surface.take().map(|s| s.region).or_else(|| inputs[1].take().map(|c| c.region)),
+            ];
             let (cutoff, revoked) = pci_shutdown.stop_with(
                 issue_stop.unwrap_or_else(timer::now),
                 &mut runtime_domains,
@@ -2581,7 +2592,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             let available = completed.is_none() && !runnable[ipm];
             if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
                 let sent = ea_lease::request(
-                    &runtime_domains, ipm, surface.as_ref(), input.as_ref(), dma_remapper.as_ref(),
+                    &runtime_domains, ipm, surface.as_ref(), &inputs, dma_remapper.as_ref(),
                     &pci_assignments, &quarantine,
                     &assignments, &windows, &measured, ticket, limit.boot_epoch(),
                 );
@@ -3045,7 +3056,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
 
             // IPM の許可後も、mBoot が共有先と機器を再確認するまで延長しない。
-            if ea_lease::checked_plans(&runtime_domains, surface.as_ref(), input.as_ref(), &windows).is_none()
+            if ea_lease::checked_plans(&runtime_domains, surface.as_ref(), &inputs, &windows).is_none()
                 || !ea_lease::devices_match(
                     &runtime_domains, dma_remapper.as_ref(), &pci_assignments, &quarantine, &assignments, &windows,
                 )
@@ -3067,7 +3078,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_input::APPROVE {
             let published = surface.as_ref().map_or(input_offered, |pixels| pixels.region.published());
-            let Some(channel) = input.as_mut().filter(|_| published && ipm_index == Some(index)) else {
+            let Some(channel) = inputs.get_mut(vm_exit.arg2 as usize).and_then(Option::as_mut)
+                .filter(|_| published && ipm_index == Some(index)) else {
                 runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
                 continue;
             };
@@ -3089,10 +3101,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_input::DESCRIBE {
-            runtime.pending_result = match input.as_mut() {
-                Some(channel) => channel.describe(index, runtime, vm_exit).unwrap_or(HYPERCALL_INVALID_ARGUMENT),
-                None => HYPERCALL_UNSUPPORTED,
-            };
+            let channel = inputs.iter_mut().flatten().find(|channel| channel.accepts(index, vm_exit.arg0));
+            runtime.pending_result = channel.and_then(|c| c.describe(index, runtime, vm_exit))
+                .unwrap_or(if inputs[0].is_some() { HYPERCALL_INVALID_ARGUMENT } else { HYPERCALL_UNSUPPORTED });
             continue;
         }
         #[cfg(feature = "ea-protected")]
@@ -3506,10 +3517,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 volume.offer(runtime, quarantine.inventory(), &windows, &measured[..windows.len()], plans)
                     .unwrap_or(HYPERCALL_INVALID_ARGUMENT)
             } else if live_input.is_some() {
-                let mut buffer = [0u8; 2 * mboot::effect::device_window::MAX_OBSERVATION + 24];
-                let record = &mut buffer[..2 * windows[0].span() + 24];
+                let mut buffer = [0u8; 4 * mboot::effect::device_window::MAX_OBSERVATION + 48];
+                let record = &mut buffer[..windows.iter().map(|w| 2 * w.span() + 24).sum::<usize>()];
                 if input_offered || mboot::effect::device_window::encode_windows(
-                    record, &windows, &measured[..1], plans,
+                    record, &windows, &measured[..windows.len()], plans,
                 ) != Some(record.len()) {
                     HYPERCALL_INVALID_ARGUMENT
                 } else if let Some(page) = ea_control_page(runtime, record.len() as u64) {
@@ -4581,7 +4592,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                     #[cfg(feature = "ea-protected")]
                     if runtime.domain.role() == DomainRole::Ipm {
                         if surface.as_ref().is_some_and(|pixels| !pixels.region.published())
-                            || input.as_ref().is_some_and(|channel| !channel.region.published())
+                            || inputs.iter().flatten().any(|channel| !channel.region.published())
                             || data.as_ref().is_some_and(|volume| !volume.offered)
                             || block_access.is_some_and(|access| access != mboot::effect::BlockAccess::Offered)
                             || assignments.iter().any(|access| access.phase() != Phase::Offered)

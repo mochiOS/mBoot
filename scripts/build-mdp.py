@@ -16,8 +16,13 @@ import tomllib
 def domain_input(root, destination):
     """Materialize the exact domain from the declared, verified MDP prerequisite."""
     sys.path.insert(0,str(root/'tools/mdp/src'))
-    from mdp.cli import digest, require, verify, relative
+    from mdp.cli import require
     require('boot-hardware' in json.loads(os.environ['MDP_REQUIRES']), 'boot-hardware must be a declared prerequisite')
+    return verified_domain(root, destination)
+
+
+def verified_domain(root, destination):
+    from mdp.cli import digest, require, verify, relative
     receipt=json.loads((root/'.mdp/builds.json').read_text())['boot-hardware']
     archive=root/relative(receipt['artifact'])
     require(digest(archive)==receipt['sha256'], 'boot-hardware artifact changed')
@@ -84,7 +89,7 @@ def live_media(root, project, domain, work, profile, config):
         raise ValueError('missing or escaping live executable')
     env['MBOOT_EXEC_IMAGES'] = os.pathsep.join(map(str, images))
     scripts = project / 'scripts'
-    if config['version'] == 10:
+    if config['version'] in (10, 11):
         env.update(HV_CONFIG=str(profile),
                    MOCHIOS_SYSTEM_ELF=str(domain),
                    MOCHIOS_INITFS=str(root / 'out/images/system/initfs.img'))
@@ -162,11 +167,40 @@ def main():
     project=Path(__file__).resolve().parents[1]
     domain=domain_input(root,project/'out/mdp/inputs/mochios-system')
     profile, config = hardware_profile(root, project)
+    build_image(root, project, domain, profile, config, project / 'out/mdp')
+
+
+def input_pair_test():
+    project = Path(__file__).resolve().parents[1]
+    root = project.parent
+    sys.path.insert(0, str(root / 'tools/mdp/src'))
+    profile = project / 'config/qemu-input-pair.toml'
+    config = tomllib.loads(profile.read_text())
+    if config['version'] != 11 or config['protected'] is not True:
+        raise ValueError('expected protected input pair')
+
+    reports = root / 'out/reports/mboot'
+    reports.mkdir(parents=True, exist_ok=True)
+    report = Path(tempfile.mkdtemp(prefix='input-pair.', dir=reports))
+    print(f'Input pair evidence: {report}', flush=True)
+    with tempfile.TemporaryDirectory() as work:
+        output = Path(work)
+        domain = verified_domain(root, output / 'mochios-system')
+        build_image(root, project, domain, profile, config, output)
+        env = dict(os.environ, HV_USB_BOOT='1', HV_USB_HID='1', HV_ACCEL='kvm',
+                   HV_TIMEOUT_SECONDS='150', HV_MEMORY_MIB='4096', HV_CONFIG=str(profile),
+                   HV_DISK_IMAGE=str(output / 'hardware/mochiOS.img'),
+                   HV_SERIAL_LOG=str(report / 'serial.log'))
+        env.setdefault('HV_CPUS', '2')
+        subprocess.run(['bash', project / 'scripts/test-image.sh'], env=env, check=True)
+
+
+def build_image(root, project, domain, profile, config, output):
     command = ['make','-C',str(project),'image',
         f'CONFIG={profile}',f'MNU_DIR={root}/core',
         f'MOCHIOS_SYSTEM_DIR={root}/boot',f'MOCHIOS_SYSTEM_ELF={domain}',
-        f'IMAGE={project}/out/mdp/hardware/mochiOS.img',f'PXE_DIR={project}/out/mdp/pxe',
-        f'UEFI_NET_DIR={project}/out/mdp/uefi-net',
+        f'IMAGE={output}/hardware/mochiOS.img',f'PXE_DIR={output}/pxe',
+        f'UEFI_NET_DIR={output}/uefi-net' if config['version'] != 11 else 'UEFI_NET_DIR=',
         f'MOCHIOS_INITFS={root}/out/images/system/initfs.img',
         f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img']
     with tempfile.TemporaryDirectory() as work:
@@ -176,7 +210,7 @@ def main():
                    MBOOT_SIGN_CERT=str(cert),
                    MBOOT_REQUIRE_SECURE_BOOT='1' if 'REQUIRE_UEFI_SECURE_BOOT=y' in
                    (root / '.config').read_text().splitlines() else '0')
-        if config['version'] != 10:
+        if config['version'] not in (10, 11):
             subprocess.run(command, check=True, env=env)
             return
 
@@ -194,6 +228,8 @@ def main():
             command = ['bash', project / 'scripts/development-image.sh',
                        'system-disk-images-live', *command]
             subprocess.run(command, check=True, env=env)
+            if config['version'] == 11:
+                shutil.copyfile(Path(work) / 'mochiOS.cer', output / 'hardware/mochiOS.cer')
             if verified_input(artifacts) != expected:
                 raise ValueError('input VM changed during image assembly')
         finally:
@@ -204,7 +240,9 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--hardware-profile']:
         project = Path(__file__).resolve().parents[1]
         print(hardware_profile(project.parent, project)[0])
+    elif sys.argv[1:] == ['--input-pair-test']:
+        input_pair_test()
     elif len(sys.argv) == 1:
         main()
     else:
-        raise SystemExit('usage: build-mdp.py [--hardware-profile]')
+        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test]')

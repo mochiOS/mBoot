@@ -33,20 +33,24 @@ def window_bodies(config, unregistered, input_fault=None):
     version = manifest["version"]
     if input_fault and version not in (9, 10):
         raise ValueError("input window test requires the input profile")
-    if version not in (8, 9, 10) or manifest["protected"] is not True:
+    if version not in (8, 9, 10, 11) or manifest["protected"] is not True:
         raise ValueError("expected protected device configuration")
 
     # 署名の用途は機器の列挙順に依存させない。
     # 拒否試験では最後の契約だけを未登録にし、先行する表示の署名と用途を保つ。
-    expected = {} if version == 10 else {"display": ("window", 255 if unregistered and version == 8 else 4)}
-    if version in (9, 10):
+    expected = {} if version in (10, 11) else {"display": ("window", 255 if unregistered and version == 8 else 4)}
+    if version in (9, 10, 11):
         expected["usb"] = ("input", 255 if unregistered else 5)
 
     devices = [d for d in manifest["devices"] if d["profile"] == "isolated-passthrough"]
-    if len(devices) != len(expected) or {d["kind"] for d in devices} != expected.keys():
+    if len(devices) != len(expected) + (version == 11) or {d["kind"] for d in devices} != expected.keys():
         raise ValueError("unexpected device roles")
     adapters = [d for d in manifest["devices"] if d["profile"] == "mediated"]
-    if version == 10:
+    if version == 11:
+        if (len(manifest["devices"]) != 2 or [d["domain"] for d in devices] != [5, 6]
+                or any("input_slots" in d for d in devices)):
+            raise ValueError("expected two fixed input controllers")
+    elif version == 10:
         if len(manifest["devices"]) != 1 or devices[0]["domain"] != 6:
             raise ValueError("expected only an isolated input controller")
     elif len(adapters) != 1 or len(manifest["devices"]) != len(devices) + 1 or adapters[0]["kind"] != "block":
@@ -58,8 +62,11 @@ def window_bodies(config, unregistered, input_fault=None):
 
     lifetime_ms = development_window_ms()
     bodies = {}
-    for kind, (name, profile) in expected.items():
-        device, = [item for item in devices if item["kind"] == kind]
+    for device in devices:
+        kind = device["kind"]
+        name, profile = expected[kind]
+        if version == 11 and device["domain"] == 6:
+            name = "input-peer"
         driver, = [d for d in manifest["domains"] if d["id"] == device["domain"]]
         if driver["role"] != "driver" or device["segment"] != 0:
             raise ValueError("expected dedicated PCI owner")
@@ -144,7 +151,12 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
             (directory / (name + ".body")).write_bytes(contents)
             names.append(name)
     input_only = "input" in names and "window" not in names
-    if input_only:
+    paired_input = "input-peer" in names
+    if paired_input:
+        if driver_pair or pages_only or "data" in names or "driver" not in names or not pages.exists():
+            raise ValueError("two input controllers require a live System image")
+        driver_pair = True
+    elif input_only:
         if driver_pair or pages_only or "data" in names or "driver" not in names or not pages.exists():
             raise ValueError("live input requires System and one Linux driver without Data")
         driver = directory / "driver.body"
@@ -207,7 +219,7 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         return
 
     second = sign_input_code(directory, body, public, key)
-    if input_only:
+    if input_only and not paired_input:
         intel = sign_input_code(directory, directory / "vmx.body", public, key)
         # 同じ公開鍵で署名した独立の一覧。IPM は稼働中の CPUID と各規則を照合する。
         pair = b"mBoot-CpuPair-1\0" + pack("<II", len(second), len(intel))

@@ -216,7 +216,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     # Boot the exported GPT, with no second system drive and no host writes.
     [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
     controller=qemu-xhci,id=stick
-    if [[ $VERSION == 10 ]]; then
+    if [[ ($VERSION == 10 || $VERSION == 11) ]]; then
         input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
         if [[ -n ${HV_USB_SLOT:-} ]]; then
             [[ $HV_USB_SLOT =~ ^([4-9]|1[0-9]|2[0-9]|30)$ ]] || exit 2
@@ -234,14 +234,20 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     fi
     BOOT_ARGS+=(-device "usb-storage,bus=$media_bus.0,port=1,drive=disk,bootindex=1")
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
-        [[ $VERSION == 10 ]] || exit 2
+        [[ ($VERSION == 10 || $VERSION == 11) ]] || exit 2
         # No emulated PS/2 device may satisfy the USB interaction test.
         QEMU_MACHINE+=,i8042=off
-        BOOT_ARGS+=(-device usb-kbd,id=keyboard,bus=stick.0 -device usb-mouse,id=pointer,bus=stick.0)
+        pointer_bus=stick
+        if [[ $VERSION == 11 ]]; then
+            [[ $IOMMU_TEST == amd && -z ${HV_USB_SLOT:-} ]] || exit 2
+            BOOT_ARGS+=(-device qemu-xhci,id=peer,addr=0x6)
+            pointer_bus=peer
+        fi
+        BOOT_ARGS+=(-device usb-kbd,id=keyboard,bus=stick.0 -device "usb-mouse,id=pointer,bus=$pointer_bus.0")
     fi
     case "$IOMMU_TEST" in
         amd) iommu=amd-iommu
-             if [[ $VERSION == 10 ]]; then
+             if [[ ($VERSION == 10 || $VERSION == 11) ]]; then
                  QEMU_MACHINE+=,kernel-irqchip=split
                  iommu+=,intremap=on
                  if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
@@ -251,7 +257,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
              BOOT_ARGS+=(-device "$iommu"); backend=AmdSvm; remapper=AmdVi ;;
         intel) QEMU_MACHINE+=,kernel-irqchip=split
                iommu=intel-iommu,intremap=on
-               if [[ $VERSION == 10 ]]; then iommu+=,aw-bits=48; fi
+               if [[ ($VERSION == 10 || $VERSION == 11) ]]; then iommu+=,aw-bits=48; fi
                BOOT_ARGS+=(-device "$iommu"); backend=IntelVmx; remapper=IntelVtd ;;
         *) exit 2 ;;
     esac
@@ -931,7 +937,7 @@ reached_expected_state() {
 
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" 2>/dev/null; then
-        if [[ $VERSION == 10 ]]; then
+        if [[ ($VERSION == 10 || $VERSION == 11) ]]; then
             tail -24 "$SERIAL_LOG" >&2
             exit 1
         fi
@@ -945,10 +951,10 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"; then
         marker_ready=0
     fi
-    if [[ $VERSION == 8 || $VERSION == 9 || $VERSION == 10 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
+    if [[ $VERSION == 8 || $VERSION == 9 || ($VERSION == 10 || $VERSION == 11) ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
         marker_ready=0
     fi
-    if [[ $VERSION == 9 || $VERSION == 10 ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
+    if [[ $VERSION == 9 || ($VERSION == 10 || $VERSION == 11) ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
         marker_ready=0
     fi
     if reached_expected_state 2>/dev/null \
@@ -1092,13 +1098,21 @@ if [[ $PROTECTED == 1 ]]; then
             grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"
-        elif [[ $VERSION == 10 && ${HV_USB_BOOT:-0} == 1 ]]; then
+        elif [[ ($VERSION == 10 || $VERSION == 11) && ${HV_USB_BOOT:-0} == 1 ]]; then
             readiness='[mBoot] IPM ready; protected dispatch enabled'
             if [[ $IOMMU_TEST == intel ]]; then
                 grep -Fq '[mBoot] VT-d interrupt remapping ready' "$SERIAL_LOG"
             fi
             printf -v selected '%04x' "$((input_slot << 3))"
-            grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
+            if [[ $VERSION == 11 ]]; then
+                grep -Fq '[mBoot] xHCI 0030 BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved' "$SERIAL_LOG"
+                grep -Fq '[mBoot] input device active for Driver 5' "$SERIAL_LOG"
+                grep -Fq '[mBoot] Driver 5 reported input ready' "$SERIAL_LOG"
+                grep -Fq '[mBoot] input page queried by Domain 5' "$SERIAL_LOG"
+                [[ $(grep -Fc '[mBoot] input page queried by Domain 1' "$SERIAL_LOG") == 2 ]]
+            else
+                grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
+            fi
             grep -Fxq "[mBoot] xHCI $selected BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved"$'\r' "$SERIAL_LOG"
             handoff="shared media=$selected"
             if [[ $media_bus == media ]]; then

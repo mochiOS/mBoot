@@ -134,17 +134,18 @@ pub fn devices_match(
 pub fn checked_plans(
     domains: &[RuntimeDomain],
     display: Option<&ea_display::Surface>,
-    input: Option<&ea_input::Channel>,
+    inputs: &[Option<ea_input::Channel>; 2],
     windows: &[Window],
 ) -> Option<[[u8; 24]; 2]> {
     use mboot::effect::device_window::{DISPLAY_PROFILE, INPUT_PROFILE};
-    if windows.is_empty() || windows.len() != usize::from(display.is_some()) + usize::from(input.is_some()) {
+    if windows.is_empty() || windows.len() != usize::from(display.is_some()) + inputs.iter().flatten().count() {
         return None;
     }
     let mut plans = [[0; 24]; 2];
     let regions = [
         display.map(|s| (DISPLAY_PROFILE, &s.region)),
-        input.map(|c| (INPUT_PROFILE, &c.region)),
+        inputs[0].as_ref().map(|c| (INPUT_PROFILE, &c.region)),
+        inputs[1].as_ref().map(|c| (INPUT_PROFILE, &c.region)),
     ];
     for (slot, (profile, region)) in regions.into_iter().flatten().enumerate() {
         let owner = domains.get(region.driver)?.domain.id().get();
@@ -174,7 +175,7 @@ pub fn request(
     domains: &[RuntimeDomain],
     ipm: usize,
     display: Option<&ea_display::Surface>,
-    input: Option<&ea_input::Channel>,
+    inputs: &[Option<ea_input::Channel>; 2],
     remapper: Option<&DmaRemapper>,
     table: &AssignmentTable,
     quarantine: &QuarantineReport,
@@ -184,7 +185,7 @@ pub fn request(
     (serial, elapsed): (u64, u64),
     boot_epoch: u64,
 ) -> Option<()> {
-    let plans = checked_plans(domains, display, input, windows)?;
+    let plans = checked_plans(domains, display, inputs, windows)?;
     if !devices_match(domains, remapper, table, quarantine, assignments, windows) {
         return None;
     }

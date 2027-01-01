@@ -109,13 +109,23 @@ impl Window {
     }
 
     pub fn authenticate_pair(file: &[u8], key: [u8; 32]) -> Result<(Self, Self), crate::Error> {
+        Self::authenticate_endpoints(file, key, DISPLAY_PROFILE)
+    }
+
+    pub fn authenticate_inputs(file: &[u8], key: [u8; 32]) -> Result<(Self, Self), crate::Error> {
+        Self::authenticate_endpoints(file, key, INPUT_PROFILE)
+    }
+
+    fn authenticate_endpoints(
+        file: &[u8], key: [u8; 32], first_profile: u8,
+    ) -> Result<(Self, Self), crate::Error> {
         let first = record_size(file).ok_or(crate::Error::InvalidManifest)?;
         if first >= file.len() {
             return Err(crate::Error::InvalidManifest);
         }
 
-        let (display, input) = file.split_at(first);
-        let output = Self::authenticate(display, key)?;
+        let (first, input) = file.split_at(first);
+        let output = Self::authenticate_for(first, key, first_profile)?;
         let controller = Self::authenticate_input(input, key)?;
         if output.lifetime_ms != controller.lifetime_ms
             || output.requester == controller.requester
@@ -556,6 +566,29 @@ pub(crate) mod tests {
                 Err(crate::Error::UnsupportedDomainConfig)
             ));
         }
+    }
+
+    #[test]
+    fn two_input_contracts_require_distinct_controllers_groups_and_owners() {
+        let (mut first, key) = signed(INPUT_PROFILE, 0);
+        let (second, _) = signed(INPUT_PROFILE, 0);
+        let signing = SigningKey::from_bytes(&[8; 32]);
+        let mut pair = [0u8; 2 * RECORD];
+        pair[RECORD..].copy_from_slice(&second);
+        for (offset, value) in [(4, 0x30), (6, 4), (12, 5)] {
+            pair[..RECORD].copy_from_slice(&first);
+            assert!(Window::authenticate_inputs(&pair, key).is_err());
+            let (body, signature) = first.split_at_mut(RECORD - 64);
+            body[TAG.len() + offset] = value;
+            signature.copy_from_slice(&signing.sign(body).to_bytes());
+        }
+        pair[..RECORD].copy_from_slice(&first);
+        assert!(Window::authenticate_pair(&pair, key).is_err());
+        let (a, b) = Window::authenticate_inputs(&pair, key).unwrap();
+        assert!(a.matches_owner(INPUT_PROFILE, 5, 0x30));
+        assert!(b.matches_owner(INPUT_PROFILE, 6, 0x38));
+        pair[RECORD * 2 - 1] ^= 1;
+        assert!(Window::authenticate_inputs(&pair, key).is_err());
     }
 
     #[test]
