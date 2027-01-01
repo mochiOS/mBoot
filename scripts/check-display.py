@@ -101,7 +101,21 @@ def verify_account(stream, path, desktop):
     raise RuntimeError("no desktop observed" if desktop else "no login screen observed")
 
 
-def verify_input(stream, path, live=False):
+def replace_usb(stream, name, driver):
+    execute(stream, "device_del", id=name)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        children = execute(stream, "qom-list", path="/machine/peripheral")
+        if not any(child["name"] == name for child in children):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError(f"{name} still attached")
+    execute(stream, "device_add", driver=driver, id=name, bus="stick.0")
+    time.sleep(2)
+
+
+def verify_input(stream, path, live=False, disconnect=False):
     # 起動直後の描画と時計を避け、検索欄の位置だけを比較する。
     def capture():
         if live:
@@ -142,7 +156,12 @@ def verify_input(stream, path, live=False):
     time.sleep(0.15)
     send(key("spc", False))
     time.sleep(0.2)
-    send(key("alt", False))
+    if disconnect:
+        # Alt の解放イベントを送らず、切断だけで修飾状態が消えることを確認する。
+        wait_for_panel(True)
+        replace_usb(stream, "keyboard", "usb-kbd")
+    else:
+        send(key("alt", False))
     opened = wait_for_panel(True)
     print(f"input: Alt+Space opened desktop search ({opened - pressed:.3f} s)", flush=True)
 
@@ -157,7 +176,10 @@ def verify_input(stream, path, live=False):
         time.sleep(0.15)
         send(key("esc", False))
         wait_for_panel(False)
-        print("input: Space after Alt release kept search open, Esc closed it")
+        if disconnect:
+            print("input: unplug with Alt held, new keyboard Space kept search open and Esc closed it")
+        else:
+            print("input: Space after Alt release kept search open, Esc closed it")
         return
 
     # USB マウスでパネル左外へ移動。押下前に表示を再確認する。
@@ -173,7 +195,7 @@ def verify_input(stream, path, live=False):
     print(f"input: pointer click outside closed desktop search ({closed - clicked:.3f} s)", flush=True)
 
 
-def verify_live(stream, path):
+def verify_live(stream, path, disconnect=False):
     """Exercise Binder through the standard VGA scanout and ordinary input."""
     def capture():
         execute(stream, "screendump", filename=str(path))
@@ -214,10 +236,22 @@ def verify_live(stream, path):
     time.sleep(1)
     monitor("mouse_button 1")
     time.sleep(.2)
+    if disconnect:
+        # クリックは解放時に確定する。新しい機器に解放を送る前に判定する。
+        replace_usb(stream, "pointer", "usb-mouse")
+        wait(lambda c: changed(c) > len(before) // 3, "unplug did not release pointer")
     monitor("mouse_button 0")
     wait(lambda c: changed(c) > len(before) // 3, "click did not open App Library")
     monitor("sendkey esc")
     wait(lambda c: desktop(c) and changed(c) < len(before) // 100, "Esc did not restore desktop")
+    if disconnect:
+        monitor("mouse_button 1")
+        time.sleep(.2)
+        monitor("mouse_button 0")
+        wait(lambda c: changed(c) > len(before) // 3, "second mouse click ignored")
+        monitor("sendkey esc")
+        wait(lambda c: desktop(c) and changed(c) < len(before) // 100, "second Esc ignored")
+        print("input: replaced mouse while pressed and clicked again")
     print("live USB: Binder, App Library click and Esc confirmed")
 
 
@@ -233,10 +267,11 @@ if __name__ == "__main__":
             path = endpoint.with_suffix(".ppm")
             if len(sys.argv) == 2:
                 verify(stream, path)
-            elif sys.argv[2:] in (["--live"], ["--live-hid"]):
-                verify_live(stream, path)
-                if sys.argv[2] == "--live-hid":
-                    verify_input(stream, path, live=True)
+            elif sys.argv[2:] in (["--live"], ["--live-hid"], ["--live-disconnect"]):
+                disconnect = sys.argv[2] == "--live-disconnect"
+                verify_live(stream, path, disconnect)
+                if sys.argv[2] != "--live":
+                    verify_input(stream, path, live=True, disconnect=disconnect)
             elif sys.argv[2:] == ["--input"]:
                 verify_account(stream, path, True)
                 verify_input(stream, path)

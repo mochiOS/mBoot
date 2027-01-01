@@ -203,13 +203,20 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         fi
         controller+=,addr=$input_slot
     fi
-    BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
-               -device "$controller" -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
+    media_bus=stick
+    BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE" -device "$controller")
+    if [[ ${HV_USB_SEPARATE_MEDIA:-0} == 1 ]]; then
+        [[ $VERSION == 10 && ${HV_USB_HID:-0} == 1 ]] || exit 2
+        # スロット 3 は入力用の署名済み候補から除外されている。
+        media_bus=media
+        BOOT_ARGS+=(-device qemu-xhci,id=media,addr=0x3)
+    fi
+    BOOT_ARGS+=(-device "usb-storage,bus=$media_bus.0,port=1,drive=disk,bootindex=1")
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
         [[ $VERSION == 10 ]] || exit 2
         # No emulated PS/2 device may satisfy the USB interaction test.
         QEMU_MACHINE+=,i8042=off
-        BOOT_ARGS+=(-device usb-kbd,bus=stick.0 -device usb-mouse,bus=stick.0)
+        BOOT_ARGS+=(-device usb-kbd,id=keyboard,bus=stick.0 -device usb-mouse,id=pointer,bus=stick.0)
     fi
     case "$IOMMU_TEST" in
         amd) iommu=amd-iommu
@@ -253,7 +260,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
         date -u +%FT%TZ
         "$QEMU" --version
         echo "$ACCEL cpu=$CPU smp=${HV_CPUS:-1} memory=$MEMORY_MIB machine=$QEMU_MACHINE"
-        echo "$controller $iommu usb-kbd usb-mouse"
+        echo "$controller $iommu usb-kbd usb-mouse storage=$media_bus.0 port=1 disconnect=${HV_USB_DISCONNECT:-0}"
     } > "$evidence/environment.txt"
 fi
 
@@ -1049,6 +1056,17 @@ if [[ $PROTECTED == 1 ]]; then
             fi
             printf -v selected '%04x' "$((input_slot << 3))"
             grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
+            grep -Fxq "[mBoot] xHCI $selected BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved"$'\r' "$SERIAL_LOG"
+            handoff="shared media=$selected"
+            if [[ $media_bus == media ]]; then
+                handoff="dedicated media=0018"
+            fi
+            awk -v expected="USB handoff $handoff root-port=0 input=$selected System+Data verified; firmware released" '
+                /System snapshot verified at LBA/ { snapshot=NR }
+                /USB handoff/ { if (!snapshot || !index($0,expected) || handoff++) bad=1 }
+                /input device active for Driver 6/ { if (handoff != 1) bad=1 }
+                END { exit (bad || handoff != 1) }
+            ' "$SERIAL_LOG" || { echo 'USB controller handoff not verified' >&2; exit 1; }
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"
             grep -Fq '[mBoot] input device active for Driver 6' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 6 reported input ready' "$SERIAL_LOG"
@@ -1094,7 +1112,9 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     fi
     grep -Fq '[mBoot] live console first display update' "$SERIAL_LOG"
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
-        python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live-hid | tee "$evidence/input.log"
+        hid_mode=--live-hid
+        if [[ ${HV_USB_DISCONNECT:-0} == 1 ]]; then hid_mode=--live-disconnect; fi
+        python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" "$hid_mode" | tee "$evidence/input.log"
     else
         python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live
     fi
