@@ -566,6 +566,10 @@ pub fn verify_linux_exec_pages<'a>(
         }
         28
     } else {
+        // 旧形式は単独の Driver 5 用。別の VM への転用は認めない。
+        if owner != 5 {
+            return Err(BootAuthorizationError::ModuleIdentity);
+        }
         24
     };
     if body[offset..offset + 32] != kernel
@@ -781,6 +785,7 @@ mod tests {
         let mut file = body.clone();
         file.extend(signer.sign(&body).to_bytes());
         assert_eq!(verify_linux_exec_pages(&file, key, 5, [7; 32], b"archive").unwrap().len(), 80);
+        assert!(verify_linux_exec_pages(&file, key, 6, [7; 32], b"archive").is_err());
         assert!(verify_linux_exec_pages(&file, key, 5, [8; 32], b"archive").is_err());
         assert!(verify_linux_exec_pages(&file, key, 5, [7; 32], b"changed").is_err());
 

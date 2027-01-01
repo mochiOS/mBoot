@@ -133,6 +133,14 @@ def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     ) + regions
 
 
+def executable_member(directory, owner, candidate):
+    if not candidate.startswith(b"mBoot-LinuxExec1"):
+        raise ValueError("expected a Linux executable list")
+    member = directory / f"driver-{owner}.unsigned"
+    member.write_bytes(b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", owner) + candidate[24:])
+    return member
+
+
 def sign(directory, pages_only=False, config=None, unregistered=False, input_fault=None,
          driver_pair=False):
     body = directory / "body"
@@ -159,13 +167,13 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     elif input_only:
         if driver_pair or pages_only or "data" in names or "driver" not in names or not pages.exists():
             raise ValueError("live input requires System and one Linux driver without Data")
-        driver = directory / "driver.body"
-        candidate = driver.read_bytes()
-        if not candidate.startswith(b"mBoot-LinuxExec1"):
-            raise ValueError("expected a Linux executable list")
-        driver.write_bytes(b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", 6) + candidate[24:])
+
     for name in names:
         source = directory / (name + ".body")
+        if name == "driver":
+            if driver_pair:
+                continue
+            source = executable_member(directory, 6 if input_only else 5, source.read_bytes())
         signed = openssl("pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
                          "-in", source, data=key)
         openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
@@ -179,18 +187,11 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         (directory / "windows").write_bytes(windows)
     if driver_pair:
         original = (directory / "driver.body").read_bytes()
-        if not original.startswith(b"mBoot-LinuxExec1"):
-            raise ValueError("driver pair requires a Linux executable list")
         bundle = b"mBoot-ExecSet-1\0" + pack("<I", 2)
         alternate = directory / "driver-6.body"
         second = alternate.read_bytes() if alternate.exists() else original
-        if not second.startswith(b"mBoot-LinuxExec1"):
-            raise ValueError("second driver requires a Linux executable list")
         for owner, candidate in ((5, original), (6, second)):
-            member = directory / f"driver-{owner}.body"
-            member.write_bytes(
-                b"mBoot-LinuxExec2" + candidate[16:24] + pack("<I", owner) + candidate[24:]
-            )
+            member = executable_member(directory, owner, candidate)
             signature = openssl(
                 "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", member,
                 data=key,

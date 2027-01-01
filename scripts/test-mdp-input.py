@@ -204,6 +204,20 @@ class InputPolicy(unittest.TestCase):
         for vmx, expected in ((True, b"\x66\x90"), (False, b"\xeb\x12")):
             self.assertEqual(linux["entry_branch"](linux["PTI"], 32, b"\xeb\x12", 0, b"", entry, vmx), expected)
 
+    def test_single_driver_signs_owner_without_rewriting_source(self):
+        import runpy
+        sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            original = b"mBoot-LinuxExec1" + bytes(112)
+            (work / "driver.body").write_bytes(original)
+            (work / "body").write_bytes(b"rule")
+            sign(work)
+            signed = (work / "driver").read_bytes()
+            self.assertEqual(signed[:16], b"mBoot-LinuxExec2")
+            self.assertEqual(signed[24:28], (5).to_bytes(4, "little"))
+            self.assertEqual((work / "driver.body").read_bytes(), original)
+
     def test_input_signatures_have_one_owner_and_no_storage(self):
         import runpy
         sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]
