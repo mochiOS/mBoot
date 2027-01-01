@@ -58,8 +58,14 @@ class InputPolicy(unittest.TestCase):
             root = Path(tmp)
             project = Path(__file__).resolve().parents[1]
             settings = root / ".config"
-            settings.write_text("DRIVER_XHCI=y\n")
-            self.assertEqual(builder.hardware_profile(root, project)[1]["version"], 6)
+            for setting, expected in (("DRIVER_XHCI=y", 10), ("DRIVER_XHCI=n", 6),
+                                      ("DRIVER_XHCI=y\nDEVELOPMENT_ISOLATED_USB_INPUT=n", 6)):
+                settings.write_text(setting + "\n")
+                self.assertEqual(builder.hardware_profile(root, project)[1]["version"], expected)
+            for value in ("", "yes", "n\nDEVELOPMENT_ISOLATED_USB_INPUT=y"):
+                settings.write_text(f"DRIVER_XHCI=y\nDEVELOPMENT_ISOLATED_USB_INPUT={value}\n")
+                with self.assertRaisesRegex(ValueError, "DEVELOPMENT_ISOLATED_USB_INPUT"):
+                    builder.hardware_profile(root, project)
             settings.write_text("DEVELOPMENT_ISOLATED_USB_INPUT=y\nDRIVER_XHCI=n\n")
             with self.assertRaisesRegex(ValueError, "DRIVER_XHCI"):
                 builder.hardware_profile(root, project)

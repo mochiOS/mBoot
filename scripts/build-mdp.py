@@ -36,9 +36,18 @@ def domain_input(root, destination):
 
 
 def hardware_profile(root, project):
-    settings = (root / '.config').read_text().splitlines()
-    isolated = 'DEVELOPMENT_ISOLATED_USB_INPUT=y' in settings
-    if isolated and 'DRIVER_XHCI=y' not in settings:
+    # Older workspaces have no isolated-input key. Follow xHCI unless explicitly disabled.
+    flags = {}
+    for line in (root / '.config').read_text().splitlines():
+        key, _, value = line.strip().partition('=')
+        if key not in ('DRIVER_XHCI', 'DEVELOPMENT_ISOLATED_USB_INPUT'):
+            continue
+        if value not in ('y', 'n') or key in flags:
+            raise ValueError(f'invalid or duplicate {key}')
+        flags[key] = value == 'y'
+    xhci = flags.get('DRIVER_XHCI', False)
+    isolated = flags.get('DEVELOPMENT_ISOLATED_USB_INPUT', xhci)
+    if isolated and not xhci:
         raise ValueError('isolated USB input requires DRIVER_XHCI')
     name = 'x86_64-hardware-input.toml' if isolated else 'x86_64-hardware.toml'
     profile = project / 'config' / name
@@ -115,4 +124,11 @@ def main():
         subprocess.run(command, check=True, env=env)
 
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--hardware-profile']:
+        project = Path(__file__).resolve().parents[1]
+        print(hardware_profile(project.parent, project)[0])
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit('usage: build-mdp.py [--hardware-profile]')
