@@ -7,6 +7,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
+source scripts/test-firmware.sh
+prepare_signed_disk_test "$work"
+
 # 同じ ELF と起動モジュールに対して、毎回異なる開発鍵で署名する。
 build=("$make" CONFIG="$config" OUTPUT_DIR="$work" IMAGE="$work/mochiOS.img")
 "${build[@]}" image MOCHIOS_SYSTEM_ELF=

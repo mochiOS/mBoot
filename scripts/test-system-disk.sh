@@ -9,6 +9,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 
+source scripts/test-firmware.sh
+prepare_signed_disk_test "$work"
+
 export HV_MEMORY_MIB=${HV_MEMORY_MIB:-3072} HV_TIMEOUT_SECONDS=${HV_TIMEOUT_SECONDS:-90}
 export HV_CONFIG=config/qemu-system.toml HV_DISK_IMAGE="$work/mochiOS.img"
 build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")

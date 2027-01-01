@@ -12,3 +12,14 @@ enroll_test_identity() {
         --enroll-generate "mochiOS disposable test platform" --no-microsoft \
         --add-db "$(cat /proc/sys/kernel/random/uuid)" "$WORK/db.pem" --secure-boot
 }
+
+# System の起動試験では出力先と別の場所に一時鍵を保持する。
+prepare_signed_disk_test() {
+    local WORK="$1/firmware-keys"
+    mkdir -m 700 "$WORK"
+    create_test_identity
+
+    export MBOOT_UEFI_SIGNING_DIR="$WORK" MBOOT_SIGN_KEY="$WORK/db.key"
+    export MBOOT_SIGN_CERT="$WORK/db.pem" MBOOT_REQUIRE_SECURE_BOOT=1
+    export HV_TEST_SIGNED_DISK=1
+}

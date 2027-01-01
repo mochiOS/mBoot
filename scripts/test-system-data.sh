@@ -53,12 +53,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# 試験ごとに新しい鍵を作り、起動イメージだけを署名する。
 source scripts/test-firmware.sh
-WORK=$work
-create_test_identity
-export MBOOT_UEFI_SIGNING_DIR="$work" MBOOT_SIGN_KEY="$work/db.key"
-export MBOOT_SIGN_CERT="$work/db.pem" MBOOT_REQUIRE_SECURE_BOOT=1
+prepare_signed_disk_test "$work"
 
 run_boot() {
     local trial=$1 related
@@ -90,7 +86,7 @@ run_boot() {
     if [[ -n $evidence && ( $suite == data-directory-update || $suite == data-directory-extent || $content == true ) ]]; then
         initial=$(directory_hash directory-before)
     fi
-    HV_TEST_SIGNED_DISK=1 HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
+    HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
     grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$HV_SERIAL_LOG"
     if [[ -n $initial ]]; then
         printf '%s\n' "$initial" >> "$evidence/sha256"

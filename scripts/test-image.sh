@@ -202,7 +202,11 @@ fi
 if (( secure_boot )); then
     # Provision only the disposable guest. Keep the development signing
     # certificate in db, never use it for platform ownership or KEK.
-    openssl x509 -inform DER -in "${IMAGE%/*}/mochiOS.cer" -out "$WORK/db.pem"
+    certificate="${IMAGE%/*}/mochiOS.cer"
+    if [[ ${HV_TEST_SIGNED_DISK:-0} == 1 ]]; then
+        certificate="${MBOOT_UEFI_SIGNING_DIR:?}/mochiOS.cer"
+    fi
+    openssl x509 -inform DER -in "$certificate" -out "$WORK/db.pem"
     enroll_test_identity
 else
     cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
@@ -275,7 +279,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
     echo "USB HID evidence: $evidence"
     inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
     if (( secure_boot )); then
-        inputs+=("${IMAGE%/*}/mochiOS.cer" "$OVMF_CODE")
+        inputs+=("$certificate" "$OVMF_CODE")
     fi
     if [[ -f $ROOT/../.config ]]; then
         inputs+=("$ROOT/../.config")
@@ -313,6 +317,19 @@ fi
     -no-reboot \
     -no-shutdown &
 QEMU_PID=$!
+
+# 拒否を期待する試験でも、署名済みファームウェアから起動したことを確認する。
+if [[ ${HV_TEST_SIGNED_DISK:-0} == 1 ]]; then
+    for ((probe = 0; probe < TIMEOUT_SECONDS * 10; probe++)); do
+        grep -Fq '[mBoot] UEFI SecureBoot=' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL_LOG" || {
+        echo 'Secure Boot was not confirmed for the test disk' >&2
+        exit 1
+    }
+fi
 
 wait_for_quarantine() {
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
