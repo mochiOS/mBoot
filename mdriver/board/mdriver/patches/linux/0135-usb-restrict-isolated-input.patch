@@ -1,0 +1,102 @@
+Subject: [PATCH] usb: restrict isolated mBoot controllers to HID and hubs before binding
+
+--- a/include/linux/mboot_guest.h
++++ b/include/linux/mboot_guest.h
+@@ -27,6 +27,7 @@
+ void *__init mboot_arch_pci_data(unsigned int bus);
+ int __init mboot_arch_intel_stolen(const u32 *config);
+ #ifdef CONFIG_MBOOT_GUEST
++bool mboot_usb_input_only(void);
+ int mboot_pci_fixed_irqs(struct pci_dev *pdev);
+ void __init mboot_early_console(void);
+ #else
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -547,6 +547,12 @@
+ 
+ static bool mboot_isolated_pci;
+ 
++bool mboot_usb_input_only(void)
++{
++	return mboot_isolated_pci && mboot_arch_present();
++}
++EXPORT_SYMBOL_GPL(mboot_usb_input_only);
++
+ static int __init mboot_isolated_pci_param(char *value)
+ {
+ 	return value ? kstrtobool(value, &mboot_isolated_pci) : -EINVAL;
+--- a/drivers/usb/core/driver.c
++++ b/drivers/usb/core/driver.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include <linux/device.h>
++#include <linux/mboot_guest.h>
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <linux/usb.h>
+@@ -246,6 +247,39 @@
+ 
+ 
+ /* called from driver core with dev locked */
++#ifdef CONFIG_MBOOT_GUEST
++/* Reject mixed devices as a unit, including alternate settings. Do this
++ * before the generic driver can configure the device or bind storage.
++ */
++static bool mboot_input_device(const struct usb_device *udev)
++{
++	unsigned int i, j, k;
++
++	if (!udev->config || !udev->descriptor.bNumConfigurations)
++		return false;
++	for (i = 0; i < udev->descriptor.bNumConfigurations; i++) {
++		const struct usb_host_config *cfg = &udev->config[i];
++
++		if (!cfg->desc.bNumInterfaces)
++			return false;
++		for (j = 0; j < cfg->desc.bNumInterfaces; j++) {
++			const struct usb_interface_cache *cache = cfg->intf_cache[j];
++
++			if (!cache || !cache->num_altsetting)
++				return false;
++			for (k = 0; k < cache->num_altsetting; k++) {
++				u8 cls = cache->altsetting[k].desc.bInterfaceClass;
++
++				if (cls != USB_CLASS_HID && cls != USB_CLASS_HUB)
++					return false;
++			}
++		}
++	}
++	return true;
++}
++
++#endif
++
+ static int usb_probe_device(struct device *dev)
+ {
+ 	struct usb_device_driver *udriver = to_usb_device_driver(dev->driver);
+@@ -253,6 +287,12 @@
+ 	int error = 0;
+ 
+ 	dev_dbg(dev, "%s\n", __func__);
++
++#ifdef CONFIG_MBOOT_GUEST
++	if (mboot_usb_input_only() &&
++	    (udriver != &usb_generic_driver || !mboot_input_device(udev)))
++		return -ENODEV;
++#endif
+ 
+ 	/* TODO: Add real matching code */
+ 
+@@ -329,6 +369,11 @@
+ 
+ 	dev_dbg(dev, "%s\n", __func__);
+ 
++#ifdef CONFIG_MBOOT_GUEST
++	if (mboot_usb_input_only() && strcmp(driver->name, "hub") &&
++	    strcmp(driver->name, "usbhid"))
++		return -ENODEV;
++#endif
+ 	intf->needs_binding = 0;
+ 
+ 	if (usb_device_is_owned(udev))
