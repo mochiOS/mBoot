@@ -422,29 +422,40 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         log!("UEFI helper initialization failed: {:?}", error.status());
         return error.status();
     }
-    #[cfg(feature = "require-secure-boot")]
-    {
+    let secure_boot_disabled = {
         use uefi::table::runtime::{VariableAttributes, VariableVendor};
         let global = VariableVendor(uefi::guid!("8be4df61-93ca-11d2-aa0d-00e098032b8c"));
         let required = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
-        for (name, expected) in [(uefi::cstr16!("SecureBoot"), 1), (uefi::cstr16!("SetupMode"), 0)] {
+        let read = |name| {
             let mut buf = [0u8; 1];
-            if !system_table.runtime_services().get_variable(name, &global, &mut buf)
-                .is_ok_and(|(value, attrs)| value == [expected] && attrs.contains(required))
-            {
+            let (value, attrs) = system_table.runtime_services().get_variable(name, &global, &mut buf).ok()?;
+            match value {
+                [v @ 0..=1] if attrs.contains(required) => Some(*v),
+                _ => None,
+            }
+        };
+        match (read(uefi::cstr16!("SecureBoot")), read(uefi::cstr16!("SetupMode"))) {
+            (Some(1), Some(0)) => {
+                serial::print(format_args!("[mBoot] UEFI SecureBoot=1 SetupMode=0\n"));
+                false
+            }
+            (Some(0), Some(mode)) if !cfg!(feature = "require-secure-boot") => {
+                serial::print(format_args!("[mBoot] UEFI SecureBoot=0 SetupMode={mode} (warning)\n"));
+                true
+            }
+            _ => {
                 serial::print(format_args!("[mBoot] invalid UEFI Secure Boot state\n"));
                 return Status::SECURITY_VIOLATION;
             }
         }
-        serial::print(format_args!("[mBoot] UEFI SecureBoot=1 SetupMode=0\n"));
-    }
+    };
     // 画面などのプロトコルを排他取得する前に、起動時の所有者を記録する。
     let mut inventory = (SERIAL_DIAGNOSTICS || !TRANSFER_SIGNATURE.is_empty())
         .then(|| pci_inventory::collect(system_table.boot_services(), image_handle));
 
     let has_display = display::initialize(system_table.boot_services());
     if has_display {
-        display::show_loading();
+        display::show_loading(secure_boot_disabled);
     }
     let mut loading_animation = has_display
         .then(|| display::start_loading_animation(system_table.boot_services()))
@@ -1495,19 +1506,26 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         if live_input.is_some() {
             // 全 BlockIO 参照の解放、UEFI 終了、DMA 停止、両領域の検証後に限る。
             let media = system_disk.as_ref().and_then(ea_disk::Image::media)
-                .unwrap_or_else(|| halt_with_error("USB media still in use", mboot::Error::DeviceQuarantineFailed));
-            let input = windows.iter().find(|w| w.requester() == media.controller).unwrap_or(&windows[0]).requester();
-            if !quarantine.inventory().iter().any(|f| {
-                f.requester == media.controller && (f.class, f.subclass) == (0x0c, 3)
-                    && (u32::from(f.vendor) | (u32::from(f.device) << 16)) == media.identity
-            }) {
-                halt_with_error("USB media controller changed", mboot::Error::DeviceQuarantineFailed);
+                .unwrap_or_else(|| halt_with_error("missing boot media", mboot::Error::DeviceQuarantineFailed));
+            match media {
+                ea_disk::BootMedia::Http => serial::print(format_args!(
+                    "[mBoot] HTTP SAN handoff System+Data verified; firmware released\n"
+                )),
+                ea_disk::BootMedia::Usb(media) => {
+                    let input = windows.iter().find(|w| w.requester() == media.controller).unwrap_or(&windows[0]).requester();
+                    if !quarantine.inventory().iter().any(|f| {
+                        f.requester == media.controller && (f.class, f.subclass) == (0x0c, 3)
+                            && (u32::from(f.vendor) | (u32::from(f.device) << 16)) == media.identity
+                    }) {
+                        halt_with_error("USB media controller changed", mboot::Error::DeviceQuarantineFailed);
+                    }
+                    let mode = if input == media.controller { "shared" } else { "dedicated" };
+                    serial::print(format_args!(
+                        "[mBoot] USB handoff {mode} media={:04x} root-port={} input={input:04x} System+Data verified; firmware released\n",
+                        media.controller, media.port
+                    ));
+                }
             }
-            let mode = if input == media.controller { "shared" } else { "dedicated" };
-            serial::print(format_args!(
-                "[mBoot] USB handoff {mode} media={:04x} root-port={} input={input:04x} System+Data verified; firmware released\n",
-                media.controller, media.port
-            ));
         }
         serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
     }

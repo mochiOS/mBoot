@@ -68,7 +68,7 @@ pub fn handoff() {
 }
 
 /// Replaces firmware text output with the mochiOS boot scene.
-pub fn show_loading() {
+pub fn show_loading(secure_boot_disabled: bool) {
     if !with_surface(|surface| {
         if let Ok(logo) = Image::new(
             BOOT_LOGO_RGBA,
@@ -77,6 +77,9 @@ pub fn show_loading() {
             BOOT_LOGO_WIDTH as usize * 4,
         ) {
             LoadingScreen::new(logo).paint(surface, 0);
+            if secure_boot_disabled {
+                LoadingScreen::caption(surface, "This system isn't enable Secure Boot.");
+            }
         }
     }) {
         return;

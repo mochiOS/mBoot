@@ -206,10 +206,12 @@ def build_image(root, project, domain, profile, config, output):
     with tempfile.TemporaryDirectory() as work:
         env = live_media(root, project, domain, Path(work), profile, config)
         key, cert = signing_material(root)
+        settings = (root / '.config').read_text().splitlines()
+        policy = '1' if 'REQUIRE_UEFI_SECURE_BOOT=y' in settings else '0'
+        if policy == '1' and 'DEVELOPMENT_UEFI_SIGNING=y' in settings:
+            policy = 'development-warning'
         env.update(MBOOT_UEFI_SIGNING_DIR=work, MBOOT_SIGN_KEY=str(key),
-                   MBOOT_SIGN_CERT=str(cert),
-                   MBOOT_REQUIRE_SECURE_BOOT='1' if 'REQUIRE_UEFI_SECURE_BOOT=y' in
-                   (root / '.config').read_text().splitlines() else '0')
+                   MBOOT_SIGN_CERT=str(cert), MBOOT_REQUIRE_SECURE_BOOT=policy)
         if config['version'] not in (10, 11):
             subprocess.run(command, check=True, env=env)
             return

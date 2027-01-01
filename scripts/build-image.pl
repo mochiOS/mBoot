@@ -591,7 +591,8 @@ for my $domain (@{$config->{domains}}) {
         };
     }
 }
-$features .= ',require-secure-boot' if $ENV{MBOOT_REQUIRE_SECURE_BOOT};
+$features .= ',require-secure-boot' if $ENV{MBOOT_REQUIRE_SECURE_BOOT}
+    && $ENV{MBOOT_REQUIRE_SECURE_BOOT} ne 'development-warning';
 my $uefi_rustflags = '-C panic=abort --cfg curve25519_dalek_backend="serial"';
 my $network_bundle = "$output_dir/mboot.bundle";
 write_network_bundle($network_bundle, \@network_files) if defined $uefi_net_stage;

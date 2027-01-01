@@ -33,20 +33,34 @@ pub struct Image {
     live: Option<Snapshot>,
 }
 
-// Only the USB parent of the running EFI partition is eligible. Reject
-// multiple paths, nested partitions and network or internal boot devices.
-fn usb_parent(path: &DevicePath) -> Option<&[u8]> {
+pub enum BootMedia {
+    Usb(UsbMedia),
+    Http,
+}
+
+// Match the entire parent path, never a disk number or a GPT label alone.
+// A network interface may itself sit behind USB. The terminal transport wins.
+fn boot_parent(path: &DevicePath) -> Option<(&[u8], bool)> {
     if path.instance_iter().count() != 1 { return None; }
     let mut nodes = path.node_iter();
     let mut length = 0;
-    let mut usb = false;
+    let mut http = None;
     while let Some(node) = nodes.next() {
         match node.full_type() {
-            (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB) => usb = true,
-            (DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) if usb && nodes.next().is_none() => {
-                return path.as_bytes().get(..length);
+            (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB) => http = Some(false),
+            (DeviceType::MESSAGING, DeviceSubType::MESSAGING_URI) => {
+                let uri = node.data().strip_suffix(&[0]).unwrap_or(node.data());
+                let rest = uri.strip_prefix(b"http://").or_else(|| uri.strip_prefix(b"https://"))?;
+                if rest.is_empty() || rest[0] == b'/' || rest.iter().any(|b| !b.is_ascii_graphic()) {
+                    return None;
+                }
+                http = Some(true);
+            }
+            (DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) if nodes.next().is_none() => {
+                return Some((path.as_bytes().get(..length)?, http?));
             }
             (DeviceType::MEDIA, _) => return None,
+            _ if http.is_some() => return None,
             _ => {}
         }
         length += usize::from(node.length());
@@ -55,7 +69,7 @@ fn usb_parent(path: &DevicePath) -> Option<&[u8]> {
 }
 
 fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u64)
-    -> Result<(Handle, Handle, UsbMedia), Status>
+    -> Result<(Handle, Handle, BootMedia), Status>
 {
     const DATA: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727402"));
     let esp = bt.open_protocol_exclusive::<LoadedImage>(image)
@@ -67,7 +81,7 @@ fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u6
         // SAFETY: hash immutable path bytes immediately while boot services
         // are active, without calling firmware or retaining any protocol pointer.
         let path = unsafe { bt.open_protocol::<DevicePath>(params, OpenProtocolAttributes::GetProtocol) }.ok()?;
-        usb_parent(&path).map(Sha256::digest)
+        boot_parent(&path).map(|(prefix, http)| (Sha256::digest(prefix), http))
     };
     let parent = parent_of(esp).ok_or(Status::UNSUPPORTED)?;
     let data_start = layout.first.checked_add(layout.sectors).ok_or(Status::INVALID_PARAMETER)?;
@@ -87,12 +101,16 @@ fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u6
         } else { continue };
         if slot.replace(h).is_some() { return Err(Status::SECURITY_VIOLATION); }
     }
-    let media = usb_media(bt, image, esp).ok_or(Status::UNSUPPORTED)?;
+    let media = if parent.1 {
+        BootMedia::Http
+    } else {
+        BootMedia::Usb(usb_media(bt, image, esp).ok_or(Status::UNSUPPORTED)?)
+    };
     Ok((system.ok_or(Status::NOT_FOUND)?, data.ok_or(Status::NOT_FOUND)?, media))
 }
 
 struct Snapshot {
-    media: UsbMedia,
+    media: BootMedia,
     chunks: Vec<u64>,
     sectors: u64,
 }
@@ -229,7 +247,7 @@ impl Snapshot {
 }
 
 impl Image {
-    pub fn media(&self) -> Option<&UsbMedia> {
+    pub fn media(&self) -> Option<&BootMedia> {
         self.live.as_ref().map(|snapshot| &snapshot.media)
     }
 
