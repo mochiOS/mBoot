@@ -33,4 +33,11 @@ define MDRIVER_INIT_INSTALL_TARGET_CMDS
 	$(MDRIVER_INSTALL_SIGNED_LOG)
 endef
 
+# ビルド先の既定 ACL によってシステム情報がグループ書き込み可になるのを防ぐ。
+define MDRIVER_INIT_PERMISSIONS
+	/etc/hostname f 0644 0 0 - - - - -
+	/etc/issue f 0644 0 0 - - - - -
+	/usr/lib/os-release f 0644 0 0 - - - - -
+endef
+
 $(eval $(generic-package))
