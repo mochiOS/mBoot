@@ -29,6 +29,32 @@ pub struct FramebufferInfo {
     pub format: u32,
 }
 
+// EFI_EDID_ACTIVE_PROTOCOL, on the same output as the GOP framebuffer.
+#[repr(C)]
+#[uefi::proto::unsafe_protocol("bd8c1056-9f36-44ec-92a8-a6337f817986")]
+struct ActiveEdid {
+    size: u32,
+    data: *const u8,
+}
+
+fn preferred_size(bs: &BootServices, handle: uefi::Handle) -> Option<(usize, usize)> {
+    let edid = bs.open_protocol_exclusive::<ActiveEdid>(handle).ok()?;
+    if edid.size < 128 || edid.data.is_null() {
+        return None;
+    }
+    // SAFETY: the active protocol owns at least one EDID block until closed.
+    let block = unsafe { core::slice::from_raw_parts(edid.data, 128) };
+    if block[..8] != [0, 255, 255, 255, 255, 255, 255, 0]
+        || block.iter().copied().fold(0u8, u8::wrapping_add) != 0
+        || block[24] & 2 == 0 || block[54..56] == [0, 0]
+    {
+        return None;
+    }
+    let active = |i: usize| usize::from(block[i]) | (usize::from(block[i + 2] & 0xf0) << 4);
+    let size = (active(56), active(59));
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
 pub fn initialize(boot_services: &BootServices) -> bool {
     let Ok(handle) = boot_services.get_handle_for_protocol::<GraphicsOutput>() else {
         return false;
@@ -36,6 +62,17 @@ pub fn initialize(boot_services: &BootServices) -> bool {
     let Ok(mut output) = boot_services.open_protocol_exclusive::<GraphicsOutput>(handle) else {
         return false;
     };
+    if let Some(size) = preferred_size(boot_services, handle) {
+        if size != output.current_mode_info().resolution() {
+            let native = output.modes(boot_services).find(|mode| {
+                mode.info().resolution() == size
+                    && matches!(mode.info().pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr)
+            });
+            if let Some(mode) = native {
+                let _ = output.set_mode(&mode);
+            }
+        }
+    }
     let info = output.current_mode_info();
     let order = match info.pixel_format() {
         PixelFormat::Rgb => 1,
@@ -43,6 +80,7 @@ pub fn initialize(boot_services: &BootServices) -> bool {
         PixelFormat::Bitmask | PixelFormat::BltOnly => return false,
     };
     let (width, height) = info.resolution();
+    super::serial::print(format_args!("[mBoot] GOP {width}x{height}\n"));
     let stride = info.stride();
     let mut frame_buffer = output.frame_buffer();
     if frame_buffer.size() < stride.saturating_mul(height).saturating_mul(4) {
@@ -86,6 +124,37 @@ pub fn show_loading(secure_boot_disabled: bool) {
     }
     LOADING_PHASE.store(0, Ordering::Relaxed);
     DISPLAY_MODE.store(1, Ordering::Release);
+}
+
+pub fn stage(text: &str) {
+    if DISPLAY_MODE.load(Ordering::Acquire) != 1 {
+        return;
+    }
+    with_surface(|surface| LoadingScreen::status(surface, text));
+}
+
+#[cfg(feature = "ea-protected")]
+pub fn progress(label: &str, before: usize, done: usize, total: usize) {
+    loading_tick();
+    let percent = done * 100 / total;
+    if before != 0 && before * 100 / total == percent {
+        return;
+    }
+    // Verification also runs after ExitBootServices, without an allocator.
+    let mut line = [b' '; 32];
+    let n = label.len();
+    if n + 5 > line.len() {
+        return;
+    }
+    line[..n].copy_from_slice(label.as_bytes());
+    for i in 0..3 {
+        let value = percent / [100, 10, 1][i];
+        if value > 0 || i == 2 {
+            line[n + 1 + i] = b'0' + (value % 10) as u8;
+        }
+    }
+    line[n + 4] = b'%';
+    stage(core::str::from_utf8(&line[..n + 5]).unwrap_or(label));
 }
 
 /// Refreshes at a fixed rate both before and after ExitBootServices.

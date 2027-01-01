@@ -152,11 +152,11 @@ pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
     let (handle, live) = if let Some((sectors, _)) = super::LIVE_DATA {
         if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
         let (system, data, media) = live_handles(bt, image, &layout, sectors)?;
-        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors)?, sectors }))
+        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors, "Reading Data")?, sectors }))
     } else {
         (select_external(bt, &layout)?, None)
     };
-    let chunks = snapshot(bt, handle, layout.sectors)?;
+    let chunks = snapshot(bt, handle, layout.sectors, "Reading System")?;
     Ok(Some(Image { layout, chunks, observed: false, live }))
 }
 
@@ -176,7 +176,8 @@ fn select_external(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Sta
     }
 }
 
-fn snapshot(bt: &BootServices, handle: Handle, sectors: u64) -> Result<Vec<u64>, Status> {
+fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str) -> Result<Vec<u64>, Status> {
+    super::display::stage(label);
     let io = bt
         .open_protocol_exclusive::<BlockIO>(handle)
         .map_err(|e| e.status())?;
@@ -209,6 +210,7 @@ fn snapshot(bt: &BootServices, handle: Handle, sectors: u64) -> Result<Vec<u64>,
         io.read_blocks(media.media_id(), (offset / 512) as u64, data)
             .map_err(|e| e.status())?;
         chunks.push(address);
+        super::display::progress(label, offset, offset + len, size);
     }
     Ok(chunks)
 }
@@ -217,6 +219,7 @@ impl Snapshot {
     fn verify(&self) -> bool {
         let Some(table) = Index::open(DATA_INDEX, self.sectors as usize * 512) else { return false };
         for (index, &ptr) in self.chunks.iter().enumerate() {
+            super::display::progress("Checking Data", index, index + 1, self.chunks.len());
             let size = (self.sectors as usize * 512 - index * CHUNK).min(CHUNK);
             // Firmware has exited and DMA is stopped. Verify before first use.
             let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, size) };
@@ -257,6 +260,7 @@ impl Image {
         if let Some(live) = &self.live {
             let Some(table) = Index::open(SYSTEM_INDEX, self.layout.sectors as usize * 512) else { return false };
             return (0..self.chunks.len()).all(|index| {
+                super::display::progress("Checking System", index, index + 1, self.chunks.len());
                 self.chunk(index).chunks(UNIT).enumerate().all(|(n, b)| table.matches(index * CHUNK + n * UNIT, b))
             }) && live.verify();
         }

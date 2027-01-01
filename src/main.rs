@@ -1278,10 +1278,6 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Err(status) => return status,
     };
     let host_tables = alloc::boxed::Box::leak(alloc::boxed::Box::new(descriptor::HostTables::new()));
-    if let Some(animation) = loading_animation.take() {
-        animation.stop();
-    }
-    drop(loading_animation);
     #[cfg(feature = "ea-protected")]
     let clock_page = match allocate_optional_zeroed_pages(boot_services, usize::from(ipm_index.is_some())) {
         Ok(page) => page,
@@ -1309,6 +1305,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Ok(Some(_)) if ipm_index.is_none() => return Status::SECURITY_VIOLATION,
         Ok(image) => image,
         Err(status) => {
+            display::stage("Boot volume read failed");
             serial::print(format_args!("[mBoot] System snapshot read failed {:?}\n", status));
             return status;
         }
@@ -1363,10 +1360,16 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         Some((seconds, timer::now(), device_ticks_per_ms.checked_mul(1000)?))
     }).flatten();
 
+    if let Some(animation) = loading_animation.take() {
+        animation.stop();
+    }
+    drop(loading_animation);
+    display::stage("Leaving firmware");
     // SAFETY: All required firmware allocations are complete and no boot service
     // is used after this call.
     let (_runtime, firmware_map) =
         unsafe { system_table.exit_boot_services(MemoryType::LOADER_DATA) };
+    display::stage("Isolating devices");
     let mut memory_map = BootMemoryMap::new();
     for descriptor in firmware_map.entries() {
         memory_map.push(MemoryRegion {
@@ -1665,6 +1668,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             .unwrap_or_else(|| halt_with_error("VT-d input scope or RMRR", mboot::Error::DeviceQuarantineFailed));
         serial::print(format_args!("[mBoot] VT-d input requester {:04x} on unit {}\n", requester, index));
     }
+    display::stage("Starting IOMMU");
     let mut dma_remapper = if let Some(topology) = iommu_topology {
         // SAFETY: Tables were allocated and zeroed before ExitBootServices, PCI
         // bus mastering is disabled, and mBoot now exclusively owns IOMMU MMIO.
@@ -1724,12 +1728,14 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     } else {
         None
     };
+    display::stage("Starting processors");
     // SAFETY: Firmware teardown and DMA quarantine are complete. AP resources
     // remain reserved and each AP enters its own descriptor tables and stack.
     match unsafe { host_cpus.start() } {
         Ok(count) => log!("host CPUs online: {} (APs parked)", count),
         Err(_) => halt_with_error("host AP startup", mboot::Error::InvalidState),
     }
+    display::stage("Starting mochiOS");
     let preemption_timer = unsafe { timer::initialize() };
     if private_application && (!preemption_timer || dma_remapper.is_none()
         || deferred_display.is_some() || !iommu_topology.is_some_and(|t| t.reserved_mappings().is_empty()))
