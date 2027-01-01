@@ -179,6 +179,11 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
     BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
                -device qemu-xhci,id=stick -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
+    if [[ ${HV_USB_HID:-0} == 1 ]]; then
+        # No emulated PS/2 device may satisfy the USB interaction test.
+        QEMU_MACHINE+=,i8042=off
+        BOOT_ARGS+=(-device usb-kbd,bus=stick.0 -device usb-mouse,bus=stick.0)
+    fi
     case "$IOMMU_TEST" in
         amd) BOOT_ARGS+=(-device amd-iommu); backend=AmdSvm; remapper=AmdVi ;;
         intel) QEMU_MACHINE+=,kernel-irqchip=split
@@ -996,7 +1001,14 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         /IPM denied executable slot/ { bad=1 }
         END { if (bad || slot != 17) exit 1 }
     ' "$SERIAL_LOG" || { echo 'USB boot did not admit all services through Binder' >&2; exit 1; }
-    grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"
+    if [[ ${HV_USB_HID:-0} == 1 ]]; then
+        if grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"; then
+            echo 'unexpected legacy input during USB HID test' >&2
+            exit 1
+        fi
+    else
+        grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"
+    fi
     grep -Fq '[mBoot] live console first display update' "$SERIAL_LOG"
     python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --live
 fi
