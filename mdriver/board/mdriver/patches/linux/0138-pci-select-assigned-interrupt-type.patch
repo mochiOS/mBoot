@@ -1,0 +1,23 @@
+From: mochiOS developers
+Subject: [PATCH] PCI/MSI: match assigned vectors to the available capability
+
+Keep MSI-X as the only choice for a device with an MSI-X table. A
+function with only MSI has one host-managed message. Do not program the
+physical configuration or allocate additional messages in either case.
+
+--- a/drivers/pci/msi/api.c
++++ b/drivers/pci/msi/api.c
+@@ -278,9 +278,12 @@
+ 	if (fixed) {
+ 		unsigned int count = min_t(unsigned int, fixed, max_vecs);
++		unsigned int type = dev->msix_cap ? PCI_IRQ_MSIX : PCI_IRQ_MSI;
+ 
+-		if (!(flags & PCI_IRQ_MSIX) || !min_vecs || count < min_vecs)
++		if (type == PCI_IRQ_MSI && (!dev->msi_cap || fixed != 1))
++			return -ENOSPC;
++		if (!(flags & type) || !min_vecs || count < min_vecs)
+ 			return -ENOSPC;
+ 		if (affd && affd->calc_sets)
+ 			affd->calc_sets(affd, count > affd->pre_vectors + affd->post_vectors ?
+ 					count - affd->pre_vectors - affd->post_vectors : 0);
+ 		return count;
