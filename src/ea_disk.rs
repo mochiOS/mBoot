@@ -152,11 +152,15 @@ pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
     let (handle, live) = if let Some((sectors, _)) = super::LIVE_DATA {
         if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
         let (system, data, media) = live_handles(bt, image, &layout, sectors)?;
-        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors, "Reading Data")?, sectors }))
+        let index = matches!(media, BootMedia::Http).then_some(DATA_INDEX);
+        let chunks = snapshot(bt, data, sectors, "Reading Data", index)?;
+        (system, Some(Snapshot { media, chunks, sectors }))
     } else {
         (select_external(bt, &layout)?, None)
     };
-    let chunks = snapshot(bt, handle, layout.sectors, "Reading System")?;
+    let index = matches!(live.as_ref().map(|s| &s.media), Some(BootMedia::Http))
+        .then_some(SYSTEM_INDEX);
+    let chunks = snapshot(bt, handle, layout.sectors, "Reading System", index)?;
     Ok(Some(Image { layout, chunks, observed: false, live }))
 }
 
@@ -176,7 +180,7 @@ fn select_external(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Sta
     }
 }
 
-fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str) -> Result<Vec<u64>, Status> {
+fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str, hashes: Option<&[u8]>) -> Result<Vec<u64>, Status> {
     super::display::stage(label);
     let io = bt
         .open_protocol_exclusive::<BlockIO>(handle)
@@ -192,6 +196,8 @@ fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str) -> Res
     }
 
     let size = sectors as usize * 512;
+    let index = hashes.map(|h| Index::open(h, size).ok_or(Status::SECURITY_VIOLATION)).transpose()?;
+    let mut transferred = 0usize;
     let mut chunks = super::reserve_vec(size.div_ceil(CHUNK))?;
     for offset in (0..size).step_by(CHUNK) {
         let len = (size - offset).min(CHUNK);
@@ -207,11 +213,21 @@ fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str) -> Res
         }
         // UEFI が割り当てた専用ページ。起動後もゲストや機器には割り当てない。
         let data = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len) };
-        io.read_blocks(media.media_id(), (offset / 512) as u64, data)
-            .map_err(|e| e.status())?;
+        let mut read = |at: usize, bytes: &mut [u8]| {
+            io.read_blocks(media.media_id(), (at / 512) as u64, bytes)
+                .map_err(|e| e.status())?;
+            transferred += bytes.len();
+            Ok::<_, Status>(())
+        };
+        if let Some(index) = &index {
+            index.read_sparse(offset, data, read)?;
+        } else {
+            read(offset, data)?;
+        }
         chunks.push(address);
         super::display::progress(label, offset, offset + len, size);
     }
+    super::serial::print(format_args!("[mBoot] {label}: {transferred}/{size} bytes fetched\n"));
     Ok(chunks)
 }
 

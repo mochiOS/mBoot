@@ -29,7 +29,14 @@ fn index_partition(name: &str, expected: &[u8]) -> Vec<u8> {
     assert_eq!(&hash.finalize()[..], expected, "partition changed before indexing");
     let index = media::Index::open(&hashes, size).expect("invalid partition size");
     let last = (size - 1) / media::UNIT * media::UNIT;
-    assert!(index.matches(last, &block[..size - last]));
+    // Exercise the firmware reader at the partition boundary before signing.
+    let mut tail = vec![0xff; size - last];
+    index.read_sparse(last, &mut tail, |at, bytes| {
+        bytes.copy_from_slice(&block[at - last..at - last + bytes.len()]);
+        Ok::<_, ()>(())
+    }).unwrap();
+    assert_eq!(tail, block[..size - last]);
+    assert!(index.matches(last, &tail));
     hashes
 }
 
