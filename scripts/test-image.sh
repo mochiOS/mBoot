@@ -167,6 +167,7 @@ done
 
 WORK=$(mktemp -d)
 QEMU_PID=
+SWTPM_PID=
 if [[ $VERSION == 8 || $VERSION == 9 ]]; then
     QEMU_GPU_ARGS+=(-qmp "unix:$WORK/display.qmp,server=on,wait=off")
 fi
@@ -175,9 +176,29 @@ cleanup() {
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
     fi
+    if [[ -n $SWTPM_PID ]]; then
+        kill "$SWTPM_PID" 2>/dev/null || true
+        wait "$SWTPM_PID" 2>/dev/null || true
+    fi
     rm -rf -- "$WORK"
 }
 trap cleanup EXIT
+# Never attach a host TPM. Limit the socket and state to this disposable VM.
+if [[ ${HV_USB_SWTPM:-0} == 1 ]]; then
+    [[ ${HV_USB_BOOT:-0} == 1 && $secure_usb == 1 ]] || exit 2
+    mkdir -m 700 "$WORK/tpm"
+    swtpm socket --tpm2 --tpmstate "dir=$WORK/tpm" \
+        --ctrl "type=unixio,path=$WORK/tpm.sock,mode=0600" &
+    SWTPM_PID=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        [[ -S $WORK/tpm.sock ]] && break
+        kill -0 "$SWTPM_PID" || exit 1
+        sleep 0.05
+    done
+    [[ -S $WORK/tpm.sock ]] || exit 1
+    QEMU_GPU_ARGS+=(-chardev "socket,id=usbtesttpm,path=$WORK/tpm.sock"
+        -tpmdev emulator,id=tpm0,chardev=usbtesttpm -device tpm-tis,tpmdev=tpm0)
+fi
 if (( secure_usb )); then
     # Provision only the disposable guest. Keep the development signing
     # certificate in db, never use it for platform ownership or KEK.
