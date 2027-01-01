@@ -36,6 +36,43 @@ Intel では VMX・EPT・FSGSBASE・RDTSCP に加え、4 段変換、コヒー�
 
 他の機器が使う予約 DMA 領域（RMRR）は割り当てから除外し、起動メディアでは恒等マッピングを作りません。xHCI 自身の予約、保護ページとの重複、担当範囲の競合、未対応のブリッジ経路は拒否します。AMD と Intel の実行ページ許可は個別に署名し、別の CPU 用の許可で代用しません。
 
+### USB の引き渡しと切断
+
+通常の試験では起動媒体と入力機器が同じ xHCI を使います。次の試験では別々の xHCI に接続し、マウスボタンと Alt を押したまま機器を交換します。上記のイメージを作成後、ワークスペースのルートから実行します。
+
+```sh
+report=$(mktemp -d "$PWD/out/reports/mboot/dedicated.XXXXXX")
+HV_USB_SEPARATE_MEDIA=1 HV_USB_DISCONNECT=1 HV_USB_BOOT=1 HV_USB_HID=1 \
+HV_TIMEOUT_SECONDS=120 HV_ACCEL=kvm HV_MEMORY_MIB=4096 \
+HV_CONFIG="$PWD/mboot/config/x86_64-hardware-input.toml" \
+HV_DISK_IMAGE="$PWD/out/images/hardware/mochiOS.img" \
+HV_SERIAL_LOG="$report/serial.log" bash mboot/scripts/test-image.sh
+```
+
+`USB handoff` の `shared` または `dedicated`、System と Data の検証、入力 VM の有効化の順序を確認します。切断試験では解放イベントを送る前の画面と再接続後の操作を照合します。一般操作の確認に限り、本人確認には使いません。
+
+### 専用 RAM と機器の停止
+
+System ディスク、サービスと mDriver のビルド後、ワークスペースのルートから実行します。試験はディスクのコピーを使い、失敗時も別の記録先に結果を残します。
+
+```sh
+export MBOOT_SYSTEM_DISK="$PWD/out/images/system/disk.img"
+export MBOOT_SYSTEM_LBA=$(sgdisk -i 2 "$MBOOT_SYSTEM_DISK" | LC_ALL=C awk '/^First sector:/ {print $3}')
+export MBOOT_SYSTEM_SECTORS=$(($(stat -c%s out/build/os/image/rootfs.img) / 512))
+export MBOOT_SERVICE_DIR="$PWD/out/build/os/image/rootfs/system/services"
+export MOCHIOS_INITFS="$PWD/out/images/system/initfs.img"
+export MDRIVER_KERNEL="$PWD/mboot/mdriver/output/artifacts/vmlinux"
+export MDRIVER_INITRAMFS="$PWD/mboot/mdriver/output/artifacts/initramfs.cpio"
+export EA_EVIDENCE_DIR="$PWD/out/reports/mboot" HV_ACCEL=kvm
+
+make -C mboot system-peer-failure-test system-window-timeout-test
+HV_INPUT_MEMORY_MIB=480 make -C mboot system-window-timeout-test
+```
+
+最後の試験は表示 VM 512 MiB と入力 VM 480 MiB を同時に起動します。必要量はカーネルと初期ファイルシステムによって変わります。容量は 2 MiB 単位で設定し、起動時に署名した値と照合します。実行コード、変更案、機器窓と共有窓は DMA から除外します。
+
+`PCI shutdown` の `irq`、`dma`、`shared` は停止処理の開始から各段階までの累積カウンター値です。各値を同じ行の `ticks/ms` で割るとミリ秒になります。合算はしません。最終判定では IPM の隔離確認と、障害試験で Data が変更されていないことも確認します。仮想機器での測定値を実機の停止保証には使えません。
+
 ### IPMの起動モジュール
 
 保護構成のIPMに `initramfs = "eam"` と `initramfs_path = '\EFI\MBOOT\IPM.EAM'` を指定し、
