@@ -233,6 +233,7 @@ pub struct IommuTopology {
     aliases: [DmaAlias; MAX_ALIAS_RANGES],
     alias_count: usize,
     aliases_complete: bool,
+    intel_scope_issue: Option<&'static str>,
     unparsed_reservations: bool,
     amd_unit_id: Option<u16>,
     live_requester: Option<u16>,
@@ -252,6 +253,7 @@ impl IommuTopology {
             aliases: [DmaAlias { first: 0, last: 0, target: 0 }; MAX_ALIAS_RANGES],
             alias_count: 0,
             live_requester: None,
+            intel_scope_issue: None,
             aliases_complete: matches!(kind, IommuKind::AmdVi),
             unparsed_reservations: false,
             amd_unit_id: None,
@@ -319,7 +321,7 @@ impl IommuTopology {
         if !self.aliases_complete {
             return Some(match self.kind {
                 IommuKind::AmdVi => "incomplete AMD-Vi requester or alias information",
-                IommuKind::IntelVtd => "unsupported or ambiguous VT-d scopes",
+                IommuKind::IntelVtd => self.intel_scope_issue.unwrap_or("unsupported or ambiguous VT-d scopes"),
             });
         }
         None
@@ -2486,6 +2488,9 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
     // Only direct root endpoints behind a single catch-all DRHD are eligible.
     // Unmodelled structures cannot establish requester isolation.
     let mut direct = table[37] & 1 != 0;
+    if !direct {
+        topology.intel_scope_issue = Some("VT-d: interrupt remapping not advertised");
+    }
     walk_structures(
         &table[IOMMU_TABLE_HEADER_SIZE..],
         |kind, structure| match kind {
@@ -2503,6 +2508,9 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
                             3 | 4 => true,
                             _ => false,
                         });
+                if !direct {
+                    topology.intel_scope_issue.get_or_insert("VT-d: unsupported DRHD device scope");
+                }
                 if topology.units().iter().any(|u| Some(u.register_base) == read_u64(structure, 8).ok()) {
                     return Err(Error::InvalidTable);
                 }
@@ -2518,9 +2526,22 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
                 parse_rmrr(structure, &mut topology)?;
                 direct &= structure.len() > 24 && structure[24..].chunks(8).all(|s|
                     s.len() == 8 && s[..5] == [1, 8, 0, 0, 0] && s[5] == 0);
+                if !direct {
+                    topology.intel_scope_issue.get_or_insert("VT-d: unsupported RMRR device scope");
+                }
                 Ok(())
             }
-            _ => { direct = false; Ok(()) }
+            _ => {
+                direct = false;
+                topology.intel_scope_issue.get_or_insert(match kind {
+                    2 => "VT-d: ATSR scope not supported",
+                    3 => "VT-d: RHSA structure not supported",
+                    4 => "VT-d: ANDD structure not supported",
+                    5 => "VT-d: SATC structure not supported",
+                    _ => "VT-d: unknown DMAR structure",
+                });
+                Ok(())
+            }
 
         },
     )?;

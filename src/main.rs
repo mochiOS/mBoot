@@ -772,7 +772,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // No other user of the firmware text input protocol is active.
         let mut console = unsafe { system_table.unsafe_clone() };
         match pci_inventory::choose_input(boot_services, image_handle, BOOT_PCI_WINDOW,
-            key, console.stdin(), secure_boot_disabled) {
+            key, console.stdin(), secure_boot_disabled, iommu_topology.as_ref()) {
             Ok(choice) => choice,
             Err(status) => return status,
         }
@@ -1493,7 +1493,21 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
         for policy in &device_policies {
             if !groups.as_ref().is_some_and(|g| g.single_requester(policy.requester)) {
-                halt_with_error("shared PCI requester", mboot::Error::DeviceQuarantineFailed)
+                let id = policy.requester;
+                let peer = groups.as_ref().and_then(|g| g.members(id))
+                    .and_then(|mut members| members.find(|&other| other != id));
+                let reason = if topology.dma_aliases().is_none() {
+                    topology.physical_rejection().unwrap_or("Incomplete DMA topology")
+                } else if groups.is_none() {
+                    "PCI inventory or upstream bridge incomplete"
+                } else if peer.is_some() {
+                    "Shared PCI isolation group"
+                } else {
+                    "DMA alias or missing PCI requester"
+                };
+                serial::print(format_args!("[mBoot] stopped at {reason}: {id:04x} peer={peer:?}\n"));
+                display::pci_isolation_failure(reason, id, peer);
+                halt()
             }
         }
     }

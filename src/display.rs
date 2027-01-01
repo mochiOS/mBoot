@@ -558,6 +558,19 @@ pub fn pci_dma_failure(requester: u16) {
     draw_hex(u64::from(requester), 2);
 }
 
+pub fn pci_isolation_failure(reason: &str, rid: u16, peer: Option<u16>) {
+    DISPLAY_MODE.store(2, Ordering::Release);
+    with_surface(|s| Diagnostic::failure(s, "Error 10", reason,
+        "DeviceQuarantineFailed", "PCI isolation could not be verified."));
+    for (index, id) in [Some(rid), peer].into_iter().flatten().enumerate() {
+        let mut text = *b"PCI 00:00.0";
+        write_hex_u8(&mut text[4..6], (id >> 8) as u8);
+        write_hex_u8(&mut text[7..9], ((id >> 3) & 31) as u8);
+        text[10] += (id & 7) as u8;
+        draw_detail(&text, index + 2);
+    }
+}
+
 pub fn input_choice(index: usize, count: usize, rid: u16, id: u32) {
     let label = alloc::format!("Controller {} of {}", index + 1, count);
     let pci = alloc::format!("PCI {:02x}:{:02x}.{}    {:04x}:{:04x}",

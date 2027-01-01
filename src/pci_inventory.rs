@@ -115,17 +115,19 @@ fn input_parent(bt: &BootServices, agent: Handle, handle: Handle) -> Option<u16>
 
 pub fn choose_input(
     bt: &BootServices, agent: Handle, policy: &[u8], key: [u8; 32],
-    input: &mut uefi::proto::console::text::Input, warning: bool,
+    input: &mut uefi::proto::console::text::Input, warning: bool, topology: Option<&IommuTopology>,
 ) -> Result<Option<(u16, u32)>, Status> {
     use mboot::effect::device_window::Window;
     use uefi::proto::console::{pointer::Pointer, text::{Input, Key, ScanCode}};
     let mut candidates = Vec::new();
+    let mut functions = Vec::new();
     let handles = bt.find_handles::<PciIo>().unwrap_or_default();
     for handle in handles {
         let params = OpenProtocolParams { handle, agent, controller: None };
         // SAFETY: no driver disconnect, no device register writes.
         let Ok(io) = (unsafe { bt.open_protocol::<PciIo>(params, OpenProtocolAttributes::GetProtocol) }) else { continue };
         let Some((0, rid)) = io.location() else { continue };
+        functions.push(rid);
         if io.word(8).map(|v| v >> 8) != Some(0x0c0330) { continue; }
         let Some(id) = io.word(0) else { continue };
         if matches!(id as u16, 0 | 0xffff) { continue; }
@@ -139,7 +141,48 @@ pub fn choose_input(
     }
     candidates.sort_unstable();
     candidates.dedup();
-    if candidates.len() < 2 { return Ok(None); }
+    // Preflight can only exclude candidates. Post-exit quarantine still
+    // establishes the actual grouping and owns all authorization decisions.
+    let mut denied = None;
+    candidates.retain(|&(rid, _)| {
+        let Some(t) = topology else { return true };
+        let sibling = functions.iter().copied().find(|&other| other != rid && other >> 3 == rid >> 3);
+        let reason = if t.dma_aliases().is_none() {
+            Some(t.physical_rejection().unwrap_or("Incomplete DMA topology"))
+        } else if sibling.is_some() {
+            Some("PCI slot shared with another function")
+        } else if t.dma_aliases().unwrap_or_default().iter().any(|a| {
+            a.target == rid || (a.first..=a.last).contains(&rid)
+        }) {
+            Some("Shared DMA alias")
+        } else if t.kind() == mboot::iommu::IommuKind::IntelVtd {
+            let mut probe = *t;
+            probe.select_intel_input(rid).err().map(|_| {
+                if t.reserved_mappings().iter().any(|r| r.requester == rid) {
+                    "VT-d: USB controller has reserved DMA memory"
+                } else { "VT-d: no unique unit for USB controller" }
+            })
+        } else { None };
+        if let Some(reason) = reason {
+            crate::serial::print(format_args!("[mBoot] rejected USB {rid:04x}: {reason}\n"));
+            denied.get_or_insert((rid, sibling, reason));
+            return false;
+        }
+        true
+    });
+    if candidates.is_empty() {
+        if let Some((rid, peer, reason)) = denied {
+            if crate::display::framebuffer_info().is_some() {
+                crate::display::pci_isolation_failure(reason, rid, peer);
+                input.reset(false).map_err(|e| e.status())?;
+                let mut events = [input.wait_for_key_event().ok_or(Status::UNSUPPORTED)?];
+                bt.wait_for_event(&mut events).map_err(|e| e.status())?;
+            }
+            return Err(Status::SECURITY_VIOLATION);
+        }
+        return Ok(None);
+    }
+    if candidates.len() == 1 && denied.is_none() { return Ok(None); }
 
     let mut attached = bt.find_handles::<Input>().unwrap_or_default();
     attached.extend(bt.find_handles::<Pointer>().unwrap_or_default());
