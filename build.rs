@@ -77,7 +77,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).expect("cannot read MBOOT_PCI_WINDOW");
         let record = b"mBoot-PCI-Window-1".len() + 48 + 64;
-        assert!(bytes.len() == record || bytes.len() == 2 * record);
+        assert!(bytes.len().is_multiple_of(record) && (1..=27).contains(&(bytes.len() / record)));
         bytes
     }).unwrap_or_default();
 

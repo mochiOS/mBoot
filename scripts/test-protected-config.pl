@@ -311,6 +311,8 @@ open my $hid_file, '<', $hid_path or die "$hid_path: $!\n";
 my $hid = do { local $/; <$hid_file> };
 close $hid_file;
 is($live->{version}, 10, 'isolated input live profile');
+rejects($hid =~ s/input_slots = 0x7ffffff0/input_slots = 0x7ffffff1/r, qr/invalid live input slots/);
+rejects($hid =~ s/input_slots = 0x7ffffff0/input_slots = 0x100/r, qr/invalid live input slots/);
 ok($live->{protected}, 'hardware input requires IPM');
 is(scalar @{$live->{channels}}, 0, 'no client channel on live input media');
 is_deeply([map { $_->{id} } @{$live->{domains}}], [1, 4, 6], 'live input owners');

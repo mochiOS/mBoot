@@ -75,6 +75,16 @@ def window_bodies(config, unregistered, input_fault=None):
         if kind == "usb" and input_fault == "dma":
             dma_bytes = 512 * 1024 * 1024 + 4096
         bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
+        if version == 10 and "input_slots" in device:
+            slots = device["input_slots"]
+            base = device["requester"] >> 3
+            if (type(slots) is not int or not 4 <= base <= 30 or device["requester"] & 7
+                    or slots & ~0x7ffffff0 or not slots & (1 << base)):
+                raise ValueError("invalid live input slots")
+            for slot in range(4, 31):
+                if slot != base and slots & (1 << slot):
+                    variant = dict(device, requester=slot << 3, group=slot - 2)
+                    bodies[f"input-{slot}"] = window_body(driver, variant, profile, lifetime_ms, dma_bytes)
     return bodies
 
 
@@ -120,6 +130,9 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
                 "-inkey", public, "-in", source, "-sigfile", "/dev/stdin", data=signed)
         (directory / name).write_bytes(source.read_bytes() + signed)
+    if input_only:
+        records = [directory / n for n in names if n == "input" or n.startswith("input-")]
+        (directory / "input").write_bytes(b"".join(p.read_bytes() for p in records))
     if "input" in names and "window" in names:
         windows = (directory / "window").read_bytes() + (directory / "input").read_bytes()
         (directory / "windows").write_bytes(windows)

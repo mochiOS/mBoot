@@ -57,6 +57,9 @@ max_restarts = 0
 [[devices]]
 profile = "isolated-passthrough"
 segment = 0
+# Slot mask on segment 0, root bus, function 0. Each placement is signed
+# separately. Multiple matching controllers are ambiguous and fail closed.
+input_slots = 0x7ffffff0
 requester = 0x38
 kind = "usb"
 domain = 6

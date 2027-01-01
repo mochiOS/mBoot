@@ -65,6 +65,39 @@ impl Window {
         Ok((output, controller))
     }
 
+    // A live image may carry several independently signed placements of
+    // the same input window. Never infer permissions from a PCI class.
+    pub fn input_records(file: &[u8]) -> impl Iterator<Item = &[u8]> {
+        file.chunks(RECORD)
+    }
+
+    pub fn select_input(file: &[u8], key: [u8; 32], devices: &[crate::pci::PciFunction])
+        -> Option<Self>
+    {
+        let mut records = Self::input_records(file);
+        let first = Self::authenticate_input(records.next()?, key).ok()?;
+        let template = first.policy;
+        let mut selected = None;
+        let mut slots = 0u32;
+        for candidate in core::iter::once(Ok(first)).chain(records.map(|r| Self::authenticate_input(r, key))) {
+            let window = candidate.ok()?;
+            let bit = 1u32.checked_shl(u32::from(window.requester >> 3))?;
+            if slots & bit != 0 || window.policy[..4] != template[..4]
+                || window.policy[8..] != template[8..] {
+                return None;
+            }
+            slots |= bit;
+            if devices.iter().any(|d| d.requester == window.requester
+                && (d.class, d.subclass, d.programming_interface) == (0x0c, 3, 0x30)) {
+                if selected.is_some() {
+                    return None;
+                }
+                selected = Some(window);
+            }
+        }
+        selected
+    }
+
     pub fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
         Self::authenticate_for(file, key, INPUT_PROFILE)
     }

@@ -353,6 +353,13 @@ sub read_mboot_config {
 
             validate_window($path, $adapter, $window);
         }
+        if ($hid && exists $direct[0]{input_slots}) {
+            my $slots = $direct[0]{input_slots};
+            $slots =~ /\A[0-9]+\z/ && $slots <= 0x7ffffff0 && !($slots & 15)
+                && ($slots & (1 << ($direct[0]{requester} >> 3)))
+                or die "$path: invalid live input slots\n";
+            $device_keys{input_slots} = 1;
+        }
         $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts);
     }
     for my $device (@devices) {

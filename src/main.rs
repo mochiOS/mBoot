@@ -668,7 +668,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         };
         let verified = if live_input.is_some() {
-            Window::authenticate_input(BOOT_PCI_WINDOW, key).map(|input| windows.push(input))
+            Window::authenticate_input(Window::input_records(BOOT_PCI_WINDOW).next().unwrap_or_default(), key)
+                .map(|input| windows.push(input))
         } else if input_device.is_some() {
             Window::authenticate_pair(BOOT_PCI_WINDOW, key).map(|(output, input)| windows.extend([output, input]))
         } else {
@@ -1299,6 +1300,20 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         );
     }
 
+    // Select once after firmware exit. The chosen signed record passes
+    // through the same isolation, ownership, BAR and renewal checks.
+    if let Some(owner) = live_input {
+        let selected = CODE_RULE_KEY.and_then(|key|
+            Window::select_input(BOOT_PCI_WINDOW, key, quarantine.inventory()))
+            .unwrap_or_else(|| halt_with_error("No unique signed USB controller", mboot::Error::DeviceQuarantineFailed));
+        let requester = selected.requester();
+        assignments[0] = Assignment::new(owner.domain_id, requester)
+            .unwrap_or_else(|| halt_with_error("USB requester", mboot::Error::DeviceQuarantineFailed));
+        device_policies[0].requester = requester;
+        windows[0] = selected;
+        serial::print(format_args!("[mBoot] selected signed input requester {:04x}\n", requester));
+    }
+    let window = windows.first();
     if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
         topology.kind() == IommuKind::AmdVi && topology.unit_count() == 1
     }) {

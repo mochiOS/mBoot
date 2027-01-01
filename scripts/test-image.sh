@@ -180,6 +180,10 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     controller=qemu-xhci,id=stick
     if [[ $VERSION == 10 ]]; then
         input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
+        if [[ -n ${HV_USB_SLOT:-} ]]; then
+            [[ $HV_USB_SLOT =~ ^([4-9]|1[0-9]|2[0-9]|30)$ ]] || exit 2
+            printf -v input_slot '0x%x' "$HV_USB_SLOT"
+        fi
         controller+=,addr=$input_slot
     fi
     BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
@@ -999,6 +1003,8 @@ if [[ $PROTECTED == 1 ]]; then
             grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"
         elif [[ $VERSION == 10 && ${HV_USB_BOOT:-0} == 1 ]]; then
             readiness='[mBoot] IPM ready; protected dispatch enabled'
+            printf -v selected '%04x' "$((input_slot << 3))"
+            grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"
             grep -Fq '[mBoot] input device active for Driver 6' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 6 reported input ready' "$SERIAL_LOG"

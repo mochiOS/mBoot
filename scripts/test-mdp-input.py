@@ -99,6 +99,24 @@ class InputPolicy(unittest.TestCase):
             subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=artifacts, check=True)
             self.assertFalse((artifacts.parent / "vmlinux").exists())
 
+    def test_live_input_slots_only_change_requester_and_group(self):
+        import runpy
+        bodies = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["window_bodies"]
+        source = Path(__file__).resolve().parents[1] / "config/x86_64-hardware-input.toml"
+        records = bodies(source, False)
+        tag = b"mBoot-PCI-Window-1"
+        template = records["input"][len(tag):]
+        observed = set()
+        for record in records.values():
+            self.assertTrue(record.startswith(tag))
+            body = record[len(tag):]
+            self.assertEqual(body[:4] + body[8:], template[:4] + template[8:])
+            requester = int.from_bytes(body[4:6], "little")
+            self.assertEqual(int.from_bytes(body[6:8], "little"), (requester >> 3) - 2)
+            observed.add(requester)
+        self.assertEqual(observed, {slot << 3 for slot in range(4, 31)})
+        self.assertEqual(len(observed), len(records))
+
     def test_input_signatures_have_one_owner_and_no_storage(self):
         import runpy
         sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]
