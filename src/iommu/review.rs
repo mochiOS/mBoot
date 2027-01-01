@@ -11,14 +11,21 @@ impl DmaRemapper {
         &self, assignment: Assignment, memory: &NestedPageTable, code: &CodeRanges,
     ) -> bool {
         let requester = assignment.requester();
-        if self.topology.unit_count != 1
-            || !self.unit_handles(0, 0, requester) || self.check_revocation().is_err()
+        let index = match self.topology.kind {
+            IommuKind::IntelVtd if self.topology.live_requester == Some(requester) => {
+                let Some(i) = self.topology.intel_unit(requester) else { return false; };
+                i
+            }
+            IommuKind::AmdVi if self.topology.unit_count == 1 => 0,
+            _ => return false,
+        };
+        if !self.unit_handles(index, 0, requester) || self.check_revocation().is_err()
         {
             return false;
         }
 
-        let unit = &self.topology.units[0];
-        let runtime = &self.units[0];
+        let unit = &self.topology.units[index];
+        let runtime = &self.units[index];
         if self.topology.kind == IommuKind::IntelVtd {
             if !self.protected_intel() || requester > 255
                 || unsafe { mmio_read_u64(unit.register_base, INTEL_ROOT_TABLE_ADDRESS) }
@@ -66,7 +73,8 @@ impl DmaRemapper {
     // A single live guest gets the first translation tree and one context
     // page immediately after it. Never dereference a device-supplied pointer.
     pub(super) unsafe fn intel_context_matches(&self, requester: u16, domain: u16) -> bool {
-        let runtime = &self.units[0];
+        let Some(index) = self.topology.intel_unit(requester) else { return false; };
+        let runtime = &self.units[index];
         let mapping = &runtime.domains[0];
         let base = runtime.resources.remapping_table;
         if requester > 255 || domain == 0 || mapping.domain_id != domain || !mapping.restricted

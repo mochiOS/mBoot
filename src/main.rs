@@ -1115,17 +1115,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     };
     let isolated_table_pages = direct_pci.then_some(nested_pages);
     let intel_input = live_input.is_some() && backend == BackendKind::IntelVmx;
-    let irq_pages = if intel_input {
+    let irq_region = if intel_input {
         let Some(topology) = iommu_topology.as_ref() else { return Status::SECURITY_VIOLATION; };
-        if topology.kind() != IommuKind::IntelVtd || topology.dma_aliases().is_none()
-            || !topology.reserved_mappings().is_empty() {
+        if topology.kind() != IommuKind::IntelVtd || topology.dma_aliases().is_none() {
             return Status::UNSUPPORTED;
         }
-        match allocate_zeroed_pages(boot_services, 3) {
-            Ok(pages) => pages,
+        let count = topology.unit_count() * 3;
+        match allocate_zeroed_pages(boot_services, count) {
+            Ok(pages) => (pages, count),
             Err(status) => return status,
         }
-    } else { 0 };
+    } else { (0, 0) };
     let iommu_resources = match iommu_topology {
         Some(topology) => match allocate_iommu_resources(boot_services, topology, isolated_pages) {
             Ok(tables) => tables,
@@ -1203,7 +1203,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     if ipm_index.is_some() {
         let shared = [
             (clock_page, 1),
-            (irq_pages, if intel_input { 3 } else { 0 }),
+            irq_region,
             (flush_pages, if flush_pages == 0 { 0 } else { 2 }),
             surface.as_ref().map_or((0, 0), |s| (s.region.host, ea_display::PAGES as usize)),
             input.as_ref().map_or((0, 0), |i| (i.region.host, 1)),
@@ -1328,7 +1328,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
     let window = windows.first();
     if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
-        topology.unit_count() == 1 && (topology.kind() == IommuKind::AmdVi || intel_input)
+        intel_input || (topology.unit_count() == 1 && topology.kind() == IommuKind::AmdVi)
     }) {
         halt_with_error("Unsupported isolated PCI topology", mboot::Error::DeviceQuarantineFailed)
     }
@@ -1517,6 +1517,12 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     let mut pci_shutdown = pci_shutdown::Shutdown::bind(stop_slots, &devices, &prepared_domains);
     let mut pci_assignments = pci::AssignmentTable::new();
     log!("PCI ownership table: {} device(s)", devices.len());
+    if intel_input {
+        let requester = device_policies[0].requester;
+        let index = iommu_topology.as_mut().and_then(|t| t.select_intel_input(requester).ok())
+            .unwrap_or_else(|| halt_with_error("VT-d input scope or RMRR", mboot::Error::DeviceQuarantineFailed));
+        serial::print(format_args!("[mBoot] VT-d input requester {:04x} on unit {}\n", requester, index));
+    }
     let mut dma_remapper = if let Some(topology) = iommu_topology {
         // SAFETY: Tables were allocated and zeroed before ExitBootServices, PCI
         // bus mastering is disabled, and mBoot now exclusively owns IOMMU MMIO.
@@ -1531,9 +1537,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             }
         };
         if intel_input {
-            // All bus masters are stopped and the three pages were checked
+            // All bus masters are stopped and the per-unit pages were checked
             // against the domain allocations before exiting firmware.
-            if unsafe { remapper.prepare_intel_interrupts(irq_pages) }.is_err() {
+            if unsafe { remapper.prepare_intel_interrupts(irq_region.0) }.is_err() {
                 halt_with_error("VT-d interrupt isolation", mboot::Error::DeviceQuarantineFailed);
             }
             serial::print(format_args!("[mBoot] VT-d interrupt remapping ready\n"));
@@ -6904,6 +6910,11 @@ fn check_boot_pages(
                 (unit.completion, completion),
             ]);
         }
+    }
+    if topology.is_some_and(|t| runs.iter().any(|&(base, pages)| {
+        t.overlaps_reservation(base, (pages as u64).saturating_mul(4096))
+    })) {
+        return Err(Status::SECURITY_VIOLATION);
     }
     mboot::memory::validate_page_allocations(&mut runs).map_err(|_| Status::SECURITY_VIOLATION)
 }

@@ -88,7 +88,8 @@ impl DmaRemapper {
     /// mBoot が確保した記録領域とレジスタを初期化時のまま保持すること。
     pub unsafe fn device_fault(&self, inspect_registers: bool) -> bool {
         if self.protected_intel() {
-            return inspect_registers && unsafe { ensure_intel_no_faults(&self.topology.units[0]) }.is_err();
+            return inspect_registers && self.topology.units().iter()
+                .any(|unit| unsafe { ensure_intel_no_faults(unit) }.is_err());
         }
         if PAGES == 0 || self.topology.kind != IommuKind::AmdVi {
             return false;

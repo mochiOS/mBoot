@@ -233,6 +233,7 @@ pub struct IommuTopology {
     aliases: [DmaAlias; MAX_ALIAS_RANGES],
     alias_count: usize,
     aliases_complete: bool,
+    live_requester: Option<u16>,
     kind: IommuKind,
     intel_host_address_width: u8,
     units: [IommuUnit; MAX_IOMMU_UNITS],
@@ -248,6 +249,7 @@ impl IommuTopology {
             kind,
             aliases: [DmaAlias { first: 0, last: 0, target: 0 }; MAX_ALIAS_RANGES],
             alias_count: 0,
+            live_requester: None,
             aliases_complete: matches!(kind, IommuKind::AmdVi),
             intel_host_address_width: 64,
             units: [EMPTY_UNIT; MAX_IOMMU_UNITS],
@@ -287,6 +289,55 @@ impl IommuTopology {
     /// Segment zero only. None means the firmware description is incomplete.
     pub fn dma_aliases(&self) -> Option<&[DmaAlias]> {
         self.aliases_complete.then_some(&self.aliases[..self.alias_count])
+    }
+
+    // A direct endpoint scope takes priority over the segment fallback.
+    // Never select a unit by its position in the firmware table.
+    fn intel_unit(&self, requester: u16) -> Option<usize> {
+        if self.kind != IommuKind::IntelVtd { return None; }
+        let mut matches = (0..self.unit_count)
+            .filter(|&i| self.unit_handles_requester(i, 0, requester));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn direct_intel_layout(&self) -> bool {
+        self.units().iter().filter(|u| u.include_all).count() == 1
+            && self.units().iter().all(|u| {
+                u.segment == 0 && (u.include_all == (u.scope_count == 0))
+                    && u.scope_requesters[..u.scope_count].iter().enumerate().all(|(i, &id)| {
+                        id != 0 && !u.scope_requesters[..i].contains(&id)
+                            && self.intel_unit(id).is_some()
+                    })
+            })
+            && self.reserved_mappings().iter().all(|r| {
+                r.segment == 0 && r.requester != 0 && r.limit >> 52 == 0
+                    && self.intel_unit(r.requester).is_some()
+            })
+    }
+
+    /// Called after signed device selection and PCI quarantine. Keep firmware
+    /// reservations as exclusions, never as DMA grants in the live profile.
+    pub fn select_intel_input(&mut self, requester: u16) -> Result<usize, Error> {
+        if !self.aliases_complete || self.live_requester.is_some()
+            || requester == 0 || requester > 255 || requester & 7 != 0
+            || self.reserved_mappings().iter().any(|r| r.requester == requester)
+        {
+            return Err(Error::ReservedDevice);
+        }
+        let index = self.intel_unit(requester).ok_or(Error::DeviceNotCovered)?;
+        self.live_requester = Some(requester);
+        Ok(index)
+    }
+
+    fn initial_mappings(&self) -> &[ReservedMapping] {
+        if self.live_requester.is_some() { &[] } else { self.reserved_mappings() }
+    }
+
+    pub fn overlaps_reservation(&self, start: u64, bytes: u64) -> bool {
+        bytes != 0 && start.checked_add(bytes).is_none_or(|end| {
+            self.reserved_mappings().iter().any(|r| start <= r.limit && r.base < end)
+        })
     }
 
     fn record_alias(&mut self, alias: DmaAlias) {
@@ -613,7 +664,8 @@ pub const fn deny_all_table_pages(kind: IommuKind) -> usize {
 impl DmaRemapper {
     pub(crate) fn protected_intel(&self) -> bool {
         self.topology.kind == IommuKind::IntelVtd && self.topology.aliases_complete
-            && self.topology.unit_count == 1 && self.units[0].intel_irq_pages != 0
+            && self.topology.live_requester.is_some()
+            && self.units[..self.topology.unit_count].iter().all(|u| u.enabled && u.intel_irq_pages != 0)
     }
 
     pub fn check_revocation(&self) -> Result<(), Error> {
@@ -665,7 +717,7 @@ impl DmaRemapper {
         deferred_requester: Option<u16>,
     ) -> Result<Self, Error> {
         if resources.len() != topology.unit_count
-            || (deferred_requester.is_some() && topology.private_ram[0].is_some())
+            || (deferred_requester.is_some() && (topology.private_ram[0].is_some() || topology.live_requester.is_some()))
         {
             return Err(Error::InvalidResources);
         }
@@ -695,7 +747,7 @@ impl DmaRemapper {
                     enable_intel_protection(
                         &unit,
                         resource.remapping_table,
-                        topology.reserved_mappings(),
+                        topology.initial_mappings(),
                         topology.intel_host_address_width,
                     )?
                 },
@@ -746,11 +798,14 @@ impl DmaRemapper {
         if !code.fits(size) {
             return Err(Error::InvalidResources);
         }
-        if self.topology.kind == IommuKind::IntelVtd && (self.protected_intel() || !code.is_empty()) {
-            let runtime = &self.units[0];
-            if !self.protected_intel() || code.is_empty() || segment != 0
+        if self.topology.kind == IommuKind::IntelVtd && (self.topology.live_requester.is_some() || !code.is_empty()) {
+            let index = self.topology.intel_unit(requester).ok_or(Error::DeviceNotCovered)?;
+            let runtime = &self.units[index];
+            if self.topology.live_requester != Some(requester)
+                || self.topology.overlaps_reservation(host_base, size)
+                || !self.protected_intel() || code.is_empty() || segment != 0
                 || requester > 0xff || requester & 7 != 0
-                || !self.topology.reserved_mappings().is_empty() || runtime.next_domain_page != 1
+                || runtime.next_domain_page != 1
                 || !unsafe { review::page_matches(runtime.resources.remapping_table, None) }
                 || !unsafe { self.intel_interrupts_intact(requester, false) }
             {
@@ -2386,11 +2441,19 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
                 if structure.len() < 16 {
                     return Err(Error::InvalidTable);
                 }
-                // Only single-hop I/O APIC and HPET scopes are understood
-                // here. Reject unknown and non-PCI aliases for live input.
-                direct &= structure[4] == 1 && structure[5] == 0
+                // A dedicated unit may own direct endpoint scopes. The
+                // catch-all may only describe interrupt sources.
+                direct &= structure[4] <= 1 && structure[5] == 0
                     && structure[16..].chunks(8).all(|s| s.len() == 8 && s[1] == 8
-                        && matches!(s[0], 3 | 4) && s[6] < 32 && s[7] < 8);
+                        && s[2..4] == [0, 0] && s[6] < 32 && s[7] < 8
+                        && match s[0] {
+                            1 => structure[4] == 0 && s[5] == 0,
+                            3 | 4 => true,
+                            _ => false,
+                        });
+                if topology.units().iter().any(|u| Some(u.register_base) == read_u64(structure, 8).ok()) {
+                    return Err(Error::InvalidTable);
+                }
                 topology.push(IommuUnit {
                     segment: read_u16(structure, 6)?,
                     register_base: read_u64(structure, 8)?,
@@ -2399,7 +2462,12 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
                     scope_count: count_direct_scopes(&structure[16..])?,
                 })
             }
-            1 => { direct = false; parse_rmrr(structure, &mut topology) }
+            1 => {
+                parse_rmrr(structure, &mut topology)?;
+                direct &= structure.len() > 24 && structure[24..].chunks(8).all(|s|
+                    s.len() == 8 && s[..5] == [1, 8, 0, 0, 0] && s[5] == 0);
+                Ok(())
+            }
             _ => { direct = false; Ok(()) }
 
         },
@@ -2407,9 +2475,7 @@ pub fn parse_dmar(table: &[u8]) -> Result<IommuTopology, Error> {
     if topology.unit_count == 0 {
         return Err(Error::InvalidTable);
     }
-    topology.aliases_complete = direct && topology.unit_count == 1
-        && topology.units[0].include_all && topology.units[0].segment == 0
-        && topology.units[0].scope_count == 0;
+    topology.aliases_complete = direct && topology.direct_intel_layout();
     Ok(topology)
 }
 
@@ -2931,6 +2997,47 @@ mod tests {
             finish_table(&mut table, b"DMAR");
             assert_eq!(parse_dmar(&table).unwrap().dma_aliases().is_some(), allowed);
         }
+    }
+
+    #[test]
+    fn live_dmar_routes_by_scope_and_keeps_firmware_memory_private() {
+        let mut table = [0_u8; 120];
+        table[36] = 47;
+        table[37] = 1;
+        // A graphics endpoint, a fallback unit and a 2-page graphics RMRR.
+        table[50] = 24;
+        table[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        table[64..72].copy_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+        table[74] = 16;
+        table[76] = 1;
+        table[80..88].copy_from_slice(&0xfed9_1000u64.to_le_bytes());
+        table[88] = 1;
+        table[90] = 32;
+        table[96..104].copy_from_slice(&0x100000u64.to_le_bytes());
+        table[104..112].copy_from_slice(&0x101fffu64.to_le_bytes());
+        table[112..120].copy_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+        finish_table(&mut table, b"DMAR");
+        let mut topology = parse_dmar(&table).unwrap();
+        assert_eq!(topology.initial_mappings().len(), 1);
+        assert_eq!(topology.intel_unit(0x10), Some(0));
+        assert_eq!(topology.select_intel_input(0x10), Err(Error::ReservedDevice));
+        assert_eq!(topology.select_intel_input(0xa0), Ok(1));
+        assert!(topology.initial_mappings().is_empty());
+        assert_eq!(topology.reserved_mappings().len(), 1);
+        assert!(!topology.overlaps_reservation(0xff000, 4096));
+        assert!(topology.overlaps_reservation(0x101000, 4096));
+        assert!(!topology.overlaps_reservation(0x102000, 4096));
+        assert!(topology.exclude_private_ram(0x100000, 4096).is_err());
+        assert!(topology.select_intel_input(0xb0).is_err());
+        table[70] = 20;
+        finish_table(&mut table, b"DMAR");
+        assert_eq!(parse_dmar(&table).unwrap().select_intel_input(0xa0), Ok(0));
+        table[118] = 20;
+        finish_table(&mut table, b"DMAR");
+        assert_eq!(parse_dmar(&table).unwrap().select_intel_input(0xa0), Err(Error::ReservedDevice));
+        table[76] = 0;
+        finish_table(&mut table, b"DMAR");
+        assert!(parse_dmar(&table).unwrap().dma_aliases().is_none());
     }
 
     #[test]
