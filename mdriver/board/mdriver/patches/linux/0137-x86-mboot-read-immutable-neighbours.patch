@@ -1,0 +1,110 @@
+Subject: [PATCH] x86/mboot: handle immutable fragments across signed page boundaries
+
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -313,72 +313,51 @@
+ 	return index < code_target_count && code_targets[index] <= start;
+ }
+ 
+-struct mboot_code_span {
+-	u8 *first;
+-	u8 *second;
+-	size_t first_len;
+-};
+-
+-static bool __init mboot_staged_range(void *addr, size_t len,
+-				      struct mboot_code_span *span)
+-{
+-	unsigned long start, target, offset;
++/* Only signed pages have writable candidates. A read can straddle a
++ * candidate and immutable text when the adjacent instruction is unchanged.
++ */
++static u8 *__init mboot_code_fragment(void *addr)
++{
++	unsigned long start = __pa(addr);
+ 	int lo;
+ 
+-	if (!boot_code.count || !len)
+-		return false;
+-
+-	start = __pa(addr);
++	if (!boot_code.count)
++		return NULL;
+ 	lo = mboot_code_index(start);
+-	if (lo == boot_code.count)
+-		return false;
+-
+-	target = code_targets[lo];
+-	if (start < target && target - start >= len)
+-		return false;
+-	if (start < target)
+-		panic("mboot: missing first code page");
+-
+-	offset = start - target;
+-	span->first = mboot_candidate(boot_code.window, lo) + offset;
+-	span->first_len = min_t(size_t, len, PAGE_SIZE - offset);
+-	if (span->first_len == len)
+-		return true;
+-
+-	/* 両端を確認するまで書き込まない。先頭候補と次の候補の間には規則がある。 */
+-	if (len - span->first_len > PAGE_SIZE || lo + 1 >= boot_code.count ||
+-	    code_targets[lo + 1] != target + PAGE_SIZE)
+-		panic("mboot: missing adjacent code page");
+-	span->second = mboot_candidate(boot_code.window, lo + 1);
+-	return true;
++	if (lo >= boot_code.count || code_targets[lo] > start ||
++	    start - code_targets[lo] >= PAGE_SIZE)
++		return NULL;
++	return mboot_candidate(boot_code.window, lo) + (start - code_targets[lo]);
+ }
+ 
+ void __init mboot_read_code(u8 *dst, void *addr, size_t len)
+ {
+-	struct mboot_code_span span;
+-
+-	/* 同じ位置の次の変更は、直前の候補を基準にする。 */
+-	if (!mboot_staged_range(addr, len, &span)) {
+-		memcpy(dst, addr, len);
+-		return;
+-	}
+-	memcpy(dst, span.first, span.first_len);
+-	if (len > span.first_len)
+-		memcpy(dst + span.first_len, span.second, len - span.first_len);
++	while (len) {
++		size_t n = min_t(size_t, len, PAGE_SIZE - offset_in_page(addr));
++
++		memcpy(dst, mboot_code_fragment(addr) ?: addr, n);
++		dst += n;
++		addr += n;
++		len -= n;
++	}
+ }
+ 
+ bool __init mboot_code_stage(void *addr, const void *opcode, size_t len)
+ {
+-	struct mboot_code_span span;
+-
+-	if (!mboot_staged_range(addr, len, &span)) {
+-		/* An unchanged instruction needs no executable-page write. */
++	size_t n = min_t(size_t, len, PAGE_SIZE - offset_in_page(addr));
++	u8 *first = mboot_code_fragment(addr);
++	u8 *second = len > n ? mboot_code_fragment(addr + n) : NULL;
++
++	if (!first && !second)
+ 		return !memcmp(addr, opcode, len);
+-	}
+-
+-	memcpy(span.first, opcode, span.first_len);
+-	if (len > span.first_len)
+-		memcpy(span.second, opcode + span.first_len, len - span.first_len);
++	/* Validate both fragments before modifying either candidate. */
++	if (len - n > PAGE_SIZE || (!first && memcmp(addr, opcode, n)) ||
++	    (len > n && !second && memcmp(addr + n, opcode + n, len - n)))
++		panic("mboot: missing signed code fragment");
++	if (first)
++		memcpy(first, opcode, n);
++	if (second)
++		memcpy(second, opcode + n, len - n);
+ 	return true;
+ }
+ 

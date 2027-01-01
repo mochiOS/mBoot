@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +38,67 @@ class DomainInputs(unittest.TestCase):
 
 
 class InputPolicy(unittest.TestCase):
+    def test_cross_page_instruction_requires_every_changed_fragment(self):
+        import runpy
+        rules = runpy.run_path(str(Path(__file__).with_name("linux-code-list.py")))
+        check = rules["complete_group"]
+        page = rules["PAGE"]
+        for edited, immutable in ((0, 1), (1, 0)):
+            group = {edited, immutable}
+            encoded = {edited: b"rule"}
+            changes = {edited: [(0, b"a", b"b")]}
+            self.assertTrue(check(group, set(), encoded, changes, 0, 2 * page, True))
+            self.assertFalse(check(group, {immutable}, encoded, changes, 0, 2 * page, True))
+            self.assertFalse(check(group, set(), encoded, changes, 0, 2 * page, False))
+            changes[immutable] = [(0, b"b", b"c")]
+            self.assertFalse(check(group, set(), encoded, changes, 0, 2 * page, True))
+
+    def test_isolated_input_requires_xhci_and_a_protected_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = Path(__file__).resolve().parents[1]
+            settings = root / ".config"
+            settings.write_text("DRIVER_XHCI=y\n")
+            self.assertEqual(builder.hardware_profile(root, project)[1]["version"], 6)
+            settings.write_text("DEVELOPMENT_ISOLATED_USB_INPUT=y\nDRIVER_XHCI=n\n")
+            with self.assertRaisesRegex(ValueError, "DRIVER_XHCI"):
+                builder.hardware_profile(root, project)
+            settings.write_text("DEVELOPMENT_ISOLATED_USB_INPUT=y\nDRIVER_XHCI=y\n")
+            _, config = builder.hardware_profile(root, project)
+            self.assertTrue(config["protected"])
+            self.assertEqual([d["kind"] for d in config["devices"]], ["usb"])
+
+
+    def test_input_publication_rejects_storage_and_missing_hid(self):
+        source = Path(__file__).resolve().parents[1] / "mdriver"
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = Path(tmp)
+            script = driver / "scripts/publish-artifacts.sh"
+            script.parent.mkdir()
+            shutil.copyfile(source / "scripts" / script.name, script)
+            build = driver / "build-input"
+            config = build / "build/linux-test/.config"
+            config.parent.mkdir(parents=True)
+            images = build / "images"
+            images.mkdir()
+            for name in ("vmlinux", "rootfs.cpio.gz"):
+                (images / name).write_bytes(b"fixture")
+            required = ("MBOOT_GUEST", "X86_MBOOT_GUEST", "USB_XHCI_PCI", "USB_HID", "HID_GENERIC")
+            valid = "".join(f"CONFIG_{name}=y\n" for name in required)
+            run = ["bash", script, build, "input"]
+            artifacts = driver / "output/artifacts/input"
+            for option in ("USB_STORAGE", "USB_UAS", "ATA", "SCSI", "BLK_DEV_NVME", "MODULES", "DRM"):
+                config.write_text(valid + f"CONFIG_{option}=y\n")
+                self.assertNotEqual(subprocess.run(run, capture_output=True).returncode, 0)
+            for option in required:
+                config.write_text(valid.replace(f"CONFIG_{option}=y\n", ""))
+                self.assertNotEqual(subprocess.run(run, capture_output=True).returncode, 0)
+            self.assertFalse(artifacts.exists())
+            config.write_text(valid)
+            subprocess.run(run, check=True)
+            subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=artifacts, check=True)
+            self.assertFalse((artifacts.parent / "vmlinux").exists())
+
     def test_input_signatures_have_one_owner_and_no_storage(self):
         import runpy
         sign = runpy.run_path(str(Path(__file__).with_name("sign-development-rule.py")))["sign"]

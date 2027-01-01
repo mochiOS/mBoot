@@ -1025,6 +1025,19 @@ def address_limits(elf, table, changes, excluded, links):
     return limits
 
 
+def complete_group(group, excluded, encoded, changes, address, size, split_reads):
+    # Unmodified neighbours can be read directly from the verified image.
+    # Never treat a missing rule for an actual edit as an immutable page.
+    if group & excluded:
+        return False
+    for index in group - encoded.keys():
+        if not split_reads or changes.get(index):
+            return False
+        if index * PAGE < address or (index + 1) * PAGE > address + size:
+            return False
+    return True
+
+
 def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".text"):
     if section != ".text":
         table = {**table, ".main.text": table[".text"], ".text": table[section]}
@@ -1095,9 +1108,8 @@ def edits(elf, table, names, dispatch_page, targets, unchanged=None, section=".t
         if 0 < count <= 256 and 96 + len(body) <= PAGE:
             encoded[index] = page, count, body
 
-    # どちらかが除外・長さ超過・変更なしなら、組全体を公開対象から外す。
     for group in groups:
-        if not group <= encoded.keys():
+        if not complete_group(group, excluded, encoded, changes, address, size, "mboot_read_code" in names):
             excluded.update(group)
     # 未対応や一部だけの変更を「変更なし」に含めない。
     if unchanged is not None:
