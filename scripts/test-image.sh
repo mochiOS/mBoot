@@ -177,15 +177,28 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     QEMU_GPU_ARGS+=(-qmp "unix:$WORK/display.qmp,server=on,wait=off")
     # Boot the exported GPT, with no second system drive and no host writes.
     [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
+    controller=qemu-xhci,id=stick
+    if [[ $VERSION == 10 ]]; then
+        input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
+        controller+=,addr=$input_slot
+    fi
     BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
-               -device qemu-xhci,id=stick -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
+               -device "$controller" -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
         # No emulated PS/2 device may satisfy the USB interaction test.
         QEMU_MACHINE+=,i8042=off
         BOOT_ARGS+=(-device usb-kbd,bus=stick.0 -device usb-mouse,bus=stick.0)
     fi
     case "$IOMMU_TEST" in
-        amd) BOOT_ARGS+=(-device amd-iommu); backend=AmdSvm; remapper=AmdVi ;;
+        amd) iommu=amd-iommu
+             if [[ $VERSION == 10 ]]; then
+                 QEMU_MACHINE+=,kernel-irqchip=split
+                 iommu+=,intremap=on
+                 if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
+                     iommu+=,dma-remap=on
+                 fi
+             fi
+             BOOT_ARGS+=(-device "$iommu"); backend=AmdSvm; remapper=AmdVi ;;
         intel) QEMU_MACHINE+=,kernel-irqchip=split
                BOOT_ARGS+=(-device intel-iommu,intremap=on); backend=IntelVmx; remapper=IntelVtd ;;
         *) exit 2 ;;
@@ -823,6 +836,10 @@ reached_expected_state() {
 
 for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" 2>/dev/null; then
+        if [[ $VERSION == 10 ]]; then
+            tail -24 "$SERIAL_LOG" >&2
+            exit 1
+        fi
         break
     fi
     marker_ready=1
@@ -833,10 +850,10 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
     if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"; then
         marker_ready=0
     fi
-    if [[ $VERSION == 8 || $VERSION == 9 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
+    if [[ $VERSION == 8 || $VERSION == 9 || $VERSION == 10 ]] && ! grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"; then
         marker_ready=0
     fi
-    if [[ $VERSION == 9 ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
+    if [[ $VERSION == 9 || $VERSION == 10 ]] && ! grep -Fq '[mBoot] input page queried by Domain 6' "$SERIAL_LOG"; then
         marker_ready=0
     fi
     if reached_expected_state 2>/dev/null \
@@ -980,6 +997,12 @@ if [[ $PROTECTED == 1 ]]; then
             grep -Fq '[mBoot] display device active for Driver 5' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver reported first display update' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 5 reported framebuffer ready' "$SERIAL_LOG"
+        elif [[ $VERSION == 10 && ${HV_USB_BOOT:-0} == 1 ]]; then
+            readiness='[mBoot] IPM ready; protected dispatch enabled'
+            grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"
+            grep -Fq '[mBoot] input device active for Driver 6' "$SERIAL_LOG"
+            grep -Fq '[mBoot] Driver 6 reported input ready' "$SERIAL_LOG"
+            grep -Fq '[mBoot] IPM renewed device lease' "$SERIAL_LOG"
         elif grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"; then
             echo 'unexpected mDriver launch in the isolated System profile' >&2
             exit 1
@@ -1002,6 +1025,13 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         END { if (bad || slot != 17) exit 1 }
     ' "$SERIAL_LOG" || { echo 'USB boot did not admit all services through Binder' >&2; exit 1; }
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
+        for marker in 'IPM reserved input device' 'IPM approved input: System RO, Driver RW, DMA excluded' \
+                      'input page queried by Domain 1' 'input page queried by Domain 6'; do
+            grep -Fxq "[mBoot] $marker"$'\r' "$SERIAL_LOG" || {
+                echo "missing USB input evidence: $marker" >&2
+                exit 1
+            }
+        done
         if grep -Fq '[mBoot] i8042 polling ready=true' "$SERIAL_LOG"; then
             echo 'unexpected legacy input during USB HID test' >&2
             exit 1

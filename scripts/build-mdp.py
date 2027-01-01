@@ -35,7 +35,20 @@ def domain_input(root, destination):
     return destination
 
 
-def live_media(root, project, domain, work):
+def hardware_profile(root, project):
+    settings = (root / '.config').read_text().splitlines()
+    isolated = 'DEVELOPMENT_ISOLATED_USB_INPUT=y' in settings
+    if isolated and 'DRIVER_XHCI=y' not in settings:
+        raise ValueError('isolated USB input requires DRIVER_XHCI')
+    name = 'x86_64-hardware-input.toml' if isolated else 'x86_64-hardware.toml'
+    profile = project / 'config' / name
+    config = tomllib.loads(profile.read_text())
+    if config['version'] != (10 if isolated else 6) or config['protected'] is not True:
+        raise ValueError('unexpected live hardware profile')
+    return profile, config
+
+
+def live_media(root, project, domain, work, profile, config):
     """Use the existing IPM execution catalog and a private boot-time Data copy."""
     env = os.environ.copy()
     for name in ('MBOOT_EXEC_PAGES', 'MBOOT_CODE_RULE_KEY', 'MBOOT_CODE_RULE',
@@ -43,7 +56,6 @@ def live_media(root, project, domain, work):
         if name in env:
             raise ValueError(f'unexpected signing input: {name}')
     image = root / 'out/build/os/image'
-    config = tomllib.loads((project / 'config/x86_64-hardware.toml').read_text())
     system = image / 'rootfs.img'
     data = image / 'data.img'
     if not data.stat().st_size or data.stat().st_size % 512:
@@ -61,6 +73,11 @@ def live_media(root, project, domain, work):
         raise ValueError('missing or escaping live executable')
     env['MBOOT_EXEC_IMAGES'] = os.pathsep.join(map(str, images))
     scripts = project / 'scripts'
+    if config['version'] == 10:
+        env.update(HV_CONFIG=str(profile),
+                   MOCHIOS_SYSTEM_ELF=str(domain),
+                   MOCHIOS_INITFS=str(root / 'out/images/system/initfs.img'))
+        return env
     subprocess.run([sys.executable, scripts / 'exec-pages.py', domain,
                     root / 'out/images/system/initfs.img', work / 'pages.body',
                     'system-disk-images-live'], check=True, env=env)
@@ -76,15 +93,25 @@ def main():
     root=Path(os.environ['MDP_CONTEXT']).resolve()
     project=Path(__file__).resolve().parents[1]
     domain=domain_input(root,project/'out/mdp/inputs/mochios-system')
+    profile, config = hardware_profile(root, project)
     command = ['make','-C',str(project),'image',
-        f'CONFIG={project}/config/x86_64-hardware.toml',f'MNU_DIR={root}/core',
+        f'CONFIG={profile}',f'MNU_DIR={root}/core',
         f'MOCHIOS_SYSTEM_DIR={root}/boot',f'MOCHIOS_SYSTEM_ELF={domain}',
         f'IMAGE={project}/out/mdp/hardware/mochiOS.img',f'PXE_DIR={project}/out/mdp/pxe',
         f'UEFI_NET_DIR={project}/out/mdp/uefi-net',
         f'MOCHIOS_INITFS={root}/out/images/system/initfs.img',
         f'MOCHIOS_ROOTFS={root}/out/build/os/image/rootfs.img']
     with tempfile.TemporaryDirectory() as work:
-        env = live_media(root, project, domain, Path(work))
+        env = live_media(root, project, domain, Path(work), profile, config)
+        if config['version'] == 10:
+            driver = project / 'mdriver'
+            subprocess.run(['make', '-C', driver, 'input'], check=True)
+            artifacts = driver / 'output/artifacts/input'
+            env.update(MDRIVER_KERNEL=str(artifacts / 'vmlinux'),
+                       MDRIVER_INITRAMFS=str(artifacts / 'initramfs.cpio'))
+            command.extend(f'{name}={env[name]}' for name in ('MDRIVER_KERNEL', 'MDRIVER_INITRAMFS'))
+            command = ['bash', project / 'scripts/development-image.sh',
+                       'system-disk-images-live', *command]
         subprocess.run(command, check=True, env=env)
 
 

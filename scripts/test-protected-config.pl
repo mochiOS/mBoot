@@ -305,13 +305,14 @@ my $input_config = do { local $/; <$input_file> };
 close $input_file;
 
 # The live profile cannot inherit the display or storage VM.
-my $hid = $input_config =~ s/version = 9/version = 10/r;
-$hid =~ s/\[\[domains\]\]\s+id = (?:2|5)\n.*?(?=\[\[domains\]\])//sg;
-$hid =~ s/\[\[devices\]\].*?(?=\[\[devices\]\])//sg;
-my $hid_file = File::Temp->new();
-print {$hid_file} $hid;
+my $hid_path = "$FindBin::Bin/../config/x86_64-hardware-input.toml";
+my $live = read_mboot_config($hid_path);
+open my $hid_file, '<', $hid_path or die "$hid_path: $!\n";
+my $hid = do { local $/; <$hid_file> };
 close $hid_file;
-my $live = read_mboot_config($hid_file->filename);
+is($live->{version}, 10, 'isolated input live profile');
+ok($live->{protected}, 'hardware input requires IPM');
+is(scalar @{$live->{channels}}, 0, 'no client channel on live input media');
 is_deeply([map { $_->{id} } @{$live->{domains}}], [1, 4, 6], 'live input owners');
 is_deeply([map { $_->{kind} } @{$live->{devices}}], ['usb'], 'no storage or GPU');
 rejects($hid =~ s/kind = "usb"/kind = "block"/r, qr/invalid protected usb/);

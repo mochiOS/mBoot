@@ -2446,7 +2446,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // 審査の応答まで申請元を再入場させず、期限の確認は毎回行う。
         #[cfg(feature = "ea-protected")]
         let exclusive = review.or_else(|| ipm_index.filter(|&ipm| {
-            display_device.is_some() && runnable[ipm] && runtime_domains[ipm].ready
+            window.is_some() && runnable[ipm] && runtime_domains[ipm].ready
                 && pending_quarantine.is_none()
         }));
         #[cfg(not(feature = "ea-protected"))]
@@ -4426,9 +4426,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                                 halt_with_error("PCI window clock", mboot::Error::InvalidState);
                             }
                             if assignments.iter_mut().any(|access| !access.advance(Phase::Reserved)) {
-                                halt_with_error("IPM display reservation", mboot::Error::InvalidState);
+                                halt_with_error("IPM device reservation", mboot::Error::InvalidState);
                             }
-                            serial::print(format_args!("[mBoot] IPM reserved display device\n"));
+                            if live_input.is_some() {
+                                serial::print(format_args!("[mBoot] IPM reserved input device\n"));
+                            } else {
+                                serial::print(format_args!("[mBoot] IPM reserved display device\n"));
+                            }
                         } else if direct_pci {
                             deadline = isolated::Deadline::new(timer::now(), device_ticks_per_ms);
                             for access in &mut assignments {
