@@ -1,4 +1,3 @@
-scripts/test-ea-status.sh text eol=lf
-scripts/development-image.sh text eol=lf
-scripts/test-development-key.sh text eol=lf
-scripts/test-device-io.sh text eol=lf
+# Keep build scripts, Linux patches and signed inputs byte-identical on checkout.
+* text=auto eol=lf
+*.fd binary
