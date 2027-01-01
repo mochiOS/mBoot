@@ -10,36 +10,58 @@ const HEADER: u64 = 0xffff;
 pub(super) struct Config {
     visible: u64,
     power: Option<u16>,
+    msi: u8,
+    msix: u8,
+    pcie: u8,
+    msi_layout: u8,
 }
 
 impl Config {
     pub(super) fn inspect(
         mut read: impl FnMut(u16) -> Result<u32, PciError>,
     ) -> Result<Self, PciError> {
-        let mut visible = HEADER;
-        let mut power = None;
+        let mut config = Self {
+            visible: HEADER,
+            power: None,
+            msi: 0,
+            msix: 0,
+            pcie: 0,
+            msi_layout: 0,
+        };
         if read(4)? >> 16 & u32::from(STATUS_CAPABILITIES) == 0 {
-            return Ok(Self { visible, power });
+            return Ok(config);
         }
 
         let mut offset = read(0x34)? as u8;
         while offset != 0 {
-            if offset < 0x40 || offset & 3 != 0 || visible & (1 << (offset / 4)) != 0 {
+            if offset < 0x40 || offset & 3 != 0 || config.visible & (1 << (offset / 4)) != 0 {
                 return Err(PciError::InvalidState);
             }
 
             let entry = read(u16::from(offset))?;
             let range = capability(offset, entry)?;
-            if range & visible != 0 {
+            if range & config.visible != 0 {
                 return Err(PciError::InvalidState);
             }
-            if entry as u8 == POWER_MANAGEMENT && power.replace(u16::from(offset)).is_some() {
-                return Err(PciError::InvalidState);
+            match entry as u8 {
+                POWER_MANAGEMENT => {
+                    if config.power.replace(u16::from(offset)).is_some() {
+                        return Err(PciError::InvalidState);
+                    }
+                }
+                CAPABILITY_MSI => {
+                    record_offset(&mut config.msi, offset)?;
+                    // 有効化ビットと使用中の本数は可変。対応本数、アドレス幅、マスクだけを保存する。
+                    config.msi_layout = ((entry >> 17) & 0xc7) as u8;
+                }
+                CAPABILITY_MSIX => record_offset(&mut config.msix, offset)?,
+                CAPABILITY_PCIE => record_offset(&mut config.pcie, offset)?,
+                _ => {}
             }
-            visible |= range;
+            config.visible |= range;
             offset = (entry >> 8) as u8;
         }
-        Ok(Self { visible, power })
+        Ok(config)
     }
 
     // 電源管理能力のない機器は D0 固定。状態の変更や復帰は要求しない。
@@ -55,6 +77,18 @@ impl Config {
 }
 
 impl super::PciDescriptor {
+    // 以前の位置に同じ値が残っていても、現在の能力一覧から外れた機能は使わない。
+    pub(super) fn configuration_intact(&self, read: impl Fn(u16) -> Option<u32>) -> bool {
+        let Some(expected) = self.config else { return false };
+        if expected.msi != self.msi_capability || expected.msix != self.msix_capability
+            || expected.pcie != self.pcie_capability {
+            return false;
+        }
+
+        Config::inspect(|offset| read(offset).ok_or(PciError::InvalidState)) == Ok(expected)
+            && expected.ready(read)
+    }
+
     // 設定空間のコピーにはゲストの配置だけを渡す。ROM と電源操作は公開しない。
     pub(super) fn guest_register(&self, config: Config, offset: u16) -> Option<u32> {
         if offset == 0x30 || config.power.is_some_and(|cap| offset == cap + 4) {
@@ -76,6 +110,14 @@ impl super::PciDescriptor {
         }
         Some(0)
     }
+}
+
+fn record_offset(slot: &mut u8, offset: u8) -> Result<(), PciError> {
+    if *slot != 0 {
+        return Err(PciError::InvalidState);
+    }
+    *slot = offset;
+    Ok(())
 }
 
 fn capability(offset: u8, entry: u32) -> Result<u64, PciError> {
@@ -137,6 +179,57 @@ mod tests {
         assert!(!config.ready(|_| Some(0)));
         assert!(inspect(&[(0x80, 0x9001), (0x90, 1)]).is_err());
         assert!(inspect(&[(0x80, 0x8401), (0x84, 5)]).is_err());
+    }
+
+    #[test]
+    fn renewal_reads_the_current_power_chain_before_using_the_old_registers() {
+        let mut device = super::super::PciDescriptor::default();
+        device.config = Some(inspect(&[(0x80, 0x9005), (0x90, 1)]).unwrap());
+        device.msi_capability = 0x80;
+
+        let mut words = [0u32; 64];
+        words[1] = u32::from(STATUS_CAPABILITIES) << 16;
+        words[0x34 / 4] = 0x80;
+        words[0x80 / 4] = 0x9005 | (1 << 16);
+        words[0x90 / 4] = 1;
+        let intact = |config: &[u32; 64]| {
+            device.configuration_intact(|offset| config.get(usize::from(offset / 4)).copied())
+        };
+        assert!(intact(&words));
+
+        for (offset, changed) in [
+            (4, 0), (0x34, 0), (0x80, 5), (0x80, 0x9005 | (2 << 16)),
+            (0x90, 0x8001), (0x94, 3), (0x94, u32::MAX),
+        ] {
+            let mut replacement = words;
+            replacement[offset / 4] = changed;
+            assert!(!intact(&replacement), "offset {offset:#x}");
+        }
+
+        // 古い PMCSR は D0 のまま、現在の一覧では別の位置を指している。
+        words[0x80 / 4] = 0xa005;
+        words[0xa0 / 4] = 1;
+        assert!(!intact(&words));
+    }
+
+    #[test]
+    fn renewal_rejects_new_power_controls_and_ambiguous_interrupts() {
+        let mut device = super::super::PciDescriptor::default();
+        device.config = Some(inspect(&[(0x80, 0x11)]).unwrap());
+        device.msix_capability = 0x80;
+        assert!(!device.configuration_intact(|offset| match offset {
+            4 => Some(u32::from(STATUS_CAPABILITIES) << 16),
+            0x34 => Some(0x80),
+            0x80 => Some(0x9011),
+            0x90 => Some(1),
+            0x94 => Some(0),
+            _ => None,
+        }));
+
+        for kind in [CAPABILITY_MSI, CAPABILITY_MSIX, CAPABILITY_PCIE] {
+            let id = u32::from(kind);
+            assert!(inspect(&[(0x80, 0xa000 | id), (0xa0, id)]).is_err());
+        }
     }
 
     #[test]

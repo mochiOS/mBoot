@@ -835,17 +835,10 @@ impl AssignmentTable {
             return false;
         }
 
-        for (kind, offset) in [
-            (CAPABILITY_MSIX, descriptor.msix_capability),
-            (CAPABILITY_MSI, descriptor.msi_capability),
-            (CAPABILITY_PCIE, descriptor.pcie_capability),
-        ] {
-            // 設定空間の排他は呼び出し元が保証する。
-            if unsafe { find_capability(requester, kind) } != Ok(offset) {
-                return false;
-            }
-        }
         let read = |offset| unsafe { config_read(requester, offset).ok() };
+        if !descriptor.configuration_intact(read) {
+            return false;
+        }
         if active && approved.entries == 0 && !assignment.msi_route.is_some_and(|route| {
             route.matches(descriptor.msi_capability, read)
         }) {
@@ -1138,11 +1131,8 @@ impl PciDescriptor {
     unsafe fn check_activation(&self, configured: bool) -> Result<(), PciError> {
         let (bus, device, function) = requester_parts(self.requester)?;
         let identity = unsafe { read_u32(bus, device, function, 0) };
-        let capability = unsafe { find_capability(self.requester, CAPABILITY_PCIE) };
-        if self.config.is_some_and(|config| !config.ready(|offset| unsafe { config_read(self.requester, offset).ok() })) {
-            return Err(PciError::QuarantineLost);
-        }
-        if identity != self.identity || capability != Ok(self.pcie_capability) {
+        let config = |offset| unsafe { config_read(self.requester, offset).ok() };
+        if identity != self.identity || !self.configuration_intact(config) {
             return Err(PciError::QuarantineLost);
         }
 
@@ -1175,9 +1165,6 @@ impl PciDescriptor {
         active: bool,
         read: impl Fn(u16) -> Option<u32>,
     ) -> Option<()> {
-        if self.config.is_some_and(|config| !config.ready(&read)) {
-            return None;
-        }
         if read(0)? != self.identity || read(0x0c)? >> 16 & 0x7f != 0 {
             return None;
         }
