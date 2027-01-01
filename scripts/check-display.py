@@ -32,6 +32,7 @@ def scanout(path):
         return b"".join(data[(y * width + cx - radius) * 3:(y * width + cx + radius) * 3]
                         for y in range(cy - radius, cy + radius))
 
+    crop.size = width, height
     return crop
 
 
@@ -154,6 +155,54 @@ def verify_input(stream, path):
     print(f"input: pointer click outside closed desktop search ({closed - clicked:.3f} s)", flush=True)
 
 
+def verify_live(stream, path):
+    """Exercise Binder through the standard VGA scanout and ordinary input."""
+    def capture():
+        execute(stream, "screendump", filename=str(path))
+        return scanout(path)
+
+    def wait(predicate, reason):
+        deadline = time.monotonic() + 45
+        stable = 0
+        while time.monotonic() < deadline:
+            crop = capture()
+            stable = stable + 1 if predicate(crop) else 0
+            if stable == 3:
+                return crop
+            time.sleep(.3)
+        raise RuntimeError(reason)
+
+    def desktop(crop):
+        width, height = crop.size
+        logo = crop(27, 27, 20)
+        dock = crop(width // 2, height - 28, 21)
+        return max(logo) - min(logo) > 100 and max(dock) - min(dock) > 100
+
+    initial = wait(desktop, "no live desktop with loaded Dock")
+    width, height = initial.size
+    def panel(crop):
+        return crop(174, height - 300, 90)
+    before = panel(initial)
+
+    def changed(crop):
+        return sum(abs(a - b) > 24 for a, b in zip(before, panel(crop)))
+
+    def monitor(command):
+        error = execute(stream, "human-monitor-command", **{"command-line": command})
+        if error:
+            raise RuntimeError(error)
+
+    monitor(f"mouse_move {30 - width // 2} {height - 30 - height // 2}")
+    time.sleep(1)
+    monitor("mouse_button 1")
+    time.sleep(.2)
+    monitor("mouse_button 0")
+    wait(lambda c: changed(c) > len(before) // 3, "click did not open App Library")
+    monitor("sendkey esc")
+    wait(lambda c: desktop(c) and changed(c) < len(before) // 100, "Esc did not restore desktop")
+    print("live USB: Binder, App Library click and Esc confirmed")
+
+
 if __name__ == "__main__":
     endpoint = Path(sys.argv[1]).resolve()
     with socket.socket(socket.AF_UNIX) as connection:
@@ -166,6 +215,8 @@ if __name__ == "__main__":
             path = endpoint.with_suffix(".ppm")
             if len(sys.argv) == 2:
                 verify(stream, path)
+            elif sys.argv[2:] == ["--live"]:
+                verify_live(stream, path)
             elif sys.argv[2:] == ["--input"]:
                 verify_account(stream, path, True)
                 verify_input(stream, path)
