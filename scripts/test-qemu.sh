@@ -13,8 +13,7 @@ IOMMU_PROBE_ONLY=${HV_IOMMU_PROBE_ONLY:-0}
 EFI="$ROOT/output/target/x86_64-unknown-uefi/release/mboot.efi"
 RING_BOOTSTRAP_DOMAIN_ELF=${RING_BOOTSTRAP_DOMAIN_ELF:-"$ROOT/../boot/target/x86_64-unknown-none/release/ring-bootstrap"}
 MBOOT_LAUNCH_MANIFEST=${MBOOT_LAUNCH_MANIFEST:-${HV_LAUNCH_MANIFEST:-"$ROOT/output/launch.manifest"}}
-OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
-OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
+source "$ROOT/scripts/test-firmware.sh"
 
 for command in "$QEMU" mkfs.vfat mcopy mmd truncate openssl sbsign virt-fw-vars; do
     command -v "$command" >/dev/null 2>&1 || {
@@ -49,13 +48,9 @@ ESP="$WORK/esp.img"
 VARS="$WORK/OVMF_VARS.fd"
 SERIAL="$WORK/serial.log"
 
-# 試験ごとに EFI の署名鍵を作り、使い捨ての変数ストアだけに登録する。
-openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 \
-    -subj "/CN=mBoot QEMU test/" -keyout "$WORK/db.key" -out "$WORK/db.pem"
+create_test_identity
 sbsign --key "$WORK/db.key" --cert "$WORK/db.pem" --output "$WORK/boot.efi" "$EFI"
-virt-fw-vars --input "$OVMF_VARS" --output "$VARS" \
-    --enroll-generate "mochiOS disposable test platform" --no-microsoft \
-    --add-db "$(cat /proc/sys/kernel/random/uuid)" "$WORK/db.pem" --secure-boot
+enroll_test_identity
 
 truncate -s 64M "$ESP"
 mkfs.vfat -n MBOOTTEST "$ESP" >/dev/null

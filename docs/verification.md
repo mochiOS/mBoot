@@ -37,6 +37,24 @@ make device-io-test MNU_DIR=/path/to/mnu
 
 `config/x86_64-hardware.toml`はAMD SVM / Intel VMX実機向け、`config/qemu.toml`は通常のDomain起動試験向けです。`config/qemu-device-io.toml`はPCI、DMA、IOMMU、MSI-Xの試験に使います。
 
+### NVMe の実行許可と回収
+
+AMD-V と KVM を利用できる環境で、System の initfs をビルドした後にルートから実行します。
+
+```sh
+make -C mboot isolated-nvme-pages-test MOCHIOS_INITFS="$PWD/out/images/system/initfs.img"
+```
+
+汎用 mDriver を既にビルドしている場合は、同じビルドの `MDRIVER_KERNEL` と `MDRIVER_INITRAMFS` を絶対パスで指定できます。比較の際は両ファイルと `linux.config` の SHA-256 を保存してください。
+
+System の初期実行ページと Linux の命令変更規則を同じ試験鍵で署名します。EFI の署名には別の一時鍵を使用します。既存イメージを直接試験する場合は、同じディレクトリの `mochiOS.cer` を試験用の変数ストアに登録し、イメージは再署名しません。
+
+- 1 台では通常読み取り、読み取り失敗、期限切れ、自主返却を検査します。自主返却では古い通知の拒否を確認するため、専用の IPM を組み込みます。
+- 2 台では各 VM の実行一覧と変更規則の所有者を照合し、通常読み取り、返却、両順序の期限切れ、片側の障害を検査します。
+- 最後に System の初期実行ページが一致しない場合、機器の有効化前に停止することを確認します。
+
+この試験で確認する回収の終点は隔離です。同じ機器の再割り当て、実機でのリセット、Linux の動的モジュールは対象外です。
+
 ### USB から起動してキーボードとマウスを確認する
 
 署名設定済みの mochiOS ワークスペースでは、ルートで `mmake image` を実行します。xHCI が有効なら専用の USB 入力 VM を標準で組み込みます。古い設定に USB 入力の項目がなくても同じです。PS/2 専用にする場合だけ `DEVELOPMENT_ISOLATED_USB_INPUT=n` を指定します。署名鍵や UEFI の信頼設定は自動変更しません。検証を含めた手順は次の通りです。

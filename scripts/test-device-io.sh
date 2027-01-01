@@ -64,8 +64,7 @@ case ${1:-} in
         ;;
     *) echo 'usage: test-device-io.sh [protected|protected-reject|system|nvme-pages-reject|nvme|nvme-code|nvme-code-alt|nvme-code-alt-linux|nvme-code-alt-linux-pair|nvme-code-alt-linux-pair-images|nvme-code-alt-linux-reject|nvme-code-alt-list|nvme-code-alt-list-reject|nvme-code-alt-reject|nvme-code-reject|nvme-code-batch|nvme-code-batch-reject|nvme-pair|nvme-pair-release|nvme-pair-timeout|nvme-pair-timeout-reverse|nvme-pair-failure|nvme-reads|nvme-mismatch|nvme-timeout|nvme-release|nvme-pending|nvme-stop|nvme-route|nvme-quarantine-stall|nvme-failure]' >&2; exit 2 ;;
 esac
-OVMF_CODE="$ROOT/firmware/OVMF_CODE_4M.fd"
-OVMF_VARS="$ROOT/firmware/OVMF_VARS_4M.fd"
+source "$ROOT/scripts/test-firmware.sh"
 
 for command in "$QEMU" awk dd grep make mktemp printf sha256sum truncate; do
     command -v "$command" >/dev/null 2>&1 || {
@@ -126,7 +125,12 @@ elif [[ ${1:-} == nvme-code* ]]; then
 fi
 if [[ -n ${2:-} ]]; then
     cp --sparse=always "$2" "$BOOT_IMAGE"
+    # 持ち込まれたイメージには再署名しない。
+    openssl x509 -inform DER -in "$(dirname "$2")/mochiOS.cer" -out "$WORK/db.pem"
 else
+    create_test_identity
+    MBOOT_UEFI_SIGNING_DIR="$WORK" MBOOT_SIGN_KEY="$WORK/db.key" \
+    MBOOT_SIGN_CERT="$WORK/db.pem" MBOOT_REQUIRE_SECURE_BOOT=1 \
     make -C "$ROOT" "$target" CONFIG="$CONFIG" MNU_DIR="$MNU_DIR" \
         OUTPUT_DIR="$WORK/build" IMAGE="$BOOT_IMAGE" "${DRIVER_ARGS[@]}"
 fi
@@ -211,9 +215,9 @@ EOF
         -device nvme,drive=second,addr=0x5,serial=mochiOS-second,msix_qsize=2,max_ioqpairs=1
     )
 fi
-cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
+enroll_test_identity
 
-MACHINE=q35
+MACHINE=q35,smm=on
 IOMMU=amd-iommu
 if [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     IOMMU+=,intremap=on
@@ -241,6 +245,7 @@ printf 'test-device-io: accel=%s cpu=%s iommu=%s\n' "$ACCEL" "$CPU" "$IOMMU"
     -accel "$ACCEL" \
     -cpu "$CPU" \
     -machine "$MACHINE" \
+    -global driver=cfi.pflash01,property=secure,value=on \
     -boot menu=off,strict=on \
     -smp 1 \
     -m "$MEMORY_MIB" \
@@ -326,6 +331,11 @@ if kill -0 "$QEMU_PID" 2>/dev/null; then
 fi
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=
+grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL" || {
+    tail -20 "$SERIAL" >&2
+    echo 'test-device-io: missing Secure Boot confirmation' >&2
+    exit 1
+}
 [[ $(sha256sum "$TEST_DISK") == "$disk_before" ]] || verified=0
 if [[ ${1:-} == protected-reject ]]; then
     [[ $verified == 1 ]]
