@@ -7,6 +7,7 @@ mod flush;
 mod dispatch;
 pub mod data;
 pub mod lease;
+pub mod linux_module;
 pub mod surface;
 mod mapping;
 pub mod media;
