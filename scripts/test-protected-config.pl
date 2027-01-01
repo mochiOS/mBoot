@@ -311,6 +311,18 @@ open my $hid_file, '<', $hid_path or die "$hid_path: $!\n";
 my $hid = do { local $/; <$hid_file> };
 close $hid_file;
 is($live->{version}, 10, 'isolated input live profile');
+my $physical = $hid =~ s/input_slots = 0x7ffffff0/placement = "physical"\nvendor_id = 0x1234\ndevice_id = 0x5678/r;
+$physical =~ s/requester = 0x38/requester = 0x023b/;
+my $physical_file = File::Temp->new();
+print {$physical_file} $physical;
+close $physical_file;
+is(read_mboot_config($physical_file->filename)->{devices}[0]{requester}, 0x023b, 'physical 02:07.3');
+rejects($physical =~ s/device_id = 0x5678//r, qr/invalid protected usb/);
+rejects($physical =~ s/vendor_id = 0x1234/vendor_id = 0xffff/r, qr/invalid protected usb/);
+rejects($physical =~ s/placement = "physical"//r, qr/invalid protected usb/);
+rejects($physical . "input_slots = 0x7ffffff0\n", qr/invalid protected usb/);
+rejects($hid =~ s/requester = 0x38/requester = 0x023b/r, qr/invalid protected usb/);
+
 rejects($hid =~ s/input_slots = 0x7ffffff0/input_slots = 0x7ffffff1/r, qr/invalid live input slots/);
 rejects($hid =~ s/input_slots = 0x7ffffff0/input_slots = 0x100/r, qr/invalid live input slots/);
 ok($live->{protected}, 'hardware input requires IPM');

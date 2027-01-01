@@ -394,6 +394,7 @@ mod tests {
 
     fn policy(requester: u16, kind: ManifestDeviceKind) -> ManifestDevice {
         ManifestDevice {
+            physical_id: None,
             segment: 0,
             requester,
             kind,

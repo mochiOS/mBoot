@@ -7,6 +7,8 @@ use crate::pci::RequesterGroups;
 
 pub const DISPLAY_PROFILE: u8 = 4;
 pub const INPUT_PROFILE: u8 = 5;
+// 下位 4 ビットは構成員数。上位は DMA 別名なし、機能単位リセットの確認。
+const PHYSICAL_GROUP: u8 = 1 | (1 << 4) | (1 << 5);
 const TAG: &[u8] = b"mBoot-PCI-Window-1";
 const RECORD: usize = TAG.len() + OFFER_BYTES + 64;
 
@@ -81,6 +83,7 @@ impl Window {
         let mut slots = 0u32;
         for candidate in core::iter::once(Ok(first)).chain(records.map(|r| Self::authenticate_input(r, key))) {
             let window = candidate.ok()?;
+            if window.is_physical() { return None; }
             let bit = 1u32.checked_shl(u32::from(window.requester >> 3))?;
             if slots & bit != 0 || window.policy[..4] != template[..4]
                 || window.policy[8..] != template[8..] {
@@ -126,9 +129,12 @@ impl Window {
         let lifetime_ms = u32::from_le_bytes(policy[8..12].try_into().ok()?);
 
         let owner = u32::from_le_bytes(policy[12..16].try_into().ok()?);
-        let assignment = Assignment::new(owner, requester)?;
-        if policy[0] != 5
-            || policy[2..4] != [0, 1]
+        let assignment = match policy[0] {
+            5 => Assignment::new(owner, requester)?,
+            6 => Assignment::physical(owner, requester, group)?,
+            _ => return None,
+        };
+        if policy[2..4] != [0, 1]
             || assignment.group() != u64::from(group)
             || !(1..=86_400_000).contains(&lifetime_ms)
             || policy[16..24] != 1u64.to_le_bytes()
@@ -166,6 +172,20 @@ impl Window {
     pub fn matches_owner(&self, profile: u8, owner: u32, requester: u16) -> bool {
         self.policy[1] == profile && self.requester == requester
             && self.policy[12..16] == owner.to_le_bytes()
+    }
+
+    pub fn is_physical(&self) -> bool {
+        self.policy[0] == 6
+    }
+
+    pub fn assignment(&self) -> Option<Assignment> {
+        let owner = u32::from_le_bytes(self.policy[12..16].try_into().ok()?);
+        let group = u16::from_le_bytes(self.policy[6..8].try_into().ok()?);
+        if self.is_physical() {
+            Assignment::physical(owner, self.requester, group)
+        } else {
+            Assignment::new(owner, self.requester)
+        }
     }
 
     pub fn requester(&self) -> u16 {
@@ -212,7 +232,8 @@ impl Window {
         }
 
         let mut frame = [0; OFFER_BYTES];
-        frame[..4].copy_from_slice(&[5, self.policy[1], index, 1]);
+        let scope = if self.is_physical() { PHYSICAL_GROUP } else { 1 };
+        frame[..4].copy_from_slice(&[self.policy[0], self.policy[1], index, scope]);
         frame[4..6].copy_from_slice(&self.requester.to_le_bytes());
         frame[6..8].copy_from_slice(&group.to_le_bytes());
         frame[8..12].copy_from_slice(&self.lifetime_ms.to_le_bytes());
@@ -331,6 +352,31 @@ mod tests {
         for ms in [0, 86_400_001, u32::MAX] {
             let (file, key) = signed_for(DISPLAY_PROFILE, 2, ms);
             assert!(Window::authenticate(&file, key).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_physical_group_is_not_a_q35_slot() {
+        let (mut file, public) = signed(INPUT_PROFILE, 0);
+        let key = SigningKey::from_bytes(&[8; 32]);
+        for group in [0u16, 1, 2, 211, 256, 257] {
+            let (body, signature) = file.split_at_mut(TAG.len() + OFFER_BYTES);
+            let policy = &mut body[TAG.len()..];
+            policy[0] = 6;
+            policy[4..6].copy_from_slice(&0x023bu16.to_le_bytes());
+            policy[6..8].copy_from_slice(&group.to_le_bytes());
+            signature.copy_from_slice(&key.sign(body).to_bytes());
+            let result = Window::authenticate_input(&file, public);
+            if !(2..=256).contains(&group) {
+                assert!(result.is_err());
+                continue;
+            }
+            let window = result.unwrap();
+            let binding = window.assignment().unwrap();
+            assert_eq!(binding.requester(), 0x023b);
+            assert_eq!(binding.group(), u64::from(group));
+            assert_eq!(&window.frame(7, group, 6, window.access()).unwrap()[..4], &[6, INPUT_PROFILE, 7, PHYSICAL_GROUP]);
+            assert!(Window::select_input(&file, public, &[]).is_none());
         }
     }
 

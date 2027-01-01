@@ -101,7 +101,8 @@ my $system_manifest = "$system_dir/Cargo.toml";
 my $protected = $config->{protected};
 my $features = $protected ? 'ea-protected' : 'uefi-app';
 # 固定の PCI 配置は同梱の QEMU 試験イメージだけに組み込む。
-my $qemu_nvme = $protected && $config->{version} == 7;
+my $physical_pci = grep { exists $_->{placement} } @{$config->{devices}};
+my $qemu_nvme = $protected && $config->{version} == 7 && !$physical_pci;
 if ($qemu_nvme) {
     my @profiles = qw(qemu-isolated-nvme qemu-isolated-pair qemu-isolated-pair-images);
     die "isolated NVMe requires a QEMU test profile\n"
@@ -545,7 +546,7 @@ run(
 );
 
 # 確定した全イメージのハッシュを含む起動設定に署名する。
-if ($config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create} || $config->{private_application}) {
+if ($physical_pci || $config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create} || $config->{private_application}) {
     my $key = $ENV{MBOOT_TRANSFER_KEY} // '';
     my $signature = $ENV{MBOOT_TRANSFER_SIGNATURE} // '';
     if (($ENV{MBOOT_DEVELOPMENT_TRANSFER} // '') eq '1') {

@@ -77,19 +77,36 @@ impl QuarantineReport {
             count: functions.len(),
         };
 
-        // Enumeration visits a slot's functions consecutively. Keep the
-        // entire subtree behind each bridge together until ACS is verified.
-        for (index, function) in functions.iter().enumerate() {
-            let bus = usize::from(function.requester >> 8);
-            if index != 0 && functions[index - 1].requester >> 3 == function.requester >> 3 {
-                groups.join(index - 1, index);
+        // 列挙順に依存せず、同じスロットと上流ブリッジをまとめる。
+        // 入力は最大 256 機能。認可に渡す元の列挙番号は変更しない。
+        let mut order = [0u8; MAX_INVENTORY_FUNCTIONS];
+        let order = &mut order[..functions.len()];
+        for (index, entry) in order.iter_mut().enumerate() {
+            *entry = index as u8;
+        }
+        let id = |i: &u8| functions[usize::from(*i)].requester;
+        order.sort_unstable_by_key(id);
+        let mut previous = None;
+        for &index in order.iter() {
+            let requester = id(&index);
+            if let Some(peer) = previous {
+                if id(&peer) == requester {
+                    return None;
+                }
+                if id(&peer) >> 3 == requester >> 3 {
+                    groups.join(usize::from(peer), usize::from(index));
+                }
             }
+            previous = Some(index);
+
+            let bus = requester >> 8;
             if bus != 0 {
-                let bridge = self.upstream[bus]?;
-                let upstream = functions[..index]
-                    .iter()
-                    .position(|f| f.requester == bridge)?;
-                groups.join(upstream, index);
+                let bridge = self.upstream[usize::from(bus)]?;
+                if bridge >> 8 >= bus {
+                    return None;
+                }
+                let parent = order.binary_search_by_key(&bridge, id).ok()?;
+                groups.join(usize::from(order[parent]), usize::from(index));
             }
         }
 

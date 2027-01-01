@@ -129,6 +129,7 @@ pub fn idle_wakeup(
 pub struct Assignment {
     owner: u32,
     requester: u16,
+    group: u16,
     phase: Phase,
 }
 
@@ -275,11 +276,20 @@ impl Assignment {
         if !(DRIVER..limit).contains(&owner) {
             return None;
         }
-        valid_requester(requester).then_some(Self {
-            owner,
-            requester,
-            phase: Phase::Pending,
-        })
+        if !valid_requester(requester) {
+            return None;
+        }
+        Some(Self { owner, requester, group: (requester >> 3) - 2, phase: Phase::Pending })
+    }
+
+    pub(super) fn physical(owner: u32, requester: u16, group: u16) -> Option<Self> {
+        let limit = DRIVER + crate::manifest::MAX_DOMAIN_COUNT as u32 - 2;
+        if !(DRIVER..limit).contains(&owner) || matches!(requester, 0 | 0xffff)
+            || !(2..=256).contains(&group)
+        {
+            return None;
+        }
+        Some(Self { owner, requester, group, phase: Phase::Pending })
     }
 
     pub fn owner(self) -> u32 {
@@ -294,9 +304,9 @@ impl Assignment {
         self.phase
     }
 
-    // Q35 のスロット 3 を先頭に、署名の照合と隔離確認で同じ番号を使う。
+    // 失効時も承認されたグループ番号を保持し、列挙位置から再計算しない。
     pub(super) fn group(self) -> u64 {
-        u64::from(self.requester >> 3) - 2
+        u64::from(self.group)
     }
 
 
@@ -463,7 +473,7 @@ mod tests {
         use crate::domain::DomainState::{Crashed, Running, Stopped};
 
         for phase in [Phase::Reserved, Phase::Claimed, Phase::Active] {
-            let mut state = Assignment { owner: DRIVER, requester: REQUESTER, phase };
+            let mut state = Assignment { owner: DRIVER, requester: REQUESTER, group: 1, phase };
             assert_eq!(state.stop_reason(Running, false), None);
             assert_eq!(state.stop_reason(Running, true), Some(StopReason::Expired));
             assert_eq!(state.stop_reason(Stopped, false), Some(StopReason::DriverStopped));

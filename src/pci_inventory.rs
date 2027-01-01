@@ -1,4 +1,4 @@
-//! UEFI が公開した PCI 機能を非排他的に観測する。割り当てには使用しない。
+//! UEFI が公開した PCI 機能を非排他的に観測する。署名済みの物理機器を照合し、起動後に再検査する。
 
 use alloc::{string::String, vec::Vec};
 use core::{fmt::Write, ptr};
@@ -50,6 +50,49 @@ impl PciIo {
         let status = unsafe { (self.read)(self, 2, offset.into(), 1, &mut value) };
         (status == Status::SUCCESS).then_some(value)
     }
+}
+
+#[cfg(feature = "ea-protected")]
+pub struct UsbMedia {
+    pub controller: u16,
+    pub port: u8,
+    pub identity: u32,
+}
+
+#[cfg(feature = "ea-protected")]
+pub fn usb_media(bt: &BootServices, agent: Handle, esp: Handle) -> Option<UsbMedia> {
+    let params = |handle| OpenProtocolParams {
+        handle,
+        agent,
+        controller: None,
+    };
+    // PCI 機能までの経路を UEFI で解決し、残りの先頭からルートポートを読む。
+    let path =
+        unsafe { bt.open_protocol::<DevicePath>(params(esp), OpenProtocolAttributes::GetProtocol) }
+            .ok()?;
+    let mut rest: &DevicePath = &path;
+    let handle = bt.locate_device_path::<PciIo>(&mut rest).ok()?;
+    let usb = rest.node_iter().next()?;
+    if usb.full_type() != (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB) {
+        return None;
+    }
+    let &[port, _interface] = usb.data() else {
+        return None;
+    };
+    // 取得時には所有権を変えず、構成空間以外のレジスターには触れない。
+    let io =
+        unsafe { bt.open_protocol::<PciIo>(params(handle), OpenProtocolAttributes::GetProtocol) }
+            .ok()?;
+    let (segment, controller) = io.location()?;
+    let identity = io.word(0)?;
+    if segment != 0 || matches!(identity as u16, 0 | 0xffff) || io.word(8)? >> 16 != 0x0c03 {
+        return None;
+    }
+    Some(UsbMedia {
+        controller,
+        port,
+        identity,
+    })
 }
 
 struct Device {
@@ -163,6 +206,34 @@ pub fn collect(bt: &BootServices, agent: Handle) -> Inventory {
 }
 
 impl Inventory {
+    pub fn matches(
+        &self,
+        target: mboot::manifest::ManifestDevice,
+        topology: &IommuTopology,
+    ) -> bool {
+        let mut found = self
+            .0
+            .iter()
+            .filter(|device| device.segment == target.segment && device.rid == target.requester);
+        let Some(device) = found.next() else {
+            return false;
+        };
+        let unit = device.ivhd.and_then(Result::ok);
+        let verified = found.next().is_none()
+            && target.segment == 0
+            && topology.physical_scope(target.requester, unit)
+            && device.path != "missing-or-invalid"
+            && device.header.as_ref().is_ok_and(|header| {
+                target.matches_physical(device.segment, device.rid, header.id, header.class)
+            });
+        if let (true, Some(id)) = (verified, unit) {
+            super::serial::print(format_args!(
+                "[mBoot] AMD-Vi requester={:04x} IVHD={:04x} scope verified\n", device.rid, id
+            ));
+        }
+        verified
+    }
+
     pub fn record_ivhd(&mut self, unit: u16, first: u16, last: u16) {
         for device in &mut self.0 {
             if device.segment != 0 || !(first..=last).contains(&device.rid) {
@@ -176,8 +247,8 @@ impl Inventory {
         }
     }
 
-    pub fn report(self, topology: Option<&IommuTopology>) {
-        for device in self.0 {
+    pub fn report(&self, topology: Option<&IommuTopology>) {
+        for device in &self.0 {
             let Device {
                 segment,
                 rid,
@@ -186,7 +257,7 @@ impl Inventory {
                 ivhd,
                 header,
             } = device;
-            let route = scope(topology, segment, rid);
+            let route = scope(topology, *segment, *rid);
             let mut line = alloc::format!(
                 "[mBoot] PCI {segment:04x}:{:02x}:{:02x}.{} path={path} owner={owner} dma={route}",
                 rid >> 8,

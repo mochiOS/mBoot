@@ -59,6 +59,7 @@ const MAX_INVENTORY_FUNCTIONS: usize = 256;
 mod config;
 pub mod inventory;
 mod groups;
+mod topology;
 #[cfg(not(feature = "ea-protected"))]
 mod firmware;
 #[cfg(any(test, feature = "qemu-nvme-test"))]
@@ -880,6 +881,7 @@ pub struct QuarantineReport {
     inventory: [PciFunction; MAX_INVENTORY_FUNCTIONS],
     inventory_count: usize,
     upstream: [Option<u16>; 256],
+    bridge_buses: [u32; 256],
     ambiguous_bus: bool,
 }
 
@@ -896,6 +898,7 @@ impl Default for QuarantineReport {
             inventory: [PciFunction::default(); MAX_INVENTORY_FUNCTIONS],
             inventory_count: 0,
             upstream: [None; 256],
+            bridge_buses: [0; 256],
             ambiguous_bus: false,
         }
     }
@@ -954,10 +957,19 @@ impl PciDescriptor {
         }
 
         let (bus, slot, function) = requester_parts(self.requester).ok()?;
+        if policy.is_physical() {
+            let pcie = self.pcie_capability;
+            if !(0x40..=0xf4).contains(&pcie) { return None; }
+            let flags = unsafe { read_u32(bus, slot, function, pcie + 4) };
+            if flags == u32::MAX || flags & PCIE_DEVICE_CAP_FLR == 0 { return None; }
+        }
         let control = unsafe { read_u16(bus, slot, function, cap + 2) };
         let table = unsafe { read_u32(bus, slot, function, cap + 4) };
         let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
         let entries = (control & 0x7ff) + 1;
+        if policy.policy()[1] == crate::effect::device_window::INPUT_PROFILE {
+            self.check_input_window(policy.access(), table, pending)?;
+        }
         self.restrict_msix(policy.access(), entries, table, pending)?;
         self.approved = Some(ApprovedWindow { policy: *policy.policy(), entries, table, pending });
 
@@ -1078,6 +1090,24 @@ impl PciDescriptor {
         Some(())
     }
 
+    // xHCI のレジスタは BAR0 の先頭から始まる。割り込み管理領域を
+    // 含むページは端数も含めて mBoot に残す。
+    fn check_input_window(
+        &self, access: crate::effect::isolated::Access, table: u32, pending: u32,
+    ) -> Option<()> {
+        let bar = self.bars.get(..self.bar_count)?.iter().find(|bar| bar.index == 0)?;
+        let mut limit = bar.length;
+        for location in [table, pending] {
+            if location & MSIX_TABLE_BIR == 0 {
+                limit = limit.min(u64::from(location & MSIX_TABLE_OFFSET));
+            }
+        }
+
+        let bytes = limit & !4095;
+        (access.bar == 0 && access.mmio_offset == 0 && bytes != 0 && access.mmio_bytes == bytes)
+            .then_some(())
+    }
+
     fn restrict_msix(
         &mut self, access: crate::effect::isolated::Access, entries: u16, table: u32, pending: u32,
     ) -> Option<()> {
@@ -1111,6 +1141,7 @@ impl PciDescriptor {
         }
 
         let count = u64::from(entries);
+        let mut table_range = None;
         for (location, bytes) in [(table, 16 * count), (pending, 8 * count.div_ceil(64))] {
             let index = (location & MSIX_TABLE_BIR) as u8;
             let mut matches = bars.iter().filter(|bar| bar.index == index);
@@ -1120,9 +1151,14 @@ impl PciDescriptor {
                 return None;
             }
             let start = bar.physical_address.checked_add(offset)?;
-            if start < end && window.physical_address < start.checked_add(bytes)? {
+            let stop = start.checked_add(bytes)?;
+            if start < end && window.physical_address < stop {
                 return None;
             }
+            if table_range.is_some_and(|(first, last)| start < last && first < stop) {
+                return None;
+            }
+            table_range = Some((start, stop));
         }
 
         self.guest_window = Some(window);
@@ -1445,10 +1481,16 @@ const fn select_interrupt_mode(
     }
 }
 
+fn interrupts_stopped(command: u16, msi: Option<u16>, msix: Option<u16>) -> bool {
+    command & (COMMAND_BUS_MASTER | COMMAND_INTERRUPT_DISABLE) == COMMAND_INTERRUPT_DISABLE
+        && msi.is_none_or(|flags| flags & MSI_ENABLE == 0)
+        && msix.is_none_or(|flags| flags & (MSIX_ENABLE | MSIX_FUNCTION_MASK) == MSIX_FUNCTION_MASK)
+}
+
 unsafe fn disable_descriptor(descriptor: &PciDescriptor) -> Result<(), PciError> {
     let (bus, device, function) = requester_parts(descriptor.requester)?;
     let command = unsafe { read_u16(bus, device, function, 4) };
-    unsafe { write_u16(bus, device, function, 4, command & !COMMAND_BUS_MASTER) };
+    unsafe { write_u16(bus, device, function, 4, (command & !COMMAND_BUS_MASTER) | COMMAND_INTERRUPT_DISABLE) };
     let observed = unsafe { read_u16(bus, device, function, 4) };
     // 試験でも実際のバスマスターは停止し、読み戻し結果だけを変更する。
     #[cfg(feature = "ea-nvme-stop-test")]
@@ -1457,6 +1499,12 @@ unsafe fn disable_descriptor(descriptor: &PciDescriptor) -> Result<(), PciError>
         return Err(PciError::RegisterWriteFailed);
     }
     unsafe { disable_interrupt(descriptor) };
+    // 設定の書き込みだけでは停止を確認できない。読めない機器も拒否する。
+    let control = |cap: u8| (cap != 0).then(|| unsafe { read_u16(bus, device, function, cap + 2) });
+    let command = unsafe { read_u16(bus, device, function, 4) };
+    if !interrupts_stopped(command, control(descriptor.msi_capability), control(descriptor.msix_capability)) {
+        return Err(PciError::RegisterWriteFailed);
+    }
     Ok(())
 }
 
@@ -1956,8 +2004,14 @@ unsafe fn quarantine_function(
         report.inventory_count += 1;
     }
     let next_bus = if class == 0x06 && subclass == 0x04 {
-        // SAFETY: PCI-to-PCI bridge headers define byte 0x19 as Secondary Bus.
-        Some(unsafe { read_u8(bus, device, function, 0x19) })
+        // 経路の再検査に使うため、一次・二次・下位バス番号を同時に記録する。
+        let buses = unsafe { read_u32(bus, device, function, 0x18) } & 0x00ff_ffff;
+        let secondary = (buses >> 8) as u8;
+        if buses as u8 != bus || secondary <= bus || secondary > (buses >> 16) as u8 {
+            report.ambiguous_bus = true;
+        }
+        report.bridge_buses[usize::from(secondary)] = buses;
+        Some(secondary)
     } else if bus == 0 && class == 0x06 && subclass == 0x00 && function != 0 {
         Some(function)
     } else {
@@ -2285,6 +2339,19 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_requires_interrupt_and_bus_master_readback() {
+        let off = COMMAND_INTERRUPT_DISABLE;
+        assert!(interrupts_stopped(off, Some(0), Some(MSIX_FUNCTION_MASK)));
+        assert!(interrupts_stopped(off, None, None));
+        assert!(!interrupts_stopped(0, None, None));
+        assert!(!interrupts_stopped(off | COMMAND_BUS_MASTER, None, None));
+        assert!(!interrupts_stopped(off, Some(MSI_ENABLE), None));
+        assert!(!interrupts_stopped(off, None, Some(0)));
+        assert!(!interrupts_stopped(off, None, Some(MSIX_FUNCTION_MASK | MSIX_ENABLE)));
+        assert!(!interrupts_stopped(u16::MAX, Some(u16::MAX), Some(u16::MAX)));
+    }
+
+    #[test]
     fn unassigned_msix_entries_remain_masked() {
         let mut table = [0u32; 16];
         table[8] = 0x1234;
@@ -2374,6 +2441,25 @@ mod tests {
     }
 
     #[test]
+    fn input_window_ends_before_the_first_interrupt_page() {
+        let device = descriptor(0x38, &[0x4000, 0x2000]);
+        let mut access = crate::effect::isolated::Access {
+            dma_bytes: 0x200000, mmio_bytes: 0x3000, bar: 0, interrupts: 2, mmio_offset: 0,
+        };
+        assert!(device.check_input_window(access, 0x3000, 0x3800).is_some());
+        assert!(device.check_input_window(access, 0x3800, 0x3040).is_some());
+        assert!(device.check_input_window(access, 0x3000, 0x2ff8).is_none());
+        assert!(device.check_input_window(access, 1, 0x801).is_none());
+        access.mmio_bytes = 0x4000;
+        assert!(device.check_input_window(access, 1, 0x801).is_some());
+        assert!(device.check_input_window(access, 0x3000, 0x3800).is_none());
+        access.mmio_bytes = 0x2000;
+        assert!(device.check_input_window(access, 0x3000, 0x3800).is_none());
+        access.mmio_offset = 0x1000;
+        assert!(device.check_input_window(access, 0x2000, 0x3800).is_none());
+    }
+
+    #[test]
     fn window_must_exclude_both_msix_structures_and_aliases() {
         let mut device = descriptor(0x30, &[0x1000, 0x8000]);
         let access = crate::effect::isolated::Access {
@@ -2386,6 +2472,8 @@ mod tests {
         assert!(device.restrict_msix(access, 4, 0, 0x2001).is_none());
         assert!(device.restrict_msix(access, 4, 0xff8, 0x800).is_none());
         assert!(device.restrict_msix(access, 4, 0, 0x802).is_none());
+        assert!(device.restrict_msix(access, 4, 0, 0x38).is_none());
+        assert!(device.restrict_msix(access, 4, 0x800, 0x800).is_none());
         assert!(device.restrict_msix(access, 1, 0, 0x800).is_none());
         assert_eq!(device.guest_bars().len(), 2);
         device.restrict_msix(access, 4, 0, 0x3001).unwrap();

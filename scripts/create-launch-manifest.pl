@@ -126,6 +126,11 @@ for my $device (@{$config->{devices}}) {
         ($device->{partitioned} ? 8 : 0);
     $flags |= 16 if $device->{writable};
     $flags |= 32 if ($device->{profile} // '') eq 'isolated-passthrough';
+    my $identity = '';
+    if (exists $device->{placement}) {
+        $flags |= 64;
+        $identity = pack('vv', $device->{vendor_id}, $device->{device_id});
+    }
     my $requester = $device->{requester} eq 'auto' ? 0xffff : $device->{requester};
     my $storage_guids = $device->{partitioned}
         ? pack_gpt_guid($device->{storage_disk_guid})
@@ -135,7 +140,7 @@ for my $device (@{$config->{devices}}) {
     $device_entries .= pack(
         'v v v v V a48 a4',
         $device->{segment}, $requester, $device_kinds{$device->{kind}},
-        $flags, $device->{domain}, $storage_guids, '',
+        $flags, $device->{domain}, $storage_guids, $identity,
     );
 }
 

@@ -198,6 +198,7 @@ mod tests {
             ..PciFunction::default()
         });
         let policy = ManifestDevice {
+            physical_id: None,
             segment: 0,
             requester: AUTO_REQUESTER,
             kind: ManifestDeviceKind::Nvme,

@@ -439,7 +439,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         serial::print(format_args!("[mBoot] UEFI SecureBoot=1 SetupMode=0\n"));
     }
     // 画面などのプロトコルを排他取得する前に、起動時の所有者を記録する。
-    let mut inventory = SERIAL_DIAGNOSTICS.then(|| pci_inventory::collect(system_table.boot_services(), image_handle));
+    let mut inventory = (SERIAL_DIAGNOSTICS || !TRANSFER_SIGNATURE.is_empty())
+        .then(|| pci_inventory::collect(system_table.boot_services(), image_handle));
 
     let has_display = display::initialize(system_table.boot_services());
     if has_display {
@@ -505,7 +506,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         },
         None => None,
     };
-    if let Some(devices) = inventory {
+    if let Some(devices) = inventory.as_ref().filter(|_| SERIAL_DIAGNOSTICS) {
         devices.report(iommu_topology.as_ref());
     }
     if let Some(topology) = iommu_topology {
@@ -588,14 +589,32 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     };
-    if manifest.signed_window() || manifest.process_create() || manifest.private_application() {
+    let physical = (0..manifest.device_count()).filter_map(|index| {
+        manifest.device(index).ok().filter(|device| device.physical_id.is_some())
+    });
+    let has_physical = physical.clone().next().is_some();
+    if has_physical || manifest.signed_window() || manifest.process_create() || manifest.private_application() {
         if !cfg!(feature = "ea-protected") || mboot::effect::verify_transfer_manifest(
             TRANSFER_KEY, &manifest_bytes, TRANSFER_SIGNATURE,
         ).is_err() {
             serial::print(format_args!("[mBoot] EA transfer manifest signature rejected\n"));
             return Status::SECURITY_VIOLATION;
         }
-        if manifest.process_create() {
+        if has_physical {
+            let (Some(devices), Some(topology)) = (inventory.as_ref(), iommu_topology.as_ref()) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            for target in physical {
+                if !devices.matches(target, topology) {
+                    serial::print(format_args!(
+                        "[mBoot] PCI identity or DMA scope rejected {:04x}:{:04x}\n",
+                        target.segment, target.requester
+                    ));
+                    return Status::SECURITY_VIOLATION;
+                }
+            }
+            serial::print(format_args!("[mBoot] signed PCI identity and DMA scope verified\n"));
+        } else if manifest.process_create() {
             serial::print(format_args!("[mBoot] EA process manifest verified\n"));
         } else if manifest.memory_allocate() {
             serial::print(format_args!("[mBoot] EA allocation manifest verified\n"));
@@ -603,6 +622,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             serial::print(format_args!("[mBoot] EA transfer manifest verified\n"));
         }
     }
+    drop(inventory);
     if backend == BackendKind::AmdSvm
         && manifest.domain_count() >= features.address_space_ids as usize
     {
@@ -698,7 +718,9 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let Some(key) = CODE_RULE_KEY else {
             return Status::SECURITY_VIOLATION;
         };
-        let verified = if live_input.is_some() {
+        let verified = if live_input.is_some() && has_physical {
+            Window::authenticate_input(BOOT_PCI_WINDOW, key).map(|input| windows.push(input))
+        } else if live_input.is_some() {
             Window::authenticate_input(Window::input_records(BOOT_PCI_WINDOW).next().unwrap_or_default(), key)
                 .map(|input| windows.push(input))
         } else if input_device.is_some() {
@@ -712,7 +734,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
 
         for (policy, (profile, owner)) in windows.iter().zip(roles.clone()) {
-            if !policy.matches_owner(profile, owner.domain_id, owner.requester)
+            if policy.is_physical() != owner.physical_id.is_some()
+                || !policy.matches_owner(profile, owner.domain_id, owner.requester)
                 || policy.access().dma_bytes != mboot::manifest::ISOLATED_DMA_BYTES
             {
                 return Status::SECURITY_VIOLATION;
@@ -732,7 +755,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         };
         if device.is_isolated_nvme() || device.is_isolated_display() || device.is_isolated_input() {
-            let Some(access) = Assignment::new(device.domain_id, device.requester) else {
+            let access = if device.physical_id.is_some() {
+                windows.iter().find(|w| w.is_physical() && w.requester() == device.requester)
+                    .and_then(Window::assignment)
+            } else {
+                Assignment::new(device.domain_id, device.requester)
+            };
+            let Some(access) = access else {
                 return Status::SECURITY_VIOLATION;
             };
             assignments.push(access);
@@ -1349,7 +1378,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
 
     // Select once after firmware exit. The chosen signed record passes
     // through the same isolation, ownership, BAR and renewal checks.
-    if let Some(owner) = live_input {
+    if let Some(owner) = live_input.filter(|d| d.physical_id.is_none()) {
         let selected = CODE_RULE_KEY.and_then(|key|
             Window::select_input(BOOT_PCI_WINDOW, key, quarantine.inventory()))
             .unwrap_or_else(|| halt_with_error("No unique signed USB controller", mboot::Error::DeviceQuarantineFailed));
@@ -1359,6 +1388,17 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         device_policies[0].requester = requester;
         windows[0] = selected;
         serial::print(format_args!("[mBoot] selected signed input requester {:04x}\n", requester));
+    }
+    // UEFI の終了後も署名済みの位置と識別情報の一致を必須にする。
+    for target in device_policies.iter().filter(|d| d.physical_id.is_some()) {
+        let matches = quarantine.inventory().iter().filter(|f| {
+            let id = u32::from(f.vendor) | (u32::from(f.device) << 16);
+            let class = u32::from_be_bytes([0, f.class, f.subclass, f.programming_interface]);
+            target.matches_physical(0, f.requester, id, class)
+        }).count();
+        if matches != 1 {
+            halt_with_error("PCI identity changed", mboot::Error::DeviceQuarantineFailed);
+        }
     }
     let window = windows.first();
     if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
@@ -1441,6 +1481,24 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 image.layout.first, image.layout.sectors
             ));
         }
+        #[cfg(feature = "ea-protected")]
+        if live_input.is_some() {
+            // 全 BlockIO 参照の解放、UEFI 終了、DMA 停止、両領域の検証後に限る。
+            let media = system_disk.as_ref().and_then(ea_disk::Image::media)
+                .unwrap_or_else(|| halt_with_error("USB media still in use", mboot::Error::DeviceQuarantineFailed));
+            let input = windows[0].requester();
+            if !quarantine.inventory().iter().any(|f| {
+                f.requester == media.controller && (f.class, f.subclass) == (0x0c, 3)
+                    && (u32::from(f.vendor) | (u32::from(f.device) << 16)) == media.identity
+            }) {
+                halt_with_error("USB media controller changed", mboot::Error::DeviceQuarantineFailed);
+            }
+            let mode = if input == media.controller { "shared" } else { "dedicated" };
+            serial::print(format_args!(
+                "[mBoot] USB handoff {mode} media={:04x} root-port={} input={input:04x} System+Data verified; firmware released\n",
+                media.controller, media.port
+            ));
+        }
         serial::print(format_args!("[mBoot] PCI bus masters disabled before protected dispatch\n"));
     }
     #[cfg(feature = "ea-protected")]
@@ -1516,6 +1574,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
         let observed = unsafe { descriptor.restrict_window(policy, bytes) }
             .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
+        if policy.policy()[1] == INPUT_PROFILE {
+            serial::print(format_args!("[mBoot] xHCI {:04x} BAR{} offset={} bytes={} interrupts={} MSI-X reserved\n",
+                descriptor.requester, observed.bar, observed.mmio_offset, observed.mmio_bytes, observed.interrupts));
+        }
         measured[slot] = assignments[slot].offer_window(policy, &groups, observed)
             .unwrap_or_else(|| halt_with_error("PCI contract", mboot::Error::DeviceQuarantineFailed));
     }
@@ -3573,7 +3635,13 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             || vm_exit.hypercall_number == HypercallNumber::DeviceActivate as u64)
         {
             // 取得・有効化は全 VM が停止中。ゲストの指定ではなく署名済みの要求元を読む。
-            if binding.is_some_and(|(policy, _)| !unsafe { quarantine.isolated_slot_unchanged(policy.requester()) }) {
+            let unchanged = direct.as_ref().is_some_and(|access| {
+                let id = access.requester();
+                iommu_topology.as_ref().and_then(|t| t.dma_aliases()).is_some_and(|aliases| {
+                    unsafe { quarantine.group_unchanged(id, &[id], aliases) }
+                })
+            });
+            if !unchanged {
                 let Some(limit) = lease.as_mut() else {
                     halt_with_error("PCI window lease", mboot::Error::InvalidState);
                 };

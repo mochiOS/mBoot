@@ -90,8 +90,9 @@ def window_bodies(config, unregistered, input_fault=None):
 
 def window_body(driver, device, profile, lifetime_ms, dma_bytes):
     # 列挙番号は実機で決まる。所有者、資源範囲、起動からの期限を署名する。
+    version = 6 if device.get("placement") == "physical" else 5
     return b"mBoot-PCI-Window-1" + pack(
-        "<4BHHIIQQQ4BI", 5, profile, 0, 1, device["requester"], device["group"], lifetime_ms,
+        "<4BHHIIQQQ4BI", version, profile, 0, 1, device["requester"], device["group"], lifetime_ms,
         driver["id"], 1, dma_bytes, device["mmio_bytes"],
         device["bar"], device["interrupts"], 3, 0, device["mmio_offset"],
     )

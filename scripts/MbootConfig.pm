@@ -77,13 +77,32 @@ sub data_policy_body {
     return $body . $rule . pack("v", length($rule));
 }
 
+# 実機ではスロット番号から隔離グループを推定しない。
+sub valid_placement {
+    my ($device) = @_;
+    my $rid = $device->{requester} // 'auto';
+    return 0 if $rid !~ /\A[0-9]+\z/ || !$rid || $rid >= 0xffff;
+    if (!exists $device->{placement}) {
+        return !exists $device->{vendor_id} && !exists $device->{device_id}
+            && ($device->{segment} // -1) == 0 && $rid >= 0x18 && $rid <= 0xf0 && !($rid & 7);
+    }
+    return 0 if $device->{placement} ne 'physical' || exists $device->{input_slots};
+    for my $key (qw(segment vendor_id device_id)) {
+        return 0 unless defined $device->{$key} && $device->{$key} =~ /\A[0-9]+\z/
+            && $device->{$key} <= 0xffff;
+    }
+    return $device->{vendor_id} != 0 && $device->{vendor_id} != 0xffff;
+}
+
 sub validate_window {
     my ($path, $adapter, $window) = @_;
     for my $key (qw(group bar mmio_offset mmio_bytes interrupts)) {
         !exists $adapter->{$key} && defined $window->{$key} && $window->{$key} =~ /^\d+$/
             or die "$path: invalid PCI window $key\n";
     }
-    $window->{group} >= 2 && $window->{group} == ($window->{requester} >> 3) - 2 && $window->{bar} < 6
+    $window->{group} >= 2 && $window->{group} <= 256
+        && (exists $window->{placement} || $window->{group} == ($window->{requester} >> 3) - 2)
+        && $window->{bar} < 6
         && $window->{mmio_offset} <= 0xffffffff && !($window->{mmio_offset} & 4095)
         && $window->{mmio_bytes} > 0 && $window->{mmio_bytes} <= 262144 - $window->{mmio_offset}
         && !($window->{mmio_bytes} & 4095) && $window->{interrupts} >= 1
@@ -162,6 +181,9 @@ sub read_mboot_config {
         if ($key eq 'memory_transfer') {
             $current == \%root && $raw =~ /\A(["'])system-to-ipm-once\1\z/
                 or die "$path:$line_number: memory_transfer must be the root system-to-ipm-once contract\n";
+        }
+        if ($key =~ /\A(?:vendor_id|device_id|segment)\z/ || ($key eq 'requester' && $raw !~ /\A(["'])auto\1\z/)) {
+            $raw =~ /\A(?:[0-9]+|0x[0-9a-fA-F]+)\z/ or die "$path:$line_number: expected PCI integer\n";
         }
         if ($key eq 'mapping_limit') {
             $current == \%root && $raw =~ /^[123]$/
@@ -308,13 +330,16 @@ sub read_mboot_config {
             my $requester = $device->{requester} // 'auto';
             ($device->{profile} // '') eq 'isolated-passthrough'
                 && ($device->{kind} // '') eq 'nvme' && $device->{required} && $device->{ephemeral}
-                && ($device->{segment} // -1) == 0 && $requester ne 'auto'
-                && $requester >= 0x18 && $requester <= 0xf0 && !($requester & 7)
+                && valid_placement($device)
                 && !$requesters{$requester}++ && ($device->{domain} // 0) == $owner
                 && (grep { $_->{id} == $owner && $_->{role} eq 'driver' } @domains)
                 or die "$path: invalid isolated NVMe contract\n";
         }
     }
+
+    my @direct_pci = grep { ($_->{profile} // '') eq 'isolated-passthrough' } @devices;
+    my $physical_count = grep { exists $_->{placement} } @direct_pci;
+    die "$path: mixed physical and Q35 placement\n" if $physical_count && $physical_count != @direct_pci;
 
     my %device_keys = map { $_ => 1 } qw(
         segment requester kind domain required profile
@@ -344,10 +369,8 @@ sub read_mboot_config {
             my $kind = ($hid || $index) ? 'usb' : 'display';
             ($window->{profile} // '') eq 'isolated-passthrough'
                 && ($window->{kind} // '') eq $kind && $window->{required}
-                && $window->{domain} == $owner && $window->{segment} == 0
+                && $window->{domain} == $owner && valid_placement($window)
                 && $window->{requester} ne 'auto' && !$assigned{$window->{requester}}++
-                && $window->{requester} >= 0x18 && $window->{requester} <= 0xf0
-                && !($window->{requester} & 7)
                 && (grep { $_->{id} == $owner && $_->{role} eq 'driver' && $_->{memory_mib} == 512 } @domains)
                 or die "$path: invalid protected $kind topology\n";
 
@@ -364,6 +387,8 @@ sub read_mboot_config {
     }
     for my $device (@devices) {
         for my $key (sort keys %$device) {
+            next if ($isolated || $display || $hid) && ($device->{profile} // '') eq 'isolated-passthrough'
+                && $key =~ /\A(?:placement|vendor_id|device_id)\z/;
             $device_keys{$key} or die "$path: unknown device key $key\n";
         }
         next if $isolated || $display || $hid || !exists $device->{profile};

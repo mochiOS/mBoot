@@ -1,5 +1,6 @@
 //! 起動時に読み込んだ System だけを、署名済みの初期イメージへ読み取り専用で提供する。
 
+use super::pci_inventory::{usb_media, UsbMedia};
 use super::{RuntimeDomain, BOOT_EXEC_PAGES, CODE_RULE_KEY};
 use alloc::vec::Vec;
 use mboot::effect::{system_disk, SystemDisk};
@@ -50,7 +51,7 @@ fn usb_parent(path: &DevicePath) -> Option<&[u8]> {
 }
 
 fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u64)
-    -> Result<(Handle, Handle), Status>
+    -> Result<(Handle, Handle, UsbMedia), Status>
 {
     const DATA: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727402"));
     let esp = bt.open_protocol_exclusive::<LoadedImage>(image)
@@ -82,10 +83,12 @@ fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u6
         } else { continue };
         if slot.replace(h).is_some() { return Err(Status::SECURITY_VIOLATION); }
     }
-    Ok((system.ok_or(Status::NOT_FOUND)?, data.ok_or(Status::NOT_FOUND)?))
+    let media = usb_media(bt, image, esp).ok_or(Status::UNSUPPORTED)?;
+    Ok((system.ok_or(Status::NOT_FOUND)?, data.ok_or(Status::NOT_FOUND)?, media))
 }
 
 struct Snapshot {
+    media: UsbMedia,
     chunks: Vec<u64>,
     sectors: u64,
     digest: [u8; 32],
@@ -127,8 +130,8 @@ pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
     };
     let (handle, live) = if let Some((sectors, digest)) = super::LIVE_DATA {
         if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
-        let (system, data) = live_handles(bt, image, &layout, sectors)?;
-        (system, Some(Snapshot { chunks: snapshot(bt, data, sectors)?, sectors, digest }))
+        let (system, data, media) = live_handles(bt, image, &layout, sectors)?;
+        (system, Some(Snapshot { media, chunks: snapshot(bt, data, sectors)?, sectors, digest }))
     } else {
         (select_external(bt, &layout)?, None)
     };
@@ -220,6 +223,11 @@ impl Snapshot {
 }
 
 impl Image {
+    pub fn media(&self) -> Option<&UsbMedia> {
+        self.live.as_ref().map(|snapshot| &snapshot.media)
+    }
+
+
     // DMA 停止後の内容を検証する。読み込み中の一時的な値は認可に使わない。
     pub fn verify(&self) -> bool {
         let mut hash = Sha256::new();

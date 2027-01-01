@@ -30,6 +30,7 @@ pub const DEVICE_FLAG_READ_ONLY: u16 = 1 << 2;
 pub const DEVICE_FLAG_PARTITIONED: u16 = 1 << 3;
 pub const DEVICE_FLAG_WRITABLE: u16 = 1 << 4;
 const DEVICE_FLAG_ISOLATED: u16 = 1 << 5;
+const DEVICE_FLAG_PHYSICAL: u16 = 1 << 6;
 const DEVICE_FLAGS_KNOWN: u16 =
     DEVICE_FLAG_REQUIRED
         | DEVICE_FLAG_EPHEMERAL
@@ -106,6 +107,7 @@ pub struct ManifestEventChannel {
 pub struct ManifestDevice {
     pub segment: u16,
     pub requester: u16,
+    pub physical_id: Option<u32>,
     pub kind: ManifestDeviceKind,
     pub flags: u16,
     pub domain_id: u32,
@@ -115,25 +117,42 @@ pub struct ManifestDevice {
 }
 
 impl ManifestDevice {
+    const fn valid_placement(self) -> bool {
+        match self.physical_id {
+            Some(id) => !matches!(id as u16, 0 | 0xffff)
+                && !matches!(self.requester, 0 | AUTO_REQUESTER),
+            None => self.segment == 0 && crate::effect::isolated::valid_requester(self.requester),
+        }
+    }
+
+    pub fn matches_physical(self, segment: u16, requester: u16, id: u32, class: u32) -> bool {
+        if self.segment != segment || self.requester != requester || self.physical_id != Some(id) {
+            return false;
+        }
+        match self.kind {
+            ManifestDeviceKind::Usb => class == 0x0c0330,
+            ManifestDeviceKind::Display => class >> 16 == 3,
+            ManifestDeviceKind::Nvme => class == 0x010802,
+            _ => false,
+        }
+    }
+
     pub const fn is_isolated_display(self) -> bool {
-        self.segment == 0
-            && crate::effect::isolated::valid_requester(self.requester)
+        self.valid_placement()
             && self.domain_id == crate::effect::isolated::DRIVER
             && matches!(self.kind, ManifestDeviceKind::Display)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
     }
 
     pub const fn is_isolated_input(self) -> bool {
-        self.segment == 0
-            && crate::effect::isolated::valid_requester(self.requester)
+        self.valid_placement()
             && self.domain_id == crate::effect::isolated::DRIVER + 1
             && matches!(self.kind, ManifestDeviceKind::Usb)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
     }
 
     pub const fn is_isolated_nvme(self) -> bool {
-        self.segment == 0
-            && crate::effect::isolated::valid_requester(self.requester)
+        self.valid_placement()
             && self.domain_id >= crate::effect::isolated::DRIVER
             && matches!(self.kind, ManifestDeviceKind::Nvme)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_EPHEMERAL | DEVICE_FLAG_REQUIRED)
@@ -819,11 +838,26 @@ impl<'a> LaunchManifest<'a> {
             7 => ManifestDeviceKind::Vmd,
             _ => return Err(Error::InvalidManifest),
         };
+        // 既存の形式では末尾 4 バイトは予約済み。実機指定時だけ PCI ID を格納する。
+        let flags = read_u16(entry, 6)?;
+        let identity = read_u32(entry, 60)?;
+        let physical_id = if flags & DEVICE_FLAG_PHYSICAL != 0 {
+            if flags & DEVICE_FLAG_ISOLATED == 0 {
+                return Err(Error::InvalidManifest);
+            }
+            Some(identity)
+        } else {
+            if identity != 0 {
+                return Err(Error::InvalidManifest);
+            }
+            None
+        };
         let device = ManifestDevice {
             segment: read_u16(entry, 0)?,
             requester: read_u16(entry, 2)?,
+            physical_id,
             kind,
-            flags: read_u16(entry, 6)?,
+            flags: flags & !DEVICE_FLAG_PHYSICAL,
             domain_id: read_u32(entry, 8)?,
             storage_disk_guid: read_guid(entry, 12)?,
             storage_partition_type_guid: read_guid(entry, 28)?,
@@ -869,7 +903,6 @@ impl<'a> LaunchManifest<'a> {
                 && (device.storage_disk_guid != [0; 16]
                     || device.storage_partition_type_guid != [0; 16]
                     || device.storage_partition_guid != [0; 16]))
-            || entry[60..].iter().any(|byte| *byte != 0)
         {
             return Err(Error::InvalidManifest);
         }
@@ -1428,6 +1461,7 @@ mod tests {
             ManifestDevice {
                 segment: 0,
                 requester: 0x0010,
+                physical_id: None,
                 kind: ManifestDeviceKind::Block,
                 flags: DEVICE_FLAG_REQUIRED | DEVICE_FLAG_EPHEMERAL,
                 domain_id: 2,
@@ -1507,6 +1541,37 @@ mod tests {
         assert_eq!(device.storage_disk_guid, [1; 16]);
         assert_eq!(device.storage_partition_type_guid, [2; 16]);
         assert_eq!(device.storage_partition_guid, [3; 16]);
+    }
+
+    #[test]
+    fn physical_device_requires_exact_signed_location_and_identity() {
+        let mut bytes = manifest_with_device();
+        bytes[8..10].copy_from_slice(&LIVE_INPUT_VERSION.to_le_bytes());
+        let offset = bytes.len() - DEVICE_ENTRY_SIZE;
+        let entry = &mut bytes[offset..];
+        entry.fill(0);
+        entry[..2].copy_from_slice(&1u16.to_le_bytes());
+        entry[2..4].copy_from_slice(&0x023bu16.to_le_bytes());
+        entry[4..6].copy_from_slice(&(ManifestDeviceKind::Usb as u16).to_le_bytes());
+        let flags = DEVICE_FLAG_PHYSICAL | DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED;
+        entry[6..8].copy_from_slice(&flags.to_le_bytes());
+        entry[8..12].copy_from_slice(&6u32.to_le_bytes());
+        entry[60..].copy_from_slice(&0x56781234u32.to_le_bytes());
+
+        let decode = |bytes: &[u8]| LaunchManifest {
+            bytes, domain_count: 2, event_channel_count: 0, device_count: 1,
+        }.device(0);
+        let device = decode(&bytes).unwrap();
+        assert!(device.matches_physical(1, 0x023b, 0x56781234, 0x0c0330));
+        assert!(!device.matches_physical(0, 0x023b, 0x56781234, 0x0c0330));
+        assert!(!device.matches_physical(1, 0x0238, 0x56781234, 0x0c0330));
+        assert!(!device.matches_physical(1, 0x023b, 0x56781235, 0x0c0330));
+        assert!(!device.matches_physical(1, 0x023b, 0x56781234, 0x010802));
+
+        bytes[offset + 6] &= !(DEVICE_FLAG_PHYSICAL as u8);
+        assert_eq!(decode(&bytes), Err(Error::InvalidManifest));
+        bytes[offset + 60..].fill(0);
+        assert_eq!(decode(&bytes), Err(Error::InvalidManifest));
     }
 
     #[test]

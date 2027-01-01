@@ -233,6 +233,8 @@ pub struct IommuTopology {
     aliases: [DmaAlias; MAX_ALIAS_RANGES],
     alias_count: usize,
     aliases_complete: bool,
+    unparsed_reservations: bool,
+    amd_unit_id: Option<u16>,
     live_requester: Option<u16>,
     kind: IommuKind,
     intel_host_address_width: u8,
@@ -251,6 +253,8 @@ impl IommuTopology {
             alias_count: 0,
             live_requester: None,
             aliases_complete: matches!(kind, IommuKind::AmdVi),
+            unparsed_reservations: false,
+            amd_unit_id: None,
             intel_host_address_width: 64,
             units: [EMPTY_UNIT; MAX_IOMMU_UNITS],
             unit_count: 0,
@@ -299,6 +303,24 @@ impl IommuTopology {
             .filter(|&i| self.unit_handles_requester(i, 0, requester));
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
+    }
+
+    /// 既知の領域だけで物理機能を隔離できる場合に限る。
+    pub fn physical_scope(&self, requester: u16, ivhd: Option<u16>) -> bool {
+        if self.unparsed_reservations || !self.aliases_complete
+            || self.reserved_mappings().iter().any(|r| r.segment == 0 && r.requester == requester)
+        {
+            return false;
+        }
+        match self.kind {
+            IommuKind::AmdVi => self.unit_count == 1 && self.units[0].segment == 0
+                && ivhd == self.amd_unit_id
+                && ivhd.is_some_and(|id| id != u16::MAX && id != requester)
+                && !self.aliases[..self.alias_count].iter().any(|alias| {
+                    (alias.first..=alias.last).contains(&requester) || requester == alias.target
+                }),
+            IommuKind::IntelVtd => self.intel_unit(requester).is_some(),
+        }
     }
 
     fn direct_intel_layout(&self) -> bool {
@@ -2655,6 +2677,8 @@ fn parse_ivrs_with(
     let mut topology = IommuTopology::new(IommuKind::AmdVi);
     walk_structures(&table[IOMMU_TABLE_HEADER_SIZE..], |kind, structure| {
         if !matches!(kind as u8, 0x10 | 0x11 | 0x40) {
+            // IVMD などの予約を解釈できない場合は実機に割り当てない。
+            topology.unparsed_reservations = true;
             return Ok(());
         }
         let header = if kind as u8 == 0x10 { 24 } else { 40 };
@@ -2662,6 +2686,11 @@ fn parse_ivrs_with(
         let segment = read_u16(structure, 16)?;
         if segment == 0 {
             let unit = read_u16(structure, 4)?;
+            // 同じレジスタ範囲を指す複数形式の IVHD でも、機能番号は一致させる。
+            if topology.amd_unit_id.is_some_and(|known| known != unit) {
+                topology.aliases_complete = false;
+            }
+            topology.amd_unit_id = Some(unit);
             walk_ivhd(entries, &mut topology, |first, last| visit(unit, first, last))?;
         }
         topology.push(IommuUnit {
@@ -3227,6 +3256,36 @@ mod tests {
             count += 1;
         }).unwrap();
         assert_eq!(ranges, [(0x18, 8, 8), (0x18, 0x120, 0x127)]);
+    }
+
+    #[test]
+    fn physical_assignment_requires_one_consistent_amd_unit() {
+        let mut table = [0_u8; 104];
+        for start in [48, 76] {
+            table[start] = 0x10;
+            table[start + 2] = 28;
+            table[start + 4] = 0x18;
+            table[start + 8..start + 16].copy_from_slice(&0xfeb8_0000_u64.to_le_bytes());
+            table[start + 24..start + 28].copy_from_slice(&[2, 0x38, 0, 0]);
+        }
+        finish_table(&mut table, b"IVRS");
+        let mut topology = parse_ivrs(&table).unwrap();
+        assert!(topology.physical_scope(0x38, Some(0x18)));
+        assert!(!topology.physical_scope(0x38, None));
+        assert!(!topology.physical_scope(0x38, Some(0x19)));
+        assert!(!topology.physical_scope(0x18, Some(0x18)));
+        topology.record_alias(DmaAlias { first: 0x30, last: 0x37, target: 0x38 });
+        assert!(!topology.physical_scope(0x38, Some(0x18)));
+        assert!(!topology.physical_scope(0x31, Some(0x18)));
+
+        table[80] = 0x19;
+        finish_table(&mut table, b"IVRS");
+        let ambiguous = parse_ivrs(&table).unwrap();
+        assert!(!ambiguous.physical_scope(0x38, Some(0x19)));
+
+        table[76] = 0x20;
+        finish_table(&mut table, b"IVRS");
+        assert!(!parse_ivrs(&table).unwrap().physical_scope(0x38, Some(0x18)));
     }
 
     #[test]
