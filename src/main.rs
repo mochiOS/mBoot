@@ -1197,7 +1197,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
     }
-    let device_ticks_per_ms = if device_policies.is_empty() {
+    #[cfg(feature = "ea-protected")]
+    let has_data_volume = data_disk || LIVE_DATA.is_some();
+    #[cfg(not(feature = "ea-protected"))]
+    let has_data_volume = data_disk;
+    let device_ticks_per_ms = if device_policies.is_empty() && !has_data_volume {
         0
     } else {
         pci::prepare_device_clock(|us| boot_services.stall(us))
@@ -1210,7 +1214,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     }
 
     // Data の日時用。QEMU は RTC を UTC で起動する。権限の期限には使わない。
-    let realtime = (data_disk && device_ticks_per_ms != 0).then(|| {
+    let realtime = (has_data_volume && device_ticks_per_ms != 0).then(|| {
         let time = system_table.runtime_services().get_time().ok()?;
         time.is_valid().ok()?;
         if time.time_zone().unwrap_or(0) != 0 {
