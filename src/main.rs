@@ -1070,7 +1070,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             + memory.level1_pages + memory.device_level1_pages;
     }
     #[cfg(feature = "ea-protected")]
-    let mut surface = if window.is_some() {
+    let mut surface = if display_device.is_some() {
         let Some(topology) = iommu_topology.as_mut() else { return Status::SECURITY_VIOLATION };
         let host = match allocate_zeroed_pages(boot_services, ea_display::PAGES as usize) {
             Ok(base) => base,
@@ -1095,7 +1095,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
             return Status::SECURITY_VIOLATION;
         }
         let reader = prepared_domains.iter().position(|vm| vm.role == DomainRole::System).unwrap();
-        Some(ea_input::Channel::new(host, ipm_index.unwrap(), direct_indices[1], reader))
+        let Some(&driver) = direct_indices.iter().find(|&&i| prepared_domains[i].id == 6) else {
+            return Status::SECURITY_VIOLATION;
+        };
+        Some(ea_input::Channel::new(host, ipm_index.unwrap(), driver, reader))
     } else {
         None
     };
@@ -1951,7 +1954,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         ],
         (Some(pixels), None) => &[pixels.region.plan(&runtime_domains)],
         (None, None) => &[],
-        (None, Some(_)) => halt_with_error("Input without display", mboot::Error::InvalidManifest),
+        (None, Some(events)) => &[events.region.plan(&runtime_domains)],
     };
     #[cfg(feature = "ea-protected")]
     let mut deadline: Option<isolated::Deadline> = None;
@@ -2387,11 +2390,11 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         let review = if let (Some(limit), Some(ipm)) = (lease.as_mut(), ipm_index) {
             let available = completed.is_none() && !runnable[ipm];
             if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
-                let sent = surface.as_ref().and_then(|display| ea_lease::request(
-                    &runtime_domains, ipm, display, input.as_ref(), dma_remapper.as_ref(),
+                let sent = ea_lease::request(
+                    &runtime_domains, ipm, surface.as_ref(), input.as_ref(), dma_remapper.as_ref(),
                     &pci_assignments, &quarantine,
                     &assignments, &windows, &measured, ticket, limit.boot_epoch(),
-                ));
+                );
                 if sent.is_none() {
                     limit.reject_device(timer::now());
                     continue;
