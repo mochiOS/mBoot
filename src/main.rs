@@ -422,6 +422,43 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         log!("UEFI helper initialization failed: {:?}", error.status());
         return error.status();
     }
+    // A live image may wait for network storage or an operator indefinitely.
+    // This is the firmware boot timer only, before IPM takes ownership.
+    if LIVE_DATA.is_some() {
+        if let Err(e) = system_table.boot_services().set_watchdog_timer(0, 0x1_0000, None) {
+            serial::print(format_args!("[mBoot] firmware watchdog: {:?}\n", e.status()));
+        }
+    }
+    let mut firmware = Some(system_table);
+    let mut stage = "Checking firmware";
+    let status = unsafe { boot(image_handle, &mut firmware, &mut stage) };
+    let Some(mut table) = firmware else {
+        halt_with_error("Unexpected return after firmware exit", mboot::Error::InvalidState)
+    };
+    serial::print(format_args!("[mBoot] {stage}: {status:?}\n"));
+    if LIVE_DATA.is_some() && status.is_error() && status != Status::ABORTED
+        && display::framebuffer_info().is_some()
+    {
+        use uefi::proto::console::text::{Key, ScanCode};
+        display::boot_failure(stage, status);
+        if table.stdin().reset(false).is_ok() {
+            while let Some(event) = table.stdin().wait_for_key_event() {
+                if table.boot_services().wait_for_event(&mut [event]).is_err() {
+                    break;
+                }
+                match table.stdin().read_key() {
+                    Ok(Some(Key::Special(ScanCode::ESCAPE))) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    status
+}
+
+unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
+    stage: &mut &'static str) -> Status {
+    let system_table = firmware.as_ref().expect("boot services active");
     let secure_boot_disabled = {
         use uefi::table::runtime::{VariableAttributes, VariableVendor};
         let global = VariableVendor(uefi::guid!("8be4df61-93ca-11d2-aa0d-00e098032b8c"));
@@ -552,6 +589,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         log!("IOMMU description unavailable; device assignment remains disabled");
     }
 
+    *stage = "Checking boot components";
     let boot_services = system_table.boot_services();
     let Some(boot_entropy) = collect_boot_entropy(boot_services) else {
         serial::print(format_args!(
@@ -771,6 +809,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         // SAFETY: the temporary table is dropped here before firmware exit.
         // No other user of the firmware text input protocol is active.
         let mut console = unsafe { system_table.unsafe_clone() };
+        *stage = "Checking input controllers";
         match pci_inventory::choose_input(boot_services, image_handle, BOOT_PCI_WINDOW,
             key, console.stdin(), secure_boot_disabled, iommu_topology.as_ref()) {
             Ok(choice) => choice,
@@ -781,6 +820,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     };
     #[cfg(feature = "ea-protected")]
     let window = windows.first();
+    *stage = "Preparing isolated domains";
     let mut system_domains = 0;
     let Ok(mut assignments) = reserve_vec(manifest.device_count()) else {
         return Status::OUT_OF_RESOURCES;
@@ -1319,7 +1359,10 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
         }
     }
     #[cfg(feature = "ea-protected")]
-    let mut system_disk = match ea_disk::load(boot_services, image_handle) {
+    let mut system_disk = match {
+        *stage = "Reading boot volumes";
+        ea_disk::load(boot_services, image_handle)
+    } {
         Ok(Some(_)) if ipm_index.is_none() => return Status::SECURITY_VIOLATION,
         Ok(image) => image,
         Err(status) => {
@@ -1330,6 +1373,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     };
     #[cfg(feature = "ea-protected")]
     {
+        *stage = "Checking volume policy";
         let expected = system_disk.as_ref().and_then(|disk| disk.layout.adapter);
         let adapter = prepared_domains.iter().find(|domain| domain.id == 2);
         if data_disk != expected.is_some() || (data_disk && (
@@ -1386,7 +1430,7 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     // SAFETY: All required firmware allocations are complete and no boot service
     // is used after this call.
     let (_runtime, firmware_map) =
-        unsafe { system_table.exit_boot_services(MemoryType::LOADER_DATA) };
+        unsafe { firmware.take().expect("boot services active").exit_boot_services(MemoryType::LOADER_DATA) };
     display::stage("Isolating devices");
     let mut memory_map = BootMemoryMap::new();
     for descriptor in firmware_map.entries() {
@@ -2271,8 +2315,8 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
     );
     #[cfg(feature = "ea-protected")]
     if manifest.memory_allocate() {
-        let Some(index) = ipm_index else { return Status::SECURITY_VIOLATION };
-        let Some(backing) = mapping_backing(&runtime_domains, index) else { return Status::SECURITY_VIOLATION };
+        let Some(index) = ipm_index else { halt_with_error("IPM domain missing", mboot::Error::InvalidState) };
+        let Some(backing) = mapping_backing(&runtime_domains, index) else { halt_with_error("IPM allocation window", mboot::Error::InvalidState) };
         ea_publication.reserve_window(backing);
     }
     let mut grants = GrantTable::new();
@@ -2324,19 +2368,19 @@ unsafe fn main(image_handle: Handle, mut system_table: SystemTable<Boot>) -> Sta
                 continue;
             }
             let Some(vm) = runtime_domains.iter().find(|vm| vm.domain.id() == id && vm.domain.role() == role) else {
-                return Status::SECURITY_VIOLATION;
+                halt_with_error("Mailbox domain missing", mboot::Error::InvalidState);
             };
             let memory = vm.domain.nested_pages();
             let Some(page) = memory.guest_host_address(ea_mailbox::PAGE, ea_mailbox::PREFIX as u64) else {
-                return Status::SECURITY_VIOLATION;
+                halt_with_error("Mailbox page unavailable", mboot::Error::InvalidState);
             };
             let session = match role {
                 DomainRole::System => mailboxes.control.bind_system(ports, control_epoch),
                 DomainRole::Application => mailboxes.control.bind_application(control_epoch),
-                _ => return Status::SECURITY_VIOLATION,
+                _ => halt_with_error("Invalid mailbox role", mboot::Error::InvalidState),
             };
             let Some(session) = session else {
-                return Status::SECURITY_VIOLATION;
+                halt_with_error("Mailbox session unavailable", mboot::Error::InvalidState);
             };
             // 各 VM の初回実行前に、実行領域と重ならない専用通信ページへ書き込む。
             unsafe { (page as *mut [u8; ea_mailbox::PREFIX]).write(session) };

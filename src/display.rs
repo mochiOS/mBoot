@@ -558,6 +558,16 @@ pub fn pci_dma_failure(requester: u16) {
     draw_hex(u64::from(requester), 2);
 }
 
+pub fn boot_failure(stage: &str, status: uefi::Status) {
+    if DISPLAY_MODE.swap(2, Ordering::AcqRel) != 2 {
+        let mut code = *b"UEFI 00000000";
+        write_hex_u32(&mut code[5..], status.0 as u32);
+        with_surface(|s| Diagnostic::failure(s, "Startup failed", stage,
+            core::str::from_utf8(&code).unwrap_or("UEFI error"), "Boot services are still active."));
+    }
+    draw_detail(b"Press Esc to return to firmware", 5);
+}
+
 pub fn pci_isolation_failure(reason: &str, rid: u16, peer: Option<u16>) {
     DISPLAY_MODE.store(2, Ordering::Release);
     with_surface(|s| Diagnostic::failure(s, "Error 10", reason,

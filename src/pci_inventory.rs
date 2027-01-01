@@ -174,9 +174,6 @@ pub fn choose_input(
         if let Some((rid, peer, reason)) = denied {
             if crate::display::framebuffer_info().is_some() {
                 crate::display::pci_isolation_failure(reason, rid, peer);
-                input.reset(false).map_err(|e| e.status())?;
-                let mut events = [input.wait_for_key_event().ok_or(Status::UNSUPPORTED)?];
-                bt.wait_for_event(&mut events).map_err(|e| e.status())?;
             }
             return Err(Status::SECURITY_VIOLATION);
         }
