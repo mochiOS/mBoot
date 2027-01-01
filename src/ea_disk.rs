@@ -10,7 +10,7 @@ use uefi::proto::device_path::{DevicePath, DeviceType, DeviceSubType};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
-use uefi::table::boot::{AllocateType, BootServices, MemoryType};
+use uefi::table::boot::{AllocateType, BootServices, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::{guid, Handle, Status};
 use mnu_abi::boot_media as wire;
 
@@ -55,15 +55,22 @@ fn live_handles(bt: &BootServices, image: Handle, layout: &SystemDisk, count: u6
     const DATA: GptPartitionType = GptPartitionType(guid!("6d6f6368-694f-5300-8000-6d5061727402"));
     let esp = bt.open_protocol_exclusive::<LoadedImage>(image)
         .map_err(|e| e.status())?.device().ok_or(Status::NOT_FOUND)?;
-    let origin = bt.open_protocol_exclusive::<DevicePath>(esp).map_err(|e| e.status())?;
-    let parent = usb_parent(&origin).ok_or(Status::UNSUPPORTED)?;
+    // Read only the firmware path. Exclusive access may disconnect a driver
+    // even before we know whether the partition belongs to our USB device.
+    let parent_of = |handle| {
+        let params = OpenProtocolParams { handle, agent: image, controller: None };
+        // SAFETY: hash immutable path bytes immediately while boot services
+        // are active, without calling firmware or retaining any protocol pointer.
+        let path = unsafe { bt.open_protocol::<DevicePath>(params, OpenProtocolAttributes::GetProtocol) }.ok()?;
+        usb_parent(&path).map(Sha256::digest)
+    };
+    let parent = parent_of(esp).ok_or(Status::UNSUPPORTED)?;
     let data_start = layout.first.checked_add(layout.sectors).ok_or(Status::INVALID_PARAMETER)?;
     let mut system = None;
     let mut data = None;
     for h in bt.find_handles::<PartitionInfo>().map_err(|e| e.status())? {
         if h == esp { continue; }
-        let Ok(path) = bt.open_protocol_exclusive::<DevicePath>(h) else { continue };
-        if usb_parent(&path) != Some(parent) { continue; }
+        if parent_of(h).as_ref() != Some(&parent) { continue; }
         let info = bt.open_protocol_exclusive::<PartitionInfo>(h).map_err(|e| e.status())?;
         let Some(entry) = info.gpt_partition_entry() else { continue };
         let kind = entry.partition_type_guid;
@@ -109,11 +116,13 @@ fn select(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Status> {
 
 pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
     if BOOT_EXEC_PAGES.is_empty() {
+        if super::LIVE_DATA.is_some() { return Err(Status::SECURITY_VIOLATION); }
         return Ok(None);
     }
     let key = CODE_RULE_KEY.ok_or(Status::SECURITY_VIOLATION)?;
     let Some(layout) = system_disk(BOOT_EXEC_PAGES, key).map_err(|_| Status::SECURITY_VIOLATION)?
     else {
+        if super::LIVE_DATA.is_some() { return Err(Status::SECURITY_VIOLATION); }
         return Ok(None);
     };
     let (handle, live) = if let Some((sectors, digest)) = super::LIVE_DATA {
