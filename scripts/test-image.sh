@@ -171,7 +171,22 @@ cleanup() {
 }
 trap cleanup EXIT
 cp "$OVMF_VARS" "$WORK/OVMF_VARS.fd"
-cp --sparse=always "$IMAGE" "$WORK/mochiOS.img"
+if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
+    # Boot the exported GPT, with no second system drive and no host writes.
+    [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
+    BOOT_ARGS=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE"
+               -device qemu-xhci,id=stick -device usb-storage,bus=stick.0,drive=disk,bootindex=1)
+    case "$IOMMU_TEST" in
+        amd) BOOT_ARGS+=(-device amd-iommu); backend=AmdSvm; remapper=AmdVi ;;
+        intel) QEMU_MACHINE+=,kernel-irqchip=split
+               BOOT_ARGS+=(-device intel-iommu,intremap=on); backend=IntelVmx; remapper=IntelVtd ;;
+        *) exit 2 ;;
+    esac
+else
+    cp --sparse=always "$IMAGE" "$WORK/mochiOS.img"
+    BOOT_ARGS=(-drive "if=none,id=disk,format=raw,file=$WORK/mochiOS.img"
+               -device virtio-blk-pci,drive=disk,bootindex=1)
+fi
 SERIAL_LOG=${HV_SERIAL_LOG:-"$WORK/serial.log"}
 mkdir -p "$(dirname "$SERIAL_LOG")"
 : > "$SERIAL_LOG"
@@ -190,8 +205,7 @@ fi
     -m "$MEMORY_MIB" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,file=$WORK/OVMF_VARS.fd" \
-    -drive "if=none,id=disk,format=raw,file=$WORK/mochiOS.img" \
-    -device virtio-blk-pci,drive=disk,bootindex=1 \
+    "${BOOT_ARGS[@]}" \
     -display none \
     -monitor none \
     -serial "file:$SERIAL_LOG" \
@@ -967,6 +981,11 @@ if [[ $PROTECTED == 1 ]]; then
         echo "protected boot did not confirm IPM readiness" >&2
         exit 1
     }
+fi
+if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
+    grep -Fq "[mBoot] virtualization: $backend" "$SERIAL_LOG"
+    grep -Fq "[mBoot] DMA remapping: $remapper" "$SERIAL_LOG"
+    grep -Fq '[Domain 1] [BOOT] init registered' "$SERIAL_LOG"
 fi
 if [[ -n $DESKTOP_MARKER ]]; then
     grep -Fq "$DESKTOP_MARKER" "$SERIAL_LOG" || {
