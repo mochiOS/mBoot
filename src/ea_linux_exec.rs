@@ -323,15 +323,7 @@ impl Admission {
                             continue;
                         }
                         let id = domains[index].domain.id().get();
-                        let owned = assignments.iter().filter(|entry| entry.owner() == id);
-                        let assigned = owned.clone().next().is_some();
-                        let reserved = owned.clone().all(|entry| {
-                            entry.phase() == mboot::effect::isolated::Phase::Reserved
-                        });
-                        let active_device = pci.has_active_for_domain(id) && owned.into_iter().all(|entry| {
-                            entry.phase() == mboot::effect::isolated::Phase::Active
-                        });
-                        runnable[index] = assigned && (reserved || active_device);
+                        runnable[index] = pci.can_resume_driver(id, assignments);
                     }
                     Some(HYPERCALL_SUCCESS)
                 }

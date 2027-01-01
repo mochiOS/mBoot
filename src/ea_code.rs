@@ -381,7 +381,7 @@ pub fn before_claim(driver: &RuntimeDomain) -> bool {
 
 pub fn dispatch(
     domains: &mut [RuntimeDomain], runnable: &mut [bool], caller: usize,
-    ipm: Option<usize>, assignments: &[Assignment], system_channel: bool,
+    ipm: Option<usize>, assignments: &[Assignment], pci: &mboot::pci::AssignmentTable, system_channel: bool,
     mediated: bool, turn: &mut Turn, epoch: NonZeroU64, exit: VmExit,
 ) -> Option<u64> {
     let ipm = ipm?;
@@ -429,10 +429,7 @@ pub fn dispatch(
                         continue;
                     }
                     let owner = domains[index].domain.id().get();
-                    runnable[index] = assignments.iter().any(|entry| {
-                        entry.owner() == owner
-                            && matches!(entry.phase(), Phase::Reserved | Phase::Active)
-                    });
+                    runnable[index] = pci.can_resume_driver(owner, assignments);
                 }
                 return Some(0);
             }

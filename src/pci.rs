@@ -786,6 +786,23 @@ impl AssignmentTable {
             .any(|assignment| assignment.valid && assignment.active)
     }
 
+    // 別の VM のコード審査で待機した所有者を、取得途中でも元の段階から再開する。
+    // ここでは DMA を開始しない。機器の有効化には通常の検査を要求する。
+    pub fn can_resume_driver(&self, owner: u32, assignments: &[crate::effect::isolated::Assignment]) -> bool {
+        use crate::effect::isolated::Phase;
+
+        let mut owned = assignments.iter().filter(|entry| entry.owner() == owner).peekable();
+        if owned.peek().is_none() {
+            return false;
+        }
+
+        owned.all(|entry| {
+            let active = self.assignment(owner, entry.requester()).map(|record| record.active);
+            matches!((entry.phase(), active),
+                (Phase::Reserved, None) | (Phase::Claimed, Some(false)) | (Phase::Active, Some(true)))
+        })
+    }
+
     pub fn has_active_for_domain(&self, domain_id: u32) -> bool {
         self.assignments.iter().any(|assignment| {
             assignment.valid && assignment.active && assignment.domain_id == domain_id
@@ -2800,6 +2817,36 @@ mod tests {
             assignments.insert(2, descriptor(0x10, &[0x8_0000]), 0x1b_0000, 0x4_0000),
             Err(PciError::DeviceWindowExhausted)
         );
+    }
+
+    #[test]
+    fn parked_driver_resumes_between_claim_and_activation_only_with_matching_pci_state() {
+        use crate::effect::isolated::{Assignment, Phase, NVME};
+        let mut table = AssignmentTable::new();
+        let mut owner = Assignment::new(6, 0x38).unwrap();
+        let device = PciFunction {
+            requester: 0x38, vendor: 0x1b36, device: 0x10, class: 1, subclass: 8,
+            ..PciFunction::default()
+        };
+        assert!(!table.can_resume_driver(6, &[owner]));
+        assert!(owner.offer(&[device], NVME.dma_bytes).is_some());
+        assert!(owner.advance(Phase::Reserved));
+        assert!(table.can_resume_driver(6, &[owner]));
+        assert!(owner.advance(Phase::Claimed));
+        assert!(!table.can_resume_driver(6, &[owner]));
+
+        table.insert(5, descriptor(0x30, &[0x4000]), 0x1000_0000, 0x8_0000_0000).unwrap();
+        assert!(!table.can_resume_driver(6, &[owner]));
+        table.insert(6, descriptor(0x38, &[0x4000]), 0x1000_0000, 0x8_0000_0000).unwrap();
+        assert!(table.can_resume_driver(6, &[owner]));
+        assert!(!table.can_resume_driver(5, &[owner]));
+        assert!(!table.has_active_for_domain(6));
+        assert!(owner.advance(Phase::Active));
+        assert!(!table.can_resume_driver(6, &[owner]));
+        table.assignments[1].active = true;
+        assert!(table.can_resume_driver(6, &[owner]));
+        assert!(owner.advance(Phase::Retired));
+        assert!(!table.can_resume_driver(6, &[owner]));
     }
 
     #[test]
