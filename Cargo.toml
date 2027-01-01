@@ -68,7 +68,7 @@ ea-resume-close-test = ["ea-register-failure-test", "ea-reply-loss-test"]
 arm-diagnostics = []
 
 [dependencies]
-bootui = { git = "https://github.com/mochiOS/BootUI", rev = "1d1f6782f3f0f13cedd618f107eaafe136973e15" }
+bootui = { git = "https://github.com/mochiOS/BootUI", rev = "9175cc82b4f7b6a23083d0a21759b93dc69deff2" }
 mnu-abi = { git = "https://github.com/mochiOS/mnu" }
 mnu-time-core = { git = "https://github.com/mochiOS/mnu" }
 sha2 = { version = "0.10", default-features = false }
