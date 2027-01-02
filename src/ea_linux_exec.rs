@@ -69,6 +69,10 @@ pub fn catalog_count() -> Option<usize> {
     })
 }
 
+pub fn program_call(number: u64) -> bool {
+    matches!(number, INFO | SUBMIT)
+}
+
 pub fn handles(number: u64) -> bool {
     (INFO..=DECIDE).contains(&number)
 }
@@ -82,7 +86,7 @@ struct PendingLogger {
 pub struct Admission {
     loggers: [Option<PendingLogger>; mboot::manifest::MAX_DOMAIN_COUNT],
     private: [Option<LinuxExecMemory>; mboot::manifest::MAX_DOMAIN_COUNT],
-    drivers: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
+    linux_guests: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
     states: [ExecState; mboot::manifest::MAX_DOMAIN_COUNT],
     current: Option<usize>,
     parked: [bool; mboot::manifest::MAX_DOMAIN_COUNT],
@@ -103,13 +107,13 @@ impl Admission {
         if BOOT_LINUX_EXEC.is_empty() {
             return Ok(None);
         }
-        let mut drivers = [false; mboot::manifest::MAX_DOMAIN_COUNT];
+        let mut linux_guests = [false; mboot::manifest::MAX_DOMAIN_COUNT];
         let mut rows = [None; mboot::manifest::MAX_DOMAIN_COUNT];
         let mut loggers = [None; mboot::manifest::MAX_DOMAIN_COUNT];
         let mut maximum = 0;
         let key = CODE_RULE_KEY.ok_or(Error::InvalidState)?;
         for (index, domain) in domains.iter().enumerate() {
-            if domain.domain.role() != DomainRole::Driver
+            if !matches!(domain.domain.role(), DomainRole::Driver | DomainRole::Application)
                 || domain.image_format != ManifestImageFormat::LinuxPvh
             {
                 continue;
@@ -120,7 +124,7 @@ impl Admission {
                 file, key, domain.domain.id().get(), domain.images.image_digest, archive,
             )
             .map_err(|_| Error::InvalidImage)?;
-            *drivers.get_mut(index).ok_or(Error::InvalidState)? = true;
+            *linux_guests.get_mut(index).ok_or(Error::InvalidState)? = true;
             maximum = maximum.max(verified.initial.len() / ROW);
             rows[index] = Some(verified.initial);
 
@@ -140,7 +144,7 @@ impl Admission {
         Ok(Some(Self {
             loggers,
             private,
-            drivers,
+            linux_guests,
             states: [ExecState::Idle; mboot::manifest::MAX_DOMAIN_COUNT],
             current: None,
             parked: [false; mboot::manifest::MAX_DOMAIN_COUNT],
@@ -187,7 +191,13 @@ impl Admission {
 
         let private = self.private[index];
         let mut owned = pci.assigned_devices().filter(|&(_, owner)| owner == id).peekable();
-        if mediated {
+        if driver.domain.role() == DomainRole::Application {
+            if id != 3 || mediated || private.is_some() || !assignments.is_empty()
+                || pci.assigned_devices().next().is_some() || !driver.started
+            {
+                return None;
+            }
+        } else if mediated {
             if private.is_some() || id != 5 || !assignments.is_empty() || owned.peek().is_some() {
                 return None;
             }
@@ -229,8 +239,8 @@ impl Admission {
         self.states[index] = ExecState::Checking(0);
         self.current = Some(index);
         serial::print(format_args!(
-            "[mBoot] Linux executable pages frozen count={} Driver {}\n",
-            page_count, id
+            "[mBoot] Linux executable pages frozen count={} {:?} {}\n",
+            page_count, driver.domain.role(), id
         ));
         Some(())
     }
@@ -284,8 +294,8 @@ impl Admission {
                 .unwrap_or_else(|error| halt_with_error("Linux executable flush", error));
         }
         serial::print(format_args!(
-            "[mBoot] IPM approved Linux executable pages count={} Driver {}\n",
-            count, driver.domain.id().get()
+            "[mBoot] IPM approved Linux executable pages count={} {:?} {}\n",
+            count, driver.domain.role(), driver.domain.id().get()
         ));
         HYPERCALL_SUCCESS
     }
@@ -317,7 +327,11 @@ impl Admission {
                 READ => self.read(&domains[driver], &domains[ipm], exit.arg0 as usize),
                 DECIDE if matches!(self.states[driver], ExecState::Checking(_)) => {
                     let id = domains[driver].domain.id().get();
-                    let ownership = if mediated {
+                    let application = domains[driver].domain.role() == DomainRole::Application;
+                    let ownership = if application {
+                        id == 3 && !mediated && assignments.is_empty()
+                            && pci.assigned_devices().next().is_none()
+                    } else if mediated {
                         id == 5 && assignments.is_empty()
                             && !pci.assigned_devices().any(|(_, owner)| owner == id)
                     } else {
@@ -333,7 +347,7 @@ impl Admission {
                     let result = self.decide(&mut domains[driver], driver, exit, allowed);
                     domains[driver].pending_result = result;
                     runnable[driver] = active && domains[driver].domain.state() == DomainState::Running;
-                    runnable[ipm] = mediated;
+                    runnable[ipm] = mediated || application;
                     self.current = None;
                     for (index, parked) in self.parked.iter_mut().take(domains.len()).enumerate() {
                         if !core::mem::take(parked) || !active
@@ -349,7 +363,7 @@ impl Admission {
                 _ => None,
             };
         }
-        if !self.drivers.get(caller).copied().unwrap_or(false)
+        if !self.linux_guests.get(caller).copied().unwrap_or(false)
             || runnable[ipm] || !active {
             return None;
         }
@@ -376,8 +390,8 @@ impl Admission {
                 dma?;
                 if self.freeze(&mut domains[caller], caller, scratch, pci, assignments, mediated, exit).is_none() {
                     serial::print(format_args!(
-                        "[mBoot] Linux executable freeze refused count={} Driver {}\n",
-                        exit.arg2, domains[caller].domain.id().get()
+                        "[mBoot] Linux executable freeze refused count={} {:?} {}\n",
+                        exit.arg2, domains[caller].domain.role(), domains[caller].domain.id().get()
                     ));
                     return None;
                 }
@@ -386,7 +400,7 @@ impl Admission {
                 runnable[caller] = false;
                 runnable[ipm] = true;
                 for (index, parked) in self.parked.iter_mut().take(domains.len()).enumerate() {
-                    if index != caller && self.drivers[index] && runnable[index] {
+                    if index != caller && self.linux_guests[index] && runnable[index] {
                         *parked = true;
                         runnable[index] = false;
                     }

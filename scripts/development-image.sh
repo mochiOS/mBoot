@@ -19,7 +19,7 @@ trap 'rm -rf -- "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
 linux_programs() {
-    local archive=$1 output=$2
+    local archive=$1 output=$2 kernel=$3
     local -a extra=()
     local -a unpack=(cat)
     if [[ $(od -An -tx1 -N2 "$archive" | tr -d ' \n') == 1f8b ]]; then
@@ -28,7 +28,7 @@ linux_programs() {
 
     "${unpack[@]}" "$archive" | cpio -i --quiet --to-stdout init > "$WORK/driver-init"
     test -s "$WORK/driver-init"
-    if [[ $mode != system-disk-images-live && $mode != protected-block* ]]; then
+    if [[ $mode != system-pages && $mode != system-disk-images-live && $mode != protected-block* ]]; then
         "${unpack[@]}" "$archive" | cpio -i --quiet --to-stdout usr/libexec/mdriver-log > "$WORK/driver-log"
         if [[ -s $WORK/driver-log ]]; then extra+=("$WORK/driver-log"); fi
     fi
@@ -51,6 +51,11 @@ prepare_rule() {
         export MBOOT_EXEC_PAGES="$WORK/pages"
         if [[ $mode == system-disk* || $mode == system-pages || $mode == nvme-pages-reject ]]; then
             local options=()
+            if [[ $mode == system-pages && ( -n ${MBOOT_APPLICATION_KERNEL:-} || -n ${MBOOT_APPLICATION_INITRAMFS:-} ) ]]; then
+                linux_programs "${MBOOT_APPLICATION_INITRAMFS:?application archive required}" \
+                    "$WORK/application.body" "${MBOOT_APPLICATION_KERNEL:?application kernel required}"
+                export MBOOT_LINUX_EXEC="$WORK/application"
+            fi
             case "$mode" in
                 *-profile-reject) options+=(--unregistered-profile) ;;
                 system-disk-input-dma-reject) options+=(--oversized-window dma) ;;
@@ -189,10 +194,10 @@ prepare_rule() {
     if $linux_rules; then
         python3 "$ROOT/scripts/linux-code-list.py" "$WORK" "$kernel" "$mode" "${MBOOT_TEST_REJECT_MEMBER-}"
         if [[ -n ${MDRIVER_INITRAMFS:-} ]]; then
-            linux_programs "$MDRIVER_INITRAMFS" "$WORK/driver.body"
+            linux_programs "$MDRIVER_INITRAMFS" "$WORK/driver.body" "$kernel"
             export MBOOT_LINUX_EXEC="$WORK/driver"
             if [[ -n ${MBOOT_MDRIVER_INITRAMFS_ALT:-} ]]; then
-                linux_programs "$MBOOT_MDRIVER_INITRAMFS_ALT" "$WORK/driver-6.body"
+                linux_programs "$MBOOT_MDRIVER_INITRAMFS_ALT" "$WORK/driver-6.body" "$kernel"
             fi
         fi
     fi

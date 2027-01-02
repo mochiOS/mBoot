@@ -166,6 +166,10 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
         for name, contents in window_bodies(config, unregistered, input_fault).items():
             (directory / (name + ".body")).write_bytes(contents)
             names.append(name)
+    if (directory / "application.body").exists():
+        if names != ["pages"] or not pages_only or driver_pair or config is not None:
+            raise ValueError("application Linux requires an isolated System page list")
+        names.append("application")
     input_only = "input" in names and "window" not in names
     paired_input = "input-peer" in names
     if paired_input:
@@ -178,6 +182,11 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
 
     for name in names:
         source = directory / (name + ".body")
+        if name == "application":
+            candidate = source.read_bytes()
+            if not candidate.startswith(b"mBoot-LinuxExec1"):
+                raise ValueError("application Linux must contain only the initial program")
+            source = executable_member(directory, 3, candidate)
         if name == "driver":
             if driver_pair:
                 continue

@@ -293,8 +293,16 @@ sub read_mboot_config {
             die "$path: mDriver requires the unprivileged driver role\n";
         }
         if ($domain->{format} eq 'linux-pvh') {
-            $domain->{role} eq 'driver'
-                or die "$path: Linux PVH requires the unprivileged driver role\n";
+            $domain->{role} eq 'driver' || ($domain->{role} eq 'application'
+                && $root{protected} && $root{process_create} && $domain->{id} == 3
+                && $root{process_control} && $root{application_messages} && $root{application_bytes}
+                && !$root{application_share} && $domain->{image} eq 'linux-application'
+                && ($domain->{initramfs} // '') eq 'linux-application'
+                && $domain->{path} eq '\EFI\MBOOT\LINUX.ELF'
+                && ($domain->{initramfs_path} // '') eq '\EFI\MBOOT\LINUX.CPIO'
+                && ($domain->{command_line} // '') eq 'rdinit=/init pci=off acpi=off maxcpus=0 panic=-1'
+                && $domain->{memory_mib} >= 128 && $domain->{memory_mib} % 2 == 0)
+                or die "$path: invalid protected Linux PVH role or application profile\n";
             for my $key (qw(initramfs initramfs_path command_line)) {
                 exists $domain->{$key} or die "$path: Linux PVH Domain is missing $key\n";
             }
@@ -484,8 +492,9 @@ sub read_mboot_config {
         !$window && $root{protected} && $root{version} == 6 && $root{mapping_limit} == 1
             && @domains == 3 && @channels == $process_ports && !@devices && !$root{recovery}
             && !exists $root{mnu_queries} && !exists $root{mnu_effects} && !exists $root{external_objects}
-            && $app && $app->{image} eq 'bootstrap' && $app->{role} eq 'application' && !$app->{autostart}
-            && $app->{memory_mib} == 40 && $app->{format} eq 'native-elf' && $app->{path} eq '\EFI\MBOOT\APP.ELF'
+            && $app && $app->{role} eq 'application' && !$app->{autostart}
+            && ($app->{format} eq 'linux-pvh' || ($app->{image} eq 'bootstrap'
+                && $app->{memory_mib} == 40 && $app->{format} eq 'native-elf' && $app->{path} eq '\EFI\MBOOT\APP.ELF'))
             && !(grep { $_->{capabilities} || !$_->{required} } @domains)
             && (grep { $_->{id} == 1 && $_->{image} eq 'mochios-system' && exists $_->{initramfs} } @domains)
             && (grep { $_->{id} == 4 && $_->{role} eq 'ipm' && ($_->{initramfs} // '') eq 'eam' } @domains)

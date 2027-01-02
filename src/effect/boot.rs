@@ -841,6 +841,14 @@ mod tests {
             80,
         );
         assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
+        assert!(verify_linux_exec_pages(&owner_file, key, 3, [7; 32], b"archive").is_err());
+        owner_body[24..28].copy_from_slice(&3u32.to_le_bytes());
+        let mut application = owner_body.clone();
+        application.extend(signer.sign(&owner_body).to_bytes());
+        assert!(verify_linux_exec_pages(&application, key, 3, [7; 32], b"archive").is_ok());
+        for owner in [5, 6] {
+            assert!(verify_linux_exec_pages(&application, key, owner, [7; 32], b"archive").is_err());
+        }
         owner_file[24..28].copy_from_slice(&6u32.to_le_bytes());
         assert!(verify_linux_exec_pages(&owner_file, key, 6, [7; 32], b"archive").is_err());
     }

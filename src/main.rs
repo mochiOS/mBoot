@@ -322,7 +322,11 @@ fn prepare_entry(
     } else {
         runtime.started = true;
         if runtime.image_format == ManifestImageFormat::LinuxPvh {
-            serial::print(format_args!("[mBoot] starting mDriver Linux\n"));
+            if runtime.domain.role() == DomainRole::Application {
+                serial::print(format_args!("[mBoot] starting application Linux\n"));
+            } else {
+                serial::print(format_args!("[mBoot] starting mDriver Linux\n"));
+            }
         }
         Some(runtime.guest)
     };
@@ -749,6 +753,13 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     #[cfg(feature = "ea-protected")]
     let window_only = ipm_index.is_some() && manifest.system_window_only();
     let process = manifest.process_create();
+    let linux_application = process && manifest.domain_by_id(3).is_some_and(|app|
+        app.role == ManifestDomainRole::Application && app.image_format == ManifestImageFormat::LinuxPvh);
+    if linux_application && (ipm_index.is_none() || manifest.device_count() != 0
+        || BOOT_LINUX_EXEC.is_empty() || BOOT_EXEC_PAGES.is_empty() || LIVE_DATA.is_some())
+    {
+        return Status::SECURITY_VIOLATION;
+    }
     let private_application = manifest.private_application();
     #[cfg(feature = "ea-protected")]
     let system_channel = query_only || window_only || process || private_application;
@@ -908,7 +919,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         };
         let guest_pages = (config.memory_size / 4096) as usize;
         #[cfg(feature = "ea-protected")]
-        if (config.image_format == ManifestImageFormat::LinuxPvh) != (role == DomainRole::Driver)
+        if (config.image_format == ManifestImageFormat::LinuxPvh) != (role == DomainRole::Driver
+            || (linux_application && role == DomainRole::Application && config.id == 3))
             || (role == DomainRole::Driver) != ((block_adapter && config.id == 5)
                 || assignments.iter().any(|access| access.owner() == config.id))
             || (role == DomainRole::Driver
@@ -993,7 +1005,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         let aperture = DEVICE_WINDOW_BYTES;
         #[cfg(feature = "ea-protected")]
         let aperture = if window.is_some() && private_driver { ea_display::APERTURE } else { aperture };
-        let protected_linux = role == DomainRole::Driver && ipm_index.is_some()
+        let protected_linux = ipm_index.is_some()
             && config.image_format == ManifestImageFormat::LinuxPvh;
         let nested_pages = match allocate_nested_pages(
             boot_services, guest_pages, private_driver, protected_linux, aperture,
@@ -1076,12 +1088,12 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     #[cfg(feature = "ea-protected")]
     if !BOOT_LINUX_EXEC.is_empty() {
         let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
-        if (!direct_pci && !block_adapter) || ipm_index.is_none() {
+        if (!direct_pci && !block_adapter && !linux_application) || ipm_index.is_none() {
             return Status::SECURITY_VIOLATION;
         }
         let mut count = 0;
         for (index, driver) in prepared_domains.iter().enumerate().filter(|(_, item)| {
-            item.role == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
+            item.image_format == ManifestImageFormat::LinuxPvh
         }) {
             let Some(archive) = driver.images.initramfs.as_deref() else {
                 return Status::SECURITY_VIOLATION;
@@ -1124,8 +1136,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             }
             count += 1;
             serial::print(format_args!(
-                "[mBoot] Linux executable list verified: {} pages for Driver {}\n",
-                pages, driver.id,
+                "[mBoot] Linux executable list verified: {} pages for {:?} {}\n",
+                pages, driver.role, driver.id,
             ));
         }
         if count == 0 || (count > 1 && ea_linux_exec::catalog_count() != Some(count))
@@ -1832,7 +1844,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     }
     display::stage("Starting mochiOS");
     let preemption_timer = unsafe { timer::initialize() };
-    if private_application && (!preemption_timer || dma_remapper.is_none()
+    if (private_application || linux_application) && (!preemption_timer || dma_remapper.is_none()
         || deferred_display.is_some() || !iommu_topology.is_some_and(|t| t.reserved_mappings().is_empty()))
     {
         halt_with_error("Private Application DMA or timer", mboot::Error::InvalidState);
@@ -1896,8 +1908,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         };
         // SAFETY: Every page was allocated from UEFI for exclusive mBoot use and
         // remains identity-mapped.
-        let linux_code = if ipm_index.is_some() && prepared.role == DomainRole::Driver
-            && prepared.image_format == ManifestImageFormat::LinuxPvh
+        let linux_code = if ipm_index.is_some() && prepared.image_format == ManifestImageFormat::LinuxPvh
         {
             image::linux_executable_ranges(&prepared.images.image)
                 .unwrap_or_else(|error| halt_with_error("Linux executable pages", error))
@@ -2006,7 +2017,13 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                     prepared.images.initramfs.as_deref(),
                     &prepared.command_line,
                     0,
-                    if staging.is_some() { driver_stage_start(nested.guest_memory_size()) } else { device_window_start(&nested) },
+                    if prepared.role == DomainRole::Application {
+                        domain_stack_bottom(&nested)
+                    } else if staging.is_some() {
+                        driver_stage_start(nested.guest_memory_size())
+                    } else {
+                        device_window_start(&nested)
+                    },
                     &nested,
                 ),
             }
@@ -3106,6 +3123,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         // アプリの申請は署名設定で有効な IPM 専用ポートに限る。
         #[cfg(feature = "ea-protected")]
         if application.as_ref().is_some_and(|app| app.index() == index)
+            && !(runtime.image_format == ManifestImageFormat::LinuxPvh
+                && ea_linux_exec::program_call(vm_exit.hypercall_number))
             && !ea_process::guest_call(vm_exit, manifest.application_channel(), manifest.separate_application_channels())
         {
             runtime.pending_result = HYPERCALL_UNSUPPORTED;
@@ -6024,7 +6043,7 @@ fn read_code_image(
     if selector == 3 && domain == 0 && !caller.ready {
         let position = usize::try_from(page).ok()?;
         let target = domains.iter().filter(|item| {
-            item.domain.role() == DomainRole::Driver && item.image_format == ManifestImageFormat::LinuxPvh
+            item.image_format == ManifestImageFormat::LinuxPvh
                 && item.restart_count == 0 && !item.started
                 && item.domain.nested_pages().linux_code_pages() != 0
         }).nth(position);
@@ -6036,7 +6055,9 @@ fn read_code_image(
 
     let target = domains.iter().find(|item| {
         u64::from(item.domain.id().get()) == domain && item.restart_count == 0
-            && matches!(item.domain.role(), DomainRole::System | DomainRole::Driver)
+            && (matches!(item.domain.role(), DomainRole::System | DomainRole::Driver)
+                || (item.domain.role() == DomainRole::Application && !item.started && !caller.ready
+                    && item.image_format == ManifestImageFormat::LinuxPvh && matches!(selector, 1 | 2 | 4)))
     })?;
     if selector == 4 && !caller.ready && !target.started {
         let position = usize::try_from(page).ok()?;
@@ -6090,7 +6111,6 @@ fn decide_linux_boot_code(
     }
     let target = domains.iter().find(|item| {
         u64::from(item.domain.id().get()) == domain
-            && item.domain.role() == DomainRole::Driver
             && item.image_format == ManifestImageFormat::LinuxPvh
             && item.restart_count == 0 && !item.started
     })?;

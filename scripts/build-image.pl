@@ -148,10 +148,12 @@ my %domain_images = (
         bin => 'hardware-bootstrap',
         path => "$system_dir/target/x86_64-unknown-none/release/hardware-bootstrap",
     },
+    'linux-application' => { path => $ENV{MBOOT_APPLICATION_KERNEL} },
     'mdriver' => { path => $ENV{MBOOT_MDRIVER_KERNEL} },
 );
 my %initramfs_images = (
     'eam' => $ENV{MBOOT_IPM_MODULES},
+    'linux-application' => $ENV{MBOOT_APPLICATION_INITRAMFS},
     'mdriver' => $ENV{MBOOT_MDRIVER_INITRAMFS},
     'mochios' => $ENV{MBOOT_MOCHIOS_INITFS},
 );
@@ -326,10 +328,22 @@ if ($config->{private_application}) {
     $private_policy = stage_input(absolute_existing($ENV{MBOOT_PRIVATE_POLICY}), "$inputs/private.policy");
     $domain_images{private}->{path} = $private_image;
 }
-my $process_image = '';
+my ($process_image, $process_archive, $process_mib) = ('', '', '');
 if ($config->{process_create}) {
     my ($app) = grep { $_->{role} eq 'application' } @{$config->{domains}};
     my $image = $domain_images{$app->{image}};
+    if ($app->{format} eq 'linux-pvh') {
+        # The native process probe requests bootstrap at a fixed native entry.
+        # Never substitute it for a System that speaks the Linux launch contract.
+        length($prebuilt_system // '') && $process_test eq '0'
+            or die "Linux application requires a matching System image, not the native process probe\n";
+        length($ENV{MBOOT_LINUX_EXEC} // '') && length($ENV{MBOOT_EXEC_PAGES} // '')
+            or die "Linux application requires signed System and Linux program catalogs\n";
+        $image->{path} = absolute_existing($image->{path});
+        $process_archive = stage_input($initramfs_images{$app->{initramfs}}, "$inputs/application.cpio");
+        $initramfs_images{$app->{initramfs}} = $process_archive;
+        $process_mib = $app->{memory_mib};
+    }
     $process_image = stage_input($image->{path}, "$inputs/application.elf");
     $image->{path} = $process_image;
 }
@@ -482,6 +496,8 @@ if ($protected) {
         '-DIPM_MAPPING_LIMIT=' . $config->{mapping_limit},
         "-DIPM_PRIVATE_IMAGE=$private_image", "-DIPM_PRIVATE_POLICY=$private_policy",
         "-DIPM_PROCESS_IMAGE=$process_image",
+        "-DIPM_PROCESS_INITRAMFS=$process_archive",
+        "-DIPM_PROCESS_MEMORY_MIB=$process_mib",
         '-DIPM_APPLICATION_SHARE=' . $config->{application_share},
         '-DIPM_MEMORY_ALLOCATE=' . $config->{memory_allocate},
         '-DIPM_MEMORY_TRANSFER=' . $config->{memory_transfer},

@@ -76,6 +76,7 @@ pub struct Template {
     entry: u64,
     stack: u64,
     digest: [u8; 32],
+    archive: Option<[u8; 32]>,
     described: bool,
     exit_pending: bool,
     control: Control,
@@ -87,13 +88,31 @@ impl Template {
     pub fn reserve(domains: &[RuntimeDomain], epoch: NonZeroU64, manifest: super::LaunchManifest<'_>) -> Option<Self> {
         let index = domains.iter().position(|vm| vm.domain.role() == DomainRole::Application)?;
         let app = &domains[index];
-        let code = image::native_code(&app.images.image).ok()?;
         let entry = app.guest.entry;
-        let stack = domain_stack_pointer(app.domain.nested_pages());
+        let memory = app.domain.nested_pages();
+        let stack = domain_stack_pointer(memory);
+        let archive = match app.image_format {
+            super::ManifestImageFormat::NativeElf => {
+                let code = image::native_code(&app.images.image).ok()?;
+                if entry.wrapping_sub(code.start()) >= code.length() {
+                    return None;
+                }
+                None
+            }
+            super::ManifestImageFormat::LinuxPvh => {
+                if !memory.contains_linux_code(entry & !4095) || manifest.device_count() != 0
+                    || !manifest.process_control() || manifest.application_budget().is_none()
+                    || manifest.application_share()
+                {
+                    return None;
+                }
+                Some(Sha256::digest(app.images.initramfs.as_deref()?).into())
+            }
+        };
         let digest: [u8; 32] = Sha256::digest(&app.images.image).into();
         if app.domain.id().get() != 3 || app.domain.capabilities() != 0
             || app.domain.state() != DomainState::Created || app.started || app.restart_count != 0
-            || entry.wrapping_sub(code.start()) >= code.length() || app.guest.stack != stack
+            || app.guest.stack != stack
             || stack < 4096 || app.boot_ram.start > super::domain_stack_bottom(app.domain.nested_pages())
             || digest != app.images.image_digest
         {
@@ -107,7 +126,7 @@ impl Template {
         };
         let budget = manifest.application_budget();
         let control = if manifest.process_control() { Control::Enabled } else { Control::Disabled };
-        Some(Self { index, epoch, entry, stack, digest, described: false, exit_pending: false, control, budget, share })
+        Some(Self { index, epoch, entry, stack, digest, archive, described: false, exit_pending: false, control, budget, share })
     }
 
     pub fn index(&self) -> usize {
@@ -170,6 +189,7 @@ impl Template {
         let size = match (self.share.is_some(), self.budget, &self.control) {
             (true, Some(_), Control::Enabled) => 128,
             (true, None, Control::Enabled) => 112,
+            (false, Some(_), Control::Enabled) if self.archive.is_some() => 120,
             (false, Some(_), Control::Enabled) => 88,
             (false, None, Control::Enabled) => 72,
             (false, None, Control::Disabled) => 64,
@@ -199,6 +219,9 @@ impl Template {
             for (slot, value) in page[offset..].chunks_exact_mut(8).zip(grant) {
                 slot.copy_from_slice(&value.to_le_bytes());
             }
+        }
+        if let Some(digest) = self.archive {
+            page.get_mut(88..120)?.copy_from_slice(&digest);
         }
         self.described = true;
         Some(size as u64)

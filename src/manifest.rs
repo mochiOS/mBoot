@@ -14,6 +14,7 @@ pub const ISOLATED_DMA_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEVICE_WINDOW_BYTES: u64 = 256 * 1024;
 const ISOLATED_COMMAND: &str =
     "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1 mboot.isolated_pci=1";
+const APPLICATION_COMMAND: &str = "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1";
 pub const MANIFEST_HEADER_SIZE: usize = 32;
 pub const DOMAIN_ENTRY_SIZE: usize = 384;
 pub const EVENT_CHANNEL_ENTRY_SIZE: usize = 32;
@@ -558,7 +559,7 @@ impl<'a> LaunchManifest<'a> {
             let domain = self.domain(index)?;
             if domain.capabilities != 0 || domain.vcpu_count != 1 || !domain.is_required()
                 || domain.restart_policy != ManifestRestartPolicy::Never
-                || domain.image_format != ManifestImageFormat::NativeElf
+                || domain.id != 3 && domain.image_format != ManifestImageFormat::NativeElf
                 || domain.image_sha256 == [0; 32] || domain.auto_starts() == (domain.id == 3)
             {
                 return Err(Error::InvalidManifest);
@@ -566,6 +567,7 @@ impl<'a> LaunchManifest<'a> {
             match (domain.id, domain.role) {
                 (1, ManifestDomainRole::System) if domain.initramfs_path.is_some() => {}
                 (4, ManifestDomainRole::Ipm) if domain.initramfs_path == Some(r"\EFI\MBOOT\IPM.EAM") => {}
+                (3, ManifestDomainRole::Application) if domain.image_format == ManifestImageFormat::LinuxPvh => {}
                 (3, ManifestDomainRole::Application) if domain.image_path == r"\EFI\MBOOT\APP.ELF"
                     && domain.memory_size == 40 * 1024 * 1024 && domain.initramfs_path.is_none() => {}
                 _ => return Err(Error::InvalidManifest),
@@ -744,6 +746,14 @@ impl<'a> LaunchManifest<'a> {
                     || !command_line.is_empty())
             || image_format == ManifestImageFormat::LinuxPvh
                 && role != ManifestDomainRole::Driver
+                && !(role == ManifestDomainRole::Application && id == 3
+                    && self.process_control() && self.application_budget().is_some()
+                    && !self.application_share() && command_line == APPLICATION_COMMAND
+                    && image_path == r"\EFI\MBOOT\LINUX.ELF"
+                    && initramfs_path == Some(r"\EFI\MBOOT\LINUX.CPIO")
+                    && initramfs_sha256 != [0; 32] && initramfs_sha256 != image_sha256
+                    && (128..=512).contains(&(memory_size >> 20))
+                    && memory_size % (2 << 20) == 0)
             || role == ManifestDomainRole::Driver
                 && (image_format != ManifestImageFormat::LinuxPvh
                     || initramfs_path.is_none()
@@ -1109,6 +1119,30 @@ mod tests {
             bytes[at + 12] = port;
         }
         bytes
+    }
+
+    #[test]
+    fn application_linux_is_stopped_device_free_and_bound_to_an_ipm_channel() {
+        let mut bytes = process_manifest();
+        let app = MANIFEST_HEADER_SIZE + 2 * DOMAIN_ENTRY_SIZE;
+        bytes[app + 8..app + 16].copy_from_slice(&(256_u64 << 20).to_le_bytes());
+        bytes[app + 20] = ManifestImageFormat::LinuxPvh as u8;
+        bytes[app + 80] = 2;
+        for (field, start, value) in [(72, 112, r"\EFI\MBOOT\LINUX.ELF"),
+            (74, 192, r"\EFI\MBOOT\LINUX.CPIO"), (76, 272, APPLICATION_COMMAND)] {
+            bytes[app + field] = value.len() as u8;
+            bytes[app + start..app + start + value.len()].copy_from_slice(value.as_bytes());
+        }
+        let valid = |data: &[u8]| LaunchManifest::parse(data, Sha256::digest(data).into()).is_ok();
+        assert!(valid(&bytes));
+        for (offset, value) in [(29, 12), (29, 60), (30, 0), (app + 4, 5),
+            (app + 6, 3), (app + 32, 1), (app + 40, 0), (app + 80, 0),
+            (app + 80, 1), (app + 272, b'x'), (app + 20, 0), (app + 10, 16),
+            (app + DOMAIN_ENTRY_SIZE + 2 * EVENT_CHANNEL_ENTRY_SIZE + 8, 1)] {
+            let mut bad = bytes.clone();
+            bad[offset] = value;
+            assert!(!valid(&bad), "offset {offset}");
+        }
     }
 
     #[test]

@@ -25,6 +25,25 @@ verify() {
 verify first
 if verify second >/dev/null 2>&1; then exit 1; fi
 
+# アプリの一覧は System と同じ鍵で署名し、機器用の一覧との混在を拒否する。
+(
+    signer="$PWD/scripts/sign-development-rule.py"
+    cd "$work"
+    mkdir application-test
+    cd application-test
+    printf 'pages' > pages.body
+    printf 'mBoot-LinuxExec1\001\000\000\000\001\000\000\000' > application.body
+    head -c 104 /dev/zero >> application.body
+    python3 "$signer" . --pages-only
+    test "$(od -An -tu1 -j24 -N1 application | tr -d ' ')" = 3
+    head -c -64 application > body
+    tail -c 64 application > signature
+    openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey rule.der -in body -sigfile signature
+    cp application.body driver.body
+    if python3 "$signer" . --pages-only 2>/dev/null; then exit 1; fi
+)
+rm -r "$work/application-test"
+
 # PCI 契約と実行ページは同じ一時鍵で署名する。
 mkdir "$work/window-test"
 printf 'pages' > "$work/window-test/pages.body"
