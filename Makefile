@@ -58,6 +58,13 @@ setup:
 
 build: image
 
+# mBoot と IPM の両方があるワークスペースでのみ実行する。
+.PHONY: linux-module-test
+linux-module-test:
+	@cd "$(IPM_DIR)" && cmake --preset host-debug && cmake --build --preset host-debug --target ipm_linux_module_test
+	IPM_MODULE_TEST="$(IPM_DIR)/out/host-debug/ipm_linux_module_test" \
+		$(CARGO) test --package mboot --test linux_module $(MNU_ABI_PATCH) -- --ignored
+
 test: development-key-test
 	@bash mdriver/tests/artifact-cache.sh
 	@python3 -B scripts/test-interrupt-routes.py
