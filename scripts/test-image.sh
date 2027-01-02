@@ -222,6 +222,10 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     # Boot the exported GPT, with no second system drive and no host writes.
     [[ $PROTECTED == 1 && $SYSTEM_IMAGE == mochios-system && $GPU_TEST == 0 && ${#SYSTEM_ARGS[@]} == 0 ]] || exit 2
     controller=qemu-xhci,id=stick
+    if [[ ${HV_USB_INPUT_MSI:-0} == 1 ]]; then
+        [[ $VERSION == 10 && ${HV_USB_HID:-0} == 1 ]] || exit 2
+        controller=nec-usb-xhci,id=stick,msi=on,msix=off,intrs=1
+    fi
     if [[ ($VERSION == 10 || $VERSION == 11) ]]; then
         input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
         if [[ -n ${HV_USB_SLOT:-} ]]; then
@@ -1250,7 +1254,12 @@ if [[ $PROTECTED == 1 ]]; then
             else
                 grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
             fi
-            grep -Fxq "[mBoot] xHCI $selected BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved"$'\r' "$SERIAL_LOG"
+            if [[ ${HV_USB_INPUT_MSI:-0} == 1 ]]; then
+                grep -Fxq "[mBoot] PCI $selected bytes=16384 single MSI reserved"$'\r' "$SERIAL_LOG"
+                grep -Fq "[mBoot] PCI IRQ $selected Driver 6 Msi base=" "$SERIAL_LOG"
+            else
+                grep -Fxq "[mBoot] xHCI $selected BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved"$'\r' "$SERIAL_LOG"
+            fi
             python3 -B "$ROOT/scripts/usb_handoff.py" "$SERIAL_LOG" "$selected" "$media_bus" "$VERSION"
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"
             grep -Fq '[mBoot] input device active for Driver 6' "$SERIAL_LOG"
