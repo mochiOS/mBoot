@@ -2,8 +2,10 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 
 use crate::{BackendKind, Error};
 
+mod linux_module;
 mod offer;
 mod staging;
+pub use linux_module::{ModulePages, ModuleReservation};
 pub use offer::ShareWindow;
 pub use staging::{CodeStaging, CodeTarget, PublishedCode};
 
@@ -784,9 +786,9 @@ impl NestedPageTable {
     /// # Safety
     /// 起動前の専有状態で呼ぶ。available は起動データ、共有領域、DMA の対象から
     /// 除いた未使用の区間に限る。Linux の通常メモリとしては通知しないこと。
-    pub unsafe fn reserve_linux_modules(
-        &self, catalog: &crate::effect::linux_module::Catalog<'_>, available: EffectGuestRange,
-    ) -> Result<(), Error> {
+    pub unsafe fn reserve_linux_modules<'a>(
+        &self, catalog: &'a crate::effect::linux_module::Catalog<'a>, available: EffectGuestRange,
+    ) -> Result<ModuleReservation<'a>, Error> {
         if catalog.region() != Some(available) || self.linux_code.is_empty() {
             return Err(Error::InvalidPage);
         }
@@ -796,7 +798,7 @@ impl NestedPageTable {
             let (table, index) = self.page_entry(page)?;
             unsafe { write_volatile((table as *mut u64).add(index), 0) };
         }
-        Ok(())
+        Ok(ModuleReservation::new(self, catalog))
     }
 
     /// Linux の実行候補を変更せずに検査する。
@@ -1970,6 +1972,10 @@ mod tests {
         file[16] = 5;
         file[20] = 1;
         file[56..64].copy_from_slice(&(4 * PAGE_SIZE).to_le_bytes());
+        let digest = crate::effect::linux_module::measure([
+            (4 * PAGE_SIZE, &[7; 4096]), (5 * PAGE_SIZE, &[8; 4096]),
+        ]).unwrap().0;
+        file[96..128].copy_from_slice(&digest);
         file[128] = 2;
         let signature = signer.sign(&file[..136]);
         file[136..].copy_from_slice(&signature.to_bytes());
@@ -2004,11 +2010,55 @@ mod tests {
             assert!(unsafe { table.reserve_linux_modules(&catalog, region) }.is_err());
             assert_eq!(leaves.0[4], original[4]);
             leaves.0[5] = original[5];
-            unsafe { table.reserve_linux_modules(&catalog, region) }.unwrap();
+            let mut reservation = unsafe { table.reserve_linux_modules(&catalog, region) }.unwrap();
             assert_eq!(&leaves.0[4..6], &[0, 0]);
             assert_eq!(leaves.0[3], original[3]);
             assert_eq!(leaves.0[6], original[6]);
             assert!(unsafe { table.reserve_linux_modules(&catalog, region) }.is_err());
+
+            assert!(unsafe { reservation.begin(&table, 1) }.is_err());
+            let mut pages = unsafe { reservation.begin(&table, 0) }.unwrap();
+            assert_eq!(pages.range(), region);
+            assert!(unsafe { pages.measure(&table) }.is_err());
+            assert!(unsafe { pages.publish(&table, 0, 1) }.is_err());
+            let first = leaves.0[4];
+            leaves.0[5] ^= 2;
+            assert!(unsafe { pages.freeze(&table) }.is_err());
+            assert_eq!(leaves.0[4], first);
+            leaves.0[5] ^= 2;
+            ram[4].0.fill(u64::from_ne_bytes([7; 8]));
+            ram[5].0.fill(u64::from_ne_bytes([8; 8]));
+            unsafe { pages.freeze(&table) }.unwrap();
+            assert!(unsafe { pages.publish(&table, 0, 1) }.is_err());
+            assert_eq!(unsafe { pages.measure(&table) }.unwrap(), digest);
+            assert!(unsafe { pages.publish(&table, 1, 1) }.is_err());
+            assert!(unsafe { pages.publish(&table, 0, 2) }.is_err());
+            unsafe { pages.publish(&table, 0, 1) }.unwrap();
+            assert_eq!(leaves.0[4], layout.guest_base + 4 * PAGE_SIZE | table.exec_permissions().1);
+            unsafe { pages.detach(&table) }.unwrap();
+            assert!(unsafe { reservation.begin(&table, 0) }.is_err());
+            unsafe { pages.retire(&table, &mut reservation) }.unwrap();
+            assert!(ram[4..6].iter().all(|page| page.0.iter().all(|&word| word == 0)));
+
+            // 再配置後の内容が異なる場合、前回の測定を使って公開できない。
+            let mut next = unsafe { reservation.begin(&table, 0) }.unwrap();
+            assert_eq!(next.generation(), 2);
+            unsafe { next.freeze(&table) }.unwrap();
+            assert!(unsafe { next.measure(&table) }.is_err());
+            assert!(unsafe { next.publish(&table, 0, 2) }.is_err());
+            unsafe { next.detach(&table) }.unwrap();
+            unsafe { next.retire(&table, &mut reservation) }.unwrap();
+            assert_eq!(&leaves.0[4..6], &[0, 0]);
+
+            let mut reload = unsafe { reservation.begin(&table, 0) }.unwrap();
+            ram[4].0.fill(u64::from_ne_bytes([7; 8]));
+            ram[5].0.fill(u64::from_ne_bytes([8; 8]));
+            unsafe { reload.freeze(&table) }.unwrap();
+            assert_eq!(unsafe { reload.measure(&table) }.unwrap(), digest);
+            assert!(unsafe { reload.publish(&table, 0, 1) }.is_err());
+            unsafe { reload.publish(&table, 0, 3) }.unwrap();
+            unsafe { reload.detach(&table) }.unwrap();
+            unsafe { reload.retire(&table, &mut reservation) }.unwrap();
         }
     }
 

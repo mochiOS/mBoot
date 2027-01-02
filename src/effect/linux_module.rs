@@ -62,9 +62,27 @@ impl<'a> Catalog<'a> {
         self.region
     }
 
+    /// 署名済みの行番号から求める。申請者が指定したアドレスや長さは使わない。
+    pub(crate) fn placement(&self, index: usize) -> Option<(crate::memory::EffectGuestRange, [u8; 32])> {
+        let mut start = self.region?.start();
+        for (slot, row) in self.body[PLACED_HEADER..].chunks_exact(ROW).enumerate() {
+            let length = row_bytes(row);
+            if slot == index {
+                let range = crate::memory::EffectGuestRange::new(start, length).ok()?;
+                return Some((range, row[32..64].try_into().ok()?));
+            }
+            start += length;
+        }
+        None
+    }
+
     pub fn body(&self) -> &'a [u8] {
         self.body
     }
+}
+
+fn row_bytes(row: &[u8]) -> u64 {
+    u64::from(u32::from_le_bytes(row[64..68].try_into().unwrap())) * 4096
 }
 
 // 行順に隙間なく並べる。長さは署名したページ数だけで決まる。
@@ -72,11 +90,11 @@ fn signed_region(body: &[u8]) -> Result<crate::memory::EffectGuestRange, Error> 
     let start = u64::from_le_bytes(body[HEADER..PLACED_HEADER].try_into().unwrap());
     let mut length = 0;
     for row in body[PLACED_HEADER..].chunks_exact(ROW) {
-        let pages = u32::from_le_bytes(row[64..68].try_into().unwrap());
-        if !(1..=512).contains(&pages) {
+        let bytes = row_bytes(row);
+        if !(4096..=512 * 4096).contains(&bytes) {
             return Err(Error::Format);
         }
-        length += u64::from(pages) * 4096;
+        length += bytes;
     }
     if start == 0 || start > (1 << 52) - length {
         return Err(Error::Format);
