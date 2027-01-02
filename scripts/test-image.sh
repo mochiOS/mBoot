@@ -229,7 +229,8 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     if [[ ($VERSION == 10 || $VERSION == 11) ]]; then
         input_slot=$("$ROOT/scripts/config-value.pl" "$CONFIG" input_slot)
         if [[ -n ${HV_USB_SLOT:-} ]]; then
-            [[ $HV_USB_SLOT =~ ^([4-9]|1[0-9]|2[0-9]|30)$ ]] || exit 2
+            [[ $HV_USB_SLOT =~ ^([3-9]|1[0-9]|2[0-9]|30)$ ]] || exit 2
+            [[ $HV_USB_SLOT != 3 || ($VERSION == 10 && ${HV_USB_SEPARATE_MEDIA:-0} != 1) ]] || exit 2
             printf -v input_slot '0x%x' "$HV_USB_SLOT"
         fi
         controller+=,addr=$input_slot
@@ -238,7 +239,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE" -device "$controller")
     if [[ ${HV_USB_SEPARATE_MEDIA:-0} == 1 ]]; then
         [[ ($VERSION == 10 || $VERSION == 11) && ${HV_USB_HID:-0} == 1 ]] || exit 2
-        # スロット 3 は入力用の署名済み候補から除外されている。
+        # Separate test fixture for a dedicated USB boot controller.
         media_bus=media
         BOOT_ARGS+=(-device qemu-xhci,id=media,addr=0x3)
     fi

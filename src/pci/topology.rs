@@ -17,7 +17,7 @@ impl QuarantineReport {
         })
     }
 
-    fn check_group(
+    pub(super) fn check_group(
         &self,
         requester: u16,
         approved: &[u16],

@@ -213,6 +213,18 @@ class InputPolicy(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "config/x86_64-hardware-input.toml"
         records = bodies(source, False)
         tag = b"mBoot-PCI-Window-1"
+        self.assertEqual(set(records), {"input", "input-msi"})
+        for name, record in records.items():
+            p = record[len(tag):]
+            self.assertEqual(p[:6], bytes([5, 5, 0x30, 1 if name == "input" else 65, 255, 255]))
+            self.assertEqual(int.from_bytes(p[32:40], "little"), 262144)
+            self.assertEqual(p[41], 2 if name == "input" else 1)
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            fixed = Path(folder) / "fixed.toml"
+            fixed.write_text(source.read_text().replace('requester = "auto"',
+                'requester = 0x38\ninput_slots = 0x7ffffff0\ninput_msi_bytes = "16384,65536"').replace('262144', '12288'))
+            records = bodies(fixed, False)
         template = records["input"][len(tag):]
         observed = set()
         self.assertEqual(len(records), 27 * 3)

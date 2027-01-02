@@ -302,6 +302,12 @@ impl Assignment {
         Some(Self { owner, requester, group: (requester >> 3) - 2, phase: Phase::Pending })
     }
 
+    // Used only for sizing the owner VM before PCI quarantine. No valid group
+    // or requester exists until the signed selection is bound.
+    pub(super) fn pending_input() -> Self {
+        Self { owner: DRIVER + 1, requester: u16::MAX, group: 0, phase: Phase::Pending }
+    }
+
     pub(super) fn physical(owner: u32, requester: u16, group: u16) -> Option<Self> {
         let limit = DRIVER + crate::manifest::MAX_DOMAIN_COUNT as u32 - 2;
         if !(DRIVER..limit).contains(&owner) || matches!(requester, 0 | 0xffff)

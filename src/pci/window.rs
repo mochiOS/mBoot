@@ -36,6 +36,19 @@ impl PciDescriptor {
     }
 
     /// # Safety
+    /// Caller owns the stopped device until inspect_window rechecks the entire layout.
+    pub unsafe fn measure_input(&self, policy: &mut Window) -> Result<(), WindowError> {
+        if self.requester != policy.requester() { return Err(WindowError::RequesterMismatch); }
+        let (entries, table, pending) = self.interrupt_layout(policy.single_msi(), |offset| unsafe {
+            config_read(self.requester, offset).ok()
+        })?;
+        let mode = select_interrupt_mode(usize::from(entries), entries == 0)
+            .ok_or(WindowError::InvalidCapability)?;
+        let bytes = self.input_register_bytes(table, pending).ok_or(WindowError::BarLayout)?;
+        policy.narrow_input(bytes, mode.interrupt_count() as u8).ok_or(WindowError::InputRegisterRange)
+    }
+
+    /// # Safety
     /// 機器を停止し、PCI 設定空間を排他的に保持すること。
     pub unsafe fn inspect_window(
         &mut self,

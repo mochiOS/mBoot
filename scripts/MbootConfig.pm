@@ -101,7 +101,7 @@ sub validate_window {
             or die "$path: invalid PCI window $key\n";
     }
     $window->{group} >= 2 && $window->{group} <= 256
-        && (exists $window->{placement} || $window->{group} == ($window->{requester} >> 3) - 2)
+        && ($window->{requester} eq 'auto' || exists $window->{placement} || $window->{group} == ($window->{requester} >> 3) - 2)
         && $window->{interrupts} >= 1
         && $window->{interrupts} <= 2
         or die "$path: invalid PCI window bounds\n";
@@ -407,13 +407,21 @@ sub read_mboot_config {
             my $kind = ($hid || $index) ? 'usb' : 'display';
             ($window->{profile} // '') eq 'isolated-passthrough'
                 && ($window->{kind} // '') eq $kind && $window->{required}
-                && $window->{domain} == $owner && valid_placement($window)
-                && $window->{requester} ne 'auto' && !$assigned{$window->{requester}}++
+                && $window->{domain} == $owner
+                && ($window->{requester} eq 'auto'
+                    ? ($hid && !$pair && $window->{segment} == 0
+                        && !grep { exists $window->{$_} } qw(placement vendor_id device_id input_slots input_msi_bytes bar_windows interrupt_mode))
+                    : valid_placement($window))
+                && !$assigned{$window->{requester}}++
                 && (grep { $_->{id} == $owner && $_->{role} eq 'driver'
                     && $_->{memory_mib} >= 40 && $_->{memory_mib} % 2 == 0 } @domains)
                 or die "$path: invalid protected $kind topology\n";
 
             validate_window($path, $adapter, $window);
+            if ($window->{requester} eq 'auto') {
+                $window->{bar} == 0 && !$window->{mmio_offset} && $window->{interrupts} == 2
+                    or die "$path: invalid PCI window for discovered input\n";
+            }
         }
         if ($pair) {
             $direct[0]{group} != $direct[1]{group} && !grep { exists $_->{input_slots} } @direct

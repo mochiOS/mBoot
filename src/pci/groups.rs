@@ -39,8 +39,13 @@ impl QuarantineReport {
     }
 
     fn check_slot(&self, requester: u16, read: impl Fn(u16, u16) -> Option<u32>) -> bool {
-        if requester & 0xff07 != 0 || self.ambiguous_bus || self.inventory().len() != self.functions as usize {
+        if matches!(requester, 0 | u16::MAX) || self.ambiguous_bus || self.inventory().len() != self.functions as usize {
             return false;
+        }
+        // A downstream function needs its complete path revalidated. Today
+        // upstream bridges share their children's group, so fail closed.
+        if requester >> 8 != 0 {
+            return self.check_group(requester, &[requester], &[], read);
         }
         let mut slot = self.inventory().iter().enumerate().filter(|(_, item)| item.requester >> 3 == requester >> 3);
         let Some((index, device)) = slot.next() else { return false; };
@@ -58,7 +63,8 @@ impl QuarantineReport {
             && read(requester, 8) == Some(class_revision)
             && self.header_matches(index, false, read(requester, 12))
             && self.subsystem_matches(index, read(requester, 0x2c))
-            && (1..8).all(|function| read(requester | function, 0) == Some(u32::MAX))
+            && (0..8).map(|function| (requester & !7) | function)
+                .all(|rid| rid == requester || read(rid, 0) == Some(u32::MAX))
             && read(requester, 0) == Some(identity)
     }
 
@@ -325,6 +331,23 @@ mod tests {
         report.inventory[0].requester = 0x18;
         report.functions += 1;
         assert!(!report.check_slot(0x28, read));
+    }
+
+    #[test]
+    fn isolated_function_probes_every_other_function_including_zero() {
+        let mut report = inventory(&[0x2b]);
+        report.inventory[0].vendor = 1;
+        let read = |id, offset| match (id, offset) {
+            (0x2b, 0) => Some(1),
+            (0x2b, 8 | 12 | 0x2c) => Some(0),
+            (0x28..=0x2f, 0) => Some(u32::MAX),
+            _ => None,
+        };
+        assert!(report.check_slot(0x2b, read));
+        assert!(!report.check_slot(0x2b, |id, off| if id == 0x28 { Some(1) } else { read(id, off) }));
+        let mut shared = inventory(&[0x20, 0x100]);
+        shared.upstream[1] = Some(0x20);
+        assert!(!shared.check_slot(0x100, read));
     }
 
     #[test]

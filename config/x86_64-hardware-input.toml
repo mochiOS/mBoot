@@ -57,17 +57,13 @@ max_restarts = 0
 [[devices]]
 profile = "isolated-passthrough"
 segment = 0
-# Slot mask on segment 0, root bus, function 0. Each placement is signed
-# separately. Multiple matching controllers are ambiguous and fail closed.
-input_slots = 0x7ffffff0
-# Separately signed BAR0 lengths for MSI-only xHCI. Never map a partial BAR.
-input_msi_bytes = "16384,65536"
-requester = 0x38
+# Bind one isolated xHCI at boot. BAR0 bytes and vectors are signed ceilings.
+requester = "auto"
 kind = "usb"
 domain = 6
 required = true
 group = 5
 bar = 0
 mmio_offset = 0
-mmio_bytes = 12288
+mmio_bytes = 262144
 interrupts = 2

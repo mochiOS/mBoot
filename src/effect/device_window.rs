@@ -174,6 +174,29 @@ impl Window {
         use InputSelectionError::*;
         let mut records = Self::input_records(file);
         let first = Self::authenticate_input(records.next().ok_or(Invalid)?, key).map_err(|_| Invalid)?;
+        if first.discovers_input() {
+            // Exactly two independently signed modes, with identical bounds.
+            let mut msi = Self::authenticate_input(records.next().ok_or(Invalid)?, key).map_err(|_| Invalid)?;
+            let mut expected = first.policy;
+            expected[3] |= SINGLE_MSI;
+            expected[41] = 1;
+            if first.single_msi() || msi.policy != expected || records.next().is_some() {
+                return Err(Invalid);
+            }
+            let mut found = None;
+            for d in devices {
+                let id = u32::from(d.vendor) | (u32::from(d.device) << 16);
+                if matches!(d.requester, 0 | u16::MAX) || matches!(d.vendor, 0 | u16::MAX)
+                    || (d.class, d.subclass, d.programming_interface) != (0x0c, 3, first.policy[2])
+                    || chosen.is_some_and(|pair| pair != (d.requester, id)) { continue; }
+                if let Some(other) = found { return Err(Ambiguous(other, d.requester)); }
+                found = Some(d.requester);
+            }
+            let mut primary = first;
+            primary.requester = found.ok_or(NoMatch)?;
+            msi.requester = primary.requester;
+            return Ok((primary, [Some(msi), None]));
+        }
         let template = first.policy;
         let first_regions = first.regions;
         let mut selected: Option<Self> = None;
@@ -257,14 +280,21 @@ impl Window {
         let lifetime_ms = u32::from_le_bytes(policy[8..12].try_into().ok()?);
 
         let owner = u32::from_le_bytes(policy[12..16].try_into().ok()?);
+        // Version 5 with PI 0x30 and AUTO_REQUESTER is restricted to the
+        // single isolated xHCI input VM. Fixed records retain their old ABI.
+        let discovery = policy[0] == 5 && policy[1] == INPUT_PROFILE && policy[2] == 0x30
+            && requester == u16::MAX && owner == 6 && (2..=256).contains(&group)
+            && policy[40] == 0 && policy[44..] == [0; 4]
+            && policy[41] == if policy[3] & SINGLE_MSI != 0 { 1 } else { 2 };
         let assignment = match policy[0] {
+            5 if discovery => Assignment::pending_input(),
             5 | 7 => Assignment::new(owner, requester)?,
             6 | 8 => Assignment::physical(owner, requester, group)?,
             _ => return None,
         };
-        if policy[2] != 0 || policy[3] & !SINGLE_MSI != 1
+        if (!discovery && policy[2] != 0) || policy[3] & !SINGLE_MSI != 1
             || (policy[3] & SINGLE_MSI != 0 && policy[41] != 1)
-            || assignment.group() != u64::from(group)
+            || (!discovery && assignment.group() != u64::from(group))
             || !(1..=86_400_000).contains(&lifetime_ms)
             || policy[16..24] != 1u64.to_le_bytes()
             || policy[42..44] != [3, 0]
@@ -313,6 +343,18 @@ impl Window {
             && self.policy[12..16] == owner.to_le_bytes()
     }
 
+    pub fn discovers_input(&self) -> bool { self.policy[2] == 0x30 }
+
+    pub(crate) fn narrow_input(&mut self, bytes: u64, interrupts: u8) -> Option<()> {
+        if !self.discovers_input() || self.requester == u16::MAX || bytes == 0 || bytes & 4095 != 0
+            || bytes > self.access.mmio_bytes || interrupts == 0 || interrupts > self.access.interrupts {
+            return None;
+        }
+        self.access.mmio_bytes = bytes;
+        self.access.interrupts = interrupts;
+        Some(())
+    }
+
     pub fn single_msi(&self) -> bool {
         self.policy[3] & SINGLE_MSI != 0
     }
@@ -324,7 +366,9 @@ impl Window {
     pub fn assignment(&self) -> Option<Assignment> {
         let owner = u32::from_le_bytes(self.policy[12..16].try_into().ok()?);
         let group = u16::from_le_bytes(self.policy[6..8].try_into().ok()?);
-        if self.is_physical() {
+        if self.discovers_input() && self.requester == u16::MAX {
+            Some(Assignment::pending_input())
+        } else if self.is_physical() || self.discovers_input() {
             Assignment::physical(owner, self.requester, group)
         } else {
             Assignment::new(owner, self.requester)
@@ -367,7 +411,7 @@ impl Window {
         owner: u32,
         access: Access,
     ) -> Option<[u8; OFFER_BYTES]> {
-        if access != self.access
+        if self.requester == u16::MAX || access != self.access
             || self.policy[6..8] != group.to_le_bytes()
             || self.policy[12..16] != owner.to_le_bytes()
         {
@@ -375,7 +419,7 @@ impl Window {
         }
 
         let mut frame = [0; OFFER_BYTES];
-        let scope = self.policy[3] | if self.is_physical() { PHYSICAL_GROUP } else { 0 };
+        let scope = self.policy[3] | if self.is_physical() { PHYSICAL_GROUP } else if self.discovers_input() { 0x10 } else { 0 };
         frame[..4].copy_from_slice(&[self.policy[0], self.policy[1], index, scope]);
         frame[4..6].copy_from_slice(&self.requester.to_le_bytes());
         frame[6..8].copy_from_slice(&group.to_le_bytes());
@@ -584,6 +628,43 @@ pub(crate) mod tests {
         assert!(choose(Some((0x70, 0x20001))).is_err());
         records[RECORD] ^= 1;
         assert!(Window::select_input_checked(&records, key, &devices, Some((0x38, 0x20001))).is_err());
+    }
+
+    #[test]
+    fn discovered_input_requires_a_signed_pair_and_an_exact_isolated_device() {
+        let (mut primary, key) = signed(INPUT_PROFILE, 0);
+        let sign = |record: &mut [u8; RECORD]| {
+            let (body, signature) = record.split_at_mut(TAG.len() + OFFER_BYTES);
+            signature.copy_from_slice(&SigningKey::from_bytes(&[8; 32]).sign(body).to_bytes());
+        };
+        primary[TAG.len()+2..TAG.len()+6].copy_from_slice(&[0x30, 1, 255, 255]);
+        sign(&mut primary);
+        let mut msi = primary;
+        msi[TAG.len()+3] |= SINGLE_MSI;
+        msi[TAG.len()+41] = 1;
+        sign(&mut msi);
+        let input = |requester| crate::pci::PciFunction {
+            requester, vendor: 1, device: 2, class: 12, subclass: 3, programming_interface: 48,
+            ..Default::default()
+        };
+        let devices = [input(0x18), input(0x203)];
+        let records = [primary, msi].concat();
+        assert!(Window::input_profiles(&primary, key, &devices[..1], None).is_err());
+        assert!(Window::input_profiles(&records, key, &devices, None).is_err());
+        assert!(Window::input_profiles(&records, key, &devices, Some((0x18, 1))).is_err());
+        let mut disk = input(0x18);
+        disk.class = 1;
+        assert!(Window::input_profiles(&records, key, &[disk], None).is_err());
+        let (mut window, other) = Window::input_profiles(&records, key, &devices, Some((0x203, 0x20001))).unwrap();
+        assert_eq!(window.assignment().unwrap().requester(), 0x203);
+        assert_eq!(other[0].as_ref().unwrap().requester(), 0x203);
+        assert!(window.narrow_input(65536, 1).is_none());
+        assert!(window.narrow_input(4096, 3).is_none());
+        assert!(window.narrow_input(12288, 1).is_some());
+        assert!(window.narrow_input(16384, 1).is_none());
+        msi[TAG.len()+8] ^= 1;
+        sign(&mut msi);
+        assert!(Window::input_profiles(&[primary, msi].concat(), key, &devices[..1], None).is_err());
     }
 
     #[test]

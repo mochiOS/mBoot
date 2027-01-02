@@ -841,7 +841,9 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             return Status::SECURITY_VIOLATION;
         };
         if device.is_isolated_nvme() || device.is_isolated_display() || device.is_isolated_input() {
-            let access = if device.physical_id.is_some() {
+            let access = if device.is_isolated_input() && device.requester == AUTO_REQUESTER {
+                windows.first().filter(|w| w.discovers_input()).and_then(Window::assignment)
+            } else if device.physical_id.is_some() {
                 windows.iter().find(|w| w.is_physical() && w.requester() == device.requester)
                     .and_then(Window::assignment)
             } else {
@@ -1501,7 +1503,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 halt()
             });
         let requester = selected.requester();
-        assignments[0] = Assignment::new(owner.domain_id, requester)
+        assignments[0] = selected.assignment().filter(|a| a.owner() == owner.domain_id)
             .unwrap_or_else(|| halt_with_error("USB requester", mboot::Error::DeviceQuarantineFailed));
         device_policies[0].requester = requester;
         windows[0] = selected;
@@ -1719,7 +1721,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         if slot == 0 && policy.policy()[1] == INPUT_PROFILE {
             if let Some(size) = descriptor.msi_only_bar0() {
                 if let Some(candidate) = input_msi.iter_mut().find(|item| {
-                    item.as_ref().is_some_and(|w| w.access().mmio_bytes == size)
+                    item.as_ref().is_some_and(|w| w.discovers_input() || w.access().mmio_bytes == size)
                 }).and_then(Option::take) {
                     *policy = candidate;
                 } else if !policy.single_msi() {
@@ -1727,6 +1729,13 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                     report_halt("Unsigned MSI BAR size");
                     halt()
                 }
+            }
+        }
+        if policy.discovers_input() {
+            if let Err(reason) = unsafe { descriptor.measure_input(policy) } {
+                display::pci_window_failure(policy.requester(), reason);
+                report_halt("USB resource measurement");
+                halt()
             }
         }
         let observed = unsafe { descriptor.inspect_window(policy, bytes) }

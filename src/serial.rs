@@ -1,9 +1,14 @@
 use core::arch::asm;
 use core::fmt::{self, Write};
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
+// A missing or wedged diagnostic UART must never hold up boot.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 const COM1: u16 = 0x3f8;
 
 pub fn init() {
+    if unsafe { inb(COM1 + 5) } == 0xff { return; }
     // SAFETY: mBoot owns the legacy COM1 port while running at CPL0.
     unsafe {
         outb(COM1 + 1, 0x00);
@@ -13,6 +18,7 @@ pub fn init() {
         outb(COM1 + 3, 0x03);
         outb(COM1 + 2, 0xc7);
         outb(COM1 + 4, 0x0b);
+        ENABLED.store(true, Ordering::Relaxed);
     }
 }
 
@@ -37,11 +43,18 @@ impl Write for Serial {
 impl Serial {
     fn write_byte(&mut self, byte: u8) {
         // SAFETY: mBoot owns COM1 and reads its line-status register at CPL0.
-        while unsafe { inb(COM1 + 5) } & 0x20 == 0 {
-            core::hint::spin_loop();
+        if !ENABLED.load(Ordering::Relaxed) { return; }
+        for _ in 0..4096 {
+            match unsafe { inb(COM1 + 5) } {
+                0xff => break,
+                status if status & 0x20 != 0 => {
+                    unsafe { outb(COM1, byte) };
+                    return;
+                }
+                _ => core::hint::spin_loop(),
+            }
         }
-        // SAFETY: mBoot owns the COM1 data register at CPL0.
-        unsafe { outb(COM1, byte) };
+        ENABLED.store(false, Ordering::Relaxed);
     }
 }
 

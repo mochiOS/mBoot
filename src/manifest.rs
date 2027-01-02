@@ -147,7 +147,8 @@ impl ManifestDevice {
     }
 
     pub const fn is_isolated_input(self) -> bool {
-        self.valid_placement()
+        (self.valid_placement() || (self.requester == AUTO_REQUESTER && self.physical_id.is_none()
+            && self.segment == 0 && self.domain_id == 6))
             && (self.domain_id == crate::effect::isolated::DRIVER || self.domain_id == crate::effect::isolated::DRIVER + 1)
             && matches!(self.kind, ManifestDeviceKind::Usb)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
@@ -887,6 +888,8 @@ impl<'a> LaunchManifest<'a> {
             ManifestDeviceKind::Block | ManifestDeviceKind::Nvme | ManifestDeviceKind::Vmd
         );
         if device.requester == 0
+            || (device.requester == AUTO_REQUESTER && device.is_isolated_input()
+                && read_u16(self.bytes, 8)? != LIVE_INPUT_VERSION)
             || (device.flags & !DEVICE_FLAGS_KNOWN != 0
                 && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme())
                 && !(matches!(read_u16(self.bytes, 8)?, DISPLAY_VERSION | INPUT_VERSION)

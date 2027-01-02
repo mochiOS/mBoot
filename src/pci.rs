@@ -1225,6 +1225,12 @@ impl PciDescriptor {
     fn check_input_window(
         &self, access: crate::effect::isolated::Access, table: u32, pending: u32,
     ) -> Option<()> {
+        let bytes = self.input_register_bytes(table, pending)?;
+        (access.bar == 0 && access.mmio_offset == 0 && bytes != 0 && access.mmio_bytes == bytes)
+            .then_some(())
+    }
+
+    fn input_register_bytes(&self, table: u32, pending: u32) -> Option<u64> {
         let bar = self.bars.get(..self.bar_count)?.iter().find(|bar| bar.index == 0)?;
         let mut limit = bar.length;
         for location in [table, pending].into_iter().filter(|_| !self.supports_window(true)) {
@@ -1233,9 +1239,7 @@ impl PciDescriptor {
             }
         }
 
-        let bytes = limit & !4095;
-        (access.bar == 0 && access.mmio_offset == 0 && bytes != 0 && access.mmio_bytes == bytes)
-            .then_some(())
+        Some(limit & !4095)
     }
 
     fn restrict_interrupt_window(

@@ -179,7 +179,9 @@ pub fn choose_input(
         }
         return Ok(None);
     }
-    if candidates.len() == 1 && denied.is_none() { return Ok(None); }
+    // Pin even a single candidate across ExitBootServices, including its
+    // vendor/device identity. A rejected peer cannot be chosen manually.
+    if candidates.len() == 1 { return Ok(candidates.first().copied()); }
 
     let mut attached = bt.find_handles::<Input>().unwrap_or_default();
     attached.extend(bt.find_handles::<Pointer>().unwrap_or_default());

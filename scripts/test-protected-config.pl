@@ -351,6 +351,13 @@ open my $hid_file, '<', $hid_path or die "$hid_path: $!\n";
 my $hid = do { local $/; <$hid_file> };
 close $hid_file;
 is($live->{version}, 10, 'isolated input live profile');
+is($live->{devices}[0]{requester}, 'auto', 'discover isolated xHCI');
+rejects($hid =~ s/bar = 0/bar = 1/r, qr/invalid PCI window/);
+rejects($hid =~ s/262144/266240/r, qr/invalid PCI window/);
+rejects($hid . "input_slots = 240\n", qr/invalid protected usb/);
+# Preserve the original fixed ABI fixtures.
+$hid =~ s/requester = "auto"/input_slots = 0x7ffffff0\ninput_msi_bytes = "16384,65536"\nrequester = 0x38/;
+$hid =~ s/262144/12288/;
 rejects($hid =~ s/16384,65536/16384,16384/r, qr/invalid input MSI size/);
 rejects($hid =~ s/16384,65536/4096,524288/r, qr/invalid input MSI size/);
 my $fixed = $hid =~ s/^input_msi_bytes = .*\n//mr;

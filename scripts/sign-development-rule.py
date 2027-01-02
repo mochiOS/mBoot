@@ -81,6 +81,17 @@ def window_bodies(config, unregistered, input_fault=None):
         dma_bytes = driver["memory_mib"] << 20
         if kind == "usb" and input_fault == "dma":
             dma_bytes = 512 * 1024 * 1024 + 4096
+        if device["requester"] == "auto":
+            if (version != 10 or kind != "usb" or device.get("bar") != 0
+                    or device.get("mmio_offset") != 0 or device["interrupts"] != 2
+                    or not 4096 <= device["mmio_bytes"] <= 262144 or device["mmio_bytes"] % 4096
+                    or any(k in device for k in ("placement", "input_slots", "input_msi_bytes", "bar_windows", "interrupt_mode"))):
+                raise ValueError("invalid discovered input contract")
+            device = dict(device, requester=0xffff)
+            bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
+            bodies["input-msi"] = window_body(driver, dict(device, interrupt_mode="msi", interrupts=1),
+                                              profile, lifetime_ms, dma_bytes)
+            continue
         bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
         if version == 10 and "input_slots" in device:
             slots = device["input_slots"]
@@ -141,7 +152,7 @@ def window_body(driver, device, profile, lifetime_ms, dma_bytes):
         version += 2
         device = dict(device, bar=len(entries), mmio_offset=0, mmio_bytes=total)
     return b"mBoot-PCI-Window-1" + pack(
-        "<4BHHIIQQQ4BI", version, profile, 0, scope, device["requester"], device["group"], lifetime_ms,
+        "<4BHHIIQQQ4BI", version, profile, 0x30 if device["requester"] == 0xffff else 0, scope, device["requester"], device["group"], lifetime_ms,
         driver["id"], 1, dma_bytes, device["mmio_bytes"],
         device["bar"], device["interrupts"], 3, 0, device["mmio_offset"],
     ) + regions

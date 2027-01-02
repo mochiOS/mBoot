@@ -24,7 +24,9 @@ if ($key eq 'display_slot') {
 }
 if ($key eq 'input_slot') {
     ($config->{version} == 9 || $config->{version} == 10 || $config->{version} == 11) or die "isolated input profile required\n";
-    printf "0x%x\n", $config->{devices}[-1]{requester} >> 3;
+    my $rid = $config->{devices}[-1]{requester};
+    # QEMU fixture placement only. The live manifest does not select this slot.
+    printf "0x%x\n", $rid eq 'auto' ? 7 : ($rid >> 3);
     exit 0;
 }
 if ($key eq 'isolated_requester') {
