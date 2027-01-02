@@ -1,0 +1,11 @@
+--- a/arch/x86/kernel/cpu/mboot.c
++++ b/arch/x86/kernel/cpu/mboot.c
+@@ -398,6 +398,8 @@
+ {
+ 	unsigned long flags;
+ 
++	if (!IS_ENABLED(CONFIG_DEBUG_KERNEL))
++		return;
+ 	if (len > sizeof(mboot_console_buffer))
+ 		return;
+ 	if (!raw_spin_trylock_irqsave(&mboot_console_lock, flags))
