@@ -148,7 +148,7 @@ impl ManifestDevice {
 
     pub const fn is_isolated_input(self) -> bool {
         (self.valid_placement() || (self.requester == AUTO_REQUESTER && self.physical_id.is_none()
-            && self.segment == 0 && self.domain_id == 6))
+            && self.segment == 0))
             && (self.domain_id == crate::effect::isolated::DRIVER || self.domain_id == crate::effect::isolated::DRIVER + 1)
             && matches!(self.kind, ManifestDeviceKind::Usb)
             && self.flags == (DEVICE_FLAG_ISOLATED | DEVICE_FLAG_REQUIRED)
@@ -422,6 +422,11 @@ impl<'a> LaunchManifest<'a> {
             }
             for previous in 0..index {
                 let other = manifest.device(previous)?;
+                if pair && (other.requester == AUTO_REQUESTER || device.requester == AUTO_REQUESTER) {
+                    if other.requester != device.requester { return Err(Error::InvalidManifest); }
+                    // Two signed driver slots, no PCI identity until both are measured.
+                    continue;
+                }
                 if other.segment == device.segment
                     && other.requester == device.requester
                     && (device.requester != AUTO_REQUESTER || other.kind == device.kind)
@@ -889,7 +894,7 @@ impl<'a> LaunchManifest<'a> {
         );
         if device.requester == 0
             || (device.requester == AUTO_REQUESTER && device.is_isolated_input()
-                && read_u16(self.bytes, 8)? != LIVE_INPUT_VERSION)
+                && !matches!(read_u16(self.bytes, 8)?, LIVE_INPUT_VERSION | INPUT_PAIR_VERSION))
             || (device.flags & !DEVICE_FLAGS_KNOWN != 0
                 && !(read_u16(self.bytes, 8)? == ISOLATED_VERSION && device.is_isolated_nvme())
                 && !(matches!(read_u16(self.bytes, 8)?, DISPLAY_VERSION | INPUT_VERSION)

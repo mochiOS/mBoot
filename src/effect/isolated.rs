@@ -304,8 +304,8 @@ impl Assignment {
 
     // Used only for sizing the owner VM before PCI quarantine. No valid group
     // or requester exists until the signed selection is bound.
-    pub(super) fn pending_input() -> Self {
-        Self { owner: DRIVER + 1, requester: u16::MAX, group: 0, phase: Phase::Pending }
+    pub(super) fn pending_input(owner: u32) -> Self {
+        Self { owner, requester: u16::MAX, group: 0, phase: Phase::Pending }
     }
 
     pub(super) fn physical(owner: u32, requester: u16, group: u16) -> Option<Self> {

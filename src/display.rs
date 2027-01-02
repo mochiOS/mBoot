@@ -165,6 +165,9 @@ pub fn show_loading(secure_boot_disabled: bool) {
 }
 
 pub fn stage(text: &str) {
+    if !text.ends_with('%') {
+        super::serial::print(format_args!("[mBoot] stage: {text}\n"));
+    }
     if DISPLAY_MODE.load(Ordering::Acquire) != 1 {
         return;
     }
@@ -433,7 +436,11 @@ pub fn present_firmware_frame(
     true
 }
 
-pub fn gpu_dma_transition(_requester: u16, _stage: &[u8]) {}
+pub fn gpu_dma_transition(requester: u16, step: &[u8]) {
+    let step = core::str::from_utf8(step).unwrap_or("Display");
+    super::serial::print(format_args!("[mBoot] display PCI {requester:04x}: {step}\n"));
+    stage(step);
+}
 
 pub fn iommu_register_failure(requester: u16, status: u32, fault: u32, root: u64) {
     iommu_register_report(requester, b"ENABLE ERROR", status, fault, root);
@@ -669,14 +676,14 @@ pub fn pci_isolation_failure(reason: &str, rid: u16, peer: Option<u16>) {
     pci_failure(rid, "Isolation", detail.text());
 }
 
-pub fn input_choice(index: usize, count: usize, rid: u16, id: u32) {
-    let label = alloc::format!("Controller {} of {}", index + 1, count);
+pub fn input_choice(index: usize, count: usize, rid: u16, id: u32, devices: &str) {
+    let label = alloc::format!("{} of {}    {devices}", index + 1, count);
     let pci = alloc::format!("PCI {:02x}:{:02x}.{}    {:04x}:{:04x}",
         rid >> 8, (rid >> 3) & 31, rid & 7, id as u16, id >> 16);
     DISPLAY_MODE.store(2, Ordering::Release);
     with_surface(|s| {
         s.clear(bootui::Color::BLACK);
-        Diagnostic::detail(s, 0, "", "Select USB input controller");
+        Diagnostic::detail(s, 0, "", "Choose the USB ports to use");
         Diagnostic::detail(s, 2, "", &label);
         Diagnostic::detail(s, 3, "", &pci);
         Diagnostic::detail(s, 4, "", "Up / Down to select    Enter to start    Esc to cancel");

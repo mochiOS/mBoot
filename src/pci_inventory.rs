@@ -113,9 +113,19 @@ fn input_parent(bt: &BootServices, agent: Handle, handle: Handle) -> Option<u16>
     (segment == 0).then_some(rid)
 }
 
+// EFI_USB_IO_PROTOCOL through UsbGetInterfaceDescriptor. Only read the
+// current interface. Never claim the device or change its configuration.
+#[repr(C)]
+#[unsafe_protocol("2b2f68d6-0cd2-44cf-8e8b-bba20b1b5b75")]
+struct UsbIo {
+    transfer_and_descriptors: [usize; 8],
+    interface: unsafe extern "efiapi" fn(*const Self, *mut [u8; 9]) -> Status,
+}
+
 pub fn choose_input(
     bt: &BootServices, agent: Handle, policy: &[u8], key: [u8; 32],
     input: &mut uefi::proto::console::text::Input, warning: bool, topology: Option<&IommuTopology>,
+    peer: Option<&mut Option<(u16, u32)>>,
 ) -> Result<Option<(u16, u32)>, Status> {
     use mboot::effect::device_window::Window;
     use uefi::proto::console::{pointer::Pointer, text::{Input, Key, ScanCode}};
@@ -181,18 +191,51 @@ pub fn choose_input(
     }
     // Pin even a single candidate across ExitBootServices, including its
     // vendor/device identity. A rejected peer cannot be chosen manually.
+    if peer.is_some() && candidates.len() < 2 { return Err(Status::NOT_FOUND); }
     if candidates.len() == 1 { return Ok(candidates.first().copied()); }
 
-    let mut attached = bt.find_handles::<Input>().unwrap_or_default();
-    attached.extend(bt.find_handles::<Pointer>().unwrap_or_default());
-    let mut parents = attached.into_iter().filter_map(|h| input_parent(bt, agent, h));
-    if let Some(rid) = parents.next() {
-        if parents.all(|other| other == rid) {
-            if let Some(&choice) = candidates.iter().find(|c| c.0 == rid) {
-                crate::serial::print(format_args!("[mBoot] UEFI input parent {rid:04x}\n"));
-                return Ok(Some(choice));
-            }
+    use mboot::pci::inventory::InputPorts;
+    let mut ports = alloc::vec![InputPorts::default(); candidates.len()];
+    let parent = |h| {
+        let rid = input_parent(bt, agent, h)?;
+        candidates.iter().position(|c| c.0 == rid)
+    };
+    for h in bt.find_handles::<Input>().unwrap_or_default() {
+        if let Some(i) = parent(h) { ports[i].keyboard = true; }
+    }
+    for h in bt.find_handles::<Pointer>().unwrap_or_default() {
+        if let Some(i) = parent(h) { ports[i].pointer = true; }
+    }
+    // Some firmware exposes only a merged console without a USB device path.
+    for handle in bt.find_handles::<UsbIo>().unwrap_or_default() {
+        let Some(i) = parent(handle) else { continue };
+        let params = OpenProtocolParams { handle, agent, controller: None };
+        // SAFETY: the firmware protocol remains open for the synchronous read.
+        let Ok(io) = (unsafe { bt.open_protocol::<UsbIo>(params, OpenProtocolAttributes::GetProtocol) })
+            else { continue };
+        let mut descriptor = [0u8; 9];
+        // SAFETY: EFI_USB_INTERFACE_DESCRIPTOR is a packed nine-byte record.
+        if unsafe { (io.interface)(&*io, &mut descriptor) } == Status::SUCCESS {
+            ports[i].observe(&descriptor);
         }
+    }
+    for ((rid, _), port) in candidates.iter().zip(&ports) {
+        crate::serial::print(format_args!("[mBoot] USB {rid:04x}: {}\n", port.label()));
+    }
+    if let Some(peer) = peer {
+        // Both controllers remain live. Prefer ports with attached HID devices
+        // over empty ports when the machine exceeds the signed driver count.
+        let mut indices: Vec<_> = (0..ports.len()).collect();
+        indices.sort_by_key(|&i| !(ports[i].keyboard || ports[i].pointer));
+        let (a, b) = (candidates[indices[0]], candidates[indices[1]]);
+        if a.0 == b.0 { return Err(Status::SECURITY_VIOLATION); }
+        *peer = Some(b);
+        return Ok(Some(a));
+    }
+    if let Some(i) = InputPorts::preferred(&ports) {
+        let choice = candidates[i];
+        crate::serial::print(format_args!("[mBoot] UEFI input parent {:04x}\n", choice.0));
+        return Ok(Some(choice));
     }
 
     if crate::display::framebuffer_info().is_none() { return Ok(None); }
@@ -201,7 +244,7 @@ pub fn choose_input(
     let mut index = 0;
     loop {
         let (rid, id) = candidates[index];
-        crate::display::input_choice(index, candidates.len(), rid, id);
+        crate::display::input_choice(index, candidates.len(), rid, id, ports[index].label());
         let mut events = [input.wait_for_key_event().ok_or(Status::UNSUPPORTED)?];
         bt.wait_for_event(&mut events).map_err(|e| e.status())?;
         match input.read_key().map_err(|e| e.status())? {

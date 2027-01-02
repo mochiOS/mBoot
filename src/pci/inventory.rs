@@ -99,9 +99,65 @@ pub fn scope(topology: Option<&IommuTopology>, segment: u16, rid: u16) -> &'stat
     "IVRS-segment"
 }
 
+/// Firmware input paths only rank controllers already admitted by PCI policy.
+/// Duplicate interfaces must not give a composite device extra weight.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputPorts {
+    pub keyboard: bool,
+    pub pointer: bool,
+}
+
+impl InputPorts {
+    pub fn observe(&mut self, descriptor: &[u8; 9]) {
+        if descriptor[0..2] == [9, 4] && descriptor[5..7] == [3, 1] {
+            self.keyboard |= descriptor[7] == 1;
+            self.pointer |= descriptor[7] == 2;
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match (self.keyboard, self.pointer) {
+            (true, true) => "Keyboard and mouse",
+            (true, false) => "Keyboard",
+            (false, true) => "Mouse",
+            _ => "No input detected",
+        }
+    }
+
+    pub fn preferred(ports: &[Self]) -> Option<usize> {
+        // Prefer both on one controller. If split, preserve keyboard navigation.
+        let rank = |p: &Self| (p.keyboard, p.pointer);
+        let best = ports.iter().map(rank).max()?;
+        if best == (false, false) { return None; }
+        let mut matches = ports.iter().enumerate().filter(|(_, p)| rank(p) == best);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_distinct_input_functions_only() {
+        let none = InputPorts::default();
+        let mut key = none;
+        for _ in 0..2 { key.observe(&[9, 4, 0, 0, 1, 3, 1, 1, 0]); }
+        let mut mouse = none;
+        mouse.observe(&[9, 4, 0, 0, 1, 3, 1, 2, 0]);
+        let mut both = key;
+        both.observe(&[9, 4, 1, 0, 1, 3, 1, 2, 0]);
+        let mut unrelated = none;
+        unrelated.observe(&[9, 4, 0, 0, 1, 8, 1, 1, 0]);
+        unrelated.observe(&[8, 4, 0, 0, 1, 3, 1, 1, 0]);
+        assert_eq!(unrelated, none);
+        assert_eq!(InputPorts::preferred(&[none, unrelated]), None);
+        assert_eq!(InputPorts::preferred(&[mouse, key]), Some(1));
+        assert_eq!(InputPorts::preferred(&[key, key, mouse]), None);
+        assert_eq!(InputPorts::preferred(&[key, both, mouse]), Some(1));
+        assert_eq!(InputPorts::preferred(&[both, none, both]), None);
+    }
 
     fn endpoint(offset: u16) -> Option<u32> {
         Some(match offset {

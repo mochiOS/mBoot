@@ -196,11 +196,11 @@ def check_input_interrupts(lines, msi, serial):
         raise ValueError('missing interrupt delivery')
 
 
-def input_pair_test(msi=False, media_loss=False):
+def input_pair_test(msi=False, media_loss=False, discovered=False):
     project = Path(__file__).resolve().parents[1]
     root = project.parent
     sys.path.insert(0, str(root / 'tools/mdp/src'))
-    profile = project / 'config/qemu-input-pair.toml'
+    profile = project / 'config' / ('x86_64-hardware-input-pair.toml' if discovered else 'qemu-input-pair.toml')
     config = tomllib.loads(profile.read_text())
     if config['version'] != 11 or config['protected'] is not True:
         raise ValueError('expected protected input pair')
@@ -211,7 +211,7 @@ def input_pair_test(msi=False, media_loss=False):
     print(f'Input pair evidence: {report}', flush=True)
     with tempfile.TemporaryDirectory() as work:
         output = Path(work)
-        if msi:
+        if msi and not discovered:
             target = output / 'input-msi.toml'
             config = input_msi_profile(profile, target)
             profile = target
@@ -224,12 +224,13 @@ def input_pair_test(msi=False, media_loss=False):
         env['HV_USB_PEER_MSI'] = '1' if msi else '0'
         env.setdefault('HV_CPUS', '2')
         test = ['bash', project / 'scripts/test-image.sh']
-        # 逆の割り込み方式では、Linux の起動前に機器の割り当てを拒否する。
-        mismatch = report / 'irq-mismatch'
-        mismatch.mkdir()
-        rejected = dict(env, HV_USB_PEER_MSI='0' if msi else '1',
-                        HV_SERIAL_LOG=str(mismatch / 'serial.log'))
-        subprocess.run([*test, '--reject-input-irq'], env=rejected, check=True)
+        if not discovered:
+            # 逆の割り込み方式では、Linux の起動前に機器の割り当てを拒否する。
+            mismatch = report / 'irq-mismatch'
+            mismatch.mkdir()
+            rejected = dict(env, HV_USB_PEER_MSI='0' if msi else '1',
+                            HV_SERIAL_LOG=str(mismatch / 'serial.log'))
+            subprocess.run([*test, '--reject-input-irq'], env=rejected, check=True)
 
         if media_loss:
             loss = report / 'media-loss'
@@ -297,6 +298,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--hardware-profile']:
         project = Path(__file__).resolve().parents[1]
         print(hardware_profile(project.parent, project)[0])
+    elif sys.argv[1:] == ['--discovered-input-test']:
+        input_pair_test(msi=True, discovered=True)
     elif sys.argv[1:] == ['--input-pair-test']:
         input_pair_test()
     elif sys.argv[1:] == ['--input-msi-test']:
@@ -306,4 +309,4 @@ if __name__ == '__main__':
     elif len(sys.argv) == 1:
         main()
     else:
-        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test | --input-msi-test | --input-media-loss-test]')
+        raise SystemExit('usage: build-mdp.py [--hardware-profile | --discovered-input-test | --input-pair-test | --input-msi-test | --input-media-loss-test]')

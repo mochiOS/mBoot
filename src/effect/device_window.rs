@@ -120,7 +120,26 @@ impl Window {
     }
 
     pub fn authenticate_inputs(file: &[u8], key: [u8; 32]) -> Result<(Self, Self), crate::Error> {
+        if let Some([a, b]) = Self::input_pair_records(file) {
+            let first = Self::authenticate_input(&a[..RECORD], key)?;
+            let second = Self::authenticate_input(&b[..RECORD], key)?;
+            if !first.discovers_input() || !second.discovers_input()
+                || !first.matches_owner(INPUT_PROFILE, 5, u16::MAX)
+                || !second.matches_owner(INPUT_PROFILE, 6, u16::MAX)
+                || first.lifetime_ms != second.lifetime_ms || first.policy[6..8] == second.policy[6..8]
+            {
+                return Err(crate::Error::InvalidManifest);
+            }
+            // Each MSI alternative is authenticated by input_profiles before assignment.
+            return Ok((first, second));
+        }
         Self::authenticate_endpoints(file, key, INPUT_PROFILE)
+    }
+
+    pub fn input_pair_records(file: &[u8]) -> Option<[&[u8]; 2]> {
+        if file.len() != 4 * RECORD { return None; }
+        let (a, b) = file.split_at(2 * RECORD);
+        Some([a, b])
     }
 
     fn authenticate_endpoints(
@@ -281,13 +300,13 @@ impl Window {
 
         let owner = u32::from_le_bytes(policy[12..16].try_into().ok()?);
         // Version 5 with PI 0x30 and AUTO_REQUESTER is restricted to the
-        // single isolated xHCI input VM. Fixed records retain their old ABI.
+        // isolated xHCI input VMs. Fixed records retain their old ABI.
         let discovery = policy[0] == 5 && policy[1] == INPUT_PROFILE && policy[2] == 0x30
-            && requester == u16::MAX && owner == 6 && (2..=256).contains(&group)
+            && requester == u16::MAX && matches!(owner, 5 | 6) && (2..=256).contains(&group)
             && policy[40] == 0 && policy[44..] == [0; 4]
             && policy[41] == if policy[3] & SINGLE_MSI != 0 { 1 } else { 2 };
         let assignment = match policy[0] {
-            5 if discovery => Assignment::pending_input(),
+            5 if discovery => Assignment::pending_input(owner),
             5 | 7 => Assignment::new(owner, requester)?,
             6 | 8 => Assignment::physical(owner, requester, group)?,
             _ => return None,
@@ -367,7 +386,7 @@ impl Window {
         let owner = u32::from_le_bytes(self.policy[12..16].try_into().ok()?);
         let group = u16::from_le_bytes(self.policy[6..8].try_into().ok()?);
         if self.discovers_input() && self.requester == u16::MAX {
-            Some(Assignment::pending_input())
+            Some(Assignment::pending_input(owner))
         } else if self.is_physical() || self.discovers_input() {
             Assignment::physical(owner, self.requester, group)
         } else {
@@ -648,6 +667,19 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let devices = [input(0x18), input(0x203)];
+        let mut peer = primary;
+        peer[TAG.len()+6] = 4;
+        peer[TAG.len()+12] = 5;
+        sign(&mut peer);
+        let mut peer_msi = peer;
+        peer_msi[TAG.len()+3] |= SINGLE_MSI;
+        peer_msi[TAG.len()+41] = 1;
+        sign(&mut peer_msi);
+        let pair = [peer, peer_msi, primary, msi].concat();
+        let (left, right) = Window::authenticate_inputs(&pair, key).unwrap();
+        assert_eq!(left.assignment().unwrap().owner(), 5);
+        assert_eq!(right.assignment().unwrap().owner(), 6);
+        assert!(Window::authenticate_inputs(&[peer, peer_msi, peer, peer_msi].concat(), key).is_err());
         let records = [primary, msi].concat();
         assert!(Window::input_profiles(&primary, key, &devices[..1], None).is_err());
         assert!(Window::input_profiles(&records, key, &devices, None).is_err());

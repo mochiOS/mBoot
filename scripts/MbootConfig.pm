@@ -409,10 +409,10 @@ sub read_mboot_config {
                 && ($window->{kind} // '') eq $kind && $window->{required}
                 && $window->{domain} == $owner
                 && ($window->{requester} eq 'auto'
-                    ? ($hid && !$pair && $window->{segment} == 0
+                    ? ($hid && $window->{segment} == 0
                         && !grep { exists $window->{$_} } qw(placement vendor_id device_id input_slots input_msi_bytes bar_windows interrupt_mode))
                     : valid_placement($window))
-                && !$assigned{$window->{requester}}++
+                && ($window->{requester} eq 'auto' || !$assigned{$window->{requester}}++)
                 && (grep { $_->{id} == $owner && $_->{role} eq 'driver'
                     && $_->{memory_mib} >= 40 && $_->{memory_mib} % 2 == 0 } @domains)
                 or die "$path: invalid protected $kind topology\n";
@@ -424,7 +424,8 @@ sub read_mboot_config {
             }
         }
         if ($pair) {
-            $direct[0]{group} != $direct[1]{group} && !grep { exists $_->{input_slots} } @direct
+            ($direct[0]{requester} eq 'auto') == ($direct[1]{requester} eq 'auto')
+                && $direct[0]{group} != $direct[1]{group} && !grep { exists $_->{input_slots} } @direct
                 or die "$path: expected two independent input controllers\n";
         }
         if ($hid && exists $direct[0]{input_slots}) {

@@ -815,14 +815,23 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     } else if !BOOT_PCI_WINDOW.is_empty() || input_device.is_some() {
         return Status::SECURITY_VIOLATION;
     }
-    let input_choice = if live_input.is_some() && second_input.is_none() && !has_physical {
+    let auto_pair = second_input.is_some() && windows.first().is_some_and(Window::discovers_input);
+    let mut peer_choice = None;
+    let input_choice = if live_input.is_some() && (second_input.is_none() || auto_pair) && !has_physical {
         let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
         // SAFETY: the temporary table is dropped here before firmware exit.
         // No other user of the firmware text input protocol is active.
         let mut console = unsafe { system_table.unsafe_clone() };
         *stage = "Checking input controllers";
-        match pci_inventory::choose_input(boot_services, image_handle, BOOT_PCI_WINDOW,
-            key, console.stdin(), secure_boot_disabled, iommu_topology.as_ref()) {
+        let policy = if auto_pair {
+            let Some([first, _]) = Window::input_pair_records(BOOT_PCI_WINDOW) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            first
+        } else { BOOT_PCI_WINDOW };
+        match pci_inventory::choose_input(boot_services, image_handle, policy,
+            key, console.stdin(), secure_boot_disabled, iommu_topology.as_ref(),
+            auto_pair.then_some(&mut peer_choice)) {
             Ok(choice) => choice,
             Err(status) => return status,
         }
@@ -842,7 +851,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         };
         if device.is_isolated_nvme() || device.is_isolated_display() || device.is_isolated_input() {
             let access = if device.is_isolated_input() && device.requester == AUTO_REQUESTER {
-                windows.first().filter(|w| w.discovers_input()).and_then(Window::assignment)
+                windows.get(index).filter(|w| w.discovers_input()).and_then(Window::assignment)
             } else if device.physical_id.is_some() {
                 windows.iter().find(|w| w.is_physical() && w.requester() == device.requester)
                     .and_then(Window::assignment)
@@ -1498,13 +1507,22 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         );
     }
 
-    let mut input_msi = [None, None];
+    let mut input_msi = [[None, None], [None, None]];
     // Select once after firmware exit. The chosen signed record passes
     // through the same isolation, ownership, BAR and renewal checks.
-    if let Some(owner) = live_input.filter(|d| second_input.is_none() && d.physical_id.is_none()) {
+    for (slot, owner) in [live_input, second_input].into_iter().flatten().enumerate() {
+        if owner.physical_id.is_some() || (second_input.is_some() && !auto_pair) { continue; }
+        let policy = if auto_pair {
+            Window::input_pair_records(BOOT_PCI_WINDOW)
+                .unwrap_or_else(|| halt_with_error("USB profiles", mboot::Error::InvalidManifest))[slot]
+        } else { BOOT_PCI_WINDOW };
+        let choice = [input_choice, peer_choice][slot];
+        if auto_pair && (choice.is_none() || input_choice.map(|p| p.0) == peer_choice.map(|p| p.0)) {
+            halt_with_error("USB controller identity", mboot::Error::DeviceQuarantineFailed);
+        }
         use mboot::effect::device_window::InputSelectionError;
         let (selected, alternatives) = CODE_RULE_KEY.ok_or(InputSelectionError::Invalid)
-            .and_then(|key| Window::input_profiles(BOOT_PCI_WINDOW, key, quarantine.inventory(), input_choice))
+            .and_then(|key| Window::input_profiles(policy, key, quarantine.inventory(), choice))
             .unwrap_or_else(|failure| {
                 let stage = match failure {
                     InputSelectionError::Invalid => "Invalid signed USB policy",
@@ -1520,11 +1538,11 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 halt()
             });
         let requester = selected.requester();
-        assignments[0] = selected.assignment().filter(|a| a.owner() == owner.domain_id)
+        assignments[slot] = selected.assignment().filter(|a| a.owner() == owner.domain_id)
             .unwrap_or_else(|| halt_with_error("USB requester", mboot::Error::DeviceQuarantineFailed));
-        device_policies[0].requester = requester;
-        windows[0] = selected;
-        input_msi = alternatives;
+        device_policies[slot].requester = requester;
+        windows[slot] = selected;
+        input_msi[slot] = alternatives;
         serial::print(format_args!("[mBoot] selected signed input requester {:04x}\n", requester));
     }
     // UEFI の終了後も署名済みの位置と識別情報の一致を必須にする。
@@ -1735,9 +1753,9 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 halt()
             });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
-        if slot == 0 && policy.policy()[1] == INPUT_PROFILE {
+        if policy.policy()[1] == INPUT_PROFILE && input_msi[slot].iter().any(Option::is_some) {
             if let Some(size) = descriptor.msi_only_bar0() {
-                if let Some(candidate) = input_msi.iter_mut().find(|item| {
+                if let Some(candidate) = input_msi[slot].iter_mut().find(|item| {
                     item.as_ref().is_some_and(|w| w.discovers_input() || w.access().mmio_bytes == size)
                 }).and_then(Option::take) {
                     *policy = candidate;

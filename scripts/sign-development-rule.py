@@ -48,8 +48,9 @@ def window_bodies(config, unregistered, input_fault=None):
     adapters = [d for d in manifest["devices"] if d["profile"] == "mediated"]
     if version == 11:
         if (len(manifest["devices"]) != 2 or [d["domain"] for d in devices] != [5, 6]
+                or (devices[0]["requester"] == "auto") != (devices[1]["requester"] == "auto")
                 or any("input_slots" in d for d in devices)):
-            raise ValueError("expected two fixed input controllers")
+            raise ValueError("expected two independent input controllers")
     elif version == 10:
         if len(manifest["devices"]) != 1 or devices[0]["domain"] != 6:
             raise ValueError("expected only an isolated input controller")
@@ -57,6 +58,8 @@ def window_bodies(config, unregistered, input_fault=None):
         raise ValueError("expected one storage adapter")
     for field in ("domain", "group", "requester"):
         values = [device[field] for device in devices]
+        if version == 11 and field == "requester" and values == ["auto", "auto"]:
+            continue
         if len(set(values)) != len(values) or any(a.get(field) in values for a in adapters):
             raise ValueError(f"shared PCI {field}")
 
@@ -82,14 +85,14 @@ def window_bodies(config, unregistered, input_fault=None):
         if kind == "usb" and input_fault == "dma":
             dma_bytes = 512 * 1024 * 1024 + 4096
         if device["requester"] == "auto":
-            if (version != 10 or kind != "usb" or device.get("bar") != 0
+            if (version not in (10, 11) or kind != "usb" or device.get("bar") != 0
                     or device.get("mmio_offset") != 0 or device["interrupts"] != 2
                     or not 4096 <= device["mmio_bytes"] <= 262144 or device["mmio_bytes"] % 4096
                     or any(k in device for k in ("placement", "input_slots", "input_msi_bytes", "bar_windows", "interrupt_mode"))):
                 raise ValueError("invalid discovered input contract")
             device = dict(device, requester=0xffff)
             bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
-            bodies["input-msi"] = window_body(driver, dict(device, interrupt_mode="msi", interrupts=1),
+            bodies[name + "-msi"] = window_body(driver, dict(device, interrupt_mode="msi", interrupts=1),
                                               profile, lifetime_ms, dma_bytes)
             continue
         bodies[name] = window_body(driver, device, profile, lifetime_ms, dma_bytes)
