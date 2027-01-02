@@ -471,6 +471,10 @@ if ((ISOLATED || PAIR)); then
     ' "$SERIAL" || verified=0
 fi
 
+if ((ISOLATED)) && [[ $expected == 'driver crashed' || $expected == 'lease expired' ]]; then
+    awk -f "$ROOT/scripts/check-shutdown.awk" "$SERIAL" || verified=0
+fi
+
 if ((PAIR)); then
     [[ $(sha256sum "$SECOND_DISK") == "$second_before" ]] || verified=0
     # Both controllers must be active together. Either VM can finish first.
@@ -668,7 +672,7 @@ if [[ $verified -ne 1 ]]; then
     exit 1
 fi
 
-grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|rejected unreviewed quarantine|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|terminal DMA containment|PCI revocation failed|PCI DMA revocation incomplete|reported panic' "$SERIAL"
+grep -E 'virtualization:|IPM approved initial|IPM approved code|IPM denied code|code mappings verified|DMA code exclusions|DMA remapping:|AMD PCI requester groups:|Kernel initialization complete|IOMMU|PCI DMA detached before reset|PCI shutdown ticks/ms=|PCI requester [0-9a-f]{4}|virtio-blk|Hardware Domain 2 ready|IPM accepted mediated PCI inventory|IPM ready|mDriver protected block|starting mDriver Linux|isolated DMA|isolated NVMe|rejected quarantine receipt|rejected unreviewed quarantine|IPM quarantined group|IPM confirmed|quarantine confirmation deadline|IPM quarantine unconfirmed|terminal DMA containment|PCI revocation failed|PCI DMA revocation incomplete|reported panic' "$SERIAL"
 if [[ ${#DRIVER_ARGS[@]} -gt 0 && ${1:-} != nvme-route ]]; then
     if [[ ${1:-} == nvme-failure ]]; then
         grep -m1 'pci_nvme_err_aio ' "$TRACE"

@@ -383,17 +383,7 @@ wait_for_quarantine() {
 
 # 全機器の IOMMU 遮断が、最初のリセットより先に完了することを確認する。
 check_shutdown_time() {
-    awk '
-        /PCI shutdown ticks/ {
-            sub(/\r$/, "")
-            if (++samples != 1 || $0 !~ /^\[mBoot\] PCI shutdown ticks\/ms=[1-9][0-9]* start=[1-9][0-9]* irq=[0-9]+ dma=[0-9]+ shared=[0-9]+$/) bad=1
-            sub(/^irq=/, "", $6)
-            sub(/^dma=/, "", $7)
-            sub(/^shared=/, "", $8)
-            if ($6 + 0 > $7 + 0 || $7 + 0 > $8 + 0) bad=1
-        }
-        END { if (bad || samples != 1) exit 1 }
-    ' "$SERIAL_LOG" || { echo 'Missing or invalid PCI shutdown timing' >&2; exit 1; }
+    awk -f "$ROOT/scripts/check-shutdown.awk" "$SERIAL_LOG" || { echo 'Missing or invalid PCI shutdown timing' >&2; exit 1; }
 }
 
 check_group_stop() {
