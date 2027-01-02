@@ -39,6 +39,8 @@ def expected(image, kernel, archive, owner, reject):
 
 def inspect(lines, programs, code_pages, reject):
     verified, approved = set(), set()
+    # init の承認後に同じ所有者が追加プログラムを一度だけ申請する。
+    loggers = {owner for owner, rows in programs.items() if len(rows) == 2}
     mappings = 0
     pending = None
     denied = crashed = quarantined = False
@@ -58,10 +60,17 @@ def inspect(lines, programs, code_pages, reject):
             if int(match[1]) != code_pages:
                 raise SystemExit("incorrect Linux kernel mapping count")
             mappings += 1
+        elif match := re.search(r"Linux logger requested count=(\d+) Driver (\d+)", line):
+            count, owner = map(int, match.groups())
+            if owner not in loggers or programs[owner] != [count]:
+                raise SystemExit("unexpected Linux logger request")
+            loggers.remove(owner)
         elif match := re.search(r"Linux executable pages frozen count=(\d+) Driver (\d+)", line):
             count, owner = map(int, match.groups())
             if pending or owner not in approved or not programs[owner] or programs[owner][0] != count:
                 raise SystemExit("unexpected Linux page freeze")
+            if owner in loggers and len(programs[owner]) == 1:
+                raise SystemExit("missing Linux logger request")
             pending = (count, owner)
         elif match := re.search(r"IPM approved Linux executable pages count=(\d+) Driver (\d+)", line):
             count, owner = map(int, match.groups())
@@ -70,7 +79,7 @@ def inspect(lines, programs, code_pages, reject):
             programs[owner].pop(0)
             pending = None
         elif "Linux executable pages denied; NX retained" in line:
-            if not reject or denied or not pending or len(programs[5]) != 1:
+            if not reject or denied or not pending or pending[1] != 5 or len(programs[5]) != 1:
                 raise SystemExit("unexpected executable denial")
             programs[5].pop(0)
             pending = None

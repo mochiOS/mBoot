@@ -249,6 +249,7 @@ class InputPolicy(unittest.TestCase):
             "code mappings verified before claim count=2",
             "Linux executable pages frozen count=1 Driver 5",
             "IPM approved Linux executable pages count=1 Driver 5",
+            "Linux logger requested count=51 Driver 5",
             "Linux executable pages frozen count=51 Driver 5",
         ]
         accepted = [
@@ -267,6 +268,12 @@ class InputPolicy(unittest.TestCase):
                         start + [accepted[0]] + denied, start + [accepted[1]] + denied):
             with self.assertRaises(SystemExit):
                 inspect(invalid, {5: [1, 51]}, 2, True)
+
+        for request in ([], [start[-2]] * 2, ["Linux logger requested count=51 Driver 6"],
+                        ["Linux logger requested count=50 Driver 5"]):
+            for result, reject in ((accepted, False), (denied, True)):
+                with self.assertRaises(SystemExit):
+                    inspect(start[:-2] + request + start[-1:] + result, {5: [1, 51]}, 2, reject)
 
     def test_logger_is_signed_only_for_generic_driver(self):
         import runpy
