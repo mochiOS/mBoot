@@ -51,30 +51,31 @@ def dependency_mask(names, slots):
     return mask
 
 
-def measure(path, occupied):
+def measure(path, expected):
     digest = sha256()
-    previous = count = 0
+    count = 0
     with path.open("rb") as stream:
         while record := stream.read(8 + 4096):
             address = int.from_bytes(record[:8], "little")
             if (len(record) != 4104 or count == 512 or address % 4096
-                    or not previous < address < 1 << 52 or address in occupied):
+                    or address != expected or address >= 1 << 52):
                 raise ValueError("invalid or overlapping execution page")
-            occupied.add(address)
+            expected += 4096
             digest.update(record)
-            previous = address
             count += 1
     if not count:
         raise ValueError("empty execution image")
     return digest.digest(), count
 
 
-def catalog(owner, kernel_digest, modules):
+def catalog(owner, kernel_digest, start, modules):
     if not 0 < owner < 1 << 32 or not 1 <= len(modules) <= 32 or len(kernel_digest) != 32:
         raise ValueError("invalid module list header")
-    body = bytearray(b"mBoot-LinuxMod-1" + pack("<II", owner, len(modules)) + kernel_digest)
+    if not 0 < start < 1 << 52 or start % 4096:
+        raise ValueError("invalid module region")
+    body = bytearray(b"mBoot-LinuxMod-2" + pack("<II", owner, len(modules)) + kernel_digest)
     slots = {}
-    occupied = set()
+    body.extend(pack("<Q", start))
     version = None
 
     for module, pages in modules:
@@ -84,7 +85,8 @@ def catalog(owner, kernel_digest, modules):
             raise ValueError("duplicate module or incompatible vermagic")
         version = magic
         mask = dependency_mask(dependencies, slots)
-        digest, count = measure(pages, occupied)
+        digest, count = measure(pages, start)
+        start += count * 4096
         body.extend(sha256(image).digest() + digest + pack("<II", count, mask))
         slots[name] = len(slots)
     return body
@@ -94,7 +96,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("owner", type=int)
     parser.add_argument("kernel", type=Path)
+    parser.add_argument("--start", type=lambda value: int(value, 0), required=True)
     parser.add_argument("--module", nargs=2, action="append", required=True,
                         metavar=("FILE", "PAGES"), type=Path)
     args = parser.parse_args()
-    sys.stdout.buffer.write(catalog(args.owner, sha256(args.kernel.read_bytes()).digest(), args.module))
+    sys.stdout.buffer.write(catalog(args.owner, sha256(args.kernel.read_bytes()).digest(), args.start, args.module))

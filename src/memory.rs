@@ -779,6 +779,26 @@ impl NestedPageTable {
         Ok(())
     }
 
+    /// 署名済みのモジュール領域を通常の RAM から切り離す。
+    ///
+    /// # Safety
+    /// 起動前の専有状態で呼ぶ。available は起動データ、共有領域、DMA の対象から
+    /// 除いた未使用の区間に限る。Linux の通常メモリとしては通知しないこと。
+    pub unsafe fn reserve_linux_modules(
+        &self, catalog: &crate::effect::linux_module::Catalog<'_>, available: EffectGuestRange,
+    ) -> Result<(), Error> {
+        if catalog.region() != Some(available) || self.linux_code.is_empty() {
+            return Err(Error::InvalidPage);
+        }
+        // 最後のページで競合しても、先頭の変換を変更しない。
+        unsafe { self.verified_private_range(available)? };
+        for page in (available.start..available.end).step_by(PAGE_SIZE as usize) {
+            let (table, index) = self.page_entry(page)?;
+            unsafe { write_volatile((table as *mut u64).add(index), 0) };
+        }
+        Ok(())
+    }
+
     /// Linux の実行候補を変更せずに検査する。
     ///
     /// # Safety
@@ -1936,6 +1956,59 @@ mod tests {
             assert_eq!(leaves.0[4], host + 4 * PAGE_SIZE | 0x31);
             write_volatile(&raw mut leaves.0[4], host + 4 * PAGE_SIZE | 0x33);
             assert_eq!(published.verify(&targets), Err(Error::InvalidState));
+        }
+    }
+
+    #[test]
+    fn linux_module_reservation_checks_the_complete_signed_range() {
+        use crate::effect::linux_module::Catalog;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signer = SigningKey::from_bytes(&[3; 32]);
+        let mut file = [0u8; 64 + 72 + 64];
+        file[..16].copy_from_slice(b"mBoot-LinuxMod-2");
+        file[16] = 5;
+        file[20] = 1;
+        file[56..64].copy_from_slice(&(4 * PAGE_SIZE).to_le_bytes());
+        file[128] = 2;
+        let signature = signer.sign(&file[..136]);
+        file[136..].copy_from_slice(&signature.to_bytes());
+        let catalog = Catalog::verify(&file, signer.verifying_key().to_bytes(), 5, [0; 32], false).unwrap();
+        let region = catalog.region().unwrap();
+
+        let mut root = Page([0; ENTRY_COUNT]);
+        let mut level3 = Page([0; ENTRY_COUNT]);
+        let mut level2 = Page([0; ENTRY_COUNT]);
+        let mut leaves = Page([0; ENTRY_COUNT]);
+        let mut devices = Page([0; ENTRY_COUNT]);
+        let mut state = Page([0; ENTRY_COUNT]);
+        let mut ram = [const { Page([0; ENTRY_COUNT]) }; 7];
+        let mut guest = Page([0; ENTRY_COUNT]);
+        let layout = NestedPageResources {
+            guest_pages: ram.len(),
+            guest_base: ram.as_mut_ptr() as u64,
+            ..resources(&mut root, &mut level3, &mut level2, &mut leaves,
+                        &mut devices, &mut state, &mut guest)
+        };
+        let mut code = CodeRanges::default();
+        code.insert(PAGE_SIZE, PAGE_SIZE).unwrap();
+        code.coalesce().unwrap();
+
+        // 試験が全表と RAM を占有し、vCPU と DMA は存在しない。
+        for backend in [BackendKind::AmdSvm, BackendKind::IntelVmx] {
+            let table = unsafe { NestedPageTable::initialize_with_linux_code(backend, layout, code) }.unwrap();
+            let original = leaves.0;
+            let other = EffectGuestRange::new(3 * PAGE_SIZE, region.length()).unwrap();
+            assert!(unsafe { table.reserve_linux_modules(&catalog, other) }.is_err());
+            leaves.0[5] = 0;
+            assert!(unsafe { table.reserve_linux_modules(&catalog, region) }.is_err());
+            assert_eq!(leaves.0[4], original[4]);
+            leaves.0[5] = original[5];
+            unsafe { table.reserve_linux_modules(&catalog, region) }.unwrap();
+            assert_eq!(&leaves.0[4..6], &[0, 0]);
+            assert_eq!(leaves.0[3], original[3]);
+            assert_eq!(leaves.0[6], original[6]);
+            assert!(unsafe { table.reserve_linux_modules(&catalog, region) }.is_err());
         }
     }
 

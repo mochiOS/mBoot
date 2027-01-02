@@ -13,7 +13,7 @@ kernel = bytes([8]) + bytes(31)
 
 def rejected(modules):
     try:
-        catalog(5, kernel, modules)
+        catalog(5, kernel, 0x1000, modules)
     except ValueError:
         return
     raise AssertionError("accepted invalid module list")
@@ -28,15 +28,15 @@ def fixture(base, child):
         first = Path(directory) / "base.pages"
         second = Path(directory) / "child.pages"
         first.write_bytes(page(0x1000, 1))
-        second.write_bytes(page(0x8000, 2) + page(0xa000, 3))
+        second.write_bytes(page(0x2000, 2) + page(0x3000, 3))
         modules = [(base, first), (child, second)]
-        body = catalog(5, kernel, modules)
-        rejected(modules[1:])
+        body = catalog(5, kernel, 0x1000, modules)
+        rejected([(child, first)])
         rejected(modules[::-1])
         rejected([(base, first), (base, second)])
 
-        for data in (b"", page(0x1000, 2), page(0x8000, 2)[:-1], page(0x8001, 2),
-                     page(0xa000, 3) + page(0x8000, 2)):
+        for data in (b"", page(0x1000, 2), page(0x2000, 2)[:-1], page(0x2001, 2),
+                     page(0x3000, 3) + page(0x2000, 2)):
             second.write_bytes(data)
             rejected(modules)
         return body

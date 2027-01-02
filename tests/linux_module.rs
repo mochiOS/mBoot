@@ -34,13 +34,14 @@ fn signed_catalog_reaches_ipm() {
     kernel[0] = 8;
     let owner = 5u32;
 
-    let mut file = Vec::from(*b"mBoot-LinuxMod-1");
+    let mut file = Vec::from(*b"mBoot-LinuxMod-2");
     file.extend(owner.to_le_bytes());
     file.extend(2u32.to_le_bytes());
     file.extend(kernel);
+    file.extend(0x1000u64.to_le_bytes());
     let (sources, generated) = module_sources();
     let base = [(0x1000, &[1; 4096])];
-    let child = [(0x8000, &[2; 4096]), (0xa000, &[3; 4096])];
+    let child = [(0x2000, &[2; 4096]), (0x3000, &[3; 4096])];
     let mut measurements = Vec::new();
     for (source, pages, dependencies) in [
         (&sources[0], base.as_slice(), 0u32),
@@ -81,6 +82,9 @@ fn signed_catalog_reaches_ipm() {
     assert!(Catalog::verify(&file, key, owner, kernel, false).is_err());
     file[56] ^= 1;
     let catalog = Catalog::verify(&file, key, owner, kernel, false).unwrap();
+
+    let region = catalog.region().unwrap();
+    assert_eq!((region.start(), region.length()), (0x1000, 3 * 4096));
 
     let mut ipm = Command::new(std::env::var_os("IPM_MODULE_TEST").unwrap())
         .arg("--verified-catalog")

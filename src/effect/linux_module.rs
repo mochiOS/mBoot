@@ -5,11 +5,13 @@ use sha2::{Digest, Sha256};
 use super::boot::{verify_signature, BootAuthorizationError as Error};
 
 const HEADER: usize = 56;
+const PLACED_HEADER: usize = HEADER + 8;
 const ROW: usize = 72;
 const LIMIT: usize = 32;
 
 pub struct Catalog<'a> {
     body: &'a [u8],
+    region: Option<crate::memory::EffectGuestRange>,
 }
 
 impl<'a> Catalog<'a> {
@@ -19,8 +21,13 @@ impl<'a> Catalog<'a> {
         if input || owner == 0 {
             return Err(Error::ModuleIdentity);
         }
-        if !(HEADER + ROW + SIGNATURE_LENGTH..=HEADER + ROW * LIMIT + SIGNATURE_LENGTH)
-            .contains(&file.len()) || !file.starts_with(b"mBoot-LinuxMod-1")
+        let header = match file.get(..16) {
+            Some(b"mBoot-LinuxMod-1") => HEADER,
+            Some(b"mBoot-LinuxMod-2") => PLACED_HEADER,
+            _ => return Err(Error::Format),
+        };
+        if !(header + ROW + SIGNATURE_LENGTH..=header + ROW * LIMIT + SIGNATURE_LENGTH)
+            .contains(&file.len())
         {
             return Err(Error::Format);
         }
@@ -31,15 +38,41 @@ impl<'a> Catalog<'a> {
         }
 
         let count = u32::from_le_bytes(body[20..24].try_into().unwrap()) as usize;
-        if !(1..=LIMIT).contains(&count) || body.len() != HEADER + ROW * count {
+        if !(1..=LIMIT).contains(&count) || body.len() != header + ROW * count {
             return Err(Error::Format);
         }
-        Ok(Self { body })
+        let region = if header == PLACED_HEADER {
+            Some(signed_region(body)?)
+        } else {
+            None
+        };
+        Ok(Self { body, region })
+    }
+
+    pub fn region(&self) -> Option<crate::memory::EffectGuestRange> {
+        self.region
     }
 
     pub fn body(&self) -> &'a [u8] {
         self.body
     }
+}
+
+// 行順に隙間なく並べる。長さは署名したページ数だけで決まる。
+fn signed_region(body: &[u8]) -> Result<crate::memory::EffectGuestRange, Error> {
+    let start = u64::from_le_bytes(body[HEADER..PLACED_HEADER].try_into().unwrap());
+    let mut length = 0;
+    for row in body[PLACED_HEADER..].chunks_exact(ROW) {
+        let pages = u32::from_le_bytes(row[64..68].try_into().unwrap());
+        if !(1..=512).contains(&pages) {
+            return Err(Error::Format);
+        }
+        length += u64::from(pages) * 4096;
+    }
+    if start == 0 || start > (1 << 52) - length {
+        return Err(Error::Format);
+    }
+    crate::memory::EffectGuestRange::new(start, length).map_err(|_| Error::Format)
 }
 
 /// 凍結済みの実行ページをゲスト物理アドレスの昇順で計測する。
@@ -89,6 +122,7 @@ mod tests {
 
         let list = Catalog::verify(&file, key, 5, [9; 32], false).unwrap();
         assert_eq!(list.body().len(), HEADER + ROW);
+        assert_eq!(list.region(), None);
         assert!(Catalog::verify(&file, key, 5, [9; 32], true).is_err());
         assert!(Catalog::verify(&file, key, 6, [9; 32], false).is_err());
         assert!(Catalog::verify(&file, key, 5, [8; 32], false).is_err());
