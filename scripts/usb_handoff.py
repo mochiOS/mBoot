@@ -13,7 +13,8 @@ def check(lines, selected, dedicated, pair):
                      'boot services exited; PCI isolation', 'System snapshot verified at LBA',
                      'USB handoff', 'PCI bus masters disabled before protected dispatch'))
     stage = next(expected)
-    pending = {'5', '6'} if pair else {'6'}
+    # VM 間の順序は固定せず、各所有者について有効化、準備完了、ページ照会を照合する。
+    drivers = dict.fromkeys(('5', '6') if pair else ('6',), 'activate')
     started = False
     for line in lines:
         if not line.startswith('[mBoot] '):
@@ -23,11 +24,24 @@ def check(lines, selected, dedicated, pair):
             if started:
                 raise ValueError('multiple boots')
             started = True
-        if message.startswith('input device active for Driver '):
-            driver = message.removeprefix('input device active for Driver ')
-            if stage is not None or driver not in pending:
+        if match := re.fullmatch(r'input device active for Driver (\d+)', message):
+            driver = match[1]
+            if stage is not None or drivers.get(driver) != 'activate':
                 raise ValueError('early or unexpected input activation')
-            pending.remove(driver)
+            drivers[driver] = 'ready'
+            continue
+        if match := re.fullmatch(r'Driver (\d+) reported input ready', message):
+            if drivers.get(match[1]) != 'ready':
+                raise ValueError('unexpected input readiness')
+            drivers[match[1]] = 'query'
+            continue
+        if match := re.fullmatch(r'input page queried by Domain (\d+)', message):
+            # System は初回起動時に読み取り位置を先に取得できる。
+            if match[1] == '1':
+                continue
+            if drivers.get(match[1]) != 'query':
+                raise ValueError('unexpected input page query')
+            drivers[match[1]] = 'complete'
             continue
 
         if not message.startswith(('Reading Data:', 'Reading System:', 'System+Data BlockIO',
@@ -49,7 +63,7 @@ def check(lines, selected, dedicated, pair):
             raise ValueError('incomplete USB handoff')
         stage = next(expected, None)
 
-    if stage is not None or pending:
+    if stage is not None or any(state != 'complete' for state in drivers.values()):
         raise ValueError('unfinished USB handoff')
 
 

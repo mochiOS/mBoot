@@ -3232,6 +3232,19 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             continue;
         }
         #[cfg(feature = "ea-protected")]
+        if (vm_exit.hypercall_number == ea_input::DESCRIBE && inputs[0].is_some())
+            || vm_exit.hypercall_number == ea_display::DESCRIBE
+            || (vm_exit.hypercall_number == HypercallNumber::FirmwareFramebufferPresent as u64 && surface.is_some())
+        {
+            let access = slot.and_then(|i| assignments.get(i)).copied();
+            if !isolated::shared_endpoint_ready(
+                runtime.domain.role(), runtime.domain.id().get(), runtime.restart_count, runtime.ready, access,
+            ) {
+                runtime.pending_result = HYPERCALL_INVALID_ARGUMENT;
+                continue;
+            }
+        }
+        #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_input::DESCRIBE {
             let channel = inputs.iter_mut().flatten().find(|channel| channel.accepts(index, vm_exit.arg0));
             runtime.pending_result = channel.and_then(|c| c.describe(index, runtime, vm_exit))

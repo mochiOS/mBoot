@@ -120,9 +120,15 @@ impl Region {
         bytes
     }
 
+    fn original_endpoints(&self, domains: &[RuntimeDomain]) -> bool {
+        [self.system, self.driver, self.monitor].into_iter().all(|index| {
+            domains.get(index).is_some_and(|vm| vm.restart_count == 0)
+        })
+    }
+
     // 再検査は両端の vCPU を停止した状態で行う。片側でも不一致なら更新しない。
     pub fn checked_plan(&self, domains: &[RuntimeDomain]) -> Option<[u8; 24]> {
-        if !self.published {
+        if !self.published || !self.original_endpoints(domains) {
             return None;
         }
         self.check_private(domains.get(self.monitor)?).ok()?;
@@ -136,7 +142,7 @@ impl Region {
     }
 
     pub fn publish(&mut self, domains: &mut [RuntimeDomain], run: &[bool], caller: usize) -> Result<(), Error> {
-        if self.published || caller != self.monitor || domains[caller].ready
+        if self.published || caller != self.monitor || !self.original_endpoints(domains) || domains[caller].ready
             || self.endpoints().iter().any(|&(i, _)| run[i] || domains[i].started)
         {
             return Err(Error::InvalidState);

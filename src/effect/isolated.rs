@@ -107,6 +107,26 @@ pub fn may_start_dma(
     }
 }
 
+/// 共有端点の操作は起動時の世代だけに限る。相手と操作の向きは各端点で照合する。
+pub fn shared_endpoint_ready(
+    role: crate::domain::DomainRole,
+    caller: u32,
+    restarts: u32,
+    ready: bool,
+    assignment: Option<Assignment>,
+) -> bool {
+    use crate::domain::DomainRole;
+
+    if !ready {
+        return false;
+    }
+    match (role, assignment) {
+        (DomainRole::System, None) => restarts == 0,
+        (DomainRole::Driver, Some(access)) => access.active_owner(caller, restarts),
+        _ => false,
+    }
+}
+
 /// PCI の有効化を待つ予約も期限の対象に含める。返却済みの割り当てでは待たない。
 pub fn idle_wakeup(
     assignments: &[Assignment],
@@ -390,9 +410,12 @@ impl Assignment {
         restarts == 0 && self.permits_owner(owner)
     }
 
-    pub fn accepts_ready(self, owner: u32, restarts: u32, ready: bool, args: [u64; 3]) -> bool {
+    fn active_owner(self, owner: u32, restarts: u32) -> bool {
         self.phase == Phase::Active && self.permits_runtime(owner, restarts)
-            && !ready && args == [0; 3]
+    }
+
+    pub fn accepts_ready(self, owner: u32, restarts: u32, ready: bool, args: [u64; 3]) -> bool {
+        self.active_owner(owner, restarts) && !ready && args == [0; 3]
     }
 
     pub fn permits(self, owner: u32, requester: u16) -> bool {
@@ -494,6 +517,29 @@ mod tests {
         assignment.phase = Phase::Active;
         for args in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
             assert!(!assignment.accepts_ready(DRIVER, 0, false, args));
+        }
+    }
+
+    #[test]
+    fn shared_endpoints_reject_stale_ready_state_after_restart_or_retirement() {
+        use crate::domain::DomainRole::{Application, Driver, Hardware, Ipm, System};
+
+        let mut access = Assignment::new(DRIVER, REQUESTER).unwrap();
+        for phase in [Phase::Pending, Phase::Offered, Phase::Reserved, Phase::Claimed,
+                      Phase::Active, Phase::Retired, Phase::Quarantined] {
+            access.phase = phase;
+            let allowed = |id, restarts, ready| shared_endpoint_ready(Driver, id, restarts, ready, Some(access));
+            assert_eq!(allowed(DRIVER, 0, true), phase == Phase::Active);
+            assert!(!allowed(DRIVER, 0, false));
+            assert!(!allowed(DRIVER, 1, true));
+            assert!(!allowed(DRIVER + 1, 0, true));
+        }
+
+        assert!(shared_endpoint_ready(System, 1, 0, true, None));
+        assert!(!shared_endpoint_ready(System, 1, 0, false, None));
+        assert!(!shared_endpoint_ready(System, 1, 1, true, None));
+        for role in [Application, Hardware, Ipm, Driver] {
+            assert!(!shared_endpoint_ready(role, DRIVER, 0, true, None));
         }
     }
 
