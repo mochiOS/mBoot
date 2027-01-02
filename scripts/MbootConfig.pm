@@ -425,6 +425,21 @@ sub read_mboot_config {
                 && ($slots & (1 << ($direct[0]{requester} >> 3)))
                 or die "$path: invalid live input slots\n";
             $device_keys{input_slots} = 1;
+            if (exists $direct[0]{input_msi_bytes}) {
+                my $usb = $direct[0];
+                my @sizes = split /,/, $usb->{input_msi_bytes}, -1;
+                my $previous = 0;
+                @sizes && @sizes <= 2 && ($usb->{interrupt_mode} // 'msix') eq 'msix'
+                    && !exists $usb->{bar_windows} && $usb->{bar} == 0 && $usb->{mmio_offset} == 0
+                    or die "$path: invalid input MSI alternatives\n";
+                for my $size (@sizes) {
+                    $size =~ /\A[1-9][0-9]*\z/ && $size >= 4096 && $size <= 262144
+                        && $size > $previous && !($size & ($size - 1))
+                        or die "$path: invalid input MSI size\n";
+                    $previous = $size;
+                }
+                $device_keys{input_msi_bytes} = 1;
+            }
         }
         $device_keys{$_} = 1 for qw(group bar mmio_offset mmio_bytes interrupts bar_windows interrupt_mode);
     }

@@ -88,10 +88,24 @@ def window_bodies(config, unregistered, input_fault=None):
             if (type(slots) is not int or not 4 <= base <= 30 or device["requester"] & 7
                     or slots & ~0x7ffffff0 or not slots & (1 << base)):
                 raise ValueError("invalid live input slots")
-            for slot in range(4, 31):
-                if slot != base and slots & (1 << slot):
-                    variant = dict(device, requester=slot << 3, group=slot - 2)
-                    bodies[f"input-{slot}"] = window_body(driver, variant, profile, lifetime_ms, dma_bytes)
+            sizes = []
+            if "input_msi_bytes" in device:
+                sizes = [int(n) for n in device["input_msi_bytes"].split(",")]
+                if (not 1 <= len(sizes) <= 2 or sizes != sorted(set(sizes))
+                        or any(n < 4096 or n > 262144 or n & (n - 1) for n in sizes)
+                        or device.get("interrupt_mode", "msix") != "msix"
+                        or device.get("bar") != 0 or device.get("mmio_offset") != 0):
+                    raise ValueError("invalid input MSI alternatives")
+                # Each placement is followed immediately by its own signed alternatives.
+            for slot in [base] + [i for i in range(4, 31) if i != base and slots & (1 << i)]:
+                label = name if slot == base else f"input-{slot}"
+                placement = device if slot == base else dict(device, requester=slot << 3, group=slot - 2)
+                if slot != base:
+                    bodies[label] = window_body(driver, placement, profile, lifetime_ms, dma_bytes)
+                for size in sizes:
+                    variant = dict(placement, interrupt_mode="msi", interrupts=1, mmio_bytes=size)
+                    bodies[f"{label}-msi-{size}"] = window_body(
+                        driver, variant, profile, lifetime_ms, dma_bytes)
     return bodies
 
 

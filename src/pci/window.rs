@@ -16,6 +16,7 @@ pub enum WindowError {
     MissingFunctionReset,
     MissingMsi,
     MissingMsix,
+    MsiBarSize(u64),
     MsixOnMsiOnlyContract,
     MsiEnabled,
     InvalidCapability,
@@ -26,6 +27,14 @@ pub enum WindowError {
 }
 
 impl PciDescriptor {
+    /// Never fall back to MSI on a device that advertises MSI-X.
+    pub fn msi_only_bar0(&self) -> Option<u64> {
+        if !self.supports_window(true) {
+            return None;
+        }
+        self.bars.get(..self.bar_count)?.iter().find(|bar| bar.index == 0).map(|bar| bar.length)
+    }
+
     /// # Safety
     /// 機器を停止し、PCI 設定空間を排他的に保持すること。
     pub unsafe fn inspect_window(
@@ -173,6 +182,18 @@ impl PciDescriptor {
 mod tests {
     use super::*;
     use crate::effect::device_window::tests::signed_regions;
+
+    #[test]
+    fn msi_selection_requires_a_measured_bar_and_no_msix() {
+        let mut device = PciDescriptor::default();
+        device.msi_capability = 0x80;
+        assert_eq!(device.msi_only_bar0(), None);
+        device.bar_count = 1;
+        device.bars[0].length = 65536;
+        assert_eq!(device.msi_only_bar0(), Some(65536));
+        device.msix_capability = 0x90;
+        assert_eq!(device.msi_only_bar0(), None);
+    }
 
     #[test]
     fn physical_reset_support_requires_readable_device_capabilities() {

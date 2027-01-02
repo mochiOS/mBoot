@@ -522,6 +522,12 @@ pub fn pci_window_failure(rid: u16, error: crate::pci::WindowError) {
         MissingFunctionReset => "Function reset unavailable",
         MissingMsi => "MSI unavailable",
         MissingMsix => "MSI-X unavailable",
+        MsiBarSize(size) => {
+            use core::fmt::Write;
+            let mut detail = mboot::boot_log::ProbeReport::new();
+            let _ = write!(detail, "MSI BAR0: {size} bytes, no signed match");
+            return pci_failure(rid, "Resource window", detail.text());
+        }
         MsixOnMsiOnlyContract => "MSI-X conflicts with MSI policy",
         MsiEnabled => "MSI already enabled",
         InvalidCapability => "Invalid PCI capability",

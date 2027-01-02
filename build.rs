@@ -140,7 +140,8 @@ fn main() {
             rest = rest.get(record + extra..).expect("truncated PCI regions");
             count += 1;
         }
-        assert!((1..=27).contains(&count));
+        // 27 placements, each with up to two separately signed MSI windows.
+        assert!((1..=27 * 3).contains(&count));
         bytes
     }).unwrap_or_default();
 

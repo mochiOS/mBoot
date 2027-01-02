@@ -1479,12 +1479,13 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         );
     }
 
+    let mut input_msi = [None, None];
     // Select once after firmware exit. The chosen signed record passes
     // through the same isolation, ownership, BAR and renewal checks.
     if let Some(owner) = live_input.filter(|d| second_input.is_none() && d.physical_id.is_none()) {
         use mboot::effect::device_window::InputSelectionError;
-        let selected = CODE_RULE_KEY.ok_or(InputSelectionError::Invalid)
-            .and_then(|key| Window::select_input_checked(BOOT_PCI_WINDOW, key, quarantine.inventory(), input_choice))
+        let (selected, alternatives) = CODE_RULE_KEY.ok_or(InputSelectionError::Invalid)
+            .and_then(|key| Window::input_profiles(BOOT_PCI_WINDOW, key, quarantine.inventory(), input_choice))
             .unwrap_or_else(|failure| {
                 let stage = match failure {
                     InputSelectionError::Invalid => "Invalid signed USB policy",
@@ -1504,6 +1505,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             .unwrap_or_else(|| halt_with_error("USB requester", mboot::Error::DeviceQuarantineFailed));
         device_policies[0].requester = requester;
         windows[0] = selected;
+        input_msi = alternatives;
         serial::print(format_args!("[mBoot] selected signed input requester {:04x}\n", requester));
     }
     // UEFI の終了後も署名済みの位置と識別情報の一致を必須にする。
@@ -1517,7 +1519,6 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             halt_with_error("PCI identity changed", mboot::Error::DeviceQuarantineFailed);
         }
     }
-    let window = windows.first();
     if direct_pci && !iommu_topology.as_ref().is_some_and(|topology| {
         intel_input || (topology.unit_count() == 1 && topology.kind() == IommuKind::AmdVi)
     }) {
@@ -1525,7 +1526,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     }
 
     #[cfg(feature = "qemu-nvme-test")]
-    if window.is_none() && assignments.iter().any(|access| {
+    if windows.is_empty() && assignments.iter().any(|access| {
         !unsafe { pci::qemu_nvme::matches_layout(access.requester()) }
     }) {
         halt_with_error("Unsupported isolated PCI endpoint", mboot::Error::DeviceQuarantineFailed)
@@ -1692,7 +1693,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     #[cfg(feature = "ea-protected")]
     let mut measured = [[0u8; mboot::effect::device_window::MAX_OBSERVATION]; 2];
     #[cfg(feature = "ea-protected")]
-    for (slot, policy) in windows.iter().enumerate() {
+    for (slot, policy) in windows.iter_mut().enumerate() {
         let groups = iommu_topology.as_ref().and_then(|topology| topology.dma_aliases())
             .and_then(|aliases| quarantine.requester_groups(aliases))
             .unwrap_or_else(|| halt_with_error("PCI isolation group", mboot::Error::DeviceQuarantineFailed));
@@ -1715,6 +1716,19 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 halt()
             });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
+        if slot == 0 && policy.policy()[1] == INPUT_PROFILE {
+            if let Some(size) = descriptor.msi_only_bar0() {
+                if let Some(candidate) = input_msi.iter_mut().find(|item| {
+                    item.as_ref().is_some_and(|w| w.access().mmio_bytes == size)
+                }).and_then(Option::take) {
+                    *policy = candidate;
+                } else if !policy.single_msi() {
+                    display::pci_window_failure(policy.requester(), pci::WindowError::MsiBarSize(size));
+                    report_halt("Unsigned MSI BAR size");
+                    halt()
+                }
+            }
+        }
         let observed = unsafe { descriptor.inspect_window(policy, bytes) }
             .unwrap_or_else(|reason| {
                 serial::print(format_args!(
@@ -1741,6 +1755,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             measured[slot][isolated::OFFER_BYTES..].copy_from_slice(&digest);
         }
     }
+    let window = windows.first();
     let mut devices =
         match DeviceTable::from_pci(quarantine.inventory(), deferred_display, &device_policies) {
             Ok(devices) => devices,

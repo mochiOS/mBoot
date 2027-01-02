@@ -162,6 +162,15 @@ impl Window {
     )
         -> Result<Self, InputSelectionError>
     {
+        Self::input_profiles(file, key, devices, chosen).map(|(primary, _)| primary)
+    }
+
+    // Alternatives belong to the immediately preceding placement. Only
+    // BAR0 length and the interrupt contract may differ from its policy.
+    pub fn input_profiles(
+        file: &[u8], key: [u8; 32], devices: &[crate::pci::PciFunction],
+        chosen: Option<(u16, u32)>,
+    ) -> Result<(Self, [Option<Self>; 2]), InputSelectionError> {
         use InputSelectionError::*;
         let mut records = Self::input_records(file);
         let first = Self::authenticate_input(records.next().ok_or(Invalid)?, key).map_err(|_| Invalid)?;
@@ -169,9 +178,34 @@ impl Window {
         let first_regions = first.regions;
         let mut selected: Option<Self> = None;
         let mut slots = 0u32;
+        let mut alternatives = [None, None];
+        let mut placement = None;
+        let mut count = 0;
+        let mut last_size = 0;
         for candidate in core::iter::once(Ok(first)).chain(records.map(|r| Self::authenticate_input(r, key))) {
             let window = candidate.map_err(|_| Invalid)?;
             if window.is_physical() { return Err(Invalid); }
+            if template[3] == 1 && window.single_msi() {
+                let policy = &window.policy;
+                let size = window.access.mmio_bytes;
+                if count >= alternatives.len() || size <= last_size || !size.is_power_of_two()
+                    || placement != Some(window.requester) || first_regions.is_some()
+                    || policy[..3] != template[..3] || policy[8..32] != template[8..32]
+                    || policy[40] != 0 || template[40] != 0 || policy[42..] != template[42..]
+                    || window.access.mmio_offset != 0 || window.access.interrupts != 1
+                {
+                    return Err(Invalid);
+                }
+                if selected.as_ref().is_some_and(|w| w.requester == window.requester) {
+                    alternatives[count] = Some(window);
+                }
+                count += 1;
+                last_size = size;
+                continue;
+            }
+            placement = Some(window.requester);
+            count = 0;
+            last_size = 0;
             let bit = 1u32.checked_shl(u32::from(window.requester >> 3)).ok_or(Invalid)?;
             if slots & bit != 0 || window.policy[..4] != template[..4]
                 || window.policy[8..] != template[8..] || window.regions != first_regions {
@@ -187,7 +221,7 @@ impl Window {
                 selected = Some(window);
             }
         }
-        selected.ok_or(NoMatch)
+        selected.map(|primary| (primary, alternatives)).ok_or(NoMatch)
     }
 
     pub fn authenticate_input(file: &[u8], key: [u8; 32]) -> Result<Self, crate::Error> {
@@ -550,6 +584,41 @@ pub(crate) mod tests {
         assert!(choose(Some((0x70, 0x20001))).is_err());
         records[RECORD] ^= 1;
         assert!(Window::select_input_checked(&records, key, &devices, Some((0x38, 0x20001))).is_err());
+    }
+
+    #[test]
+    fn msi_alternatives_are_bound_to_the_same_signed_slot_and_dma_contract() {
+        let (base, key) = signed(INPUT_PROFILE, 0);
+        let devices = [crate::pci::PciFunction {
+            requester: 0x38, class: 12, subclass: 3, programming_interface: 48,
+            ..Default::default()
+        }];
+        let variant = |bytes: u64, field: usize| {
+            let mut record = base;
+            let (body, signature) = record.split_at_mut(TAG.len() + OFFER_BYTES);
+            let policy = &mut body[TAG.len()..];
+            policy[3] |= SINGLE_MSI;
+            policy[32..40].copy_from_slice(&bytes.to_le_bytes());
+            policy[41] = 1;
+            if field != 0 { policy[field] ^= 1; }
+            signature.copy_from_slice(&SigningKey::from_bytes(&[8; 32]).sign(body).to_bytes());
+            record
+        };
+        let small = variant(16384, 0);
+        let large = variant(65536, 0);
+        let select = |records: &[[u8; RECORD]]| Window::input_profiles(&records.concat(), key, &devices, None);
+        let (primary, [a, b]) = select(&[base, small, large]).unwrap();
+        assert!(!primary.single_msi());
+        assert_eq!(a.unwrap().access().mmio_bytes, 16384);
+        assert_eq!(b.unwrap().access().mmio_bytes, 65536);
+        assert!(select(&[base, small, small]).is_err());
+        assert!(select(&[base, large, small]).is_err());
+        for field in [4, 6, 9, 12, 26, 40, 45] {
+            assert!(select(&[base, variant(16384, field)]).is_err());
+        }
+        let mut corrupt = small;
+        corrupt[RECORD - 1] ^= 1;
+        assert!(select(&[base, corrupt]).is_err());
     }
 
     #[test]

@@ -215,7 +215,17 @@ class InputPolicy(unittest.TestCase):
         tag = b"mBoot-PCI-Window-1"
         template = records["input"][len(tag):]
         observed = set()
-        for record in records.values():
+        self.assertEqual(len(records), 27 * 3)
+        for name, record in records.items():
+            if "-msi-" in name:
+                continue
+            for size in (16384, 65536):
+                alt = records[f"{name}-msi-{size}"][len(tag):]
+                expected = bytearray(record[len(tag):])
+                expected[3] |= 0x40
+                expected[32:40] = size.to_bytes(8, "little")
+                expected[41] = 1
+                self.assertEqual(alt, expected)
             self.assertTrue(record.startswith(tag))
             body = record[len(tag):]
             self.assertEqual(body[:4] + body[8:], template[:4] + template[8:])
@@ -223,7 +233,7 @@ class InputPolicy(unittest.TestCase):
             self.assertEqual(int.from_bytes(body[6:8], "little"), (requester >> 3) - 2)
             observed.add(requester)
         self.assertEqual(observed, {slot << 3 for slot in range(4, 31)})
-        self.assertEqual(len(observed), len(records))
+        self.assertEqual(len(observed) * 3, len(records))
 
     def test_linux_vmx_keeps_apic_fences_and_vmcall(self):
         import runpy
