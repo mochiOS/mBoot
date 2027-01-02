@@ -5691,6 +5691,8 @@ fn claim_pci_device(
             let stage = match error {
                 pci::PciError::InvalidRequester => b"BDF ERROR" as &[u8],
                 pci::PciError::InvalidState => b"STATE ERROR",
+                pci::PciError::Probe(..) | pci::PciError::CapabilitySize { .. }
+                    | pci::PciError::TransactionsPending(_) => b"PCI CONFIG ERROR",
                 pci::PciError::DeviceNotReady => b"POWER STATE ERROR",
                 pci::PciError::UnsupportedHeader => b"HEADER ERROR",
                 pci::PciError::UnsupportedBar => b"BAR TYPE ERROR",

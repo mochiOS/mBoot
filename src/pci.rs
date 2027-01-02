@@ -272,6 +272,9 @@ pub struct PciActivation {
 pub enum PciError {
     InvalidRequester,
     InvalidState,
+    Probe(u8, &'static str),
+    CapabilitySize { offset: u8, id: u8, bytes: u8 },
+    TransactionsPending(u8),
     UnsupportedHeader,
     DeviceNotReady,
     UnsupportedBar,
@@ -289,6 +292,11 @@ impl PciError {
         let reason = match self {
             Self::InvalidRequester => "Device not found",
             Self::InvalidState => "Invalid PCI configuration",
+            Self::Probe(offset, reason) => return write!(out, "{reason} (0x{offset:02x})"),
+            Self::CapabilitySize { offset, id, bytes } =>
+                return write!(out, "Capability 0x{id:02x} at 0x{offset:02x}: invalid size {bytes}"),
+            Self::TransactionsPending(offset) =>
+                return write!(out, "PCIe transfers still pending (0x{offset:02x})"),
             Self::UnsupportedHeader => "Unsupported PCI header",
             Self::DeviceNotReady => "Power state D0 not confirmed",
             Self::UnsupportedBar => "Unsupported BAR type",
@@ -1096,8 +1104,11 @@ impl PciDescriptor {
     }
 
     fn check_quarantine(&self, read: impl Fn(u8) -> u16) -> Result<(), PciError> {
-        if (self.original_command | read(4)) & COMMAND_BUS_MASTER != 0 {
-            return Err(PciError::InvalidState);
+        if self.original_command & COMMAND_BUS_MASTER != 0 {
+            return Err(PciError::Probe(4, "Bus master active before probe"));
+        }
+        if read(4) & COMMAND_BUS_MASTER != 0 {
+            return Err(PciError::Probe(4, "Bus master still active"));
         }
 
         // 従来の PCI には PCIe Device Status がない。
@@ -1105,10 +1116,31 @@ impl PciDescriptor {
         if cap == 0 {
             return Ok(());
         }
-        if cap > 0xf4 || read(cap + 10) & PCIE_TRANSACTIONS_PENDING != 0 {
-            return Err(PciError::InvalidState);
+        if cap > 0xf4 {
+            return Err(PciError::Probe(cap, "PCIe status out of range"));
+        }
+        let status = read(cap + 10);
+        if status == u16::MAX {
+            return Err(PciError::Probe(cap + 10, "PCIe status unreadable"));
+        }
+        if status & PCIE_TRANSACTIONS_PENDING != 0 {
+            return Err(PciError::TransactionsPending(cap + 10));
         }
         Ok(())
+    }
+
+    // Only the initial hardware probe may wait for transfers to drain.
+    // Activation and renewal keep their immediate rejection semantics.
+    fn await_quarantine(&self, read: impl Fn(u8) -> u16, wait: u64, now: impl Fn() -> u64)
+        -> Result<(), PciError>
+    {
+        let start = now();
+        loop {
+            match self.check_quarantine(&read) {
+                Err(PciError::TransactionsPending(_)) if now().wrapping_sub(start) < wait => spin_loop(),
+                result => return result,
+            }
+        }
     }
 
     // 全 VM を停止し、PCI 設定空間を排他している間に呼ぶ。
@@ -1329,7 +1361,10 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
         descriptor.pcie_capability = unsafe { find_capability(requester, CAPABILITY_PCIE)? };
         if cfg!(feature = "ea-protected") {
             // BAR の測定前に、列挙時の停止状態と PCIe の未完了要求を確認する。
-            descriptor.check_quarantine(|offset| unsafe { read_u16(bus, device, function, offset) })?;
+            descriptor.await_quarantine(
+                |offset| unsafe { read_u16(bus, device, function, offset) },
+                RESET_WAIT_TICKS.load(Ordering::Acquire), timer::now,
+            )?;
         }
         unsafe { disable_interrupt(&descriptor) };
         let mut index = 0_u8;
@@ -2016,7 +2051,7 @@ unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
     while offset >= 0x40 {
         let bit = 1_u64 << (offset / 4);
         if visited & bit != 0 {
-            return Err(PciError::InvalidState);
+            return Err(PciError::Probe(offset, "PCI capability loop"));
         }
         visited |= bit;
         if unsafe { read_u8(bus, device, function, offset) } == wanted {
@@ -2027,7 +2062,7 @@ unsafe fn find_capability(requester: u16, wanted: u8) -> Result<u8, PciError> {
                 _ => 0x02,
             };
             if u16::from(offset) + required > 0x100 {
-                return Err(PciError::InvalidState);
+                return Err(PciError::Probe(offset, "PCI capability out of range"));
             }
             return Ok(offset);
         }
@@ -2389,6 +2424,23 @@ mod tests {
     }
 
     #[test]
+    fn probe_waits_only_for_outstanding_transfers() {
+        use core::cell::Cell;
+        let mut device = PciDescriptor::default();
+        device.pcie_capability = 0x80;
+        let ticks = Cell::new(0);
+        let now = || { ticks.set(ticks.get() + 1); ticks.get() };
+        let pending = |offset| if offset == 4 { 0 } else { PCIE_TRANSACTIONS_PENDING };
+        assert_eq!(device.await_quarantine(pending, 2, now), Err(PciError::TransactionsPending(0x8a)));
+        ticks.set(0);
+        assert_eq!(device.await_quarantine(|off| if ticks.get() == 1 { pending(off) } else { 0 }, 2, now), Ok(()));
+        ticks.set(0);
+        assert_eq!(device.await_quarantine(|off| if ticks.get() == 1 { pending(off) } else { COMMAND_BUS_MASTER }, 2, now),
+            Err(PciError::Probe(4, "Bus master still active")));
+        assert_eq!(ticks.get(), 2);
+    }
+
+    #[test]
     fn probe_checks_quarantine_before_measuring_bars() {
         let mut device = PciDescriptor::default();
         device.check_quarantine(|offset| {
@@ -2403,15 +2455,15 @@ mod tests {
         });
 
         assert_eq!(check(&device, 0, 0), Ok(()));
-        assert_eq!(check(&device, COMMAND_BUS_MASTER, 0), Err(PciError::InvalidState));
-        assert_eq!(check(&device, 0, PCIE_TRANSACTIONS_PENDING), Err(PciError::InvalidState));
-        assert_eq!(check(&device, 0, u16::MAX), Err(PciError::InvalidState));
+        assert_eq!(check(&device, COMMAND_BUS_MASTER, 0), Err(PciError::Probe(4, "Bus master still active")));
+        assert_eq!(check(&device, 0, PCIE_TRANSACTIONS_PENDING), Err(PciError::TransactionsPending(0xfe)));
+        assert_eq!(check(&device, 0, u16::MAX), Err(PciError::Probe(0xfe, "PCIe status unreadable")));
 
         device.original_command = COMMAND_BUS_MASTER;
-        assert_eq!(check(&device, 0, 0), Err(PciError::InvalidState));
+        assert_eq!(check(&device, 0, 0), Err(PciError::Probe(4, "Bus master active before probe")));
         device.original_command = 0;
         device.pcie_capability = 0xf8;
-        assert_eq!(check(&device, 0, 0), Err(PciError::InvalidState));
+        assert_eq!(check(&device, 0, 0), Err(PciError::Probe(0xf8, "PCIe status out of range")));
     }
 
     #[test]

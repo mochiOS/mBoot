@@ -35,18 +35,18 @@ impl Config {
         let mut offset = read(0x34)? as u8;
         while offset != 0 {
             if offset < 0x40 || offset & 3 != 0 || config.visible & (1 << (offset / 4)) != 0 {
-                return Err(PciError::InvalidState);
+                return Err(PciError::Probe(offset, "Invalid or repeated capability pointer"));
             }
 
             let entry = read(u16::from(offset))?;
             let range = capability(offset, entry)?;
             if range & config.visible != 0 {
-                return Err(PciError::InvalidState);
+                return Err(PciError::Probe(offset, "Overlapping PCI capabilities"));
             }
             match entry as u8 {
                 POWER_MANAGEMENT => {
                     if config.power.replace(u16::from(offset)).is_some() {
-                        return Err(PciError::InvalidState);
+                        return Err(PciError::Probe(offset, "Duplicate power capability"));
                     }
                 }
                 CAPABILITY_MSI => {
@@ -114,7 +114,7 @@ impl super::PciDescriptor {
 
 fn record_offset(slot: &mut u8, offset: u8) -> Result<(), PciError> {
     if *slot != 0 {
-        return Err(PciError::InvalidState);
+        return Err(PciError::Probe(offset, "Duplicate MSI/MSI-X or PCIe capability"));
     }
     *slot = offset;
     Ok(())
@@ -144,7 +144,7 @@ fn capability(offset: u8, entry: u32) -> Result<u64, PciError> {
         _ => 4,
     };
     if bytes < 4 || bytes & 3 != 0 || u32::from(offset) + bytes > 256 {
-        return Err(PciError::InvalidState);
+        return Err(PciError::CapabilitySize { offset, id: entry as u8, bytes: bytes as u8 });
     }
     Ok(((1u64 << (bytes / 4)) - 1) << (offset / 4))
 }
@@ -276,6 +276,14 @@ mod tests {
         .unwrap();
         assert!(config.permits(0x3c));
         assert!(!config.permits(0x40));
+    }
+
+    #[test]
+    fn reports_the_rejected_capability_without_exposing_its_contents() {
+        assert_eq!(inspect(&[(0x80, 0x0007_0009)]),
+            Err(PciError::CapabilitySize { offset: 0x80, id: 9, bytes: 7 }));
+        assert_eq!(inspect(&[(0x80, 0x8011)]),
+            Err(PciError::Probe(0x80, "Invalid or repeated capability pointer")));
     }
 
     #[test]
