@@ -26,6 +26,9 @@ pub(super) struct Config {
     msix: u8,
     pcie: u8,
     msi_layout: u8,
+    power_features: u16,
+    pcie_features: u16,
+    msix_size: u16,
 }
 
 impl Config {
@@ -40,6 +43,9 @@ impl Config {
             msix: 0,
             pcie: 0,
             msi_layout: 0,
+            power_features: 0,
+            pcie_features: 0,
+            msix_size: 0,
         };
         if read(4)? >> 16 & u32::from(STATUS_CAPABILITIES) == 0 {
             return Ok(config);
@@ -67,6 +73,7 @@ impl Config {
             }
             match entry as u8 {
                 POWER_MANAGEMENT => {
+                    config.power_features = (entry >> 16) as u16;
                     if config.power.replace(u16::from(offset)).is_some() {
                         return Err(PciError::Probe(offset, "Duplicate power capability"));
                     }
@@ -76,8 +83,15 @@ impl Config {
                     // 有効化ビットと使用中の本数は可変。対応本数、アドレス幅、マスクだけを保存する。
                     config.msi_layout = ((entry >> 17) & 0xc7) as u8;
                 }
-                CAPABILITY_MSIX => record_offset(&mut config.msix, offset)?,
-                CAPABILITY_PCIE => record_offset(&mut config.pcie, offset)?,
+                CAPABILITY_MSIX => {
+                    record_offset(&mut config.msix, offset)?;
+                    // 制御ビットを除き、テーブルの大きさだけを照合する。
+                    config.msix_size = (entry >> 16) as u16 & 0x7ff;
+                }
+                CAPABILITY_PCIE => {
+                    record_offset(&mut config.pcie, offset)?;
+                    config.pcie_features = (entry >> 16) as u16;
+                }
                 _ => {}
             }
             config.visible |= range;
@@ -246,6 +260,31 @@ mod tests {
         words[0x80 / 4] = 0xa005;
         words[0xa0 / 4] = 1;
         assert!(!intact(&words));
+    }
+
+    #[test]
+    fn renewal_checks_static_capabilities_even_at_the_same_offsets() {
+        let mut device = super::super::PciDescriptor::default();
+        let entries = [(0x80, 0x0003_9001), (0x90, 0x0002_a010), (0xa0, 0x0007_0011)];
+        device.config = Some(inspect(&entries).unwrap());
+        device.pcie_capability = 0x90;
+        device.msix_capability = 0xa0;
+
+        let intact = |power: u32, pcie: u32, msix: u32| device.configuration_intact(|offset| match offset {
+            4 => Some(u32::from(STATUS_CAPABILITIES) << 16),
+            0x34 => Some(0x80),
+            0x80 => Some(power | 0x9001),
+            0x84 => Some(0x8000),
+            0x90 => Some(pcie | 0xa010),
+            0xa0 => Some(msix | 0x11),
+            _ => None,
+        });
+
+        // MSI-X の有効化と一括マスクは稼働中に変化する。
+        assert!(intact(3 << 16, 2 << 16, 0xc007_0000));
+        assert!(!intact(2 << 16, 2 << 16, 7 << 16));
+        assert!(!intact(3 << 16, 1 << 16, 7 << 16));
+        assert!(!intact(3 << 16, 2 << 16, 3 << 16));
     }
 
     #[test]
