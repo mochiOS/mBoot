@@ -4,11 +4,23 @@ use super::{PciError, CAPABILITY_MSI, CAPABILITY_MSIX, CAPABILITY_PCIE, STATUS_C
 
 const POWER_MANAGEMENT: u8 = 1;
 const VENDOR_SPECIFIC: u8 = 0x09;
+const XHCI_CLASS: u32 = 0x0c0330;
+
+// A zero-length vendor entry on an xHCI controller has no usable payload.
+// Keep its slot occupied for validation but unlink it from the guest list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HiddenVendor {
+    previous: u8,
+    offset: u8,
+    next: u8,
+}
+
 const HEADER: u64 = 0xffff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Config {
     visible: u64,
+    hidden_vendor: Option<HiddenVendor>,
     power: Option<u16>,
     msi: u8,
     msix: u8,
@@ -22,6 +34,7 @@ impl Config {
     ) -> Result<Self, PciError> {
         let mut config = Self {
             visible: HEADER,
+            hidden_vendor: None,
             power: None,
             msi: 0,
             msix: 0,
@@ -32,6 +45,7 @@ impl Config {
             return Ok(config);
         }
 
+        let mut previous = 0x34;
         let mut offset = read(0x34)? as u8;
         while offset != 0 {
             if offset < 0x40 || offset & 3 != 0 || config.visible & (1 << (offset / 4)) != 0 {
@@ -39,7 +53,15 @@ impl Config {
             }
 
             let entry = read(u16::from(offset))?;
-            let range = capability(offset, entry)?;
+            let next = (entry >> 8) as u8;
+            let range = if entry as u8 == VENDOR_SPECIFIC && (entry >> 16) as u8 == 0
+                && config.hidden_vendor.is_none() && read(8)? >> 8 == XHCI_CLASS
+            {
+                config.hidden_vendor = Some(HiddenVendor { previous, offset, next });
+                1u64 << (offset / 4)
+            } else {
+                capability(offset, entry)?
+            };
             if range & config.visible != 0 {
                 return Err(PciError::Probe(offset, "Overlapping PCI capabilities"));
             }
@@ -59,9 +81,23 @@ impl Config {
                 _ => {}
             }
             config.visible |= range;
-            offset = (entry >> 8) as u8;
+            previous = offset;
+            offset = next;
+        }
+        if let Some(hidden) = config.hidden_vendor {
+            config.visible &= !(1u64 << (hidden.offset / 4));
         }
         Ok(config)
+    }
+
+    pub(super) fn guest_link(self, offset: u16, word: u32) -> u32 {
+        let Some(hidden) = self.hidden_vendor else { return word };
+        if offset != u16::from(hidden.previous) {
+            return word;
+        }
+        // The list head is at byte 0x34. Subsequent links occupy byte 1.
+        let shift = if offset == 0x34 { 0 } else { 8 };
+        (word & !(0xff << shift)) | (u32::from(hidden.next) << shift)
     }
 
     // 電源管理能力のない機器は D0 固定。状態の変更や復帰は要求しない。
@@ -284,6 +320,36 @@ mod tests {
             Err(PciError::CapabilitySize { offset: 0x80, id: 9, bytes: 7 }));
         assert_eq!(inspect(&[(0x80, 0x8011)]),
             Err(PciError::Probe(0x80, "Invalid or repeated capability pointer")));
+    }
+
+    #[test]
+    fn xhci_omits_empty_vendor_entry_and_checks_the_remaining_chain() {
+        let class = (8, XHCI_CLASS << 8);
+        let config = inspect(&[class, (0x80, 0xb005), (0xb0, 0xab00_9009), (0x90, 0x11)]).unwrap();
+        assert!(!config.permits(0xb0));
+        assert!(!config.permits(0xb4));
+        assert_eq!(config.guest_link(0x80, 0x1234_b005), 0x1234_9005);
+        assert_eq!(config.guest_link(0x34, 0x80), 0x80);
+        assert_eq!(config.msix, 0x90);
+        assert!(config.permits(0x98));
+        let head = inspect(&[class, (0x80, 0x9009), (0x90, 1)]).unwrap();
+        assert_eq!(head.guest_link(0x34, 0x80), 0x90);
+        assert!(!head.ready(|_| Some(1)));
+        let tail = inspect(&[class, (0x80, 0xb005), (0xb0, 9)]).unwrap();
+        assert_eq!(tail.guest_link(0x80, 0xb005), 5);
+        assert!(!tail.permits(0xb0));
+    }
+
+    #[test]
+    fn empty_vendor_entry_cannot_hide_a_bad_list_or_change_other_device_classes() {
+        let class = (8, XHCI_CLASS << 8);
+        for entry in [0x8009, 0x8109, 0x3009, 0x0007_0009] {
+            assert!(inspect(&[class, (0x80, entry)]).is_err());
+        }
+        assert!(inspect(&[class, (0x80, 0x7c09), (0x7c, 0x11)]).is_err());
+        assert!(inspect(&[class, (0x80, 0x9009), (0x90, 0x8005)]).is_err());
+        assert!(inspect(&[class, (0x80, 0x9009), (0x90, 9)]).is_err());
+        assert!(inspect(&[(8, 0x01080200), (0x80, 9)]).is_err());
     }
 
     #[test]

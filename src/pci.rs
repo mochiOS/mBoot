@@ -510,7 +510,7 @@ impl AssignmentTable {
                 return Ok(value);
             }
         }
-        read(offset)
+        read(offset).map(|word| config.guest_link(offset, word))
     }
 
     pub unsafe fn activate(
