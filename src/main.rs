@@ -1711,6 +1711,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             .unwrap_or_else(|error| {
                 serial::print(format_args!("[mBoot] PCI {:04x} probe rejected: {:?}\n", policy.requester(), error));
                 display::pci_probe_failure(policy.requester(), error);
+                report_halt("PCI resource probe");
                 halt()
             });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
@@ -1720,6 +1721,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                     "[mBoot] PCI {:04x} window rejected: {:?}\n", policy.requester(), reason
                 ));
                 display::pci_window_failure(policy.requester(), reason);
+                report_halt("PCI resource window");
                 halt()
             });
         if policy.single_msi() {
@@ -7555,8 +7557,12 @@ fn sibling_tftp_path(boot_file: &[u8], sibling: &[u8]) -> Result<Vec<u8>, Status
     Ok(path)
 }
 
-fn halt_with_error(stage: &str, error: mboot::Error) -> ! {
+fn report_halt(stage: &str) {
     serial::print(format_args!("[mBoot] stopped at {}\n", stage));
+}
+
+fn halt_with_error(stage: &str, error: mboot::Error) -> ! {
+    report_halt(stage);
     log!("{} initialization failed: {:?}", stage, error);
     match error {
         mboot::Error::VmcsWriteFailed(field) => display::vmcs_failure(field),
