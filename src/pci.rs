@@ -913,6 +913,7 @@ pub struct QuarantineReport {
     active_requester_count: usize,
     inventory: [PciFunction; MAX_INVENTORY_FUNCTIONS],
     inventory_count: usize,
+    header_types: [u8; MAX_INVENTORY_FUNCTIONS],
     subsystems: [u32; MAX_INVENTORY_FUNCTIONS],
     upstream: [Option<u16>; 256],
     bridge_buses: [u32; 256],
@@ -931,6 +932,7 @@ impl Default for QuarantineReport {
             active_requester_count: 0,
             inventory: [PciFunction::default(); MAX_INVENTORY_FUNCTIONS],
             inventory_count: 0,
+            header_types: [0; MAX_INVENTORY_FUNCTIONS],
             subsystems: [0; MAX_INVENTORY_FUNCTIONS],
             upstream: [None; 256],
             bridge_buses: [0; 256],
@@ -2082,7 +2084,9 @@ unsafe fn quarantine_function(
     if report.inventory_count < report.inventory.len() {
         let identity = unsafe { read_u32(bus, device, function, 0) };
         // Type 0 のサブシステム識別子はゲストへの通知とは別に保存する。
-        if unsafe { read_u8(bus, device, function, 0x0e) } & 0x7f == 0 {
+        let header = unsafe { read_u8(bus, device, function, 0x0e) };
+        report.header_types[report.inventory_count] = header;
+        if header & 0x7f == 0 {
             report.subsystems[report.inventory_count] = unsafe { read_u32(bus, device, function, 0x2c) };
         }
         report.inventory[report.inventory_count] = PciFunction {

@@ -92,7 +92,7 @@ impl QuarantineReport {
             ]);
             let bridge = (device.class, device.subclass) == (6, 4);
             if read(rid, 8) != Some(class)
-                || read(rid, 12).map(|h| h >> 16 & 0x7f) != Some(u32::from(bridge))
+                || !self.header_matches(index, bridge, read(rid, 12))
             {
                 return false;
             }
@@ -133,10 +133,11 @@ mod tests {
         };
         report.upstream[1] = Some(0x20);
         report.bridge_buses[1] = 0x010100;
-        for (device, &rid) in report.inventory.iter_mut().zip(ids) {
+        for (index, (device, &rid)) in report.inventory.iter_mut().zip(ids).enumerate() {
             device.requester = rid;
             device.vendor = 0x1234;
             if rid == 0x20 {
+                report.header_types[index] = 1;
                 device.class = 6;
                 device.subclass = 4;
             }
@@ -175,6 +176,9 @@ mod tests {
         let ids = [0x20, 0x108, 0x109];
         let report = fixture(&ids);
         for (id, offset, value) in [
+            (0x20, 12, Some(0x0081_0000)),
+            (0x108, 12, Some(0x0080_0000)),
+            (0x109, 12, None),
             (0x20, 0x18, Some(0x020100)),
             (0x20, 0x18, None),
             (0x109, 0, Some(0x2222)),

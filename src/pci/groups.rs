@@ -56,10 +56,16 @@ impl QuarantineReport {
         // 多機能ビットに依存せず、列挙後に出現した機能も拒否する。
         read(requester, 0) == Some(identity)
             && read(requester, 8) == Some(class_revision)
-            && read(requester, 12).is_some_and(|value| value & 0x007f_0000 == 0)
+            && self.header_matches(index, false, read(requester, 12))
             && self.subsystem_matches(index, read(requester, 0x2c))
             && (1..8).all(|function| read(requester | function, 0) == Some(u32::MAX))
             && read(requester, 0) == Some(identity)
+    }
+
+    // ヘッダー種別と多機能ビットを起動時の値に照合する。他の可変フィールドは除く。
+    pub(super) fn header_matches(&self, index: usize, bridge: bool, current: Option<u32>) -> bool {
+        let expected = self.header_types[index];
+        expected & 0x7f == u8::from(bridge) && current.map(|value| (value >> 16) as u8) == Some(expected)
     }
 
     pub(super) fn subsystem_matches(&self, index: usize, current: Option<u32>) -> bool {
@@ -248,6 +254,25 @@ mod tests {
             assert!(!report.check_slot(REQUESTER, |r, address| {
                 if (r, address) == (id, offset) { changed } else { read(r, address) }
             }));
+        }
+    }
+
+    #[test]
+    fn slot_retains_the_original_multifunction_bit() {
+        let mut report = inventory(&[0x28]);
+        report.inventory[0].vendor = 0x1234;
+        for original in [0, 0x80] {
+            report.header_types[0] = original;
+            for current in [0, 0x80] {
+                let matches = report.check_slot(0x28, |id, offset| match (id, offset) {
+                    (0x28, 0) => Some(0x1234),
+                    (0x28, 8 | 0x2c) => Some(0),
+                    (0x28, 12) => Some((u32::from(current) << 16) | 0x0100_0040),
+                    (_, 0) => Some(u32::MAX),
+                    _ => None,
+                });
+                assert_eq!(matches, original == current);
+            }
         }
     }
 
