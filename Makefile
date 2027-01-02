@@ -60,6 +60,7 @@ build: image
 
 test: development-key-test
 	@bash mdriver/tests/artifact-cache.sh
+	@python3 -B scripts/test-interrupt-routes.py
 	@perl scripts/test-protected-config.pl
 	@test -n "$(CARGO)" || { echo 'cargo was not found' >&2; exit 1; }
 	$(CARGO) test --package mboot --lib $(MNU_ABI_PATCH)

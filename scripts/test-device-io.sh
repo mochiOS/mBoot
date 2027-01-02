@@ -535,8 +535,6 @@ if ((PAIR)); then
             }
         ' "$TRACE" || verified=0
     fi
-    grep -Eq 'amdvi_ir_remap_msi_req .*data 0x1 devid 0x28$' "$TRACE" || verified=0
-    grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?53\)' "$TRACE" || verified=0
 elif [[ ${1:-} == nvme-route ]]; then
     awk '
         function step(n) { if (++order != n) bad=1 }
@@ -634,6 +632,8 @@ fi
 if [[ ${1:-} == nvme-route ]]; then
     # 有効化前に停止するため、ゲストのキューに配送した割り込みを認めない。
     if grep -Eq 'amdvi_ir_remap_msi .*data 0x1\) -> .*data 0x(40)?51\)' "$TRACE"; then verified=0; fi
+elif ((ISOLATED)); then
+    python3 "$ROOT/scripts/interrupt_routes.py" "$TRACE" "$REQUESTER" "$PAIR" || verified=0
 elif [[ ${#DRIVER_ARGS[@]} -gt 0 ]]; then
     # Check the actual MSI translation, not just the controller capability.
     # Slot zero uses vector 0x51 for the queue. Bit 14 is the level bit.

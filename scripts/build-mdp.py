@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -190,31 +189,10 @@ def input_msi_profile(source, destination):
 def check_input_interrupts(lines, msi):
     # この試験では 0030 と 0038 の順に物理ベクターを2本ずつ予約する。
     routes = {0x30: [0x50] if msi else [0x50, 0x51], 0x38: [0x52, 0x53]}
-    delivered = set()
-    pending = None
-    for line in lines:
-        if line.startswith('amdvi_ir_remap_msi_req '):
-            if pending is not None:
-                raise ValueError('unresolved interrupt request')
-            request = re.fullmatch(r'amdvi_ir_remap_msi_req addr 0xfee00000 data (0x[01]) devid (0x30|0x38)', line.strip())
-            if not request:
-                raise ValueError('unexpected interrupt source')
-            index, owner = (int(value, 16) for value in request.groups())
-            if index >= len(routes[owner]):
-                raise ValueError('unsigned interrupt index')
-            pending = owner, index
-        elif line.startswith('amdvi_ir_remap_msi '):
-            if pending is None:
-                raise ValueError('interrupt result without a source')
-            owner, index = pending
-            target = routes[owner][index]
-            pattern = (rf'amdvi_ir_remap_msi \(addr 0xfee00000, data {index:#x}\) -> '
-                       rf'\(addr 0xfee00000, data 0x(?:40)?{target:x}\)')
-            if not re.fullmatch(pattern, line.strip()):
-                raise ValueError('wrong interrupt destination')
-            delivered.add(owner)
-            pending = None
-    if pending or delivered != routes.keys():
+    from interrupt_routes import deliveries
+
+    counts = deliveries(lines, routes)
+    if {device for device, _ in counts} != routes.keys():
         raise ValueError('missing interrupt delivery')
 
 
