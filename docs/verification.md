@@ -361,6 +361,21 @@ MSI 専用にします。署名する BAR 0 は MSI-X テーブルを持たな�
 
 保護起動では BAR の測定前に PCI の能力一覧を検査します。電源管理能力がある場合は PMCSR の下位 2 ビットが 0（D0）のときだけ先へ進みます。状態の読み出し失敗、能力の重複や重なり、D1～D3 は拒否します。電源管理能力がない機器は D0 固定として扱います。起動時の拒否はシリアルログの `probe rejected` を確認してください。DMA の開始前と利用期限の更新時にも D0 を検査します。
 
+割り当て時に必要な能力や範囲を満たさない場合は、`PCI 0030 window rejected` のように PCI 要求元と理由を記録して停止します。ホストの BAR アドレスは記録しません。
+
+| 理由 | 確認する項目 |
+| --- | --- |
+| MissingPcie、MissingFunctionReset | 物理機器の PCIe 能力と機能単位のリセット対応 |
+| MissingMsi、MissingMsix | 署名が指定した割り込み方式の有無 |
+| MsixOnMsiOnlyContract | MSI 専用の署名に対して機器に MSI-X 能力がある |
+| MsiEnabled、InvalidCapability | 停止前提の MSI が有効、または能力の読み取り失敗や種別の不一致 |
+| InterruptCountMismatch | 使える割り込み本数と署名の不一致 |
+| DmaSizeMismatch | VM のメモリ量と署名の不一致 |
+| InputRegisterRange、BarLayout、SignedRegionMismatch | xHCI の公開範囲、割り込み管理領域との重なり、複数 BAR の署名との照合 |
+| RequesterMismatch、AlreadyAssigned | 要求元の不一致、または割り当て済み |
+
+`make input-pair-test` と `make input-msi-test` は、同じ署名済みイメージでポインター側の割り込み方式が異なる機器を先に試します。前者は MissingMsix、後者は MsixOnMsiOnlyContract を記録し、Linux の起動前に停止することを確認します。拒否の記録は `irq-mismatch/` に保存し、続いて契約に合う機器で入力操作と割り込みの配送を確認します。
+
 DMA 開始前と利用許可の更新時に、現在の PCI 能力一覧を先頭から読み直します。
 電源管理、MSI、MSI-X、PCIe の位置、MSI の対応本数・アドレス幅・マスク機能、
 公開する設定領域が変わった場合や、一覧を最後まで読めない場合は拒否します。

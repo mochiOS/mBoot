@@ -341,6 +341,34 @@ if [[ ${HV_TEST_SIGNED_DISK:-0} == 1 ]]; then
     }
 fi
 
+# 署名は正常起動と同じまま、ポインター側に割り込み方式が異なる機器を接続した試験。
+if [[ ${1:-} == --reject-input-irq ]]; then
+    [[ $VERSION == 11 && ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]] || exit 2
+    reason=MsixOnMsiOnlyContract
+    if [[ ${HV_USB_PEER_MSI:-0} == 1 ]]; then reason=MissingMsix; fi
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] stopped at ' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    cp "$SERIAL_LOG" "$evidence/serial.log"
+    awk -v reason="$reason" -v secure="$secure_boot" '
+        function step(n) { if (++order != n) bad=1 }
+        { sub(/\r$/, "") }
+        /UEFI SecureBoot=/ { if (secure && $0 != "[mBoot] UEFI SecureBoot=1 SetupMode=0") bad=1; step(1) }
+        /System snapshot verified at LBA/ { step(2) }
+        /PCI bus masters disabled before protected dispatch/ { step(3) }
+        $0 == "[mBoot] PCI 0030 window rejected: " reason { step(4) }
+        $0 == "[mBoot] stopped at PCI resource window" { step(5) }
+        /DMA remapping:|IPM approved input|PCI IRQ |device active for Driver|starting mDriver Linux/ { bad=1 }
+        END { exit (bad || order != 5) }
+    ' "$evidence/serial.log" || { tail -24 "$SERIAL_LOG" >&2; exit 1; }
+    sha256sum --check "$evidence/inputs.sha256"
+    (cd "$evidence" && sha256sum inputs.sha256 environment.txt serial.log > SHA256SUMS)
+    echo "input IRQ rejection: $reason PASS"
+    exit 0
+fi
+
 # Data を読み終えた直後に仮想媒体を外す。タイムアウトだけでは拒否とみなさない。
 if [[ ${HV_USB_MEDIA_LOSS:-0} == 1 ]]; then
     [[ ($VERSION == 10 || $VERSION == 11) && ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 && $secure_boot == 1 ]] || exit 2

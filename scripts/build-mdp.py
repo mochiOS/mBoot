@@ -224,6 +224,13 @@ def input_pair_test(msi=False, media_loss=False):
         env['HV_USB_PEER_MSI'] = '1' if msi else '0'
         env.setdefault('HV_CPUS', '2')
         test = ['bash', project / 'scripts/test-image.sh']
+        # 逆の割り込み方式では、Linux の起動前に機器の割り当てを拒否する。
+        mismatch = report / 'irq-mismatch'
+        mismatch.mkdir()
+        rejected = dict(env, HV_USB_PEER_MSI='0' if msi else '1',
+                        HV_SERIAL_LOG=str(mismatch / 'serial.log'))
+        subprocess.run([*test, '--reject-input-irq'], env=rejected, check=True)
+
         if media_loss:
             loss = report / 'media-loss'
             loss.mkdir()

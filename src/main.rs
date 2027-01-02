@@ -1701,8 +1701,13 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed)
             });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
-        let observed = unsafe { descriptor.restrict_window(policy, bytes) }
-            .unwrap_or_else(|| halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed));
+        let observed = unsafe { descriptor.inspect_window(policy, bytes) }
+            .unwrap_or_else(|reason| {
+                serial::print(format_args!(
+                    "[mBoot] PCI {:04x} window rejected: {:?}\n", policy.requester(), reason
+                ));
+                halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed)
+            });
         if policy.single_msi() {
             serial::print(format_args!("[mBoot] PCI {:04x} bytes={} single MSI reserved\n",
                 descriptor.requester, observed.mmio_bytes));

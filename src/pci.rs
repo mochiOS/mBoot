@@ -62,6 +62,8 @@ mod groups;
 mod regions;
 mod msi;
 mod topology;
+mod window;
+pub use window::WindowError;
 #[cfg(not(feature = "ea-protected"))]
 mod firmware;
 #[cfg(any(test, feature = "qemu-nvme-test"))]
@@ -1026,60 +1028,6 @@ impl PciDescriptor {
         bar.host_page_range()?;
         self.guest_window = Some(bar);
         Some(())
-    }
-
-    /// MSI-X のテーブルと保留ビットを含むページはゲストに渡さない。
-    ///
-    /// # Safety
-    /// 機器を停止し、PCI 設定空間を排他的に保持すること。
-    pub unsafe fn restrict_window(&mut self, policy: &crate::effect::device_window::Window, dma_bytes: u64)
-        -> Option<crate::effect::isolated::Access> {
-        let cap = self.msix_capability;
-        if self.requester != policy.requester() || !self.supports_window(policy.single_msi()) {
-            return None;
-        }
-
-        let (bus, slot, function) = requester_parts(self.requester).ok()?;
-        if policy.is_physical() {
-            let pcie = self.pcie_capability;
-            if !(0x40..=0xf4).contains(&pcie) { return None; }
-            let flags = unsafe { read_u32(bus, slot, function, pcie + 4) };
-            if flags == u32::MAX || flags & PCIE_DEVICE_CAP_FLR == 0 { return None; }
-        }
-        let (entries, table, pending) = if policy.single_msi() {
-            let control = unsafe { read_u16(bus, slot, function, self.msi_capability + 2) };
-            if control & MSI_ENABLE != 0 { return None; }
-            (0, 0, 0)
-        } else {
-            let control = unsafe { read_u16(bus, slot, function, cap + 2) };
-            let table = unsafe { read_u32(bus, slot, function, cap + 4) };
-            let pending = unsafe { read_u32(bus, slot, function, cap + 8) };
-            ((control & 0x7ff) + 1, table, pending)
-        };
-        if self.mapping.is_some() || self.guest_window.is_some() || dma_bytes != policy.access().dma_bytes {
-            return None;
-        }
-        if let Some(regions) = &policy.regions {
-            let approved = ApprovedWindow { policy: *policy.policy(), entries, table, pending };
-            self.mapping = Some(self.measure_regions(regions, policy.access(), approved)?);
-            self.approved = Some(approved);
-            return Some(policy.access());
-        }
-        if policy.policy()[1] == crate::effect::device_window::INPUT_PROFILE {
-            self.check_input_window(policy.access(), table, pending)?;
-        }
-        self.restrict_interrupt_window(policy.access(), entries, table, pending)?;
-        self.approved = Some(ApprovedWindow { policy: *policy.policy(), entries, table, pending });
-
-        let window = self.guest_window?;
-        let original = self.bars[..self.bar_count].iter().find(|bar| bar.index == window.index)?;
-        Some(crate::effect::isolated::Access {
-            dma_bytes,
-            mmio_bytes: window.length,
-            bar: window.index,
-            interrupts: select_interrupt_mode(usize::from(entries), entries == 0)?.interrupt_count() as u8,
-            mmio_offset: u32::try_from(window.physical_address.checked_sub(original.physical_address)?).ok()?,
-        })
     }
 
     fn matches_regions(&self, policy: &crate::effect::device_window::Window, approved: ApprovedWindow) -> bool {
