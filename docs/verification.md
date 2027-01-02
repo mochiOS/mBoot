@@ -186,6 +186,8 @@ HV_SERIAL_LOG="$report/serial.log" bash mboot/scripts/test-image.sh
 
 次節の環境変数を設定して `make -C mboot system-input-test system-window-replay-test system-data-test` を実行します。入力と表示の起動、前の起動で得た再認可の拒否、Data の再起動後の読み取りを確認します。
 
+デスクトップまで確認する場合は `make -C mboot system-input-desktop-test` を使います。デスクトップ試験の既定は仮想 CPU 2 個です。`HV_CPUS=1` では上部バーを表示しても Dock のアイコンが制限時間内に揃わない場合があります。`EA_EVIDENCE_DIR` を指定すると、画面判定の失敗時に試行別のディレクトリに最後のフレームを `failed-display.ppm` として保存します。
+
 ### 専用 RAM と機器の停止
 
 System ディスク、サービスと mDriver のビルド後、ワークスペースのルートから実行します。試験はディスクのコピーを使い、失敗時も別の記録先に結果を残します。

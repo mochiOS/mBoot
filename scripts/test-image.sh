@@ -1324,6 +1324,9 @@ if [[ $VERSION == 8 || $VERSION == 9 ]]; then
         tail -10 "$SERIAL_LOG"
         grep -Fq "$ready" "$SERIAL_LOG"
         python3 "$ROOT/scripts/check-display.py" "$WORK/display.qmp" "$screen" || {
+            if [[ -n ${HV_SYSTEM_EVIDENCE:-} && -f $WORK/display.ppm ]]; then
+                cp "$WORK/display.ppm" "$HV_SYSTEM_EVIDENCE/failed-display.ppm"
+            fi
             tail -15 "$SERIAL_LOG" >&2
             exit 1
         }

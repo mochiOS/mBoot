@@ -7,6 +7,7 @@ make=$1
 : "${MBOOT_SYSTEM_LBA:?first System sector required}"
 : "${MBOOT_SYSTEM_SECTORS:?System sector count required}"
 : "${MBOOT_SERVICE_DIR:?directory of System service binaries required}"
+: "${MOCHIOS_INITFS:?System initfs required}"
 
 work=$(mktemp -d)
 requested_log=${HV_SERIAL_LOG:-}
@@ -93,12 +94,32 @@ run_boot() {
     fi
 }
 
-# 署名、証跡、再起動で同じディスクを使う。並行ビルドによる原本の更新を持ち込まない。
+# ディスクのコピー中に並行ビルドが入力を差し替えても、別の世代の実行一覧を署名しない。
+snapshot_system() {
+    local image
+    local -a services=("$MBOOT_SERVICE_DIR"/*.service "$MBOOT_SERVICE_DIR/display.driver")
+    case "$suite" in
+        desktop|input-desktop|objects-desktop|data-replay|data-frame-replay)
+            services+=("$MBOOT_SERVICE_DIR/../applications/Binder.app/entry.elf") ;;
+    esac
+
+    mkdir "$work/services"
+    cp --reflink=auto -- "$MOCHIOS_INITFS" "$work/initfs.img"
+    cp --reflink=auto -- "${services[@]}" "$work/services/"
+    cp --reflink=auto --sparse=always -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
+
+    cmp -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
+    cmp -- "$MOCHIOS_INITFS" "$work/initfs.img"
+    for image in "${services[@]}"; do
+        cmp -- "$image" "$work/services/${image##*/}"
+    done
+    chmod 400 "$work/system.img" "$work/initfs.img" "$work/services/"*
+    export MBOOT_SYSTEM_DISK="$work/system.img" MOCHIOS_INITFS="$work/initfs.img"
+    export MBOOT_SERVICE_DIR="$work/services"
+}
+
 [[ -f $MBOOT_SYSTEM_DISK ]]
-cp --reflink=auto --sparse=always -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
-cmp -- "$MBOOT_SYSTEM_DISK" "$work/system.img"
-chmod 400 "$work/system.img"
-export MBOOT_SYSTEM_DISK="$work/system.img"
+snapshot_system
 
 # 書き込み先は固定した GPT の第3区画から取り出した試験用 Data に限る。
 export HV_DATA_VOLUME="$work/data.img"
@@ -325,7 +346,7 @@ if [[ $suite == objects-desktop ]]; then
     umask 077
     prepare_external_objects
 fi
-build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
+build=("$make" image MOCHIOS_INITFS="$MOCHIOS_INITFS" CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
 if [[ $suite == objects-desktop ]]; then build+=(IPM_MODULES="$work/objects.eam"); fi
 "${build[@]}" MOCHIOS_SYSTEM_ELF= TEST_DATA_RESPONSE="$response"
 bin="$MOCHIOS_SYSTEM_DIR/target/x86_64-unknown-none/release"
@@ -350,7 +371,11 @@ if ((expected_slots >= 15)); then
     export HV_ACCOUNT_SLOT=$expected_slots
 fi
 if ((expected_slots == 17)); then
-    export MBOOT_EXEC_IMAGES+=":$MBOOT_SERVICE_DIR/workspace.service:$MBOOT_SERVICE_DIR/../applications/Binder.app/entry.elf"
+    # 入力 2 台の試験と同じく、Dock の読み込みと機器処理を並行できる構成を既定にする。
+    case "$suite" in
+        desktop|input-desktop|objects-desktop) export HV_CPUS=${HV_CPUS:-2} ;;
+    esac
+    export MBOOT_EXEC_IMAGES+=":$MBOOT_SERVICE_DIR/workspace.service:$MBOOT_SERVICE_DIR/entry.elf"
 fi
 case ${2:-} in
     profile-reject|input-profile-reject) rejection=reject-profile ;;
@@ -627,7 +652,7 @@ if [[ $reserved == true || $suite == data-directory-unbound || $suite == data-po
         cat "$HV_CONFIG"
     } > "$work/policy.toml"
     export HV_CONFIG="$work/policy.toml"
-    build=("$make" image CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
+    build=("$make" image MOCHIOS_INITFS="$MOCHIOS_INITFS" CONFIG="$HV_CONFIG" OUTPUT_DIR="$work" IMAGE="$HV_DISK_IMAGE")
     case $suite in
         data-directory-loss) build+=(TEST_DATA_TRACE=1 TEST_DIRECTORY_LOSS=1) ;;
         data-directory-stop) build+=(TEST_DATA_TRACE=1 TEST_DIRECTORY_STOP=1) ;;
@@ -1047,7 +1072,7 @@ for boot in 1 2; do
         exit 0
     fi
     previous=$current
-    if [[ $boot == 1 && ( $suite == data-directory-reserved || $suite == display || $suite == input ) ]]; then
+    if [[ $boot == 1 && ( $suite == data || $suite == data-directory-reserved || $suite == display || $suite == input ) ]]; then
         # 同期前に VM が停止したときは、未検査の ext4 を読み取り専用で再起動する。
         state=$(od -An -tu2 -j 1082 -N 2 "$HV_DATA_VOLUME")
         echo "Data ext4 state: $state"
