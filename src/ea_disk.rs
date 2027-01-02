@@ -15,7 +15,7 @@ use uefi::proto::device_path::{DevicePath, DeviceType, DeviceSubType};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
-use uefi::table::boot::{AllocateType, BootServices, MemoryType, OpenProtocolAttributes, OpenProtocolParams};
+use uefi::table::boot::{AllocateType, BootServices, MemoryType, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::{guid, Handle, Status};
 use mnu_abi::boot_media as wire;
 
@@ -149,18 +149,29 @@ pub fn load(bt: &BootServices, image: Handle) -> Result<Option<Image>, Status> {
         if super::LIVE_DATA.is_some() { return Err(Status::SECURITY_VIOLATION); }
         return Ok(None);
     };
-    let (handle, live) = if let Some((sectors, _)) = super::LIVE_DATA {
+    let (chunks, live) = if let Some((sectors, _)) = super::LIVE_DATA {
         if layout.adapter.is_some() { return Err(Status::SECURITY_VIOLATION); }
         let (system, data, media) = live_handles(bt, image, &layout, sectors)?;
-        let index = matches!(media, BootMedia::Http).then_some(DATA_INDEX);
-        let chunks = snapshot(bt, data, sectors, "Reading Data", index)?;
-        (system, Some(Snapshot { media, chunks, sectors }))
+        let http = matches!(media, BootMedia::Http);
+
+        // 両方を占有できるまで読み込みを開始しない。片方だけ先に解放しない。
+        let system = Partition::open(bt, system, layout.sectors)?;
+        let data = Partition::open(bt, data, sectors)?;
+        let chunks = snapshot(bt, &data, "Reading Data", http.then_some(DATA_INDEX))?;
+        let system_chunks = snapshot(bt, &system, "Reading System", http.then_some(SYSTEM_INDEX))?;
+
+        data.check()?;
+        system.check()?;
+        drop((data, system));
+        super::serial::print(format_args!("[mBoot] System+Data BlockIO released\n"));
+        (system_chunks, Some(Snapshot { media, chunks, sectors }))
     } else {
-        (select_external(bt, &layout)?, None)
+        let handle = select_external(bt, &layout)?;
+        let system = Partition::open(bt, handle, layout.sectors)?;
+        let chunks = snapshot(bt, &system, "Reading System", None)?;
+        system.check()?;
+        (chunks, None)
     };
-    let index = matches!(live.as_ref().map(|s| &s.media), Some(BootMedia::Http))
-        .then_some(SYSTEM_INDEX);
-    let chunks = snapshot(bt, handle, layout.sectors, "Reading System", index)?;
     Ok(Some(Image { layout, chunks, observed: false, live }))
 }
 
@@ -180,22 +191,40 @@ fn select_external(bt: &BootServices, layout: &SystemDisk) -> Result<Handle, Sta
     }
 }
 
-fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str, hashes: Option<&[u8]>) -> Result<Vec<u64>, Status> {
-    super::display::stage(label);
-    let io = bt
-        .open_protocol_exclusive::<BlockIO>(handle)
-        .map_err(|e| e.status())?;
-    let media = io.media();
-    if !media.is_media_present()
-        || !media.is_logical_partition()
-        || media.block_size() != 512
-        || media.io_align() > 4096
-        || media.last_block() != sectors - 1
-    {
-        return Err(Status::UNSUPPORTED);
+struct Partition<'a> {
+    io: ScopedProtocol<'a, BlockIO>,
+    media_id: u32,
+    sectors: u64,
+}
+
+impl<'a> Partition<'a> {
+    fn open(bt: &'a BootServices, handle: Handle, sectors: u64) -> Result<Self, Status> {
+        let io = bt.open_protocol_exclusive::<BlockIO>(handle).map_err(|e| e.status())?;
+        let media_id = io.media().media_id();
+        let partition = Self { io, media_id, sectors };
+        partition.check()?;
+        Ok(partition)
     }
 
-    let size = sectors as usize * 512;
+    fn check(&self) -> Result<(), Status> {
+        let media = self.io.media();
+        if !media.is_media_present() || media.media_id() != self.media_id {
+            return Err(Status::MEDIA_CHANGED);
+        }
+        if !media.is_logical_partition() || media.block_size() != 512
+            || media.io_align() > 4096 || self.sectors == 0
+            || media.last_block() != self.sectors - 1
+        {
+            return Err(Status::UNSUPPORTED);
+        }
+        Ok(())
+    }
+}
+
+fn snapshot(bt: &BootServices, partition: &Partition<'_>, label: &str, hashes: Option<&[u8]>) -> Result<Vec<u64>, Status> {
+    super::display::stage(label);
+    let size = usize::try_from(partition.sectors).ok()
+        .and_then(|n| n.checked_mul(512)).ok_or(Status::BAD_BUFFER_SIZE)?;
     let index = hashes.map(|h| Index::open(h, size).ok_or(Status::SECURITY_VIOLATION)).transpose()?;
     let mut transferred = 0usize;
     let mut chunks = super::reserve_vec(size.div_ceil(CHUNK))?;
@@ -214,7 +243,7 @@ fn snapshot(bt: &BootServices, handle: Handle, sectors: u64, label: &str, hashes
         // UEFI が割り当てた専用ページ。起動後もゲストや機器には割り当てない。
         let data = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len) };
         let mut read = |at: usize, bytes: &mut [u8]| {
-            io.read_blocks(media.media_id(), (at / 512) as u64, bytes)
+            partition.io.read_blocks(partition.media_id, (at / 512) as u64, bytes)
                 .map_err(|e| e.status())?;
             transferred += bytes.len();
             Ok::<_, Status>(())

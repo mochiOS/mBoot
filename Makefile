@@ -61,6 +61,7 @@ build: image
 test: development-key-test
 	@bash mdriver/tests/artifact-cache.sh
 	@python3 -B scripts/test-interrupt-routes.py
+	@python3 -B scripts/test-usb-handoff.py
 	@perl scripts/test-protected-config.pl
 	@test -n "$(CARGO)" || { echo 'cargo was not found' >&2; exit 1; }
 	$(CARGO) test --package mboot --lib $(MNU_ABI_PATCH)
@@ -279,6 +280,10 @@ mdriver-test:
 .PHONY: input-pair-test
 input-pair-test:
 	python3 -B scripts/build-mdp.py --input-pair-test
+
+.PHONY: input-media-loss-test
+input-media-loss-test:
+	python3 -B scripts/build-mdp.py --input-media-loss-test
 
 .PHONY: input-msi-test
 input-msi-test:

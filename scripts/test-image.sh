@@ -229,12 +229,12 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
     media_bus=stick
     BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,snapshot=on,file=$IMAGE" -device "$controller")
     if [[ ${HV_USB_SEPARATE_MEDIA:-0} == 1 ]]; then
-        [[ $VERSION == 10 && ${HV_USB_HID:-0} == 1 ]] || exit 2
+        [[ ($VERSION == 10 || $VERSION == 11) && ${HV_USB_HID:-0} == 1 ]] || exit 2
         # スロット 3 は入力用の署名済み候補から除外されている。
         media_bus=media
         BOOT_ARGS+=(-device qemu-xhci,id=media,addr=0x3)
     fi
-    BOOT_ARGS+=(-device "usb-storage,bus=$media_bus.0,port=1,drive=disk,bootindex=1")
+    BOOT_ARGS+=(-device "usb-storage,id=boot-media,bus=$media_bus.0,port=1,drive=disk,bootindex=1")
     if [[ ${HV_USB_HID:-0} == 1 ]]; then
         [[ ($VERSION == 10 || $VERSION == 11) ]] || exit 2
         # No emulated PS/2 device may satisfy the USB interaction test.
@@ -284,7 +284,7 @@ if [[ ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 ]]; then
     if [[ $VERSION == 11 ]]; then
         QEMU_GPU_ARGS+=(-trace "enable=amdvi_ir*,file=$evidence/interrupts.log")
     fi
-    inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh")
+    inputs=("$IMAGE" "$CONFIG" "$ROOT/scripts/check-display.py" "$ROOT/scripts/test-image.sh" "$ROOT/scripts/usb_handoff.py")
     if (( secure_boot )); then
         inputs+=("$certificate" "$OVMF_CODE")
     fi
@@ -339,6 +339,38 @@ if [[ ${HV_TEST_SIGNED_DISK:-0} == 1 ]]; then
         echo 'Secure Boot was not confirmed for the test disk' >&2
         exit 1
     }
+fi
+
+# Data を読み終えた直後に仮想媒体を外す。タイムアウトだけでは拒否とみなさない。
+if [[ ${HV_USB_MEDIA_LOSS:-0} == 1 ]]; then
+    [[ ($VERSION == 10 || $VERSION == 11) && ${HV_USB_BOOT:-0} == 1 && ${HV_USB_HID:-0} == 1 && $secure_boot == 1 ]] || exit 2
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] Reading Data:' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$SERIAL_LOG"
+    grep -Eq '^\[mBoot\] Reading Data: ([1-9][0-9]*)/\1 bytes fetched' "$SERIAL_LOG"
+    if grep -Eq 'Reading System:|System snapshot read failed' "$SERIAL_LOG"; then
+        echo 'missed the USB removal window' >&2
+        exit 1
+    fi
+    python3 -B "$ROOT/scripts/check-display.py" "$WORK/display.qmp" --remove-boot-media | tee "$evidence/removal.log"
+    for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
+        grep -Fq '[mBoot] System snapshot read failed ' "$SERIAL_LOG" && break
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    cp "$SERIAL_LOG" "$evidence/serial.log"
+    grep -F '[mBoot] System snapshot read failed ' "$evidence/serial.log"
+    if grep -Eq 'Reading System:|USB handoff|input device active|starting mDriver Linux' "$evidence/serial.log"; then
+        echo 'unexpected handoff after USB removal' >&2
+        exit 1
+    fi
+    sha256sum --check "$evidence/inputs.sha256"
+    (cd "$evidence" && sha256sum inputs.sha256 environment.txt removal.log serial.log > SHA256SUMS)
+    echo 'USB media loss: PASS'
+    exit 0
 fi
 
 wait_for_quarantine() {
@@ -1164,16 +1196,7 @@ if [[ $PROTECTED == 1 ]]; then
                 grep -Fxq "[mBoot] selected signed input requester $selected"$'\r' "$SERIAL_LOG"
             fi
             grep -Fxq "[mBoot] xHCI $selected BAR0 offset=0 bytes=12288 interrupts=2 MSI-X reserved"$'\r' "$SERIAL_LOG"
-            handoff="shared media=$selected"
-            if [[ $media_bus == media ]]; then
-                handoff="dedicated media=0018"
-            fi
-            awk -v expected="USB handoff $handoff root-port=0 input=$selected System+Data verified; firmware released" '
-                /System snapshot verified at LBA/ { snapshot=NR }
-                /USB handoff/ { if (!snapshot || !index($0,expected) || handoff++) bad=1 }
-                /input device active for Driver 6/ { if (handoff != 1) bad=1 }
-                END { exit (bad || handoff != 1) }
-            ' "$SERIAL_LOG" || { echo 'USB controller handoff not verified' >&2; exit 1; }
+            python3 -B "$ROOT/scripts/usb_handoff.py" "$SERIAL_LOG" "$selected" "$media_bus" "$VERSION"
             grep -Fq '[mBoot] starting mDriver Linux' "$SERIAL_LOG"
             grep -Fq '[mBoot] input device active for Driver 6' "$SERIAL_LOG"
             grep -Fq '[mBoot] Driver 6 reported input ready' "$SERIAL_LOG"

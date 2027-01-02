@@ -265,7 +265,10 @@ if __name__ == "__main__":
                 raise RuntimeError("invalid QMP greeting")
             execute(stream, "qmp_capabilities")
             path = endpoint.with_suffix(".ppm")
-            if len(sys.argv) == 2:
+            if sys.argv[2:] == ["--remove-boot-media"]:
+                execute(stream, "device_del", id="boot-media")
+                print("USB: requested boot media removal during System read")
+            elif len(sys.argv) == 2:
                 verify(stream, path)
             elif sys.argv[2:] in (["--live"], ["--live-hid"], ["--live-disconnect"]):
                 disconnect = sys.argv[2] == "--live-disconnect"

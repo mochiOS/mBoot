@@ -196,7 +196,7 @@ def check_input_interrupts(lines, msi, serial):
         raise ValueError('missing interrupt delivery')
 
 
-def input_pair_test(msi=False):
+def input_pair_test(msi=False, media_loss=False):
     project = Path(__file__).resolve().parents[1]
     root = project.parent
     sys.path.insert(0, str(root / 'tools/mdp/src'))
@@ -223,7 +223,16 @@ def input_pair_test(msi=False):
                    HV_SERIAL_LOG=str(report / 'serial.log'))
         env['HV_USB_PEER_MSI'] = '1' if msi else '0'
         env.setdefault('HV_CPUS', '2')
-        subprocess.run(['bash', project / 'scripts/test-image.sh'], env=env, check=True)
+        test = ['bash', project / 'scripts/test-image.sh']
+        if media_loss:
+            loss = report / 'media-loss'
+            loss.mkdir()
+            env_loss = dict(env, HV_USB_MEDIA_LOSS='1', HV_SERIAL_LOG=str(loss / 'serial.log'))
+            subprocess.run(test, env=env_loss, check=True)
+
+        # 同じ署名済みイメージで正常起動と割り込みの配送も検査する。
+        env['HV_USB_MEDIA_LOSS'] = '0'
+        subprocess.run(test, env=env, check=True)
 
     # QEMU の終了後に末尾まで検査し、入力操作と同じ記録先に残す。
     trace, = report.glob('usb-hid.*/interrupts.log')
@@ -285,7 +294,9 @@ if __name__ == '__main__':
         input_pair_test()
     elif sys.argv[1:] == ['--input-msi-test']:
         input_pair_test(msi=True)
+    elif sys.argv[1:] == ['--input-media-loss-test']:
+        input_pair_test(media_loss=True)
     elif len(sys.argv) == 1:
         main()
     else:
-        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test | --input-msi-test]')
+        raise SystemExit('usage: build-mdp.py [--hardware-profile | --input-pair-test | --input-msi-test | --input-media-loss-test]')
