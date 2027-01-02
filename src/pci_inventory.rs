@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 use core::{fmt::Write, ptr};
 use mboot::{
-    iommu::IommuTopology,
+    iommu::{IommuTopology, PhysicalRoute},
     pci::inventory::{scope, Header},
 };
 use uefi::proto::{
@@ -340,19 +340,30 @@ impl Inventory {
             return false;
         };
         let unit = device.ivhd.and_then(Result::ok);
-        let verified = found.next().is_none()
-            && target.segment == 0
-            && topology.physical_scope(target.requester, unit)
-            && device.path != "missing-or-invalid"
-            && device.header.as_ref().is_ok_and(|header| {
+        if found.next().is_some() || target.segment != 0 || device.path == "missing-or-invalid"
+            || !device.header.as_ref().is_ok_and(|header| {
                 target.matches_physical(device.segment, device.rid, header.id, header.class)
-            });
-        if let (true, Some(id)) = (verified, unit) {
-            super::serial::print(format_args!(
-                "[mBoot] AMD-Vi requester={:04x} IVHD={:04x} scope verified\n", device.rid, id
-            ));
+            })
+        {
+            return false;
         }
-        verified
+
+        let rid = device.rid;
+        match topology.physical_route(rid, unit) {
+            Ok(PhysicalRoute::Ivhd(id)) => super::serial::print(format_args!(
+                "[mBoot] AMD-Vi requester={rid:04x} IVHD={id:04x} scope verified\n"
+            )),
+            Ok(PhysicalRoute::Drhd(index)) => super::serial::print(format_args!(
+                "[mBoot] VT-d requester={rid:04x} DRHD={index} scope verified\n"
+            )),
+            Err(reason) => {
+                super::serial::print(format_args!(
+                    "[mBoot] DMA requester={rid:04x} scope rejected: {reason}\n"
+                ));
+                return false;
+            }
+        }
+        true
     }
 
     pub fn record_ivhd(&mut self, unit: u16, first: u16, last: u16) {

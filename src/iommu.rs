@@ -184,6 +184,12 @@ pub enum IommuKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalRoute {
+    Ivhd(u16),
+    Drhd(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IommuUnit {
     pub segment: u16,
     pub register_base: u64,
@@ -327,21 +333,33 @@ impl IommuTopology {
         None
     }
 
-    /// 既知の領域だけで物理機能を隔離できる場合に限る。
+    /// 物理機能の担当を照合する。VT-d の番号は今回の起動内でのみ有効。
+    pub fn physical_route(&self, requester: u16, ivhd: Option<u16>) -> Result<PhysicalRoute, &'static str> {
+        if let Some(reason) = self.physical_rejection() {
+            return Err(reason);
+        }
+        if self.reserved_mappings().iter().any(|r| r.segment == 0 && r.requester == requester) {
+            return Err("firmware DMA reservation");
+        }
+        if self.kind == IommuKind::IntelVtd {
+            return self.intel_unit(requester).map(PhysicalRoute::Drhd)
+                .ok_or("no unique VT-d unit");
+        }
+
+        let unit = ivhd.ok_or("missing or ambiguous IVHD scope")?;
+        if ivhd != self.amd_unit_id || unit == u16::MAX || unit == requester {
+            return Err("invalid IVHD unit");
+        }
+        if self.aliases[..self.alias_count].iter().any(|alias| {
+            (alias.first..=alias.last).contains(&requester) || requester == alias.target
+        }) {
+            return Err("DMA alias source or target");
+        }
+        Ok(PhysicalRoute::Ivhd(unit))
+    }
+
     pub fn physical_scope(&self, requester: u16, ivhd: Option<u16>) -> bool {
-        if self.physical_rejection().is_some()
-            || self.reserved_mappings().iter().any(|r| r.segment == 0 && r.requester == requester)
-        {
-            return false;
-        }
-        match self.kind {
-            IommuKind::AmdVi => ivhd == self.amd_unit_id
-                && ivhd.is_some_and(|id| id != u16::MAX && id != requester)
-                && !self.aliases[..self.alias_count].iter().any(|alias| {
-                    (alias.first..=alias.last).contains(&requester) || requester == alias.target
-                }),
-            IommuKind::IntelVtd => self.intel_unit(requester).is_some(),
-        }
+        self.physical_route(requester, ivhd).is_ok()
     }
 
     fn direct_intel_layout(&self) -> bool {
@@ -3122,6 +3140,8 @@ mod tests {
         let mut topology = parse_dmar(&table).unwrap();
         assert_eq!(topology.initial_mappings().len(), 1);
         assert_eq!(topology.intel_unit(0x10), Some(0));
+        assert_eq!(topology.physical_route(0x10, None), Err("firmware DMA reservation"));
+        assert_eq!(topology.physical_route(0xa0, None), Ok(PhysicalRoute::Drhd(1)));
         assert_eq!(topology.select_intel_input(0x10), Err(Error::ReservedDevice));
         assert_eq!(topology.select_intel_input(0xa0), Ok(1));
         assert!(topology.initial_mappings().is_empty());
@@ -3331,6 +3351,7 @@ mod tests {
         }
         finish_table(&mut table, b"IVRS");
         let mut topology = parse_ivrs(&table).unwrap();
+        assert_eq!(topology.physical_route(0x38, Some(0x18)), Ok(PhysicalRoute::Ivhd(0x18)));
         assert!(topology.physical_scope(0x38, Some(0x18)));
         assert!(!topology.physical_scope(0x38, None));
         assert!(!topology.physical_scope(0x38, Some(0x19)));
