@@ -404,7 +404,7 @@ pub fn iommu_register_failure(requester: u16, status: u32, fault: u32, root: u64
 pub fn iommu_register_state(_requester: u16, _status: u32, _fault: u32, _root: u64) {}
 
 pub fn iommu_initialization_failure(detail: &[u8]) {
-    show(b"MBOOT", b"IOMMU ERROR");
+    show(b"", b"IOMMU ERROR");
     draw_detail(detail, 2);
 }
 
@@ -493,6 +493,46 @@ pub fn mdriver_dma_map_failure(requester: u16, detail: &[u8]) {
     draw_detail(detail, 3);
 }
 
+fn pci_failure(rid: u16, check: &str, reason: &str) {
+    use core::fmt::Write;
+
+    let mut stage = mboot::boot_log::ProbeReport::new();
+    let _ = write!(stage, "詳細   PCI {:02x}:{:02x}.{}   /   {check}",
+        rid >> 8, (rid >> 3) & 31, rid & 7);
+    DISPLAY_MODE.store(2, Ordering::Release);
+    with_surface(|s| {
+        Diagnostic::failure(s, "Error 10", stage.text(), reason, "機器の設定を確認できませんでした。");
+        Diagnostic::detail(s, 1, "", "この画面を撮影してください。");
+    });
+}
+
+pub fn pci_probe_failure(rid: u16, error: crate::pci::PciError) {
+    let mut reason = mboot::boot_log::ProbeReport::new();
+    let _ = error.describe_probe(crate::pci::last_bar_probe_failure(), &mut reason);
+    pci_failure(rid, "Resource probe", reason.text());
+}
+
+pub fn pci_window_failure(rid: u16, error: crate::pci::WindowError) {
+    use crate::pci::WindowError::*;
+    let reason = match error {
+        RequesterMismatch => "PCI device mismatch",
+        AlreadyAssigned => "Device already assigned",
+        DmaSizeMismatch => "DMA size mismatch",
+        MissingPcie => "PCIe capability missing",
+        MissingFunctionReset => "Function reset unavailable",
+        MissingMsi => "MSI unavailable",
+        MissingMsix => "MSI-X unavailable",
+        MsixOnMsiOnlyContract => "MSI-X conflicts with MSI policy",
+        MsiEnabled => "MSI already enabled",
+        InvalidCapability => "Invalid PCI capability",
+        InterruptCountMismatch => "Interrupt count mismatch",
+        InputRegisterRange => "Input registers outside BAR",
+        BarLayout => "BAR layout mismatch",
+        SignedRegionMismatch => "Signed region mismatch",
+    };
+    pci_failure(rid, "Resource window", reason);
+}
+
 /// Firmware services and the allocator may no longer be available here.
 pub fn halt_failure(code: u8, stage: &str, error: mboot::Error) {
     use core::fmt::Write;
@@ -504,10 +544,10 @@ pub fn halt_failure(code: u8, stage: &str, error: mboot::Error) {
     let mut reason = mboot::boot_log::ProbeReport::new();
     let _ = write!(reason, "{error:?}");
     let hint = match error {
-        mboot::Error::DeviceQuarantineFailed if stage == "Multiple signed USB controllers" =>
-            "More than one USB controller matches the signed policy.",
         mboot::Error::DeviceQuarantineFailed if stage.contains("USB") || stage.contains("xHCI") =>
             "外付け機器を減らし、別の USB 端子で試してください。",
+        mboot::Error::DeviceQuarantineFailed =>
+            "機器の設定を確認できませんでした。",
         mboot::Error::VirtualizationDisabled =>
             "UEFI 設定で CPU の仮想化が有効か確認してください。",
         mboot::Error::UnsupportedIommu | mboot::Error::IommuInitializationFailed =>
@@ -549,12 +589,17 @@ pub fn failure(code: u8) {
     let mut label = *b"Error 00";
     label[6] += (code / 10) % 10;
     label[7] += code % 10;
-    show(b"mBoot", &label);
-    draw_detail(reason.as_bytes(), 1);
+    DISPLAY_MODE.store(2, Ordering::Release);
+    let hint = match code {
+        2 | 3 | 7 | 8 => "起動メディアの内容を確認してください。",
+        _ => "この画面を撮影してください。",
+    };
+    with_surface(|s| Diagnostic::failure(s, core::str::from_utf8(&label).unwrap_or("Error"),
+        "詳細", reason, hint));
 }
 
 pub fn pci_dma_failure(requester: u16) {
-    show(b"MBOOT", b"PCI DMA");
+    show(b"", b"PCI DMA");
     draw_hex(u64::from(requester), 2);
 }
 
@@ -562,23 +607,20 @@ pub fn boot_failure(stage: &str, status: uefi::Status) {
     if DISPLAY_MODE.swap(2, Ordering::AcqRel) != 2 {
         let mut code = *b"UEFI 00000000";
         write_hex_u32(&mut code[5..], status.0 as u32);
-        with_surface(|s| Diagnostic::failure(s, "Startup failed", stage,
-            core::str::from_utf8(&code).unwrap_or("UEFI error"), "Boot services are still active."));
+        with_surface(|s| Diagnostic::failure(s, "", stage,
+            core::str::from_utf8(&code).unwrap_or("UEFI error"), "この画面を撮影してください。"));
     }
     draw_detail(b"Press Esc to return to firmware", 5);
 }
 
 pub fn pci_isolation_failure(reason: &str, rid: u16, peer: Option<u16>) {
-    DISPLAY_MODE.store(2, Ordering::Release);
-    with_surface(|s| Diagnostic::failure(s, "Error 10", reason,
-        "DeviceQuarantineFailed", "PCI isolation could not be verified."));
-    for (index, id) in [Some(rid), peer].into_iter().flatten().enumerate() {
-        let mut text = *b"PCI 00:00.0";
-        write_hex_u8(&mut text[4..6], (id >> 8) as u8);
-        write_hex_u8(&mut text[7..9], ((id >> 3) & 31) as u8);
-        text[10] += (id & 7) as u8;
-        draw_detail(&text, index + 2);
+    use core::fmt::Write;
+    let mut detail = mboot::boot_log::ProbeReport::new();
+    let _ = detail.write_str(reason);
+    if let Some(id) = peer {
+        let _ = write!(detail, " / PCI {:02x}:{:02x}.{}", id >> 8, (id >> 3) & 31, id & 7);
     }
+    pci_failure(rid, "Isolation", detail.text());
 }
 
 pub fn input_choice(index: usize, count: usize, rid: u16, id: u32) {
@@ -672,12 +714,12 @@ fn write_hex_u32(output: &mut [u8], value: u32) {
 }
 
 pub fn vmcs_failure(field: u64) {
-    show(b"MBOOT", b"VMCS");
+    show(b"", b"VMCS");
     draw_hex(field, 2);
 }
 
 pub fn vm_entry_failure(instruction_error: u64) {
-    show(b"MBOOT", b"VMX");
+    show(b"", b"VMX");
     draw_hex(instruction_error, 2);
 }
 
@@ -698,7 +740,7 @@ fn draw_hex(value: u64, y: usize) {
 fn show(title: &[u8], status: &[u8]) {
     DISPLAY_MODE.store(2, Ordering::Release);
     let _ = with_surface(|s| Diagnostic::paint(
-        s, core::str::from_utf8(title).unwrap_or("mBoot"),
+        s, core::str::from_utf8(title).unwrap_or(""),
         core::str::from_utf8(status).unwrap_or("Error"),
     ));
 }

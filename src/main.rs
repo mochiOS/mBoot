@@ -1710,7 +1710,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         let mut descriptor = unsafe { pci::probe_descriptor(policy.requester()) }
             .unwrap_or_else(|error| {
                 serial::print(format_args!("[mBoot] PCI {:04x} probe rejected: {:?}\n", policy.requester(), error));
-                halt_with_error("PCI resource probe", mboot::Error::DeviceQuarantineFailed)
+                display::pci_probe_failure(policy.requester(), error);
+                halt()
             });
         let bytes = prepared_domains[direct_indices[slot]].nested_pages.guest_pages as u64 * 4096;
         let observed = unsafe { descriptor.inspect_window(policy, bytes) }
@@ -1718,7 +1719,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 serial::print(format_args!(
                     "[mBoot] PCI {:04x} window rejected: {:?}\n", policy.requester(), reason
                 ));
-                halt_with_error("PCI resource window", mboot::Error::DeviceQuarantineFailed)
+                display::pci_window_failure(policy.requester(), reason);
+                halt()
             });
         if policy.single_msi() {
             serial::print(format_args!("[mBoot] PCI {:04x} bytes={} single MSI reserved\n",
@@ -5692,6 +5694,7 @@ fn claim_pci_device(
                 pci::PciError::DeviceNotReady => b"POWER STATE ERROR",
                 pci::PciError::UnsupportedHeader => b"HEADER ERROR",
                 pci::PciError::UnsupportedBar => b"BAR TYPE ERROR",
+                pci::PciError::MissingMemoryBar => b"NO MEMORY BAR",
                 pci::PciError::InvalidBar => b"BAR VALUE ERROR",
                 pci::PciError::DeviceWindowExhausted => b"WINDOW ERROR",
                 pci::PciError::InterruptUnavailable => b"IRQ ERROR",

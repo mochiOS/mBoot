@@ -275,11 +275,45 @@ pub enum PciError {
     UnsupportedHeader,
     DeviceNotReady,
     UnsupportedBar,
+    MissingMemoryBar,
     InvalidBar,
     DeviceWindowExhausted,
     InterruptUnavailable,
     RegisterWriteFailed,
     QuarantineLost,
+}
+
+impl PciError {
+    /// Format the failed check without exposing physical addresses on screen.
+    pub fn describe_probe(self, bar: Option<BarProbeFailure>, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let reason = match self {
+            Self::InvalidRequester => "Device not found",
+            Self::InvalidState => "Invalid PCI configuration",
+            Self::UnsupportedHeader => "Unsupported PCI header",
+            Self::DeviceNotReady => "Power state D0 not confirmed",
+            Self::UnsupportedBar => "Unsupported BAR type",
+            Self::MissingMemoryBar => "No usable memory BAR",
+            Self::InvalidBar => {
+                if let Some(bar) = bar {
+                    let detail = match bar.reason {
+                        BAR_FAILURE_ADDRESS_ZERO => "no address assigned",
+                        BAR_FAILURE_ADDRESS_ALIGNMENT => "misaligned address",
+                        BAR_FAILURE_LENGTH => "invalid size",
+                        BAR_FAILURE_RANGE_OVERFLOW => "range overflow",
+                        BAR_FAILURE_ADDRESS_WIDTH => "invalid address width",
+                        _ => "invalid range",
+                    };
+                    return write!(out, "BAR {}: {}", bar.index, detail);
+                }
+                "Invalid BAR"
+            }
+            Self::DeviceWindowExhausted => "Device window full",
+            Self::InterruptUnavailable => "MSI and MSI-X unavailable",
+            Self::RegisterWriteFailed => "Register write failed",
+            Self::QuarantineLost => "Device isolation lost",
+        };
+        out.write_str(reason)
+    }
 }
 
 /// リセット後の構成読み取り成功だけでは、旧データの消去は証明できない。
@@ -1371,9 +1405,10 @@ pub unsafe fn probe_descriptor(requester: u16) -> Result<PciDescriptor, PciError
             descriptor.bar_count += 1;
             index += if is_64 { 2 } else { 1 };
         }
-        if descriptor.bar_count == 0
-            || (descriptor.msi_capability == 0 && descriptor.msix_capability == 0)
-        {
+        if descriptor.bar_count == 0 {
+            return Err(PciError::MissingMemoryBar);
+        }
+        if descriptor.msi_capability == 0 && descriptor.msix_capability == 0 {
             return Err(PciError::InterruptUnavailable);
         }
         Ok(descriptor)
@@ -2257,6 +2292,23 @@ unsafe fn write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_report_distinguishes_missing_resources_and_redacts_addresses() {
+        let bar = BarProbeFailure {
+            index: 2, reason: BAR_FAILURE_ADDRESS_ALIGNMENT,
+            low: 123, high: 456, mask_low: 0, mask_high: 0,
+        };
+        for (error, expected) in [
+            (PciError::InvalidBar, "BAR 2: misaligned address"),
+            (PciError::MissingMemoryBar, "No usable memory BAR"),
+            (PciError::InterruptUnavailable, "MSI and MSI-X unavailable"),
+        ] {
+            let mut report = crate::boot_log::ProbeReport::new();
+            error.describe_probe(Some(bar), &mut report).unwrap();
+            assert_eq!(report.text(), expected);
+        }
+    }
 
     #[test]
     fn device_clock_separates_expiry_from_reset_wait() {
