@@ -87,7 +87,7 @@ run_boot() {
     if [[ -n $evidence && ( $suite == data-directory-update || $suite == data-directory-extent || $content == true ) ]]; then
         initial=$(directory_hash directory-before)
     fi
-    HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
+    HV_SYSTEM_TRIAL="$trial" HV_SYSTEM_EVIDENCE="$evidence" bash scripts/test-image.sh "$@"
     grep -Fq '[mBoot] UEFI SecureBoot=1 SetupMode=0' "$HV_SERIAL_LOG"
     if [[ -n $initial ]]; then
         printf '%s\n' "$initial" >> "$evidence/sha256"
@@ -1072,7 +1072,8 @@ for boot in 1 2; do
         exit 0
     fi
     previous=$current
-    if [[ $boot == 1 && ( $suite == data || $suite == data-directory-reserved || $suite == display || $suite == input ) ]]; then
+    if [[ $boot == 1 && ( $suite == data || $suite == data-directory-reserved || $suite == display ||
+            $suite == input || $suite == desktop || $suite == input-desktop || $suite == objects-desktop ) ]]; then
         # 同期前に VM が停止したときは、未検査の ext4 を読み取り専用で再起動する。
         state=$(od -An -tu2 -j 1082 -N 2 "$HV_DATA_VOLUME")
         echo "Data ext4 state: $state"

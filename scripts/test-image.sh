@@ -1310,7 +1310,8 @@ if [[ $VERSION == 8 || $VERSION == 9 ]]; then
             15) screen=--login ;;
             17)
                 screen=--desktop
-                if [[ $VERSION == 9 ]]; then screen=--input; fi
+                # 追加の読み取り専用起動では警告が入力を受け取る。通常の 2 回は両方で操作を確認する。
+                if [[ $VERSION == 9 && ${HV_SYSTEM_TRIAL:-} != unclean ]]; then screen=--input; fi
                 ;;
             *) exit 2 ;;
         esac
