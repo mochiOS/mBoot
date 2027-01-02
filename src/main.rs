@@ -2275,6 +2275,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     let mut lease: Option<mboot::effect::lease::Lease> = None;
     #[cfg(feature = "ea-protected")]
     let mut review_time = ea_lease::ReviewTime::default();
+    #[cfg(feature = "ea-protected")]
+    let mut renewals = ea_lease::Renewals::default();
     #[cfg(feature = "ea-window-idle-test")]
     let mut deferred = [false; mboot::manifest::MAX_DOMAIN_COUNT];
     #[cfg(feature = "ea-window-idle-test")]
@@ -2715,6 +2717,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         let review = if let (Some(limit), Some(ipm)) = (lease.as_mut(), ipm_index) {
             let available = completed.is_none() && !runnable[ipm];
             if let Some(ticket) = available.then(|| limit.begin(window_time)).flatten() {
+                renewals.begin(timer::now());
                 let sent = ea_lease::request(
                     &runtime_domains, ipm, surface.as_ref(), &inputs, dma_remapper.as_ref(),
                     &pci_assignments, &quarantine,
@@ -3188,7 +3191,12 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                 limit.reject_device(timer::now());
                 continue;
             }
-            if limit.decide(timer::now(), epoch, serial, true) && serial == 1 {
+            let decision = timer::now();
+            if !limit.decide(decision, epoch, serial, true) {
+                continue;
+            }
+            renewals.accepted(decision, &review_time);
+            if serial == 1 {
                 serial::print(format_args!("[mBoot] IPM renewed device lease\n"));
                 #[cfg(feature = "ea-window-idle-test")]
                 {
@@ -3619,6 +3627,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             let fault = dma_remapper.as_ref().is_none_or(|dma| unsafe { dma.device_fault(true) });
             let mut wait = pending_quarantine.take().unwrap();
             if let Some(reason) = wait.confirmed_reason(fault) {
+                renewals.report(device_ticks_per_ms);
                 for cause in wait.additional_reasons() {
                     serial::print(format_args!("[mBoot] additional quarantine cause: {}\n", cause.label()));
                 }

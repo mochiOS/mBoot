@@ -403,7 +403,7 @@ fi
 
 wait_for_quarantine() {
     for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
-        grep -Fq '[mBoot] IPM confirmed device quarantine' "$SERIAL_LOG" && break
+        grep -Fq "${1:-[mBoot] IPM confirmed device quarantine}" "$SERIAL_LOG" && break
         kill -0 "$QEMU_PID" 2>/dev/null || break
         sleep 0.1
     done
@@ -599,7 +599,7 @@ fi
 
 if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
     [[ $VERSION == 9 ]] || exit 2
-    wait_for_quarantine
+    wait_for_quarantine '[mBoot] stopped at lease expired'
     if [[ $1 == --window-idle ]]; then
         awk '
             /IPM reserved display device/ { reserved=1 }
@@ -626,7 +626,18 @@ if [[ ${1:-} == --window-timeout || ${1:-} == --window-idle ]]; then
         /IPM quarantined group/ { if (order != 5) bad=1; groups = groups ($NF + 0) }
         /IPM quarantined Data volume/ { if (groups != "35") bad=1; step(6) }
         /IPM confirmed device quarantine/ { step(7) }
-        END { if (bad || order != 7 || display != 1 || input != 1 || limit != 1) exit 1 }
+        /\] renewal serial=/ {
+            sub(/\r$/, "")
+            if (order != 7 || totals || $0 !~ /^\[mBoot\] renewal serial=[1-9][0-9]* elapsed=[1-9][0-9]* ipm=[1-9][0-9]*$/) bad=1
+            split($3, ticket, "="); split($4, elapsed, "="); split($5, ipm, "=")
+            if (ticket[2] + 0 != ++reviews || ipm[2] + 0 > elapsed[2] + 0) bad=1
+        }
+        /\] renewals ticks/ {
+            sub(/\r$/, "")
+            if (order != 7 || totals++ || !reviews || $3 !~ /^ticks\/ms=[1-9][0-9]*$/ ||
+                $4 != "accepted=" reviews || $5 != "saved=" reviews) bad=1
+        }
+        END { if (bad || order != 7 || display != 1 || input != 1 || limit != 1 || totals != 1) exit 1 }
     ' "$SERIAL_LOG" || { tail -65 "$SERIAL_LOG"; exit 1; }
     check_group_stop
     check_shutdown_time

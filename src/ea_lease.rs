@@ -38,6 +38,42 @@ impl ReviewTime {
     }
 }
 
+// 再認可中は出力も動的確保も行わない。満杯なら総件数だけを更新する。
+#[derive(Default)]
+pub struct Renewals {
+    start: u64,
+    count: u64,
+    samples: [(u64, u64); 32],
+}
+
+impl Renewals {
+    pub fn begin(&mut self, now: u64) {
+        self.start = now;
+    }
+
+    pub fn accepted(&mut self, now: u64, review: &ReviewTime) {
+        if let Some(sample) = self.samples.get_mut(self.count as usize) {
+            *sample = (now.saturating_sub(self.start), review.total);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    pub fn report(&self, rate: u64) {
+        if self.count == 0 {
+            return;
+        }
+        let saved = self.samples.len().min(self.count as usize);
+        for (index, (elapsed, ipm)) in self.samples[..saved].iter().enumerate() {
+            super::serial::print(format_args!(
+                "[mBoot] renewal serial={} elapsed={} ipm={}\n", index + 1, elapsed, ipm
+            ));
+        }
+        super::serial::print(format_args!(
+            "[mBoot] renewals ticks/ms={} accepted={} saved={}\n", rate, self.count, saved
+        ));
+    }
+}
+
 // 期限切れと VM 障害で同じ起点を使い、診断出力の時間を含めない。
 pub fn report_cutoff(rate: u64, sample: super::pci_shutdown::Cutoff, shared: u64) {
     let super::pci_shutdown::Cutoff { start, masked, detached: dma } = sample;
