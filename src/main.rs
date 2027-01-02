@@ -4239,6 +4239,9 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             continue;
         }
         if vm_exit.hypercall_number == HypercallNumber::Shutdown as u64 {
+            if ipm_index == Some(index) && vm_exit.arg0 != 0 && vm_exit.arg0 <= 255 {
+                serial::print(format_args!("[mBoot] IPM stopped with status {}\n", vm_exit.arg0));
+            }
             #[cfg(feature = "ea-data-trace")]
             if ipm_index == Some(index) && vm_exit.arg0 == 142 && vm_exit.arg1 == 0 && vm_exit.arg2 == 0 {
                 serial::print(format_args!("[mBoot] IPM refused unbound Data directory\n"));
@@ -4722,11 +4725,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             }
             number if number == HypercallNumber::ConsoleWrite as u64 => handle_console_write(
                 runtime.domain.id(),
-                matches!(
-                    runtime.domain.role(),
-                    DomainRole::System | DomainRole::Hardware
-                ),
-                runtime.domain.role() == DomainRole::Hardware,
+                runtime.domain.role(),
+                runtime.image_format,
                 runtime.domain.nested_pages(),
                 vm_exit.arg0,
                 vm_exit.arg1,
@@ -5460,8 +5460,8 @@ fn notify_system_domain(runtime_domains: &mut [RuntimeDomain]) {
 
 fn handle_console_write(
     domain_id: DomainId,
-    allow_display: bool,
-    allow_device_status: bool,
+    role: DomainRole,
+    format: ManifestImageFormat,
     memory: &NestedPageTable,
     address: u64,
     len: u64,
@@ -5479,7 +5479,15 @@ fn handle_console_write(
     // SAFETY: `guest_host_address` checked the complete immutable guest range and
     // the vCPU is stopped for the duration of this read.
     let bytes = unsafe { core::slice::from_raw_parts(host_address as *const u8, len as usize) };
+    let allow_display = matches!(role, DomainRole::System | DomainRole::Hardware);
+    let allow_device_status = role == DomainRole::Hardware;
     if !SERIAL_DIAGNOSTICS {
+        // Diagnostic only. A guest report never grants authority or changes its state.
+        if role == DomainRole::Application && format == ManifestImageFormat::LinuxPvh
+            && detail == 0 && bytes == b"mochiOS Linux application init started\n"
+        {
+            serial::print(format_args!("[Domain {}] mochiOS Linux application init started\n", domain_id.get()));
+        }
         if allow_display && !allow_device_status && detail == 0
             && bytes == b"IPM application message received\n"
         {

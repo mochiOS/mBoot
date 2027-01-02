@@ -32,6 +32,29 @@ sign_module() {
 }
 
 unset MBOOT_TEST_SYSTEM_PRIOR_EPOCH
+
+if [[ ${2:-} == linux-application-test ]]; then
+    sign_module process
+    export HV_CONFIG="$PWD/config/qemu-linux-application.toml"
+    export HV_TIMEOUT_SECONDS=90 HV_MEMORY_MIB=2048
+    # Keep the test signing key outside the image builder. The second pass
+    # must reproduce the signed manifest exactly, including the IPM module.
+    export MBOOT_OUTPUT_DIR="$work/output" MBOOT_IPM_MODULES="$work/process.bundle"
+    export MBOOT_MOCHIOS_INITFS="$MOCHIOS_INITFS" MBOOT_MOCHIOS_SYSTEM_ELF="$MOCHIOS_SYSTEM_ELF"
+    bash scripts/development-image.sh system-pages perl scripts/build-image.pl \
+        --config "$HV_CONFIG" --system-dir "$MOCHIOS_SYSTEM_DIR" --mnu-dir "$MNU_DIR" \
+        --manifest-only --output "$work/LAUNCH.MF"
+    export MBOOT_TRANSFER_KEY="$work/transfer.der" MBOOT_TRANSFER_SIGNATURE="$work/transfer.sig"
+    openssl genpkey -algorithm ED25519 -out "$work/transfer.pem"
+    openssl pkey -in "$work/transfer.pem" -pubout -outform DER -out "$MBOOT_TRANSFER_KEY"
+    openssl pkeyutl -sign -rawin -inkey "$work/transfer.pem" -in "$work/LAUNCH.MF" -out "$MBOOT_TRANSFER_SIGNATURE"
+    rm -f -- "$work/transfer.pem"
+    bash scripts/development-image.sh system-pages "$make" image-test CONFIG="$HV_CONFIG" \
+        IPM_MODULES="$work/process.bundle" OUTPUT_DIR="$work/output" \
+        IMAGE="$work/output/mochiOS.img" PXE_DIR="$work/output/pxe" UEFI_NET_DIR= \
+        MOCHIOS_SYSTEM_ELF="${MOCHIOS_SYSTEM_ELF:?Linux application System required}"
+    exit 0
+fi
 evidence=$work
 if [[ -n ${EA_EVIDENCE_DIR:-} ]]; then
     mkdir -p -- "$EA_EVIDENCE_DIR"

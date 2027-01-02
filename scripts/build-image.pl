@@ -15,6 +15,7 @@ use MbootConfig qw(read_mboot_config data_policy_body);
 use Digest::SHA qw(sha256_hex);
 
 my ($config_file, $mnu_dir, $system_dir, $output_file, $pxe_output, $uefi_net_output);
+my ($system_only, $manifest_only);
 while (@ARGV) {
     my $argument = shift @ARGV;
     if ($argument eq '--config') {
@@ -25,6 +26,12 @@ while (@ARGV) {
     }
     elsif ($argument eq '--system-dir') {
         $system_dir = shift @ARGV;
+    }
+    elsif ($argument eq '--manifest-only') {
+        $manifest_only = 1;
+    }
+    elsif ($argument eq '--system-only') {
+        $system_only = 1;
     }
     elsif ($argument eq '--output') {
         $output_file = shift @ARGV;
@@ -40,7 +47,7 @@ while (@ARGV) {
     }
 }
 defined $config_file && defined $mnu_dir && defined $system_dir && defined $output_file
-    or die "usage: $0 --config FILE --mnu-dir DIR --system-dir DIR --output FILE [--pxe-output DIR] [--uefi-net-output DIR]\n";
+    or die "usage: $0 --config FILE --mnu-dir DIR --system-dir DIR --output FILE [--system-only|--manifest-only] [--pxe-output DIR] [--uefi-net-output DIR]\n";
 
 $config_file = absolute_existing($config_file);
 $mnu_dir = absolute_existing($mnu_dir);
@@ -53,6 +60,8 @@ defined $pxe_output && $pxe_output eq '/'
     and die "PXE output directory must not be the filesystem root\n";
 defined $uefi_net_output && $uefi_net_output eq '/'
     and die "UEFI network output directory must not be the filesystem root\n";
+die "select a single output type\n" if ($manifest_only && $system_only)
+    || (($manifest_only || $system_only) && (defined $pxe_output || defined $uefi_net_output));
 my $config = read_mboot_config($config_file);
 check_data_policy($config);
 
@@ -161,7 +170,9 @@ my $prebuilt_system = $ENV{MBOOT_MOCHIOS_SYSTEM_ELF};
 my $probe_feature = $config->{application_share} ? 'domain-share' :
     $config->{application_messages} ? 'domain-ipc' :
     $config->{process_control} ? 'domain-resident' : 'domain-probes';
-my $system_feature = $config->{application_share} ? 'system-process-share' :
+my $linux_application = grep { $_->{image} eq 'linux-application' } @{$config->{domains}};
+my $system_feature = $linux_application ? 'system-linux-application' :
+    $config->{application_share} ? 'system-process-share' :
     $config->{application_messages} ? 'system-process-ipc' :
     $config->{process_control} ? 'system-process-control' :
     $config->{process_create} ? 'system-process' :
@@ -169,6 +180,7 @@ my $system_feature = $config->{application_share} ? 'system-process-share' :
     $config->{memory_transfer} ? 'system-transfer' :
     ($config->{mnu_queries} || $config->{mnu_effects}) ? 'system-query' : 'system-domain';
 my $process_test = $ENV{MBOOT_TEST_SYSTEM_PROCESS} // '0';
+die "Linux application cannot use native process probes\n" if $linux_application && $process_test ne '0';
 if ($config->{application_channels}) {
     $process_test =~ /\A[01789]\z/ or die "unsupported combined application test\n";
     $probe_feature .= ',domain-ipc';
@@ -238,6 +250,26 @@ if ($query_test) {
         or die "query test requires a source-built System with only ::ipm::Queries::count\n";
     $system_feature = 'system-query-test';
     $features .= ',ea-system-query-test';
+}
+# Build the exact System ELF before measuring its pages for the signed image.
+sub build_system {
+    run_env(
+        { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
+        $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
+        '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
+        '--no-default-features', '--features', $system_feature,
+        '--bin', 'mochios-system',
+        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu.path="$mnu_dir"},
+        @mnu_patches,
+    );
+}
+
+if ($system_only) {
+    !length($prebuilt_system // '') && grep({ $_->{image} eq 'mochios-system' } @{$config->{domains}})
+        or die "System build requires a source-built System domain\n";
+    build_system();
+    copy($domain_images{'mochios-system'}->{path}, $output_file) or die "copy System ELF: $!\n";
+    exit 0;
 }
 if (defined $prebuilt_system && length $prebuilt_system) {
     $domain_images{'mochios-system'}->{path} = absolute_existing($prebuilt_system);
@@ -509,16 +541,8 @@ if ($protected) {
         '-DIPM_MNU_QUERIES=' . ($config->{mnu_queries} // ''));
     run('cmake', '--build', "$work/ipm", '--target', 'ipm_domain', '--parallel', '2');
 }
-if ($required_images{'mochios-system'} && !(defined $prebuilt_system && length $prebuilt_system)) {
-    run_env(
-        { RUSTFLAGS => '-C relocation-model=static -C link-arg=-no-pie --cfg curve25519_dalek_backend="serial"' },
-        $cargo, $toolchain, 'build', '-Z', 'build-std=core,alloc', '--release',
-        '--target', 'x86_64-unknown-none', '--manifest-path', $system_manifest,
-        '--no-default-features', '--features', $system_feature,
-        '--bin', 'mochios-system',
-        '--config', qq{patch."https://github.com/mochiOS/mnu".mnu.path="$mnu_dir"},
-        @mnu_patches,
-    );
+if ($required_images{'mochios-system'} && !length($prebuilt_system // '')) {
+    build_system();
 }
 if ($required_images{'mochios'}) {
     run_env(
@@ -560,6 +584,12 @@ run(
     map({ ('--initramfs', "$_=$initramfs_images{$_}") } sort keys %required_initramfs),
     '--output', $manifest,
 );
+
+# Offline signing input only. No EFI executable, disk, or network tree is exported.
+if ($manifest_only) {
+    copy($manifest, $output_file) or die "copy launch manifest: $!\n";
+    exit 0;
+}
 
 # 確定した全イメージのハッシュを含む起動設定に署名する。
 if ($physical_pci || $config->{memory_transfer} || $config->{memory_allocate} || $config->{process_create} || $config->{private_application}) {

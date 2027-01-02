@@ -33,6 +33,10 @@ fi
 HARDWARE_BOOTSTRAP_ID=$($ROOT/scripts/config-value.pl "$CONFIG" hardware_bootstrap_id)
 GPU_TEST=${HV_GPU_TEST:-0}
 DESKTOP_MARKER=${HV_DESKTOP_MARKER:-}
+application=$("$ROOT/scripts/config-value.pl" "$CONFIG" application_image)
+if [[ $application == linux-application ]]; then
+    DESKTOP_MARKER='mochiOS Linux application init started'
+fi
 IOMMU_TEST=${HV_IOMMU_TEST:-auto}
 if [[ $IOMMU_TEST == auto ]]; then
     if [[ $CPU == EPYC* ]] || { [[ $CPU == host ]] && grep -qw svm /proc/cpuinfo; }; then
@@ -268,6 +272,18 @@ if [[ ${HV_USB_BOOT:-0} == 1 ]]; then
         *) exit 2 ;;
     esac
 else
+    if [[ $application == linux-application ]]; then
+        QEMU_MACHINE+=,kernel-irqchip=split
+        case "$IOMMU_TEST" in
+            amd) iommu=amd-iommu,intremap=on
+                 if "$QEMU" -device amd-iommu,help 2>&1 | grep -q 'dma-remap='; then
+                     iommu+=,dma-remap=on
+                 fi ;;
+            intel) iommu=intel-iommu,intremap=on,aw-bits=48 ;;
+            *) exit 2 ;;
+        esac
+        BOOT_ARGS+=(-device "$iommu")
+    fi
     cp --sparse=always "$IMAGE" "$WORK/mochiOS.img"
     BOOT_ARGS+=(-drive "if=none,id=disk,format=raw,file=$WORK/mochiOS.img"
                -device virtio-blk-pci,drive=disk,bootindex=1)
@@ -1077,7 +1093,7 @@ if [[ $PROTECTED == 1 ]]; then
                 fi
                 nested_page_fault "$fault" write "$target"
             fi
-            awk -v control="$control" -v process_test="${HV_TEST_SYSTEM_PROCESS:-0}" '
+            awk -v application="$application" -v control="$control" -v process_test="${HV_TEST_SYSTEM_PROCESS:-0}" '
                 BEGIN {
                     fault = process_test == 4 || process_test == 9
                     voluntary = process_test == 3 || process_test == 8
@@ -1089,6 +1105,14 @@ if [[ $PROTECTED == 1 ]]; then
                 index($0, "[mBoot] Domain 3 crashed and was isolated:") {
                     if (!fault || admitted != 1) exit 1
                     isolated++
+                }
+                /IPM approved Linux executable pages count=[1-9][0-9]* Application 3/ {
+                    if (admitted != 1) exit 1
+                    approved++
+                }
+                index($0, "[Domain 3] mochiOS Linux application init started") {
+                    if (admitted != 1 || approved != 1) exit 1
+                    started++
                 }
                 index($0, "[mBoot] Application 3 completed") { if (admitted != 1) exit 1; completed++ }
                 index($0, "[Domain 1] IPM initial thread committed") { if (admitted != 1) exit 1; confirmed++ }
@@ -1104,7 +1128,9 @@ if [[ $PROTECTED == 1 ]]; then
                 }
                 END {
                     if (signed != 1 || created != 1 || admitted != 1 || confirmed != 1) exit 1
-                    if (fault) {
+                    if (application == "linux-application") {
+                        if (control != 3 || process_test || isolated || completed || stopped || ended || retired || committed || started != 1) exit 1
+                    } else if (fault) {
                         if (control != 3 || isolated != 1 || completed || stopped || ended || retired != 1 || committed != 1) exit 1
                     } else if (voluntary) {
                         if (control != 3 || completed != 1 || stopped || ended || retired != 1 || committed != 1) exit 1

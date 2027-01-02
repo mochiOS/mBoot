@@ -102,20 +102,11 @@ rejects($ipc_text =~ s/^process_control = 3\n//mr, qr/requires control and both 
 rejects($ipc_text =~ s/application_messages = 1/application_messages = 256/r, qr/between 1 and 255/);
 rejects($ipc_text =~ s/domain_a = 3/domain_a = 1/r, qr/incorrect IPM peer/);
 
-my $linux_app = $ipc_text;
-$linux_app =~ s{(role = "application"\n)memory_mib = 40}{$1memory_mib = 256};
-$linux_app =~ s{format = "native-elf"\nimage = "bootstrap"\npath = [^\n]+}{<<'LINUX'}e;
-format = "linux-pvh"
-image = "linux-application"
-path = '\EFI\MBOOT\LINUX.ELF'
-initramfs = "linux-application"
-initramfs_path = '\EFI\MBOOT\LINUX.CPIO'
-command_line = "rdinit=/init pci=off acpi=off maxcpus=0 panic=-1"
-LINUX
-my $guest = File::Temp->new();
-print {$guest} $linux_app;
-close $guest;
-ok(read_mboot_config($guest->filename)->{process_control}, 'Linux application with IPM control');
+my $linux_path = "$FindBin::Bin/../config/qemu-linux-application.toml";
+open my $linux_file, '<', $linux_path or die "$linux_path: $!\n";
+my $linux_app = do { local $/; <$linux_file> };
+close $linux_file;
+ok(read_mboot_config($linux_path)->{process_control}, 'Linux application with IPM control');
 rejects($linux_app =~ s/pci=off/pci=on/r, qr/invalid protected Linux PVH/);
 rejects($linux_app =~ s/memory_mib = 256/memory_mib = 255/r, qr/invalid protected Linux PVH/);
 rejects($linux_app =~ s/autostart = false/autostart = true/r, qr/initially stopped/);

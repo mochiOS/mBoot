@@ -379,3 +379,35 @@ help:
 	@echo '  make isolated-nvme-failure-test   Revoke NVMe after a driver failure'
 	@echo '  make driver-image-cache-test  Verify driver payload changes and EFI signing requirements'
 	@echo '  make mdriver-test Boot externally supplied mDriver artifacts'
+
+.PHONY: linux-application-system
+linux-application-system:
+	MBOOT_HOST_CARGO="$(CARGO)" MBOOT_OUTPUT_DIR="$(OUTPUT_DIR)" \
+	perl scripts/build-image.pl --config config/qemu-linux-application.toml \
+		--mnu-dir "$(MNU_DIR)" --system-dir "$(MOCHIOS_SYSTEM_DIR)" \
+		--system-only --output "$(OUTPUT_DIR)/linux-application-system.elf"
+
+APP_BUILD := $(OUTPUT_DIR)/linux-application
+APP_BR := $(CURDIR)/mdriver/scripts/buildroot-make.sh O="$(APP_BUILD)" BR2_EXTERNAL="$(CURDIR)/mdriver:$(CURDIR)/application"
+.PHONY: linux-application-guest
+APP_KERNEL_INPUTS := application/defconfig application/linux.config $(wildcard application/patches/linux/* mdriver/board/mdriver/patches/linux/*)
+linux-application-guest: $(APP_BUILD)/images/rootfs.cpio.gz
+
+$(APP_BUILD)/images/rootfs.cpio.gz: $(APP_KERNEL_INPUTS) $(wildcard application/init/* application/package/application-init/*) application/Config.in application/external.mk
+	$(CURDIR)/mdriver/scripts/setup-buildroot.sh
+	$(APP_BR) BR2_DEFCONFIG="$(CURDIR)/application/defconfig" defconfig
+	if test -n "$(filter $(APP_KERNEL_INPUTS),$?)"; then $(APP_BR) linux-dirclean; fi
+	$(APP_BR) application-init-dirclean
+	# OpenSSL installation creates shared-library links from multiple targets.
+	$(APP_BR) host-libopenssl-build
+	$(APP_BR) BR2_JLEVEL=1 host-libopenssl
+	$(APP_BR) all
+
+.PHONY: linux-application-test
+linux-application-test: linux-application-system linux-application-guest
+	+@IPM_DIR="$(IPM_DIR)" MOCHIOS_INITFS="$(MOCHIOS_INITFS)" \
+		MNU_DIR="$(MNU_DIR)" MOCHIOS_SYSTEM_DIR="$(MOCHIOS_SYSTEM_DIR)" \
+		MOCHIOS_SYSTEM_ELF="$(OUTPUT_DIR)/linux-application-system.elf" \
+		MBOOT_APPLICATION_KERNEL="$(APP_BUILD)/images/vmlinux" \
+		MBOOT_APPLICATION_INITRAMFS="$(APP_BUILD)/images/rootfs.cpio.gz" \
+		bash scripts/test-system-operations.sh "$(MAKE)" "$@"

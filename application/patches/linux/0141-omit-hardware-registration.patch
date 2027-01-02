@@ -1,0 +1,83 @@
+Application domains do not register a GPU or signal hardware readiness.
+Forward plain printk records to the filtered domain console.
+
+--- a/drivers/virt/mboot/core.c
++++ b/drivers/virt/mboot/core.c
+@@ -398,8 +398,6 @@
+ {
+ 	unsigned long flags;
+ 
+-	if (!IS_ENABLED(CONFIG_DEBUG_KERNEL))
+-		return;
+ 	if (len > sizeof(mboot_console_buffer))
+ 		return;
+ 	if (!raw_spin_trylock_irqsave(&mboot_console_lock, flags))
+@@ -445,19 +443,10 @@
+ static void mboot_log_console_write(struct console *console, const char *text,
+ 				    unsigned int count)
+ {
+-	char chunk[512];
+-	const char *prefix = mboot_text_console ? "BOOT TEXT\n" : "BOOT LOG\n";
+-	const size_t header = strlen(prefix);
+-
+-	if (mboot_text_console ? !READ_ONCE(mboot_text_console_active) :
+-	    atomic_read(&mboot_gpu_probe_gate) != 1)
+-		return;
+-	memcpy(chunk, prefix, header);
+ 	while (count) {
+-		unsigned int size = min_t(unsigned int, count, sizeof(chunk) - header);
+-
+-		memcpy(chunk + header, text, size);
+-		mboot_console_write_buffer(chunk, header + size, 0);
++		unsigned int size = min_t(unsigned int, count, 512);
++
++		mboot_console_write_buffer(text, size, 0);
+ 		text += size;
+ 		count -= size;
+ 	}
+@@ -4016,13 +4005,13 @@
+ 
+ #include "mboot_protected_block.h"
+ 
+-static int __init mboot_gpu_device_init(void)
++static int __init __maybe_unused mboot_gpu_device_init(void)
+ {
+ 	if (!mboot_arch_present() || mboot_protected_block)
+ 		return 0;
+ 	return misc_register(&mboot_gpu_device);
+ }
+-device_initcall(mboot_gpu_device_init);
++
+ 
+ static int mboot_finish_ready(void)
+ {
+@@ -4251,7 +4240,7 @@
+ 	.notifier_call = mboot_driver_panic,
+ };
+ 
+-static int __init mboot_report_ready(void)
++static int __init __maybe_unused mboot_report_ready(void)
+ {
+ 	int error;
+ 
+@@ -4319,7 +4308,7 @@
+ 	mod_delayed_work(system_wq, &mboot_ready_work, msecs_to_jiffies(100));
+ 	return 0;
+ }
+-late_initcall(mboot_report_ready);
++
+ 
+ static int __init mboot_report_initcalls_done(void)
+ {
+@@ -4336,10 +4325,8 @@
+ 
+ void __init mboot_early_console(void)
+ {
+-	if (atomic_read(&mboot_gpu_probe_gate) == 1) {
++	if (mboot_arch_present())
+ 		register_console(&mboot_log_console);
+-		pr_info("mDriver: early hypercall log console active; GPU probe held\n");
+-	}
+ }
+ 
+ static int __init mboot_backend_early(void)

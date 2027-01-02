@@ -41,6 +41,11 @@ if ($key eq 'protected_block') {
     print(($config->{protected} && $config->{version} == 6 && @{$config->{devices}}) ? "1\n" : "0\n");
     exit 0;
 }
+if ($key eq 'application_image') {
+    my ($app) = grep { $_->{role} eq 'application' } @{$config->{domains}};
+    print(($app ? $app->{image} : ''), "\n");
+    exit 0;
+}
 if ($key eq 'system_image') {
     my ($system) = grep { $_->{role} eq 'system' } @{$config->{domains}};
     print "$system->{image}\n";
