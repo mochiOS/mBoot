@@ -1358,7 +1358,7 @@ impl NestedPageTable {
             BackendKind::IntelVmx => EPT_DEVICE_READ_WRITE,
             BackendKind::AmdSvm => NPT_DEVICE_READ_WRITE,
         };
-        unsafe { self.map_external(guest_start, host_start, len, flags) }
+        unsafe { self.map_external(guest_start, host_start, len, Some(flags)) }
     }
 
     /// 通常 RAM の外側に実行不可の共有領域を公開する。
@@ -1369,7 +1369,22 @@ impl NestedPageTable {
         &self, guest: u64, host: u64, len: u64, writable: bool,
     ) -> Result<(), Error> {
         let flags = self.external_flags(writable);
-        unsafe { self.map_external(guest, host, len, flags) }
+        unsafe { self.map_external(guest, host, len, Some(flags)) }
+    }
+
+    /// 共有窓の変換表だけを用意し、Ready まで末端の全項目を空に保つ。
+    ///
+    /// # Safety
+    /// 初回入場前に専用の RAM を指定する。準備に失敗した VM を開始しないこと。
+    pub unsafe fn prepare_external_shared(&self, guest: u64, host: u64, len: u64) -> Result<(), Error> {
+        unsafe { self.map_external(guest, host, len, None) }
+    }
+
+    /// # Safety
+    /// 準備済みの共有窓を、全 vCPU の停止中に検査すること。
+    pub unsafe fn check_external_pending(&self, guest: u64, host: u64, len: u64) -> Result<(), Error> {
+        self.validate_external_range(guest, host, len)?;
+        self.verify_external(guest, host, len, None)
     }
 
     fn external_flags(&self, writable: bool) -> u64 {
@@ -1495,9 +1510,7 @@ impl NestedPageTable {
         Ok(table)
     }
 
-    unsafe fn map_external(
-        &self, guest_start: u64, host_start: u64, len: u64, flags: u64,
-    ) -> Result<(), Error> {
+    fn validate_external_range(&self, guest_start: u64, host_start: u64, len: u64) -> Result<(), Error> {
         let end = guest_start.checked_add(len).ok_or(Error::InvalidPage)?;
         self.check_shared_range(guest_start, host_start, len)?;
         if guest_start < self.guest_memory_size()
@@ -1510,35 +1523,44 @@ impl NestedPageTable {
         {
             return Err(Error::InvalidPage);
         }
+        Ok(())
+    }
+
+    unsafe fn map_external(
+        &self, guest_start: u64, host_start: u64, len: u64, flags: Option<u64>,
+    ) -> Result<(), Error> {
+        self.validate_external_range(guest_start, host_start, len)?;
         let mut offset = 0;
         while offset < len {
             let guest = guest_start + offset;
             let host = host_start + offset;
-            let result = if guest & (LARGE_PAGE_SIZE - 1) == 0
-                && host & (LARGE_PAGE_SIZE - 1) == 0
-                && len - offset >= LARGE_PAGE_SIZE
-            {
-                unsafe { self.map_device_large_page(guest, host, flags) }
+            let large = (guest | host) & (LARGE_PAGE_SIZE - 1) == 0 && len - offset >= LARGE_PAGE_SIZE;
+            let entry = if large {
+                self.sparse_level2_entry(guest)
             } else {
-                unsafe { self.map_sparse_device_page(guest, host, flags) }
+                unsafe { self.sparse_device_entry(guest) }
             };
-            if let Err(error) = result {
-                if offset != 0 {
-                    // Keep the operation transactional. Callers may safely
-                    // retry the assignment or release the other BARs without
-                    // leaving a partially exposed device aperture behind.
-                    unsafe { self.unmap_device_range(guest_start, offset)? };
+            let entry = entry.and_then(|entry| {
+                if unsafe { read_volatile(entry) } != 0 {
+                    return Err(Error::InvalidPage);
                 }
-                return Err(error);
-            }
-            offset += if guest & (LARGE_PAGE_SIZE - 1) == 0
-                && host & (LARGE_PAGE_SIZE - 1) == 0
-                && len - offset >= LARGE_PAGE_SIZE
-            {
-                LARGE_PAGE_SIZE
-            } else {
-                PAGE_SIZE
+                Ok(entry)
+            });
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // 予約時には末端を書かない。公開時だけ、途中まで作った対応を取り消す。
+                    if flags.is_some() && offset != 0 {
+                        unsafe { self.unmap_device_range(guest_start, offset)? };
+                    }
+                    return Err(error);
+                }
             };
+            if let Some(bits) = flags {
+                let size = if large { NESTED_LARGE_PAGE } else { 0 };
+                unsafe { write_volatile(entry, host | bits | size) };
+            }
+            offset += if large { LARGE_PAGE_SIZE } else { PAGE_SIZE };
         }
         Ok(())
     }
@@ -1581,16 +1603,7 @@ impl NestedPageTable {
         Ok(())
     }
 
-    unsafe fn map_device_large_page(&self, guest: u64, host: u64, flags: u64) -> Result<(), Error> {
-        let entry = self.sparse_level2_entry(guest)?;
-        if unsafe { read_volatile(entry) } != 0 {
-            return Err(Error::InvalidPage);
-        }
-        unsafe { write_volatile(entry, host | flags | NESTED_LARGE_PAGE) };
-        Ok(())
-    }
-
-    unsafe fn map_sparse_device_page(&self, guest: u64, host: u64, flags: u64) -> Result<(), Error> {
+    unsafe fn sparse_device_entry(&self, guest: u64) -> Result<*mut u64, Error> {
         let level2_entry = self.sparse_level2_entry(guest)?;
         let link = unsafe { read_volatile(level2_entry) };
         let level1 = if link == 0 {
@@ -1607,11 +1620,7 @@ impl NestedPageTable {
             self.device_table(guest, link)?
         };
         let entry = unsafe { (level1 as *mut u64).add(((guest >> 12) & 0x1ff) as usize) };
-        if unsafe { read_volatile(entry) } != 0 {
-            return Err(Error::InvalidPage);
-        }
-        unsafe { write_volatile(entry, host | flags) };
-        Ok(())
+        Ok(entry)
     }
 
     fn sparse_level2_entry(&self, guest: u64) -> Result<*mut u64, Error> {
@@ -2988,7 +2997,20 @@ mod tests {
                     BackendKind::IntelVmx => 0x31,
                     BackendKind::AmdSvm => NPT_PRESENT_USER_NO_EXECUTE,
                 } | (u64::from(writable) << 1);
+                let prepare = || unsafe { table.prepare_external_shared(0x20_0000, 0x40_0000, 0x20_1000) };
+                let pending = || unsafe { table.check_external_pending(0x20_0000, 0x40_0000, 0x20_1000) };
+                prepare().unwrap();
+                pending().unwrap();
+                assert_eq!((level2.0[1], device_level1.0[0]), (0, 0));
+                device_level1.0[0] = 0x60_0000 | flags;
+                assert!(pending().is_err());
+                assert!(prepare().is_err());
+                assert_eq!(device_level1.0[0], 0x60_0000 | flags);
+                device_level1.0[0] = 0;
+
                 unsafe { table.map_external_shared(0x20_0000, 0x40_0000, 0x20_1000, writable) }.unwrap();
+                assert!(pending().is_err());
+                assert!(prepare().is_err());
                 assert_eq!(level2.0[1], 0x40_0000 | flags | NESTED_LARGE_PAGE);
                 assert_eq!(device_level1.0[0], 0x60_0000 | flags);
                 assert!(unsafe { table.map_device_range(0x20_0000, 0x80_0000, 4096) }.is_err());

@@ -13,6 +13,13 @@ pub enum Writer {
     Driver,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Private,
+    SystemOnly,
+    Shared,
+}
+
 pub struct Region {
     pub host: u64,
     pub system: usize,
@@ -22,18 +29,18 @@ pub struct Region {
     system_offset: u64,
     bytes: u64,
     writer: Writer,
-    published: bool,
+    state: State,
 }
 
 impl Region {
     pub fn new(host: u64, system: usize, driver: usize, monitor: usize,
                offset: u64, bytes: u64, writer: Writer) -> Self {
-        Self { host, system, driver, monitor, offset, system_offset: offset, bytes, writer, published: false }
+        Self { host, system, driver, monitor, offset, system_offset: offset, bytes, writer, state: State::Private }
     }
 
     // IPM の検査窓は固定。System 側のみファームウェアの表示寸法に合わせる。
     pub fn place_after_framebuffer(&mut self, size: u64) -> Result<(), Error> {
-        if self.published || size == 0 || self.writer != Writer::Driver {
+        if self.published() || size == 0 || self.writer != Writer::Driver {
             return Err(Error::InvalidState);
         }
         self.system_offset = size.checked_add(4095).ok_or(Error::InvalidPage)? & !4095;
@@ -41,7 +48,7 @@ impl Region {
     }
 
     pub fn published(&self) -> bool {
-        self.published
+        self.state != State::Private
     }
 
     pub fn address(&self, index: usize, vm: &RuntimeDomain) -> Option<u64> {
@@ -128,7 +135,7 @@ impl Region {
 
     // 再検査は両端の vCPU を停止した状態で行う。片側でも不一致なら更新しない。
     pub fn checked_plan(&self, domains: &[RuntimeDomain]) -> Option<[u8; 24]> {
-        if !self.published || !self.original_endpoints(domains) {
+        if !self.published() || !self.original_endpoints(domains) {
             return None;
         }
         self.check_private(domains.get(self.monitor)?).ok()?;
@@ -136,13 +143,20 @@ impl Region {
             let vm = domains.get(index)?;
             let guest = self.address(index, vm)?;
             let memory = vm.domain.nested_pages();
-            unsafe { memory.check_external_shared(guest, self.host, self.bytes, writable).ok()? };
+            if index == self.driver && vm.ready != (self.state == State::Shared) {
+                return None;
+            }
+            if index == self.driver && self.state == State::SystemOnly {
+                unsafe { memory.check_external_pending(guest, self.host, self.bytes).ok()? };
+            } else {
+                unsafe { memory.check_external_shared(guest, self.host, self.bytes, writable).ok()? };
+            }
         }
         Some(self.plan(domains))
     }
 
     pub fn publish(&mut self, domains: &mut [RuntimeDomain], run: &[bool], caller: usize) -> Result<(), Error> {
-        if self.published || caller != self.monitor || !self.original_endpoints(domains) || domains[caller].ready
+        if self.published() || caller != self.monitor || !self.original_endpoints(domains) || domains[caller].ready
             || self.endpoints().iter().any(|&(i, _)| run[i] || domains[i].started)
         {
             return Err(Error::InvalidState);
@@ -155,13 +169,39 @@ impl Region {
             let guest = self.address(index, vm).ok_or(Error::InvalidPage)?;
             let memory = vm.domain.nested_pages();
             unsafe {
-                memory.map_external_shared(guest, self.host, self.bytes, writable)?;
-                if index == self.system {
-                    memory.map_guest_identity_device_range(guest, self.bytes)?;
+                if index == self.driver {
+                    memory.prepare_external_shared(guest, self.host, self.bytes)?;
+                    continue;
                 }
+                memory.map_external_shared(guest, self.host, self.bytes, writable)?;
+                memory.map_guest_identity_device_range(guest, self.bytes)?;
             }
         }
-        self.published = true;
+        self.state = State::SystemOnly;
+        Ok(())
+    }
+
+    // 初回の Ready で、IPM が既に許可した向きにだけ Driver 側を開く。
+    pub fn attach_driver(&mut self, domains: &mut [RuntimeDomain], caller: usize) -> Result<(), Error> {
+        if self.state != State::SystemOnly || caller != self.driver || !self.original_endpoints(domains) {
+            return Err(Error::InvalidState);
+        }
+        let vm = &mut domains[caller];
+        if vm.ready || !vm.started {
+            return Err(Error::InvalidState);
+        }
+
+        let guest = self.address(caller, vm).ok_or(Error::InvalidPage)?;
+        let memory = vm.domain.nested_pages();
+        let writable = self.writer == Writer::Driver;
+        // 呼び出し元は VMEXIT 中。次回入場前に新しい変換を反映する。
+        unsafe {
+            memory.check_external_pending(guest, self.host, self.bytes)?;
+            memory.map_external_shared(guest, self.host, self.bytes, writable)?;
+            memory.check_external_shared(guest, self.host, self.bytes, writable)?;
+            vm.virtualization.flush_nested(memory.hardware_root())?;
+        }
+        self.state = State::Shared;
         Ok(())
     }
 }
@@ -169,10 +209,14 @@ impl Region {
 // 停止後は物理ページを再使用しない。全共有を外してから VM ごとに一度だけ失効させる。
 pub fn revoke(regions: [Option<Region>; 2], domains: &mut [RuntimeDomain], scratch: u64) -> Result<u64, Error> {
     let mut pending = 0u64;
-    for region in regions.iter().flatten().filter(|r| r.published) {
+    for region in regions.iter().flatten().filter(|r| r.published()) {
         for (index, writable) in region.endpoints() {
             let vm = &domains[index];
             let guest = region.address(index, vm).ok_or(Error::InvalidPage)?;
+            if index == region.driver && region.state == State::SystemOnly {
+                unsafe { vm.domain.nested_pages().check_external_pending(guest, region.host, region.bytes)? };
+                continue;
+            }
             unsafe {
                 vm.domain.nested_pages().revoke_external_shared(guest, region.host, region.bytes, writable)?;
             }
@@ -188,7 +232,7 @@ pub fn revoke(regions: [Option<Region>; 2], domains: &mut [RuntimeDomain], scrat
         pending &= pending - 1;
     }
     let revoked = super::timer::now();
-    for region in regions.iter().flatten().filter(|r| r.published) {
+    for region in regions.iter().flatten().filter(|r| r.published()) {
         let name = if region.writer == Writer::Driver { "input" } else { "display" };
         super::serial::print(format_args!("[mBoot] {} mappings revoked: System and Driver\n", name));
     }

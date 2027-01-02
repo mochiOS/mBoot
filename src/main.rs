@@ -4112,10 +4112,24 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             };
 
             if window.is_some() {
-                // ゲストの自己申告。共有の認可や DMA 範囲には使用しない。
+                let display = display_device.is_some_and(|d| d.domain_id == runtime.domain.id().get());
+                #[cfg(feature = "ea-protected")]
+                {
+                    let region = if display {
+                        surface.as_mut().map(|s| &mut s.region)
+                    } else {
+                        inputs.iter_mut().flatten().find(|c| c.region.driver == index).map(|c| &mut c.region)
+                    };
+                    let result = region.ok_or(mboot::Error::InvalidState)
+                        .and_then(|region| region.attach_driver(&mut runtime_domains, index));
+                    if let Err(error) = result {
+                        halt_with_error("Driver shared mapping", error);
+                    }
+                }
+                let runtime = &mut runtime_domains[index];
                 runtime.ready = true;
                 runtime.pending_result = HYPERCALL_SUCCESS;
-                let kind = if display_device.is_some_and(|d| d.domain_id == runtime.domain.id().get()) { "framebuffer" } else { "input" };
+                let kind = if display { "framebuffer" } else { "input" };
                 serial::print(format_args!("[mBoot] Driver {} reported {} ready\n", runtime.domain.id().get(), kind));
                 continue;
             }
