@@ -5,6 +5,24 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+fn module_sources() -> ([Vec<u8>; 2], Option<Vec<u8>>) {
+    let Some(value) = std::env::var_os("MBOOT_MODULE_PAIR") else {
+        return ([b"base".to_vec(), b"child".to_vec()], None);
+    };
+
+    let paths: Vec<_> = std::env::split_paths(&value).collect();
+    assert_eq!(paths.len(), 2);
+    let sources = [std::fs::read(&paths[0]).unwrap(), std::fs::read(&paths[1]).unwrap()];
+    let result = Command::new("python3")
+        .args(["-B", "scripts/test-linux-module-list.py"])
+        .args(paths)
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    (sources, Some(result.stdout))
+}
+
 #[test]
 #[ignore = "make linux-module-test で IPM のホスト試験と一緒に実行する"]
 fn signed_catalog_reaches_ipm() {
@@ -20,12 +38,13 @@ fn signed_catalog_reaches_ipm() {
     file.extend(owner.to_le_bytes());
     file.extend(2u32.to_le_bytes());
     file.extend(kernel);
+    let (sources, generated) = module_sources();
     let base = [(0x1000, &[1; 4096])];
     let child = [(0x8000, &[2; 4096]), (0xa000, &[3; 4096])];
     let mut measurements = Vec::new();
     for (source, pages, dependencies) in [
-        (b"base".as_slice(), base.as_slice(), 0u32),
-        (b"child".as_slice(), child.as_slice(), 1u32),
+        (&sources[0], base.as_slice(), 0u32),
+        (&sources[1], child.as_slice(), 1u32),
     ] {
         let (digest, count) = measure(pages.iter().copied()).unwrap();
         file.extend(Sha256::digest(source));
@@ -41,6 +60,12 @@ fn signed_catalog_reaches_ipm() {
         }
         measurements.extend(Sha256::digest(source));
         measurements.extend(frozen.finalize());
+    }
+
+    // 実物の .ko を指定したときは、署名対象の全バイトを別実装と照合する。
+    if let Some(body) = generated {
+        assert_eq!(body, file);
+        file = body;
     }
 
     // 署名は正しいが、2 行目が自分自身に依存する一覧も IPM に渡す。

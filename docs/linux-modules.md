@@ -52,3 +52,29 @@ mBoot が改変された署名対象と入力専用版を拒否し、署名検�
 そのまま IPM のホスト試験に渡す。IPM は署名済みでも自己依存を拒否し、
 正しい一覧で測定値、依存順、停止、回収、再ロード時の世代を照合する。
 実行ページは試験用のデータで、ホストやゲストのカーネルにはロードしない。
+
+## 実ファイルからの一覧作成
+
+Python 3 と kmod の modinfo を使う。依存先から順に、非圧縮の x86-64 用 .ko と
+信頼できる環境で用意した再配置後の実行ページを組にして指定する。
+各 .pages は上記の物理アドレスと 4096 バイトの組を連結したファイルとする。
+
+```sh
+python3 -B scripts/linux-module-list.py 5 kernel.bin \
+    --module base.ko base.pages --module child.ko child.pages > modules.body
+```
+
+出力は署名前の本体だけである。カーネルは実際に照合するバイト列を指定する。
+同じ一覧内での vermagic の一致は、指定カーネルとの ABI 互換性を保証しない。
+依存関係は .modinfo の depends から取得する。未登録の依存先、重複した名前、
+異なるモジュール間で重なる実行ページは拒否する。ページの生成や再配置は行わない。
+
+以下は dm-log と dm-region-hash がモジュールとして入っている Linux での結合試験例。
+依存先がなく、もう一方がそれだけに依存する任意の 2 ファイルを指定できる。
+
+```sh
+MBOOT_MODULE_PAIR="$(modinfo -n dm-log):$(modinfo -n dm-region-hash)" make linux-module-test
+```
+
+実ファイルのハッシュと依存関係を使い、Python と Rust の一覧が全バイト一致してから
+一時鍵で署名して IPM に渡す。カーネル識別値と実行ページには引き続き試験値を使う。
