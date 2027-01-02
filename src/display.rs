@@ -38,7 +38,13 @@ struct ActiveEdid {
 }
 
 fn preferred_size(bs: &BootServices, handle: uefi::Handle) -> Option<(usize, usize)> {
-    let edid = bs.open_protocol_exclusive::<ActiveEdid>(handle).ok()?;
+    let params = uefi::table::boot::OpenProtocolParams {
+        handle, agent: bs.image_handle(), controller: None,
+    };
+    // SAFETY: read the firmware-owned block synchronously, without disconnecting its driver.
+    let edid = unsafe {
+        bs.open_protocol::<ActiveEdid>(params, uefi::table::boot::OpenProtocolAttributes::GetProtocol)
+    }.ok()?;
     if edid.size < 128 || edid.data.is_null() {
         return None;
     }
@@ -56,37 +62,69 @@ fn preferred_size(bs: &BootServices, handle: uefi::Handle) -> Option<(usize, usi
 }
 
 pub fn initialize(boot_services: &BootServices) -> bool {
-    let Ok(handle) = boot_services.get_handle_for_protocol::<GraphicsOutput>() else {
+    let Ok(handles) = boot_services.find_handles::<GraphicsOutput>() else {
         return false;
     };
-    let Ok(mut output) = boot_services.open_protocol_exclusive::<GraphicsOutput>(handle) else {
-        return false;
-    };
-    if let Some(size) = preferred_size(boot_services, handle) {
-        if size != output.current_mode_info().resolution() {
-            let native = output.modes(boot_services).find(|mode| {
-                mode.info().resolution() == size
-                    && matches!(mode.info().pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr)
-            });
-            if let Some(mode) = native {
-                let _ = output.set_mode(&mode);
+    let console = uefi::table::system_table_boot().and_then(|table| {
+        // SAFETY: during boot services stdout_handle belongs to the live UEFI system table.
+        let raw = table.as_ptr().cast::<uefi_raw::table::system::SystemTable>();
+        unsafe { uefi::Handle::from_ptr((*raw).stdout_handle) }
+    });
+    // ConOut may be a text splitter without GOP. Prefer a connected panel next.
+    for priority in 0..3 {
+        for &handle in &handles {
+            let rank = if Some(handle) == console { 0 }
+                else if preferred_size(boot_services, handle).is_some() { 1 }
+                else { 2 };
+            if rank == priority && attach_output(boot_services, handle) {
+                return true;
             }
         }
     }
+    false
+}
+
+fn attach_output(bs: &BootServices, handle: uefi::Handle) -> bool {
+    use uefi::table::boot::{OpenProtocolAttributes, OpenProtocolParams};
+    let params = OpenProtocolParams { handle, agent: bs.image_handle(), controller: None };
+    // SAFETY: only inspect the current mode. No SetMode, callbacks, or outstanding
+    // protocol references across firmware exit. Keep the console driver connected.
+    let Ok(output) = (unsafe {
+        bs.open_protocol::<GraphicsOutput>(params, OpenProtocolAttributes::GetProtocol)
+    }) else {
+        return false;
+    };
     let info = output.current_mode_info();
     let order = match info.pixel_format() {
         PixelFormat::Rgb => 1,
         PixelFormat::Bgr => 2,
-        PixelFormat::Bitmask | PixelFormat::BltOnly => return false,
+        PixelFormat::Bitmask => {
+            let Some(mask) = info.pixel_bitmask() else { return false };
+            match (mask.red, mask.green, mask.blue, mask.reserved) {
+                (0xff, 0xff00, 0xff0000, 0xff000000) => 1,
+                (0xff0000, 0xff00, 0xff, 0xff000000) => 2,
+                _ => return false,
+            }
+        }
+        PixelFormat::BltOnly => return false,
     };
     let (width, height) = info.resolution();
-    super::serial::print(format_args!("[mBoot] GOP {width}x{height}\n"));
     let stride = info.stride();
-    let mut frame_buffer = output.frame_buffer();
-    if frame_buffer.size() < stride.saturating_mul(height).saturating_mul(4) {
+    let Some(bytes) = stride.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    // SAFETY: GraphicsOutput is repr(transparent). Read only the GOP descriptor
+    // while the protocol is open, without creating a mutable framebuffer borrow.
+    let raw = (&*output as *const GraphicsOutput).cast::<uefi_raw::protocol::console::GraphicsOutputProtocol>();
+    let Some(mode) = (unsafe { (*raw).mode.as_ref() }) else { return false };
+    let base = mode.frame_buffer_base as usize;
+    if width == 0 || height == 0 || stride < width || base == 0 || base % 4 != 0
+        || bytes > mode.frame_buffer_size || bytes > isize::MAX as usize || base.checked_add(bytes).is_none()
+    {
         return false;
     }
-    ADDRESS.store(frame_buffer.as_mut_ptr() as usize, Ordering::Release);
+    super::serial::print(format_args!("[mBoot] GOP {width}x{height} stride={stride} format={order}\n"));
+    ADDRESS.store(base, Ordering::Release);
     WIDTH.store(width, Ordering::Relaxed);
     HEIGHT.store(height, Ordering::Relaxed);
     STRIDE.store(stride, Ordering::Relaxed);
@@ -457,7 +495,9 @@ pub fn bootstrap_success() {}
 
 pub fn isolation_success() {}
 
-pub fn mochios_ready() {}
+pub fn mochios_ready() {
+    stage("Starting desktop");
+}
 
 pub fn hardware_ready() {}
 
