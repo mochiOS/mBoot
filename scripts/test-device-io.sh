@@ -274,7 +274,12 @@ for ((attempt = 0; attempt < TIMEOUT_SECONDS * 10; attempt++)); do
             break
         fi
     elif ((ISOLATED)); then
-        if [[ $1 == nvme-pages-reject ]]; then
+        if [[ ${MBOOT_TEST_MODULE_RESERVATION:-0} == reject ]]; then
+            if grep -Fq '[mBoot] IPM stopped with status 146' "$SERIAL" 2>/dev/null; then
+                verified=1
+                break
+            fi
+        elif [[ $1 == nvme-pages-reject ]]; then
             if grep -Fq '[mBoot] stopped at init admission' "$SERIAL" 2>/dev/null; then
                 verified=1
                 break
@@ -363,6 +368,21 @@ if [[ ${1:-} == nvme-code-alt* ]]; then
     entry=$(nm --defined-only "$kernel" | awk '$2 == "T" && $3 == "mboot_hypercall" {print $1}')
     [[ $entry =~ ^[0-9a-f]+$ ]] || exit 1
     printf -v expected_page '0x%x' "$(((16#$entry - 16#$virtual + 16#$physical) & ~4095))"
+fi
+
+if [[ ${MBOOT_TEST_MODULE_RESERVATION:-0} != 0 ]]; then
+    [[ ${1:-} == nvme-code-alt-linux ]]
+    grep -F 'Driver 5 module reservation GPA=0x1ddfd000 bytes=12288' "$SERIAL"
+    if [[ $MBOOT_TEST_MODULE_RESERVATION == reject ]]; then
+        [[ $verified == 1 ]]
+        grep -F 'IPM stopped with status 146' "$SERIAL"
+        if grep -Eq 'IPM approved code page|DMA code exclusions verified|isolated NVMe driver ready' "$SERIAL"; then
+            exit 1
+        fi
+        echo 'test-device-io: PASS'
+        exit 0
+    fi
+    grep -F 'DMA code exclusions verified for 0018 Driver 5' "$SERIAL"
 fi
 
 if [[ ${1:-} == nvme-code-alt-linux* ]]; then

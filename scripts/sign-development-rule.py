@@ -184,6 +184,10 @@ def sign(directory, pages_only=False, config=None, unregistered=False, input_fau
     names = ["pages"] if pages.exists() else []
     if (directory / "driver.body").exists():
         names.append("driver")
+    if (directory / "modules.body").exists():
+        if "driver" not in names or driver_pair or config is not None or pages_only:
+            raise ValueError("module reservation test requires a single generic driver")
+        names.append("modules")
     data = directory / "data.body"
     if data.exists() and data.stat().st_size:
         names.append("data")

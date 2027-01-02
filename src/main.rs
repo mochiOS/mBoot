@@ -1200,6 +1200,8 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
     };
     let mut nested_pages = 0;
     // VM 番号の並びに依存せず、起動時に確認した所有者から割り当てを逆引きする。
+    let mut module_regions: [Option<mboot::effect::linux_module::Catalog<'_>>; mboot::manifest::MAX_DOMAIN_COUNT]
+        = [const { None }; mboot::manifest::MAX_DOMAIN_COUNT];
     let mut driver_slots = [None; mboot::manifest::MAX_DOMAIN_COUNT];
     for (slot, access) in assignments.iter().enumerate() {
         let Some(index) = prepared_domains.iter().position(|domain| domain.id == access.owner()) else {
@@ -1217,7 +1219,19 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             return Status::SECURITY_VIOLATION;
         }
         direct_indices.push(index);
-        let Ok(code) = isolated_dma_exclusions(&prepared_domains[index].images.image, bytes) else {
+        let driver = &prepared_domains[index];
+        if BOOT_LINUX_MODULES.get(16..20) == Some(driver.id.to_le_bytes().as_slice()) {
+            let Some(key) = CODE_RULE_KEY else { return Status::SECURITY_VIOLATION };
+            let input = [input_device, second_input].into_iter().flatten()
+                .any(|device| device.domain_id == driver.id);
+            let Ok(catalog) = mboot::effect::linux_module::Catalog::verify(
+                BOOT_LINUX_MODULES, key, driver.id, driver.images.image_digest, input,
+            ) else {
+                return Status::SECURITY_VIOLATION;
+            };
+            module_regions[index] = Some(catalog);
+        }
+        let Ok(code) = isolated_dma_exclusions(&driver.images.image, bytes, module_regions[index].as_ref()) else {
             return Status::SECURITY_VIOLATION;
         };
         if !code.fits(bytes) {
@@ -1272,6 +1286,9 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             return Status::SECURITY_VIOLATION;
         };
         inputs[slot] = Some(ea_input::Channel::new(host, ipm_index.unwrap(), driver, reader, slot));
+    }
+    if !BOOT_LINUX_MODULES.is_empty() && module_regions.iter().flatten().count() != 1 {
+        return Status::SECURITY_VIOLATION;
     }
     let isolated_table_pages = direct_pci.then_some(nested_pages);
     let intel_input = live_input.is_some() && backend == BackendKind::IntelVmx;
@@ -1986,6 +2003,21 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         } else {
             None
         };
+        let mut driver_limit = driver_stage_start(nested.guest_memory_size());
+        if let Some(catalog) = &module_regions[index] {
+            let start = catalog.below_staging(driver_limit)
+                .unwrap_or_else(|_| halt_with_error("Linux module layout", mboot::Error::InvalidImage));
+            let range = mboot::memory::EffectGuestRange::new(start, driver_limit - start)
+                .unwrap_or_else(|error| halt_with_error("Linux module range", error));
+            // Linux のロード前に全ページを外す。DMA と PVH の上限も同じ位置に下げる。
+            unsafe { nested.reserve_linux_modules(catalog, range) }
+                .unwrap_or_else(|error| halt_with_error("Linux module reservation", error));
+            driver_limit = start;
+            serial::print(format_args!(
+                "[mBoot] Driver {} module reservation GPA={:#x} bytes={}\n",
+                prepared.id, start, range.length(),
+            ));
+        }
         let guest_cr3 = if prepared.image_format == ManifestImageFormat::NativeElf {
             match unsafe { nested.initialize_guest_page_tables() } {
                 Ok(root) => root,
@@ -2048,7 +2080,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                     if prepared.role == DomainRole::Application {
                         domain_stack_bottom(&nested)
                     } else if staging.is_some() {
-                        driver_stage_start(nested.guest_memory_size())
+                        driver_limit
                     } else {
                         device_window_start(&nested)
                     },
@@ -2227,7 +2259,9 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
             domain.nested_pages().guest_memory_size() / 1024
         );
         let excluded = if direct_indices.contains(&index) {
-            isolated_dma_exclusions(&prepared.images.image, domain.nested_pages().guest_memory_size())
+            isolated_dma_exclusions(
+                &prepared.images.image, domain.nested_pages().guest_memory_size(), module_regions[index].as_ref(),
+            )
                 .unwrap_or_else(|error| halt_with_error("driver exclusions", error))
         } else {
             mboot::memory::CodeRanges::default()
@@ -3586,7 +3620,7 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
         #[cfg(feature = "ea-protected")]
         if vm_exit.hypercall_number == ea_publication::READ_CODE_IMAGE {
             let result = read_code_image(
-                &runtime_domains, index, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2,
+                &runtime_domains, &module_regions, index, vm_exit.arg0, vm_exit.arg1, vm_exit.arg2,
             );
             runtime_domains[index].pending_result = result.unwrap_or(HYPERCALL_INVALID_ARGUMENT);
             continue;
@@ -6080,6 +6114,7 @@ fn ea_control_page(caller: &RuntimeDomain, span: u64) -> Option<u64> {
 #[cfg(feature = "ea-protected")]
 fn read_code_image(
     domains: &[RuntimeDomain],
+    modules: &[Option<mboot::effect::linux_module::Catalog<'_>>],
     index: usize,
     domain: u64,
     page: u64,
@@ -6095,15 +6130,31 @@ fn read_code_image(
     // 起動前の一覧だけを渡す。これにないページは NPT 側でも実行できない。
     if selector == 3 && domain == 0 && !caller.ready {
         let position = usize::try_from(page).ok()?;
-        let target = domains.iter().filter(|item| {
+        let target = domains.iter().enumerate().filter(|(_, item)| {
             item.image_format == ManifestImageFormat::LinuxPvh
                 && item.restart_count == 0 && !item.started
                 && item.domain.nested_pages().linux_code_pages() != 0
         }).nth(position);
-        let Some(target) = target else { return Some(0) };
+        let Some((slot, target)) = target else { return Some(0) };
         out[..8].copy_from_slice(&u64::from(target.domain.id().get()).to_le_bytes());
         out[8..16].copy_from_slice(&(target.domain.nested_pages().linux_code_ranges() as u64).to_le_bytes());
-        return Some(16);
+        let Some(catalog) = modules.get(slot)?.as_ref() else { return Some(16) };
+
+        // 一覧とは別に、起動したカーネルの識別値と PVH・DMA の実際の境界を渡す。
+        let size = target.domain.nested_pages().guest_memory_size();
+        let start = target.boot_ram.start;
+        let end = driver_stage_start(size);
+        if target.domain.role() != DomainRole::Driver || !target.excluded.covers(start, size)
+            || catalog.below_staging(end).ok()? != start
+        {
+            return None;
+        }
+        out[16..48].copy_from_slice(&target.images.image_digest);
+        out[48..56].copy_from_slice(&start.to_le_bytes());
+        out[56..64].copy_from_slice(&end.to_le_bytes());
+        let length = 64 + catalog.body().len();
+        out.get_mut(64..length)?.copy_from_slice(catalog.body());
+        return Some(length as u64);
     }
 
     let target = domains.iter().find(|item| {
@@ -6964,12 +7015,18 @@ fn driver_stage_start(bytes: u64) -> u64 {
     bytes.saturating_sub(reserved)
 }
 
-fn isolated_dma_exclusions(kernel: &[u8], bytes: u64) -> Result<mboot::memory::CodeRanges, mboot::Error> {
+fn isolated_dma_exclusions(
+    kernel: &[u8], bytes: u64, modules: Option<&mboot::effect::linux_module::Catalog<'_>>,
+) -> Result<mboot::memory::CodeRanges, mboot::Error> {
     // 実行ページと可変データが重なる旧 Linux イメージは、ページ単位で保護できない。
     image::linux_executable_ranges(kernel)?;
     let mut ranges = image::linux_code_ranges(kernel)?;
     // Linux に渡した通常 RAM の上端から、変更案・機器・共有窓をまとめて除外する。
-    let start = driver_stage_start(bytes);
+    let stage = driver_stage_start(bytes);
+    let start = match modules {
+        Some(catalog) => catalog.below_staging(stage).map_err(|_| mboot::Error::InvalidImage)?,
+        None => stage,
+    };
     ranges.insert(start, bytes - start)?;
     Ok(ranges)
 }

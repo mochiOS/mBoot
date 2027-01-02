@@ -85,6 +85,9 @@ fn signed_catalog_reaches_ipm() {
 
     let region = catalog.region().unwrap();
     assert_eq!((region.start(), region.length()), (0x1000, 3 * 4096));
+    assert_eq!(catalog.below_staging(0x4000), Ok(0x1000));
+    assert!(catalog.below_staging(0x3000).is_err());
+    assert!(catalog.below_staging(0x5000).is_err());
 
     let mut ipm = Command::new(std::env::var_os("IPM_MODULE_TEST").unwrap())
         .arg("--verified-catalog")

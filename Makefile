@@ -194,6 +194,10 @@ $(IMAGE): $(IMAGE_SETUP) $(IMAGE_INPUTS) check-rule-key
 	if test -n "$${MBOOT_LINUX_EXEC:-}"; then \
 		linux_exec=$$(sha256sum < "$$MBOOT_LINUX_EXEC"); linux_exec=$${linux_exec%% *}; \
 	fi; \
+	linux_modules=none; \
+	if test -n "$${MBOOT_LINUX_MODULES:-}"; then \
+		linux_modules=$$(sha256sum < "$$MBOOT_LINUX_MODULES"); linux_modules=$${linux_modules%% *}; \
+	fi; \
 	window=none; \
 	if test -n "$${MBOOT_PCI_WINDOW:-}"; then \
 		window=$$(sha256sum < "$$MBOOT_PCI_WINDOW"); window=$${window%% *}; \
@@ -221,7 +225,7 @@ $(IMAGE): $(IMAGE_SETUP) $(IMAGE_INPUTS) check-rule-key
 	if test "$$transfer" = none; then \
 		$(foreach name,MDRIVER_KERNEL MDRIVER_INITRAMFS $(DRIVER_ASSET_NAMES),driver_hash "$(name)" "$($(name))";) \
 	fi; \
-	signature="v15 $$transfer $$drivers $(quarantine_epoch) $(directory_loss) $(directory_stop) $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_response) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$linux_exec $$window $$data $${profile%% *} $$modules"; \
+	signature="v15 $$transfer $$drivers $(quarantine_epoch) $(directory_loss) $(directory_stop) $(process_test) $(allocation_test) $(bootstrap_test) $(file_sector) $(exec_replay) $(window_replay) $(data_response) $(data_trace) $(data_slot) $(data_readonly) $(data_replay) $(effect_test) $(query_test) $(window_stall) $(window_moved) $(window_idle) $(window_event) $(nvme_stop) $(nvme_pending) $(nvme_stall) $$digest $$rule $$pages $$linux_exec $$linux_modules $$window $$data $${profile%% *} $$modules"; \
 	if test "$$transfer" = none && test -z "$(filter replay,$(exec_replay) $(data_replay) $(window_replay))" && test -z "$(if $(filter-out check-rule-key,$?),changed)" && test -f "$@" && \
 		grep -Fqx "$$signature" "$(RULE_STAMP)" 2>/dev/null; then exit 0; fi; \
 	test -f "$(MNU_DIR)/Cargo.toml" || { \
@@ -232,7 +236,7 @@ $(IMAGE): $(IMAGE_SETUP) $(IMAGE_INPUTS) check-rule-key
 	}; \
 	printf 'building\n' > "$(RULE_STAMP)"; \
 	MBOOT_TEST_SYSTEM_PROCESS="$(process_test)" MBOOT_TEST_SYSTEM_ALLOCATION="$(allocation_test)" MBOOT_TEST_FILE_SECTOR="$(file_sector)" MBOOT_TEST_SYSTEM_EFFECT="$(effect_test)" MBOOT_TEST_SYSTEM_QUERY="$(query_test)" \
-	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_READONLY="$(data_readonly)" MBOOT_TEST_DATA_RESPONSE="$(data_response)" MBOOT_TEST_DIRECTORY_LOSS="$(directory_loss)" MBOOT_TEST_DIRECTORY_STOP="$(directory_stop)" MBOOT_TEST_DATA_TRACE="$(data_trace)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_QUARANTINE_EPOCH="$(quarantine_epoch)" MBOOT_TEST_NVME_STOP="$(nvme_stop)" MBOOT_TEST_NVME_PENDING="$(nvme_pending)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_TEST_WINDOW_MOVED="$(window_moved)" MBOOT_DATA_DIGEST="$$data" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_LINUX_EXEC_DIGEST="$$linux_exec" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
+	MBOOT_TEST_EXEC_REPLAY="$(exec_replay)" MBOOT_TEST_WINDOW_REPLAY="$(window_replay)" MBOOT_TEST_DATA_REPLAY="$(data_replay)" MBOOT_TEST_DATA_READONLY="$(data_readonly)" MBOOT_TEST_DATA_RESPONSE="$(data_response)" MBOOT_TEST_DIRECTORY_LOSS="$(directory_loss)" MBOOT_TEST_DIRECTORY_STOP="$(directory_stop)" MBOOT_TEST_DATA_TRACE="$(data_trace)" MBOOT_TEST_DATA_SLOT="$(data_slot)" MBOOT_TEST_WINDOW_EVENT="$(window_event)" MBOOT_TEST_QUARANTINE_EPOCH="$(quarantine_epoch)" MBOOT_TEST_NVME_STOP="$(nvme_stop)" MBOOT_TEST_NVME_PENDING="$(nvme_pending)" MBOOT_TEST_NVME_STALL="$(nvme_stall)" MBOOT_TEST_WINDOW_IDLE="$(window_idle)" MBOOT_TEST_WINDOW_STALL="$(window_stall)" MBOOT_TEST_WINDOW_MOVED="$(window_moved)" MBOOT_DATA_DIGEST="$$data" MBOOT_WINDOW_DIGEST="$$window" MBOOT_EXEC_DIGEST="$$pages" MBOOT_LINUX_EXEC_DIGEST="$$linux_exec" MBOOT_LINUX_MODULES_DIGEST="$$linux_modules" MBOOT_RULE_DIGEST="$$digest" MBOOT_BODY_DIGEST="$$rule" \
 	IPM_DIR="$(IPM_DIR)" \
 	MBOOT_IPM_MODULES="$(IPM_MODULES)" \
 	MBOOT_HOST_CARGO="$(CARGO)" \

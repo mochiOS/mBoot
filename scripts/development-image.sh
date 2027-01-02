@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ -v MBOOT_DATA_POLICY || -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE || -v MBOOT_LINUX_EXEC ]]; then
+if [[ -v MBOOT_DATA_POLICY || -v MBOOT_PCI_WINDOW || -v MBOOT_EXEC_PAGES || -v MBOOT_CODE_RULE_KEY || -v MBOOT_CODE_RULE || -v MBOOT_LINUX_EXEC || -v MBOOT_LINUX_MODULES ]]; then
     echo 'development-image: external keys and rules are not accepted' >&2
     exit 1
 fi
@@ -200,6 +200,26 @@ prepare_rule() {
                 linux_programs "$MBOOT_MDRIVER_INITRAMFS_ALT" "$WORK/driver-6.body" "$kernel"
             fi
         fi
+    fi
+    if [[ ${MBOOT_TEST_MODULE_RESERVATION:-0} != 0 ]]; then
+        [[ $MBOOT_TEST_MODULE_RESERVATION == 1 || $MBOOT_TEST_MODULE_RESERVATION == reject ]] || exit 2
+        [[ $mode == nvme-code-alt-linux && -s $WORK/driver.body ]] || exit 2
+        # 512 MiB の試験 VM で、変更案の直前の 3 ページだけを予約する。実行はしない。
+        python3 - "$kernel" "$MBOOT_TEST_MODULE_RESERVATION" > "$WORK/modules.body" <<'PYTHON'
+from hashlib import sha256
+from pathlib import Path
+from struct import pack
+import sys
+
+start = (478 << 20) - 3 * 4096
+pages = b"".join(pack("<Q", start + i * 4096) + bytes(4096) for i in range(3))
+header = pack("<16sII32sQ", b"mBoot-LinuxMod-2", 5, 1, sha256(Path(sys.argv[1]).read_bytes()).digest(), start)
+# 拒否試験は署名する前に自己依存を設定し、署名検査後の IPM の判定を確認する。
+dependencies = int(sys.argv[2] == "reject")
+row = pack("<32s32sII", sha256(b"reservation-test").digest(), sha256(pages).digest(), 3, dependencies)
+sys.stdout.buffer.write(header + row)
+PYTHON
+        export MBOOT_LINUX_MODULES="$WORK/modules"
     fi
     if [[ $mode == nvme-code-alt-linux-pair* ]]; then
         sign_options+=(--driver-pair)

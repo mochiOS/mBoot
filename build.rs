@@ -194,6 +194,24 @@ fn main() {
         assert_eq!(actual, expected, "Linux executable list changed");
     }
 
+    println!("cargo:rerun-if-env-changed=MBOOT_LINUX_MODULES");
+    println!("cargo:rerun-if-env-changed=MBOOT_LINUX_MODULES_DIGEST");
+    let linux_modules = env::var_os("MBOOT_LINUX_MODULES").filter(|path| !path.is_empty()).map(|path| {
+        assert!(!linux_exec.is_empty() && !rule.is_empty(), "Linux modules require protected Linux execution");
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("cannot read MBOOT_LINUX_MODULES");
+        assert!(bytes.starts_with(b"mBoot-LinuxMod-2") && (200..=2432).contains(&bytes.len()),
+                "expected signed Linux module region");
+        bytes
+    }).unwrap_or_default();
+    if let Ok(expected) = env::var("MBOOT_LINUX_MODULES_DIGEST") {
+        let actual = if linux_modules.is_empty() { "none".to_owned() } else {
+            format!("{:x}", Sha256::digest(&linux_modules))
+        };
+        assert_eq!(actual, expected, "Linux module list changed");
+    }
+
     println!("cargo:rerun-if-env-changed=MBOOT_DATA_POLICY");
     println!("cargo:rerun-if-env-changed=MBOOT_DATA_DIGEST");
     let data = env::var_os("MBOOT_DATA_POLICY").filter(|path| !path.is_empty()).map(|path| {
@@ -258,6 +276,7 @@ fn main() {
              pub const LIVE_DATA: Option<(u64, [u8; 32])> = {live:?};\n\
              pub const BOOT_EXEC_PAGES: &[u8] = &{pages:?};\n\
              pub const BOOT_LINUX_EXEC: &[u8] = &{linux_exec:?};\n\
+             pub const BOOT_LINUX_MODULES: &[u8] = &{linux_modules:?};\n\
              static BOOT_CODE_BYTES: [u8; {}] = *include_bytes!(\"boot-code-rule.bin\");\n\
              pub const BOOT_CODE_RULE: &[u8] = &BOOT_CODE_BYTES;\n\
              pub const BOOT_VMX_CODE_RULE: &[u8] = include_bytes!(\"boot-code-vmx.bin\");\n",

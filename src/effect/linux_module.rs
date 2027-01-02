@@ -49,6 +49,15 @@ impl<'a> Catalog<'a> {
         Ok(Self { body, region })
     }
 
+    /// 変更案の直前に配置し、Linux と IOMMU で共通の RAM 上限を使う。
+    pub fn below_staging(&self, stage: u64) -> Result<u64, Error> {
+        let region = self.region.ok_or(Error::Format)?;
+        if region.start() + region.length() != stage {
+            return Err(Error::ModuleIdentity);
+        }
+        Ok(region.start())
+    }
+
     pub fn region(&self) -> Option<crate::memory::EffectGuestRange> {
         self.region
     }
@@ -123,6 +132,7 @@ mod tests {
         let list = Catalog::verify(&file, key, 5, [9; 32], false).unwrap();
         assert_eq!(list.body().len(), HEADER + ROW);
         assert_eq!(list.region(), None);
+        assert!(list.below_staging(0x2000).is_err());
         assert!(Catalog::verify(&file, key, 5, [9; 32], true).is_err());
         assert!(Catalog::verify(&file, key, 6, [9; 32], false).is_err());
         assert!(Catalog::verify(&file, key, 5, [8; 32], false).is_err());

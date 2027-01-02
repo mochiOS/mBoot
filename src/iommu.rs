@@ -3994,6 +3994,40 @@ mod tests {
     }
 
     #[test]
+    fn module_pages_below_the_staging_window_stay_outside_dma() {
+        let size = 512 << 20;
+        let stage = size - (32 << 20) - crate::manifest::DEVICE_WINDOW_BYTES
+            - crate::memory::CodeStaging::LIST_SIZE;
+        let limit = stage - 3 * 4096;
+        let mut excluded = CodeRanges::default();
+        excluded.insert(limit, size - limit).unwrap();
+
+        for kind in [IommuKind::AmdVi, IommuKind::IntelVtd] {
+            let mut tables = domain_test_tables();
+            let base = tables.0.as_mut_ptr() as u64;
+            let mut arena = TableArena { base, next_page: 0, page_count: DOMAIN_TABLE_PAGES };
+            let host = 0x4000_0000;
+            let layout = DmaLayout { kind, host_base: host, size, code: &excluded };
+            let flags = if kind == IommuKind::AmdVi { AMD_PTE_PRESENT | AMD_PTE_READ_WRITE } else { 3 };
+
+            // 試験用変換表の末尾で、通常 RAM の最後と予約した全ページを読み戻す。
+            unsafe {
+                let root = arena.allocate().unwrap();
+                map_domain_memory(kind, root, host, size, &mut arena, &excluded).unwrap();
+                layout.verify(root, &arena).unwrap();
+                let leaf = (base + (arena.next_page - 1) as u64 * 4096) as *mut u64;
+                assert_eq!(leaf.add(508).read(), (host + limit - 4096) | flags);
+                assert_eq!(leaf.add(509).read(), 0);
+                assert_eq!(leaf.add(510).read(), 0);
+                assert_eq!(leaf.add(511).read(), 0);
+
+                leaf.add(511).write((host + stage - 4096) | flags);
+                assert_eq!(layout.verify(root, &arena), Err(Error::InvalidResources));
+            }
+        }
+    }
+
+    #[test]
     fn isolated_dma_reads_back_holes_aliases_and_unused_slots() {
         let mut tables = domain_test_tables();
         let base = tables.0.as_mut_ptr() as u64;
