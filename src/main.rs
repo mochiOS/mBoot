@@ -3995,6 +3995,10 @@ unsafe fn boot(image_handle: Handle, firmware: &mut Option<SystemTable<Boot>>,
                             }
                             #[cfg(feature = "ea-protected")]
                             if direct_owner {
+                                serial::print(format_args!(
+                                    "[mBoot] PCI IRQ {:04x} Driver {} {:?} base={:#x}\n",
+                                    requester, domain_id, activation.mode, activation.physical_vectors[0]
+                                ));
                                 if window.is_some() {
                                     let kind = if display_device.is_some_and(|d| d.domain_id == domain_id) { "display" } else { "input" };
                                     serial::print(format_args!("[mBoot] {} device active for Driver {}\n", kind, domain_id));

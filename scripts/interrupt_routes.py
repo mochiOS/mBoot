@@ -5,6 +5,27 @@ import re
 import sys
 
 
+def assigned_routes(serial, expected):
+    # 機器取得の順序は VM ごとに異なる。QEMU の配送結果とは独立に割り当てを確定する。
+    available = {0x50 + 2 * i for i in range(len(expected))}
+    routes = {}
+    for line in serial:
+        if not line.startswith('[mBoot] PCI IRQ '):
+            continue
+        match = re.fullmatch(r'\[mBoot\] PCI IRQ ([0-9a-f]{4}) Driver (\d+) (Msi|MsixSplit) base=(0x[0-9a-f]+)', line.strip())
+        if not match:
+            raise ValueError('invalid PCI IRQ assignment')
+        device, driver, mode, base = match.groups()
+        device, base = int(device, 16), int(base, 16)
+        if device in routes or base not in available or expected.get(device) != (int(driver), mode):
+            raise ValueError('unexpected PCI IRQ assignment')
+        available.remove(base)
+        routes[device] = (base,) if mode == 'Msi' else (base, base + 1)
+    if available:
+        raise ValueError('incomplete PCI IRQ assignments')
+    return routes
+
+
 def deliveries(lines, routes):
     counts = Counter()
     pending = None
@@ -38,12 +59,13 @@ def deliveries(lines, routes):
     return counts
 
 
-def check_nvme(lines, requester, pair):
-    routes = {requester: (0x50, 0x51)}
+def check_nvme(lines, requester, pair, serial):
+    expected = {requester: (5, 'MsixSplit')}
     if pair:
         if requester == 0x28:
             raise ValueError('duplicate NVMe requester')
-        routes[0x28] = (0x52, 0x53)
+        expected[0x28] = (6, 'MsixSplit')
+    routes = assigned_routes(serial, expected)
 
     counts = deliveries(lines, routes)
     for device in routes:
@@ -55,8 +77,8 @@ def check_nvme(lines, requester, pair):
 
 
 if __name__ == '__main__':
-    path, requester, pair = sys.argv[1:]
-    with open(path) as trace:
-        counts = check_nvme(trace, int(requester, 16), int(pair))
+    path, requester, pair, log = sys.argv[1:]
+    with open(path) as trace, open(log, errors='replace') as serial:
+        counts = check_nvme(trace, int(requester, 16), int(pair), serial)
     for (device, index), count in sorted(counts.items()):
         print(f'NVMe interrupt requester={device:04x} index={index} count={count}')

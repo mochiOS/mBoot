@@ -186,11 +186,11 @@ def input_msi_profile(source, destination):
     return config
 
 
-def check_input_interrupts(lines, msi):
-    # この試験では 0030 と 0038 の順に物理ベクターを2本ずつ予約する。
-    routes = {0x30: [0x50] if msi else [0x50, 0x51], 0x38: [0x52, 0x53]}
-    from interrupt_routes import deliveries
+def check_input_interrupts(lines, msi, serial):
+    from interrupt_routes import assigned_routes, deliveries
 
+    expected = {0x30: (5, 'Msi' if msi else 'MsixSplit'), 0x38: (6, 'MsixSplit')}
+    routes = assigned_routes(serial, expected)
     counts = deliveries(lines, routes)
     if {device for device, _ in counts} != routes.keys():
         raise ValueError('missing interrupt delivery')
@@ -227,8 +227,8 @@ def input_pair_test(msi=False):
 
     # QEMU の終了後に末尾まで検査し、入力操作と同じ記録先に残す。
     trace, = report.glob('usb-hid.*/interrupts.log')
-    with trace.open() as stream:
-        check_input_interrupts(stream, msi)
+    with trace.open() as stream, (trace.parent / 'serial.log').open(errors='replace') as serial:
+        check_input_interrupts(stream, msi, serial)
     with (trace.parent / 'SHA256SUMS').open('a') as sums:
         sums.write(f'{hashlib.sha256(trace.read_bytes()).hexdigest()}  {trace.name}\n')
     print('input interrupt routing: PASS')

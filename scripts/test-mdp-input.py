@@ -181,13 +181,16 @@ class InputPolicy(unittest.TestCase):
         pointer = delivery(0x30, 0, 0x4050)
         keyboard = delivery(0x38, 0, 0x4052) + delivery(0x38, 1, 0x4053)
         second = delivery(0x30, 1, 0x4051)
-        builder.check_input_interrupts(pointer + keyboard, True)
-        builder.check_input_interrupts(pointer + second + keyboard, False)
+        routes = ['[mBoot] PCI IRQ 0030 Driver 5 Msi base=0x50',
+                  '[mBoot] PCI IRQ 0038 Driver 6 MsixSplit base=0x52']
+        builder.check_input_interrupts(pointer + keyboard, True, routes)
+        split = [routes[0].replace('Msi ', 'MsixSplit '), routes[1]]
+        builder.check_input_interrupts(pointer + second + keyboard, False, split)
         for invalid in (pointer, keyboard, pointer + second + keyboard,
                         delivery(0x30, 0, 0x4052) + keyboard, pointer + keyboard[:-1],
                         pointer[:1] + keyboard + pointer[1:], pointer[1:] + keyboard):
             with self.assertRaises(ValueError):
-                builder.check_input_interrupts(invalid, True)
+                builder.check_input_interrupts(invalid, True, routes)
 
     def test_msi_pair_changes_only_the_pointer_contract(self):
         import runpy
